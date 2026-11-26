@@ -8,6 +8,7 @@ A command that does its job from a file is started as `<name> <verb> <file>`, su
 
 - Find the file among the arguments of the command, and say how the command is used when they are anything else.
 - Read the file into the description that the caller names: any type that `serde` reads.
+- Say which folder holds the file, from the root: where a path that the description gives without a root starts.
 - Say what is wrong with a file, starting with its name: it cannot be read, or one of its lines is not what the description takes. That line is shown, with the key or the value that is wrong.
 - Give the status that a command ends with when it runs a program: the code of the program, 128 plus the number of the signal that ended it, as in a shell, and 125 when the command could not do what it was asked, as `timeout` and `env` do.
 
@@ -52,6 +53,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let named = cli_support::file("greet", "say", arguments)?;
     let greeting: Greeting = cli_support::read(&named)?;
     assert_eq!((greeting.word.as_str(), greeting.times), ("hello", 2));
+
+    // A path that the file gives without a root starts at its folder.
+    assert_eq!(cli_support::folder(&named)?, std::env::temp_dir());
 
     // Started in another way, it says how it is used.
     let usage = cli_support::file("greet", "say", ["shout".into()]).unwrap_err();

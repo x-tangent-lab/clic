@@ -1,8 +1,8 @@
 #![doc = include_str!("../README.md")]
 
 use std::ffi::OsString;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
+use std::{fs, io};
 
 use serde::de::DeserializeOwned;
 
@@ -38,6 +38,14 @@ pub fn file(
         [asked, file] if asked == verb => Ok(file.into()),
         _ => Err(format!("usage: {name} {verb} <file>")),
     }
+}
+
+/// The folder that holds a file, from the root. A path that a description
+/// gives without a root starts there, so that a file can be moved with
+/// what it names.
+pub fn folder(file: &Path) -> io::Result<PathBuf> {
+    let file = path::absolute(file)?;
+    Ok(file.parent().unwrap_or(&file).into())
 }
 
 /// Reads the description that a TOML file holds.
