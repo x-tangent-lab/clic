@@ -1,6 +1,6 @@
 # cli-support
 
-What the commands of the libraries share. Today that is one thing: reading the description that a command is given in a TOML file.
+What the commands of the libraries share: reading the description that a command is given in a TOML file, and the status that a command ends with.
 
 ## Scope
 
@@ -9,6 +9,7 @@ A command that does its job from a file is started as `<name> <verb> <file>`, su
 - Find the file among the arguments of the command, and say how the command is used when they are anything else.
 - Read the file into the description that the caller names: any type that `serde` reads.
 - Say what is wrong with a file, starting with its name: it cannot be read, or one of its lines is not what the description takes. That line is shown, with the key or the value that is wrong.
+- Give the status that a command ends with when it runs a program: the code of the program, 128 plus the number of the signal that ended it, as in a shell, and 125 when the command could not do what it was asked, as `timeout` and `env` do.
 
 ## What it does not do
 
@@ -63,6 +64,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert!(wrong.contains("2 | time = 2"));
     assert!(wrong.contains("unknown field `time`"));
     fs::remove_file(file)?;
+
+    // A command that runs a program ends as a shell would.
+    assert_eq!(cli_support::exited(3), 3);
+    assert_eq!(cli_support::signaled(9), 137);
+    assert_eq!(cli_support::FAILED, 125);
     Ok(())
 }
 ```

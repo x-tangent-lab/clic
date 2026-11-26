@@ -6,6 +6,23 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 
+/// The status of a command that could not do what it was asked, which is
+/// the one `timeout` and `env` have for that.
+pub const FAILED: u8 = 125;
+
+/// The status of a command whose program ended by itself with this code.
+pub fn exited(code: i32) -> u8 {
+    u8::try_from(code).unwrap_or(u8::MAX)
+}
+
+/// The status of a command whose program was ended by this signal, as a
+/// shell says it.
+pub fn signaled(signal: i32) -> u8 {
+    /// What a shell adds to the number of the signal.
+    const SIGNALED: i32 = 128;
+    exited(SIGNALED.saturating_add(signal))
+}
+
 /// The file that a command was started on: the one argument that follows
 /// `verb`, as in `relay serve relay.toml`. `arguments` are those of the
 /// command, without its own name.
