@@ -24,7 +24,7 @@ pub fn signaled(signal: i32) -> u8 {
 }
 
 /// The file that a command was started on: the one argument that follows
-/// `verb`, as in `relay serve relay.toml`. `arguments` are those of the
+/// `verb`, as in `greet say greeting.toml`. `arguments` are those of the
 /// command, without its own name.
 ///
 /// Anything else is an error, which says how the command is used.

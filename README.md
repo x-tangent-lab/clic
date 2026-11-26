@@ -4,7 +4,7 @@ What the commands of the libraries share: reading the description that a command
 
 ## Scope
 
-A command that does its job from a file is started as `<name> <verb> <file>`, such as `relay serve relay.toml`. This is what every such command does before its job.
+A command that does its job from a file is started as `<name> <verb> <file>`, such as `greet say greeting.toml`. This is what every such command does before its job.
 
 - Find the file among the arguments of the command, and say how the command is used when they are anything else.
 - Read the file into the description that the caller names: any type that `serde` reads.
