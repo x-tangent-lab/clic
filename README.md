@@ -1,0 +1,68 @@
+# cli-support
+
+What the commands of the libraries share. Today that is one thing: reading the description that a command is given in a TOML file.
+
+## Scope
+
+A command that does its job from a file is started as `<name> <verb> <file>`, such as `relay serve relay.toml`. This is what every such command does before its job.
+
+- Find the file among the arguments of the command, and say how the command is used when they are anything else.
+- Read the file into the description that the caller names: any type that `serde` reads.
+- Say what is wrong with a file, starting with its name: it cannot be read, or one of its lines is not what the description takes. That line is shown, with the key or the value that is wrong.
+
+## What it does not do
+
+- Decide what a description means, or which keys it has. The type of the caller does.
+- Read another format than TOML.
+- Take options.
+
+## What it must not know
+
+Lane, or any command that uses it. It is given a name, a verb, arguments and a type.
+
+## Requirements
+
+None beyond the standard library.
+
+## Examples
+
+`cargo test` runs this example.
+
+```rust
+use std::error::Error;
+use std::fs;
+
+use serde::Deserialize;
+
+/// What the file of a command named `greet` describes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Greeting {
+    word: String,
+    times: u32,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let file = std::env::temp_dir().join("cli-support-greeting.toml");
+    fs::write(&file, "word = \"hello\"\ntimes = 2\n")?;
+
+    // The command was started as `greet say <file>`.
+    let arguments = ["say".into(), file.clone().into_os_string()];
+    let named = cli_support::file("greet", "say", arguments)?;
+    let greeting: Greeting = cli_support::read(&named)?;
+    assert_eq!((greeting.word.as_str(), greeting.times), ("hello", 2));
+
+    // Started in another way, it says how it is used.
+    let usage = cli_support::file("greet", "say", ["shout".into()]).unwrap_err();
+    assert_eq!(usage, "usage: greet say <file>");
+
+    // A key spelled wrong is shown with its line.
+    fs::write(&file, "word = \"hello\"\ntime = 2\n")?;
+    let wrong = cli_support::read::<Greeting>(&file).err().unwrap();
+    assert!(wrong.starts_with(&format!("{}: ", file.display())));
+    assert!(wrong.contains("2 | time = 2"));
+    assert!(wrong.contains("unknown field `time`"));
+    fs::remove_file(file)?;
+    Ok(())
+}
+```
