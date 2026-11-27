@@ -1,0 +1,432 @@
+//! A description read from a chain of files and operations: whatever way
+//! it is written, it is read the same, the chain is applied in order, a
+//! path starts where it is written, and what is wrong is said with its
+//! place.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::{env, fs, process};
+
+use cli_support::described;
+use serde::{Deserialize, Serialize};
+use toml::Value;
+
+/// A description that has one of each thing that a description is made of.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Described {
+    name: String,
+    count: u32,
+    ratio: f64,
+    on: bool,
+    kind: Kind,
+    #[serde(default)]
+    limit: Option<String>,
+    /// A list of plain values.
+    words: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    inner: Inner,
+    /// Things that have keys, which a file names.
+    things: Vec<Thing>,
+    input: Input,
+    #[serde(deserialize_with = "cli_support::path")]
+    folder: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inner {
+    depth: i64,
+    pairs: Vec<(String, u8)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Thing {
+    listen: String,
+    to: String,
+    #[serde(default)]
+    kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Kind {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Input {
+    Nothing,
+    Terminal { rows: u16, columns: u16 },
+}
+
+/// A description whose texts are ones that could be taken for something
+/// else: a number, a word of TOML, a list, a table, a quoted text.
+fn tricky(folder: &Path) -> Described {
+    let thing = |listen: &str, to: &str, kind| Thing {
+        listen: listen.into(),
+        to: to.into(),
+        kind,
+    };
+    Described {
+        name: "123".into(),
+        count: 7,
+        ratio: 0.5,
+        on: true,
+        kind: Kind::ReadWrite,
+        limit: Some("true".into()),
+        words: vec!["/bin/sh".into(), "-c".into(), "echo \"hi\" [x] {y}".into()],
+        env: [
+            ("PATH", "/usr/bin:/bin"),
+            ("EMPTY", ""),
+            ("A.B", "'quoted'"),
+        ]
+        .map(|(name, value)| (name.into(), value.into()))
+        .into(),
+        inner: Inner {
+            depth: -3,
+            pairs: vec![("10.0.0.2".into(), 24), ("::".into(), 0)],
+        },
+        things: vec![
+            thing("127.0.0.1:8739", "[::1]:80", Kind::ReadOnly),
+            thing("{not a table}", "\"said\"", Kind::ReadWrite),
+        ],
+        input: Input::Terminal {
+            rows: 24,
+            columns: 80,
+        },
+        folder: folder.into(),
+    }
+}
+
+/// The lines of a TOML file that say a value: one for each plain value,
+/// with the path of its key, where each thing of a list of things has the
+/// name of its place.
+fn lines(value: &Value, path: &str, lines: &mut Vec<(String, String)>) {
+    let key = |key: &str| {
+        let bare = |one: char| one.is_ascii_alphanumeric() || one == '_' || one == '-';
+        let key = if key.chars().all(bare) {
+            key.to_owned()
+        } else {
+            format!("{key:?}")
+        };
+        match path {
+            "" => key,
+            path => format!("{path}.{key}"),
+        }
+    };
+    match value {
+        Value::Table(table) => {
+            for (name, value) in table {
+                self::lines(value, &key(name), lines);
+            }
+        }
+        Value::Array(things) if things.iter().any(Value::is_table) => {
+            for (place, thing) in things.iter().enumerate() {
+                self::lines(thing, &key(&format!("thing-{place:03}")), lines);
+            }
+        }
+        plain => lines.push((path.to_owned(), written(plain))),
+    }
+}
+
+/// A plain value as TOML writes it.
+fn written(plain: &Value) -> String {
+    match plain {
+        Value::String(text) => format!("{text:?}"),
+        Value::Array(list) => {
+            let items: Vec<String> = list.iter().map(written).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Integer(number) => number.to_string(),
+        Value::Float(number) => format!("{number:?}"),
+        Value::Boolean(word) => word.to_string(),
+        other => panic!("{other:?} is not in these descriptions"),
+    }
+}
+
+/// The operation that sets a line of a file. A text is typed as it is,
+/// unless it would then be read as TOML.
+fn operation((path, value): &(String, String), described: &Value) -> String {
+    let mut held = described;
+    let mut keys = path.clone();
+    // The value that the line holds, to know whether it is a text.
+    while let Some((key, rest)) = split(&keys) {
+        held = held.get(&key).or_else(|| held.get(place(&key)?)).unwrap();
+        keys = rest;
+    }
+    match held {
+        Value::String(text) if !text.starts_with(['{', '[', '"', '\'']) => {
+            format!("{path}={text}")
+        }
+        _ => format!("{path}={value}"),
+    }
+}
+
+/// The first key of a path, without its quotes, and the rest of the path.
+fn split(path: &str) -> Option<(String, String)> {
+    if path.is_empty() {
+        return None;
+    }
+    let (key, rest) = match path.strip_prefix('"') {
+        Some(quoted) => {
+            let (key, rest) = quoted.split_once('"').unwrap();
+            (key.to_owned(), rest.strip_prefix('.').unwrap_or(rest))
+        }
+        None => {
+            let (key, rest) = path.split_once('.').unwrap_or((path, ""));
+            (key.to_owned(), rest)
+        }
+    };
+    Some((key, rest.to_owned()))
+}
+
+/// The place in its list of a thing that has this name.
+fn place(name: &str) -> Option<usize> {
+    name.strip_prefix("thing-")?.parse().ok()
+}
+
+/// The folder of one test, which is removed with it.
+struct Case(PathBuf);
+
+impl Case {
+    fn new(name: &str) -> Case {
+        let folder = env::temp_dir().join(format!("cli-support-{name}-{}", process::id()));
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        Case(folder)
+    }
+
+    /// Writes a file of the folder, and returns its path as an argument.
+    fn file(&self, name: &str, text: &str) -> String {
+        let file = self.0.join(name);
+        fs::write(&file, text).unwrap();
+        file.to_str().unwrap().to_owned()
+    }
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A description is read the same whichever way it is written: as a file,
+/// as operations, or as a file for a part of it and operations for the
+/// rest. That holds for texts that look like something else, for a list of
+/// plain values, for a table of names and values, and for things that have
+/// keys, each under a name.
+#[test]
+fn a_description_is_read_the_same_whichever_way_it_is_written() {
+    let case = Case::new("same");
+    let described = tricky(&case.0);
+    let value = Value::try_from(&described).unwrap();
+    let mut said = Vec::new();
+    lines(&value, "", &mut said);
+    let line = |(path, value): &(String, String)| format!("{path} = {value}\n");
+    let operations: Vec<String> = said.iter().map(|line| operation(line, &value)).collect();
+
+    let read: Described = cli_support::described(&operations).unwrap();
+    assert_eq!(read, described);
+
+    let whole: String = said.iter().map(line).collect();
+    let file = case.file("whole.toml", &whole);
+    let read: Described = cli_support::described([&file]).unwrap();
+    assert_eq!(read, described);
+
+    // Each way of cutting it in two: the start in a file, the rest after.
+    for cut in 0..said.len() {
+        let start: String = said[..cut].iter().map(line).collect();
+        let mut chain = vec![case.file("start.toml", &start)];
+        chain.extend(operations[cut..].iter().cloned());
+        let read: Described = cli_support::described(&chain).unwrap();
+        assert_eq!(read, described, "cut at {cut}");
+    }
+}
+
+/// What a chain is made of, for the tests of its order.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Served {
+    listen: String,
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    forwards: Vec<Thing>,
+}
+
+/// A chain is applied in order. A file is laid over what came before: a
+/// thing that has a name is changed where both have it and added where the
+/// later one alone has it, and a list of plain values is replaced whole.
+/// An operation sets one value, creates it where nothing may be, updates it
+/// where something must be, or removes it.
+#[test]
+fn a_chain_is_applied_in_order() {
+    let case = Case::new("order");
+    let base = case.file(
+        "base.toml",
+        "listen = '127.0.0.1:1'\nallow = ['a:1', 'b:2']\n\n\
+         [forwards.web]\nlisten = 'web:1'\nto = 'web:2'\n",
+    );
+    let site = case.file(
+        "site.toml",
+        "allow = ['c:3']\n\n[forwards.web]\nto = 'web:9'\n\n\
+         [forwards.db]\nlisten = 'db:1'\nto = 'db:2'\n",
+    );
+    let thing = |listen: &str, to: &str| Thing {
+        listen: listen.into(),
+        to: to.into(),
+        kind: Kind::ReadOnly,
+    };
+    let read = |chain: &[&str]| described::<Served>(chain);
+
+    // The things come in the order of their names.
+    let served = read(&[&base, &site, "listen=127.0.0.1:2"]).unwrap();
+    let expected = Served {
+        listen: "127.0.0.1:2".into(),
+        allow: vec!["c:3".into()],
+        forwards: vec![thing("db:1", "db:2"), thing("web:1", "web:9")],
+    };
+    assert_eq!(served, expected);
+    // The other way round, the first file has the last word.
+    let served = read(&[&site, &base, "forwards.db.to=db:2"]).unwrap();
+    assert_eq!(served.allow, ["a:1", "b:2"]);
+    assert_eq!(served.forwards[1], thing("web:1", "web:2"));
+
+    let served = read(&[
+        &base,
+        "-forwards.web",
+        "+forwards.cache={listen='c:1',to='c:2'}",
+        "~forwards.cache.to=c:3",
+        "allow=[\"only:1\"]",
+        "-allow",
+    ]);
+    let expected = Served {
+        listen: "127.0.0.1:1".into(),
+        allow: Vec::new(),
+        forwards: vec![thing("c:1", "c:3")],
+    };
+    assert_eq!(served.unwrap(), expected);
+
+    // Each of these says what it found, after the argument that asked.
+    for (wrong, said) in [
+        ("+listen=x", "`+listen=x`: something is at `listen` already"),
+        (
+            "~forwards.wbe.to=x",
+            "`~forwards.wbe.to=x`: nothing is at `forwards.wbe.to`",
+        ),
+        ("~missing=x", "`~missing=x`: nothing is at `missing`"),
+        (
+            "-forwards.db",
+            "`-forwards.db`: nothing is at `forwards.db`",
+        ),
+        (
+            "listen.inside=x",
+            "`listen.inside=x`: `listen` is a value, and `listen.inside` cannot be in it",
+        ),
+    ] {
+        assert_eq!(read(&[&base, wrong]).unwrap_err(), said);
+    }
+    // An operation that comes too early finds nothing.
+    assert!(read(&["~listen=x", &base]).is_err());
+}
+
+/// A list holds plain values. Things that have keys cannot be merged as a
+/// list, so a file or an operation that gives them as one is refused, and
+/// is told how they are written.
+#[test]
+fn a_list_of_things_that_have_keys_is_refused() {
+    let case = Case::new("list");
+    let listed = case.file(
+        "listed.toml",
+        "listen = 'x'\n\n[[forwards]]\nlisten = 'a'\nto = 'b'\n",
+    );
+    let wrong = described::<Served>([&listed]).unwrap_err();
+    assert!(wrong.starts_with(&format!("{listed}: `forwards`: a list holds plain values")));
+    assert!(wrong.ends_with("\n3 | [[forwards]]"), "{wrong}");
+    let inline = "forwards=[{listen='a',to='b'}]";
+    let wrong = described::<Served>(["listen=x", inline]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!("`{inline}`: a list holds plain values")),
+        "{wrong}"
+    );
+}
+
+/// A path that has no root starts where it is written: at the folder of
+/// the file that gives it, whichever file of the chain that is, or at the
+/// folder that the command works in when an operation gives it. A path
+/// that has a root is left as it is.
+#[test]
+fn a_path_starts_where_it_is_written() {
+    #[derive(Debug, Deserialize)]
+    struct Paths {
+        #[serde(deserialize_with = "cli_support::path")]
+        first: PathBuf,
+        #[serde(deserialize_with = "cli_support::path")]
+        second: PathBuf,
+        #[serde(deserialize_with = "cli_support::path")]
+        typed: PathBuf,
+        #[serde(deserialize_with = "cli_support::path")]
+        rooted: PathBuf,
+    }
+    let case = Case::new("paths");
+    let first = case.file("first.toml", "first = 'here'\nsecond = 'replaced'\n");
+    let second = case.file(
+        "sub/second.toml",
+        "second = '../up/there'\nrooted = '/etc/hosts'\n",
+    );
+    let read: Paths = described([&first, &second, "typed=work/out"]).unwrap();
+    assert_eq!(read.first, case.0.join("here"));
+    assert_eq!(read.second, case.0.join("sub/../up/there"));
+    assert_eq!(read.typed, env::current_dir().unwrap().join("work/out"));
+    assert_eq!(read.rooted, Path::new("/etc/hosts"));
+}
+
+/// What is wrong is said after the file or the argument that wrote it,
+/// with the keys that lead to it, and the line of a file. An operation
+/// whose value is not what its key takes says what the key takes. A file
+/// whose name looks like an operation is given with its folder.
+#[test]
+fn what_is_wrong_is_said_with_its_place() {
+    let case = Case::new("wrong");
+    let file = case.file(
+        "served.toml",
+        "listen = 'x'\n\n[forwards.web]\nlisten = 'a'\ntoo = 'b'\n",
+    );
+    let read = |chain: &[&str]| described::<Served>(chain).unwrap_err();
+
+    let unknown = read(&[&file]);
+    assert!(unknown.starts_with(&format!("{file}: `forwards.web`: unknown field `too`")));
+    assert!(unknown.ends_with("\n5 | too = 'b'"), "{unknown}");
+    let missing = read(&[&file, "-forwards.web.too"]);
+    assert_eq!(
+        missing,
+        format!("{file}: `forwards.web`: missing field `to`\n3 | [forwards.web]")
+    );
+    assert_eq!(read(&["allow=[]"]), "missing field `listen`");
+    assert_eq!(
+        read(&["listen=x", "forwards.web.kind=rw"]),
+        "`forwards.web.kind=rw`: `forwards.web.kind`: unknown variant `rw`, expected \
+         `read-only` or `read-write`"
+    );
+    let typed = described::<Described>(["count=many"]).unwrap_err();
+    assert_eq!(
+        typed,
+        "`count=many`: `count`: invalid value: string \"many\", expected u32"
+    );
+    let in_file = case.file("typed.toml", "listen = 5\n");
+    let typed = read(&[&in_file]);
+    assert!(typed.starts_with(&format!("{in_file}: `listen`: invalid type: integer `5`")));
+    assert!(typed.ends_with("\n1 | listen = 5"), "{typed}");
+
+    // A file that is not there, and one whose name has a `=`.
+    let nowhere = read(&["./listen=x"]);
+    assert!(nowhere.starts_with("./listen=x: "), "{nowhere}");
+    let broken = case.file("broken.toml", "listen = \n");
+    let syntax = read(&[&broken]);
+    assert!(syntax.starts_with(&format!("{broken}: ")) && syntax.contains("1 | listen ="));
+}

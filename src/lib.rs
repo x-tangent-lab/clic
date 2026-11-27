@@ -1,10 +1,50 @@
 #![doc = include_str!("../README.md")]
 
-use std::ffi::OsString;
-use std::path::{self, Path, PathBuf};
-use std::{fs, io};
+#[cfg(feature = "chain")]
+mod chain;
+mod placed;
+#[cfg(feature = "chain")]
+mod reader;
 
+#[cfg(feature = "chain")]
+use std::ffi::OsStr;
+use std::ffi::OsString;
+#[cfg(feature = "chain")]
+use std::fs;
+use std::io;
+use std::path::{self, Path, PathBuf};
+
+#[cfg(feature = "chain")]
 use serde::de::DeserializeOwned;
+
+pub use crate::placed::{path, written};
+
+/// Reads the description that a chain of arguments gives.
+///
+/// Each argument is a TOML file or an operation, and they are applied in
+/// order:
+///
+/// - a file is laid over what came before it: a table is merged with the
+///   table of the same key, and anything else takes the place of what was
+///   there;
+/// - `path=value` puts a value at a path, whose keys are joined by dots;
+/// - `+path=value` does the same where nothing may be yet, and
+///   `~path=value` where something must be already;
+/// - `-path` removes what is at a path, where something must be.
+///
+/// An argument is an operation when what stands before its first `=`, or
+/// after its `-`, is a path of keys, and it is a file otherwise: a file
+/// whose name looks like an operation is given as `./name`.
+///
+/// The description is read once, from what the whole chain leaves. An
+/// error says what is wrong after the file or the argument that wrote it,
+/// with the line of a file.
+#[cfg(feature = "chain")]
+pub fn described<T: DeserializeOwned>(
+    arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<T, String> {
+    reader::read(chain::tree(arguments)?).map_err(reader::Wrong::said)
+}
 
 /// The status of a command that could not do what it was asked, which is
 /// the one `timeout` and `env` have for that.
@@ -53,6 +93,7 @@ pub fn folder(file: &Path) -> io::Result<PathBuf> {
 /// An error starts with the name of the file, then says what is wrong: the
 /// file cannot be read, or one of its lines is not what the description
 /// takes, and that line is shown.
+#[cfg(feature = "chain")]
 pub fn read<T: DeserializeOwned>(file: &Path) -> Result<T, String> {
     let wrong = |why: &dyn ToString| format!("{}: {}", file.display(), why.to_string().trim_end());
     let text = fs::read_to_string(file).map_err(|error| wrong(&error))?;

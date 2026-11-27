@@ -1,0 +1,406 @@
+//! Reads the tree that a chain leaves into a description, and says where
+//! what is wrong was written.
+//!
+//! A table gives a map, or a list of what its keys hold, in the order of
+//! the keys, where the description takes a list. A value that is written
+//! in TOML is read as TOML reads it. A value that was typed in an operation
+//! is read as what its key takes: text, a number, or one of two words.
+
+use std::fmt::{self, Display};
+use std::rc::Rc;
+
+use serde::de::value::{SeqDeserializer, StrDeserializer};
+use serde::de::{
+    self, DeserializeSeed, EnumAccess, Error as _, IntoDeserializer, MapAccess, SeqAccess,
+    Unexpected, VariantAccess, Visitor,
+};
+use serde::{Deserialize, Deserializer, forward_to_deserialize_any};
+use toml::de::ValueDeserializer;
+
+use crate::chain::{Entry, Node, Origin, Table};
+use crate::placed::WRITTEN;
+
+/// What is wrong in a chain, for the description that was asked.
+#[derive(Debug)]
+pub(crate) struct Wrong {
+    message: String,
+    /// The keys that lead to what is wrong, the outermost first.
+    keys: Vec<String>,
+    /// How its origin is named, and the line of its file, once known.
+    place: Option<(String, Option<String>)>,
+}
+
+impl Wrong {
+    /// Says what is wrong after where it was written: the file or the
+    /// argument, then the keys that lead to it, and the line of a file.
+    pub(crate) fn said(self) -> String {
+        let keys = match self.keys.as_slice() {
+            [] => String::new(),
+            keys => format!("`{}`: ", keys.join(".")),
+        };
+        match self.place {
+            Some((name, Some(line))) => format!("{name}: {keys}{}\n{line}", self.message),
+            Some((name, None)) => format!("{name}: {keys}{}", self.message),
+            None => format!("{keys}{}", self.message),
+        }
+    }
+
+    /// Says where it was written, unless that is known more closely.
+    fn at(mut self, entry: &Entry) -> Wrong {
+        if self.place.is_none() && !entry.from.name.is_empty() {
+            let line = entry.at.and_then(|at| entry.from.line(at));
+            self.place = Some((entry.from.name.clone(), line));
+        }
+        self
+    }
+
+    /// Adds the key that leads to it.
+    fn under(mut self, key: &str) -> Wrong {
+        self.keys.insert(0, key.to_owned());
+        self
+    }
+}
+
+impl Display for Wrong {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Wrong {}
+
+impl de::Error for Wrong {
+    fn custom<T: Display>(message: T) -> Wrong {
+        Wrong {
+            message: message.to_string(),
+            keys: Vec::new(),
+            place: None,
+        }
+    }
+}
+
+/// What TOML says is wrong in a value, without where: the keys and the
+/// place are added on the way out.
+fn from_toml(error: toml::de::Error) -> Wrong {
+    Wrong::custom(error.message())
+}
+
+/// Reads the tree of a chain into a description.
+pub(crate) fn read<T: for<'de> Deserialize<'de>>(root: Table) -> Result<T, Wrong> {
+    let root = Entry {
+        node: Node::Table(root),
+        from: Rc::new(Origin {
+            name: String::new(),
+            folder: Default::default(),
+            text: None,
+        }),
+        at: None,
+    };
+    T::deserialize(Reader(&root))
+}
+
+/// Reads what one key holds.
+struct Reader<'a>(&'a Entry);
+
+impl<'a> Reader<'a> {
+    /// Reads a value that is written in TOML as TOML reads it.
+    fn toml(&self, text: &'a str) -> Result<ValueDeserializer<'a>, Wrong> {
+        ValueDeserializer::parse(text).map_err(from_toml)
+    }
+
+    /// The text of a value, for a key that takes a text.
+    fn text(&self) -> Result<String, Wrong> {
+        match &self.0.node {
+            Node::Typed(typed) => Ok(typed.clone()),
+            Node::Toml(text) => String::deserialize(self.toml(text)?).map_err(from_toml),
+            Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &"a text")),
+        }
+    }
+}
+
+/// Reads a number of one kind: a value that was typed is parsed as it.
+macro_rules! number {
+    ($($method:ident $visit:ident $kind:ty,)*) => {$(
+        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+            match &self.0.node {
+                Node::Typed(typed) => match typed.parse::<$kind>() {
+                    Ok(number) => visitor.$visit(number),
+                    Err(_) => Err(Wrong::invalid_value(Unexpected::Str(typed), &visitor)),
+                },
+                Node::Toml(text) => self.toml(text)?.$method(visitor).map_err(from_toml),
+                Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &visitor)),
+            }
+        }
+    )*};
+}
+
+/// Reads a text of one kind: a value that was typed is the text.
+macro_rules! text {
+    ($($method:ident,)*) => {$(
+        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+            match &self.0.node {
+                Node::Typed(typed) => visitor.visit_str(typed),
+                Node::Toml(text) => self.toml(text)?.$method(visitor).map_err(from_toml),
+                Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &visitor)),
+            }
+        }
+    )*};
+}
+
+impl<'de> Deserializer<'de> for Reader<'de> {
+    type Error = Wrong;
+
+    number! {
+        deserialize_bool visit_bool bool,
+        deserialize_i8 visit_i8 i8,
+        deserialize_i16 visit_i16 i16,
+        deserialize_i32 visit_i32 i32,
+        deserialize_i64 visit_i64 i64,
+        deserialize_i128 visit_i128 i128,
+        deserialize_u8 visit_u8 u8,
+        deserialize_u16 visit_u16 u16,
+        deserialize_u32 visit_u32 u32,
+        deserialize_u64 visit_u64 u64,
+        deserialize_u128 visit_u128 u128,
+        deserialize_f32 visit_f32 f32,
+        deserialize_f64 visit_f64 f64,
+        deserialize_char visit_char char,
+    }
+
+    text! {
+        deserialize_str,
+        deserialize_string,
+        deserialize_identifier,
+        deserialize_bytes,
+        deserialize_byte_buf,
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+        match &self.0.node {
+            Node::Table(table) => visitor.visit_map(Keys::new(table)),
+            Node::Toml(text) => self.toml(text)?.deserialize_any(visitor).map_err(from_toml),
+            Node::Typed(typed) => visitor.visit_str(typed),
+        }
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+        match &self.0.node {
+            Node::Table(table) => visitor.visit_map(Keys::new(table)),
+            Node::Toml(text) => self.toml(text)?.deserialize_map(visitor).map_err(from_toml),
+            Node::Typed(typed) => Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor)),
+        }
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Wrong> {
+        self.deserialize_map(visitor)
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+        match &self.0.node {
+            // The things of a table, in the order of their names.
+            Node::Table(table) => visitor.visit_seq(Keys::new(table)),
+            Node::Toml(text) => self.toml(text)?.deserialize_seq(visitor).map_err(from_toml),
+            Node::Typed(typed) => Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor)),
+        }
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        _length: usize,
+        visitor: V,
+    ) -> Result<V::Value, Wrong> {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _length: usize,
+        visitor: V,
+    ) -> Result<V::Value, Wrong> {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+        visitor.visit_some(self)
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+        self.deserialize_any(visitor)
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Wrong> {
+        self.deserialize_any(visitor)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Wrong> {
+        if name != WRITTEN {
+            return visitor.visit_newtype_struct(self);
+        }
+        // A text that is asked for with where it was written.
+        let folder = self.0.from.folder.to_string_lossy();
+        let placed = [self.text()?, folder.into_owned()];
+        visitor.visit_newtype_struct(Placed(placed))
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Wrong> {
+        match &self.0.node {
+            // A table that holds one key is the variant of that name.
+            Node::Table(table) => match table.iter().next() {
+                Some((variant, entry)) if table.len() == 1 => {
+                    let held = Reader(entry);
+                    visitor.visit_enum(Variant { variant, held })
+                }
+                _ => Err(Wrong::custom("a table that holds one key was expected")),
+            },
+            Node::Toml(text) => {
+                let read = self.toml(text)?.deserialize_enum(name, variants, visitor);
+                read.map_err(from_toml)
+            }
+            Node::Typed(typed) => {
+                let named: StrDeserializer<'_, Wrong> = typed.as_str().into_deserializer();
+                visitor.visit_enum(named)
+            }
+        }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+        visitor.visit_unit()
+    }
+}
+
+/// The keys of a table, read one after another in their order: as a map,
+/// or as the list of what they hold.
+struct Keys<'a> {
+    entries: std::collections::btree_map::Iter<'a, String, Entry>,
+    /// The one whose value is read next.
+    held: Option<(&'a String, &'a Entry)>,
+}
+
+impl<'a> Keys<'a> {
+    fn new(table: &'a Table) -> Keys<'a> {
+        let (entries, held) = (table.iter(), None);
+        Keys { entries, held }
+    }
+}
+
+impl<'de> MapAccess<'de> for Keys<'de> {
+    type Error = Wrong;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Wrong> {
+        self.held = self.entries.next();
+        let Some((key, entry)) = self.held else {
+            return Ok(None);
+        };
+        let named: StrDeserializer<'_, Wrong> = key.as_str().into_deserializer();
+        // A key that the description does not have is shown where it is.
+        let read = seed.deserialize(named).map_err(|wrong| wrong.at(entry))?;
+        Ok(Some(read))
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Wrong> {
+        let (key, entry) = self
+            .held
+            .take()
+            .ok_or_else(|| Wrong::custom("no key was read"))?;
+        let read = seed.deserialize(Reader(entry));
+        read.map_err(|wrong| wrong.at(entry).under(key))
+    }
+}
+
+impl<'de> SeqAccess<'de> for Keys<'de> {
+    type Error = Wrong;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Wrong> {
+        let Some((key, entry)) = self.entries.next() else {
+            return Ok(None);
+        };
+        let read = seed.deserialize(Reader(entry));
+        read.map(Some).map_err(|wrong| wrong.at(entry).under(key))
+    }
+}
+
+/// A variant of an enum that is given as a table of one key.
+struct Variant<'a> {
+    variant: &'a str,
+    held: Reader<'a>,
+}
+
+impl<'de> EnumAccess<'de> for Variant<'de> {
+    type Error = Wrong;
+    type Variant = Reader<'de>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Reader<'de>), Wrong> {
+        let named: StrDeserializer<'_, Wrong> = self.variant.into_deserializer();
+        Ok((seed.deserialize(named)?, self.held))
+    }
+}
+
+impl<'de> VariantAccess<'de> for Reader<'de> {
+    type Error = Wrong;
+
+    fn unit_variant(self) -> Result<(), Wrong> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Wrong> {
+        seed.deserialize(self)
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _length: usize, visitor: V) -> Result<V::Value, Wrong> {
+        self.deserialize_seq(visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Wrong> {
+        self.deserialize_map(visitor)
+    }
+}
+
+/// A text with the folder where a path that it gives without a root
+/// starts, which are read as a list of the two.
+struct Placed([String; 2]);
+
+impl<'de> Deserializer<'de> for Placed {
+    type Error = Wrong;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+        visitor.visit_seq(SeqDeserializer::<_, Wrong>::new(self.0.into_iter()))
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum
+        identifier ignored_any
+    }
+}

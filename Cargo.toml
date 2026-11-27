@@ -3,11 +3,21 @@ name = "cli-support"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "What the commands of the libraries share: reading the description that a command is given in a TOML file, and the status a command ends with."
+description = "What the commands of the libraries share: reading the description that a command is given, from files and from its arguments, and the status a command ends with."
+
+[features]
+default = ["chain"]
+# Reading a description from files and arguments.
+chain = ["dep:toml"]
 
 [dependencies]
 serde = { workspace = true }
-toml = { workspace = true, features = ["parse", "serde", "std"] }
+toml = { workspace = true, features = ["parse", "serde", "std"], optional = true }
+
+[[test]]
+name = "chain"
+required-features = ["chain"]
 
 [dev-dependencies]
 serde = { workspace = true, features = ["derive"] }
+toml = { workspace = true, features = ["parse", "serde", "std"] }

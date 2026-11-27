@@ -1,22 +1,45 @@
 # cli-support
 
-What the commands of the libraries share: reading the description that a command is given in a TOML file, and the status that a command ends with.
+What the commands of the libraries share: reading the description that a command is given, from files and from its own arguments, and the status that a command ends with.
 
 ## Scope
 
-A command that does its job from a file is started as `<name> <verb> <file>`, such as `greet say greeting.toml`. This is what every such command does before its job.
-
-- Find the file among the arguments of the command, and say how the command is used when they are anything else.
-- Read the file into the description that the caller names: any type that `serde` reads.
-- Say which folder holds the file, from the root: where a path that the description gives without a root starts.
-- Say what is wrong with a file, starting with its name: it cannot be read, or one of its lines is not what the description takes. That line is shown, with the key or the value that is wrong.
+- Read the description that a chain of arguments gives, into the type that the caller names: any type that `serde` reads. The chain is made of TOML files and of operations on single keys, as the next section says.
+- Tell a description where each of its paths was written, so that a path with no root starts there.
+- Say what is wrong after the file or the argument that wrote it, with the keys that lead to it and the line of a file.
 - Give the status that a command ends with when it runs a program: the code of the program, 128 plus the number of the signal that ended it, as in a shell, and 125 when the command could not do what it was asked, as `timeout` and `env` do.
+- For a command that takes one file and nothing else: find the file among its arguments, read it, and say which folder holds it.
+
+## A chain of arguments
+
+A command takes its description as a chain: any number of arguments, each a TOML file or an operation, applied from left to right.
+
+```text
+greet say base.toml friends.toml word=hello
+```
+
+**A file** is laid over what came before it. A table is merged with the table that has its key, key by key. Anything else takes the place of what was there: a value, or a list.
+
+**An operation** changes what one path holds. A path is the keys that lead to a value, joined by dots as TOML joins them, such as `people.ann.title`. A key that holds anything but letters, digits, `_` and `-` stands between quotes.
+
+| Written | What it does | It is an error when |
+|---|---|---|
+| `path=value` | Puts the value at the path | never |
+| `+path=value` | Puts it there as something new | something is at the path already |
+| `~path=value` | Puts it there as a change | nothing is at the path |
+| `-path` | Removes what is at the path | nothing is at the path |
+
+- **File or operation.** An argument is an operation when what stands before its first `=`, or after its `-`, is a path. Anything else is a file. A file whose name looks like an operation is given as `./name`.
+- **The value of an operation** is read as what its key takes: a text as it is typed, a number, `true` or `false`. A value that is written in TOML is read as TOML: a text between quotes, a list between brackets, a table between braces.
+- **A list holds plain values**, and a later one replaces it whole. Things that have keys of their own are not written as a list, which a chain could not merge: each is a table under a name, such as `[people.ann]`. A later file or operation then changes one of them, adds one or removes one. A description that takes them as a list gets them in the order of their names, which says nothing: a description for which their order matters has a key that gives it.
+- **A path of the file system** that has no root starts where it is written: at the folder of the file that gives it, whichever file of the chain that is, or at the folder that the command works in when an operation gives it. A description marks such a key with `cli_support::path`.
+- **Read once.** The description is read from what the whole chain leaves, so a file may leave out what another argument gives. A key that the description does not have is an error.
 
 ## What it does not do
 
 - Decide what a description means, or which keys it has. The type of the caller does.
 - Read another format than TOML.
-- Take options.
+- Take options: every argument of a chain is a file or an operation.
 
 ## What it must not know
 
@@ -33,41 +56,68 @@ None beyond the standard library.
 ```rust
 use std::error::Error;
 use std::fs;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 
-/// What the file of a command named `greet` describes.
+/// What a command named `greet` is given.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Greeting {
     word: String,
     times: u32,
+    /// The people to greet, each under a name in a file.
+    people: Vec<Person>,
+    /// Where it writes what it said.
+    #[serde(deserialize_with = "cli_support::path")]
+    log: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Person {
+    name: String,
+    title: Option<String>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let file = std::env::temp_dir().join("cli-support-greeting.toml");
-    fs::write(&file, "word = \"hello\"\ntimes = 2\n")?;
+    let folder = std::env::temp_dir().join(format!("cli-support-{}", std::process::id()));
+    fs::create_dir_all(&folder)?;
+    let base = folder.join("base.toml");
+    let file = "word = \"hello\"\ntimes = 1\nlog = \"said.log\"\n\n\
+                [people.ann]\nname = \"Ann\"\n\n[people.bob]\nname = \"Bob\"\n";
+    fs::write(&base, file)?;
+    let base = base.to_str().ok_or("the folder has a name that is not text")?;
 
-    // The command was started as `greet say <file>`.
-    let arguments = ["say".into(), file.clone().into_os_string()];
-    let named = cli_support::file("greet", "say", arguments)?;
-    let greeting: Greeting = cli_support::read(&named)?;
+    // The command was started as
+    // `greet say base.toml times=2 ~people.ann.name=Anna -people.bob ...`.
+    let chain = [
+        base,
+        "times=2",
+        // A change: Ann is there. Her title is new, which `~` would refuse.
+        "~people.ann.name=Anna",
+        "people.ann.title=Dr",
+        "-people.bob",
+        "+people.cy={ name = \"Cy\" }",
+    ];
+    let greeting: Greeting = cli_support::described(chain)?;
     assert_eq!((greeting.word.as_str(), greeting.times), ("hello", 2));
+    let people = greeting.people.iter();
+    let greeted: Vec<_> = people.map(|one| (one.name.as_str(), one.title.as_deref())).collect();
+    assert_eq!(greeted, [("Anna", Some("Dr")), ("Cy", None)]);
+    // The file gave the path, which starts at the folder of that file.
+    assert_eq!(greeting.log, folder.join("said.log"));
 
-    // A path that the file gives without a root starts at its folder.
-    assert_eq!(cli_support::folder(&named)?, std::env::temp_dir());
-
-    // Started in another way, it says how it is used.
-    let usage = cli_support::file("greet", "say", ["shout".into()]).unwrap_err();
-    assert_eq!(usage, "usage: greet say <file>");
-
-    // A key spelled wrong is shown with its line.
-    fs::write(&file, "word = \"hello\"\ntime = 2\n")?;
-    let wrong = cli_support::read::<Greeting>(&file).err().unwrap();
-    assert!(wrong.starts_with(&format!("{}: ", file.display())));
-    assert!(wrong.contains("2 | time = 2"));
-    assert!(wrong.contains("unknown field `time`"));
-    fs::remove_file(file)?;
+    // What is wrong is said after the argument or the file that wrote it.
+    let wrong = cli_support::described::<Greeting>([base, "time=2"]).err();
+    let said = "`time=2`: unknown field `time`, expected one of `word`, `times`, `people`, `log`";
+    assert_eq!(wrong.as_deref(), Some(said));
+    let wrong = cli_support::described::<Greeting>([base, "+times=3"]).err();
+    assert_eq!(wrong.as_deref(), Some("`+times=3`: something is at `times` already"));
+    let wrong = cli_support::described::<Greeting>([base, "-people.ann.name"]).err();
+    let said = format!("{base}: `people.ann`: missing field `name`\n5 | [people.ann]");
+    assert_eq!(wrong, Some(said));
+    fs::remove_dir_all(&folder)?;
 
     // A command that runs a program ends as a shell would.
     assert_eq!(cli_support::exited(3), 3);
