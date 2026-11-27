@@ -46,6 +46,34 @@ pub fn described<T: DeserializeOwned>(
     reader::read(chain::tree(arguments)?).map_err(reader::Wrong::said)
 }
 
+/// The chain of a command that has one verb: the arguments that follow
+/// `verb`, as in `greet say base.toml word=hello`. `arguments` are those of
+/// the command, without its own name.
+///
+/// Anything else is an error, which says how the command is used.
+pub fn chain(
+    name: &str,
+    verb: &str,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Result<Vec<OsString>, String> {
+    let mut arguments = arguments.into_iter();
+    match arguments.next() {
+        Some(asked) if asked == verb => Ok(arguments.collect()),
+        _ => Err(format!("usage: {name} {verb} [<file> | <operation>]...")),
+    }
+}
+
+/// The files of a chain, in its order: the arguments that are not
+/// operations. A command that goes on after it has read its description
+/// finds there what to watch for a change.
+#[cfg(feature = "chain")]
+pub fn files(arguments: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Vec<PathBuf> {
+    let files = arguments
+        .into_iter()
+        .filter(|one| chain::is_file(one.as_ref()));
+    files.map(|file| file.as_ref().into()).collect()
+}
+
 /// The status of a command that could not do what it was asked, which is
 /// the one `timeout` and `env` have for that.
 pub const FAILED: u8 = 125;

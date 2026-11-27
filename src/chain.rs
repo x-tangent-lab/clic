@@ -96,6 +96,11 @@ pub(crate) fn tree(
     Ok(root)
 }
 
+/// Whether an argument of a chain is a file, and not an operation.
+pub(crate) fn is_file(argument: &OsStr) -> bool {
+    argument.to_str().and_then(operation).is_none()
+}
+
 /// Reads an argument as an operation: what it does, the keys of its path,
 /// and its value if it has one. It is `None` for an argument that is not
 /// written as one, which is then the path of a file.
