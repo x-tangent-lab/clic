@@ -6,6 +6,7 @@ mod placed;
 #[cfg(feature = "chain")]
 mod reader;
 
+use std::collections::BTreeMap;
 #[cfg(feature = "chain")]
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -72,6 +73,43 @@ pub fn files(arguments: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Vec<Path
         .into_iter()
         .filter(|one| chain::is_file(one.as_ref()));
     files.map(|file| file.as_ref().into()).collect()
+}
+
+/// The things of a table in the order that a list of their names gives, for
+/// a description whose order matters: a table has none. A thing that the
+/// list does not name is left out.
+///
+/// Without a list, a table of one thing gives it, and a table of several is
+/// an error: their order has to be said.
+pub fn ordered<T>(
+    mut named: BTreeMap<String, T>,
+    order: Option<Vec<String>>,
+) -> Result<Vec<T>, String> {
+    let Some(order) = order else {
+        if named.len() > 1 {
+            let names: Vec<&str> = named.keys().map(String::as_str).collect();
+            let names = names.join("`, `");
+            return Err(format!(
+                "`{names}` are several, and nothing says their order"
+            ));
+        }
+        return Ok(named.into_values().collect());
+    };
+    let mut things = Vec::with_capacity(order.len());
+    for (place, name) in order.iter().enumerate() {
+        match named.remove(name) {
+            Some(thing) => things.push(thing),
+            None if order[..place].contains(name) => {
+                return Err(format!("`{name}` is in the order twice"));
+            }
+            None => {
+                return Err(format!(
+                    "`{name}` is in the order, and nothing has that name"
+                ));
+            }
+        }
+    }
+    Ok(things)
 }
 
 /// The status of a command that could not do what it was asked, which is

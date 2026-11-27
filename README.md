@@ -7,6 +7,7 @@ What the commands of the libraries share: reading the description that a command
 - Read the description that a chain of arguments gives, into the type that the caller names: any type that `serde` reads. The chain is made of TOML files and of operations on single keys, as the next section says.
 - Tell a description where each of its paths was written, so that a path with no root starts there.
 - Find the chain of a command that has one verb among its arguments, and say how the command is used when they are anything else. Say which arguments of a chain are files.
+- Put the things of a table in the order that a list of their names gives, for a description whose order matters.
 - Say what is wrong after the file or the argument that wrote it, with the keys that lead to it and the line of a file.
 - Give the status that a command ends with when it runs a program: the code of the program, 128 plus the number of the signal that ended it, as in a shell, and 125 when the command could not do what it was asked, as `timeout` and `env` do.
 - For a command that takes one file and nothing else: find the file among its arguments, read it, and say which folder holds it.
@@ -127,6 +128,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(cli_support::files(&chain), [PathBuf::from(base)]);
     let usage = cli_support::chain("greet", "say", ["shout".into()]).unwrap_err();
     assert_eq!(usage, "usage: greet say [<file> | <operation>]...");
+
+    // Things whose order matters come as a table and a list of their names.
+    let steps = [("wave", 1), ("bow", 2)].map(|(name, step)| (name.to_owned(), step));
+    let order = Some(vec!["wave".to_owned(), "bow".to_owned()]);
+    assert_eq!(cli_support::ordered(steps.into(), order)?, [1, 2]);
 
     // A command that runs a program ends as a shell would.
     assert_eq!(cli_support::exited(3), 3);
