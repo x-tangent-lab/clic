@@ -10,7 +10,6 @@ What the commands of the libraries share: reading the description that a command
 - Put the things of a table in the order that a list of their names gives, for a description whose order matters.
 - Say what is wrong after the file or the argument that wrote it, with the keys that lead to it and the line of a file.
 - Give the status that a command ends with when it runs a program: the code of the program, 128 plus the number of the signal that ended it, as in a shell, and 125 when the command could not do what it was asked, as `timeout` and `env` do.
-- For a command that takes one file and nothing else: find the file among its arguments, read it, and say which folder holds it.
 
 ## A chain of arguments
 

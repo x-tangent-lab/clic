@@ -11,9 +11,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 #[cfg(feature = "chain")]
-use std::fs;
-use std::io;
-use std::path::{self, Path, PathBuf};
+use std::path::PathBuf;
 
 #[cfg(feature = "chain")]
 use serde::de::DeserializeOwned;
@@ -127,41 +125,4 @@ pub fn signaled(signal: i32) -> u8 {
     /// What a shell adds to the number of the signal.
     const SIGNALED: i32 = 128;
     exited(SIGNALED.saturating_add(signal))
-}
-
-/// The file that a command was started on: the one argument that follows
-/// `verb`, as in `greet say greeting.toml`. `arguments` are those of the
-/// command, without its own name.
-///
-/// Anything else is an error, which says how the command is used.
-pub fn file(
-    name: &str,
-    verb: &str,
-    arguments: impl IntoIterator<Item = OsString>,
-) -> Result<PathBuf, String> {
-    let arguments: Vec<OsString> = arguments.into_iter().collect();
-    match arguments.as_slice() {
-        [asked, file] if asked == verb => Ok(file.into()),
-        _ => Err(format!("usage: {name} {verb} <file>")),
-    }
-}
-
-/// The folder that holds a file, from the root. A path that a description
-/// gives without a root starts there, so that a file can be moved with
-/// what it names.
-pub fn folder(file: &Path) -> io::Result<PathBuf> {
-    let file = path::absolute(file)?;
-    Ok(file.parent().unwrap_or(&file).into())
-}
-
-/// Reads the description that a TOML file holds.
-///
-/// An error starts with the name of the file, then says what is wrong: the
-/// file cannot be read, or one of its lines is not what the description
-/// takes, and that line is shown.
-#[cfg(feature = "chain")]
-pub fn read<T: DeserializeOwned>(file: &Path) -> Result<T, String> {
-    let wrong = |why: &dyn ToString| format!("{}: {}", file.display(), why.to_string().trim_end());
-    let text = fs::read_to_string(file).map_err(|error| wrong(&error))?;
-    toml::from_str(&text).map_err(|error| wrong(&error))
 }
