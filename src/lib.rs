@@ -45,20 +45,28 @@ pub fn described<T: DeserializeOwned>(
     reader::read(chain::tree(arguments)?).map_err(reader::Wrong::said)
 }
 
-/// The chain of a command that has one verb: the arguments that follow
-/// `verb`, as in `greet say base.toml word=hello`. `arguments` are those of
-/// the command, without its own name.
+/// The verb of a command and its chain: the first of `arguments`, which is
+/// one of `verbs`, and the arguments that follow it, as in
+/// `greet say base.toml word=hello`. `arguments` are those of the command,
+/// without its own name.
 ///
 /// Anything else is an error, which says how the command is used.
-pub fn chain(
+pub fn chain<'a>(
     name: &str,
-    verb: &str,
+    verbs: &[&'a str],
     arguments: impl IntoIterator<Item = OsString>,
-) -> Result<Vec<OsString>, String> {
+) -> Result<(&'a str, Vec<OsString>), String> {
     let mut arguments = arguments.into_iter();
-    match arguments.next() {
-        Some(asked) if asked == verb => Ok(arguments.collect()),
-        _ => Err(format!("usage: {name} {verb} [<file> | <operation>]...")),
+    let asked = arguments.next();
+    match verbs
+        .iter()
+        .find(|verb| asked.as_deref() == Some(verb.as_ref()))
+    {
+        Some(verb) => Ok((verb, arguments.collect())),
+        None => {
+            let verbs = verbs.join("|");
+            Err(format!("usage: {name} {verbs} [<file> | <operation>]..."))
+        }
     }
 }
 

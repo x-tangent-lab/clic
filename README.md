@@ -6,7 +6,7 @@ What the commands of the libraries share: reading the description that a command
 
 - Read the description that a chain of arguments gives, into the type that the caller names: any type that `serde` reads. The chain is made of TOML files and of operations on single keys, as the next section says.
 - Tell a description where each of its paths was written, so that a path with no root starts there.
-- Find the chain of a command that has one verb among its arguments, and say how the command is used when they are anything else. Say which arguments of a chain are files.
+- Find the verb of a command and the chain that follows it among its arguments, and say how the command is used when they are anything else. Say which arguments of a chain are files.
 - Put the things of a table in the order that a list of their names gives, for a description whose order matters.
 - Say what is wrong after the file or the argument that wrote it, with the keys that lead to it and the line of a file.
 - Give the status that a command ends with when it runs a program: the code of the program, 128 plus the number of the signal that ended it, as in a shell, and 125 when the command could not do what it was asked, as `timeout` and `env` do.
@@ -44,7 +44,7 @@ greet say base.toml friends.toml word=hello
 
 ## What it must not know
 
-Lane, or any command that uses it. It is given a name, a verb, arguments and a type.
+Lane, or any command that uses it. It is given a name, verbs, arguments and a type.
 
 ## Requirements
 
@@ -120,13 +120,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(wrong, Some(said));
     fs::remove_dir_all(&folder)?;
 
-    // A command that has one verb finds its chain after it, and the files
-    // that it may watch for a change.
+    // A command finds which of its verbs it is given and the chain after
+    // it, and the files that it may watch for a change.
     let typed = ["say", base, "times=2"].map(Into::into);
-    let chain = cli_support::chain("greet", "say", typed)?;
+    let (verb, chain) = cli_support::chain("greet", &["say", "wave"], typed)?;
+    assert_eq!(verb, "say");
     assert_eq!(cli_support::files(&chain), [PathBuf::from(base)]);
-    let usage = cli_support::chain("greet", "say", ["shout".into()]).unwrap_err();
-    assert_eq!(usage, "usage: greet say [<file> | <operation>]...");
+    let usage = cli_support::chain("greet", &["say", "wave"], ["shout".into()]).unwrap_err();
+    assert_eq!(usage, "usage: greet say|wave [<file> | <operation>]...");
 
     // Things whose order matters come as a table and a list of their names.
     let steps = [("wave", 1), ("bow", 2)].map(|(name, step)| (name.to_owned(), step));
