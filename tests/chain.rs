@@ -358,8 +358,9 @@ fn a_list_of_things_that_have_keys_is_refused() {
 
 /// A path that has no root starts where it is written: at the folder of
 /// the file that gives it, whichever file of the chain that is, or at the
-/// folder that the command works in when an operation gives it. A path
-/// that has a root is left as it is.
+/// folder that the command works in when an operation gives it, alone or
+/// in a list, which may be in a list. A path that has a root is left as it
+/// is.
 #[test]
 fn a_path_starts_where_it_is_written() {
     #[derive(Debug, Deserialize)]
@@ -372,18 +373,26 @@ fn a_path_starts_where_it_is_written() {
         typed: PathBuf,
         #[serde(deserialize_with = "cli_support::path")]
         rooted: PathBuf,
+        listed: Vec<Vec<Listed>>,
     }
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Listed(#[serde(deserialize_with = "cli_support::path")] PathBuf);
     let case = Case::new("paths");
     let first = case.file("first.toml", "first = 'here'\nsecond = 'replaced'\n");
     let second = case.file(
         "sub/second.toml",
-        "second = '../up/there'\nrooted = '/etc/hosts'\n",
+        "second = '../up/there'\nrooted = '/etc/hosts'\nlisted = [['near', '/far'], []]\n",
     );
     let read: Paths = described([&first, &second, "typed=work/out"]).unwrap();
     assert_eq!(read.first, case.0.join("here"));
     assert_eq!(read.second, case.0.join("sub/../up/there"));
     assert_eq!(read.typed, env::current_dir().unwrap().join("work/out"));
     assert_eq!(read.rooted, Path::new("/etc/hosts"));
+    let listed = [Listed(case.0.join("sub/near")), Listed("/far".into())];
+    assert_eq!(read.listed, [listed.into(), Vec::new()]);
+    let read: Paths = described([&first, &second, "typed=x", "listed=[['out']]"]).unwrap();
+    let out = Listed(env::current_dir().unwrap().join("out"));
+    assert_eq!(read.listed, [[out]]);
 }
 
 /// What is wrong is said after the file or the argument that wrote it,

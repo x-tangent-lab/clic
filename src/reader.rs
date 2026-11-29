@@ -2,9 +2,11 @@
 //! what is wrong was written.
 //!
 //! A table gives a map, or a list of what its keys hold, in the order of
-//! the keys, where the description takes a list. A value that is written
-//! in TOML is read as TOML reads it. A value that was typed in an operation
-//! is read as what its key takes: text, a number, or one of two words.
+//! the keys, where the description takes a list. A list gives its values,
+//! each read on its own with where it was written, whatever the
+//! description takes. A value that is written in TOML is read as TOML reads
+//! it. A value that was typed in an operation is read as what its key
+//! takes: text, a number, or one of two words.
 
 use std::fmt::{self, Display};
 use std::rc::Rc;
@@ -114,6 +116,7 @@ impl<'a> Reader<'a> {
             Node::Typed(typed) => Ok(typed.clone()),
             Node::Toml(text) => String::deserialize(self.toml(text)?).map_err(from_toml),
             Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &"a text")),
+            Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &"a text")),
         }
     }
 }
@@ -129,6 +132,7 @@ macro_rules! number {
                 },
                 Node::Toml(text) => self.toml(text)?.$method(visitor).map_err(from_toml),
                 Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &visitor)),
+                Node::List(_) => self.deserialize_any(visitor),
             }
         }
     )*};
@@ -142,6 +146,7 @@ macro_rules! text {
                 Node::Typed(typed) => visitor.visit_str(typed),
                 Node::Toml(text) => self.toml(text)?.$method(visitor).map_err(from_toml),
                 Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &visitor)),
+                Node::List(_) => self.deserialize_any(visitor),
             }
         }
     )*};
@@ -178,6 +183,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
         match &self.0.node {
             Node::Table(table) => visitor.visit_map(Keys::new(table)),
+            Node::List(list) => visitor.visit_seq(Items(list.iter())),
             Node::Toml(text) => self.toml(text)?.deserialize_any(visitor).map_err(from_toml),
             Node::Typed(typed) => visitor.visit_str(typed),
         }
@@ -186,6 +192,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
         match &self.0.node {
             Node::Table(table) => visitor.visit_map(Keys::new(table)),
+            Node::List(_) => self.deserialize_any(visitor),
             Node::Toml(text) => self.toml(text)?.deserialize_map(visitor).map_err(from_toml),
             Node::Typed(typed) => Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor)),
         }
@@ -204,6 +211,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
         match &self.0.node {
             // The things of a table, in the order of their names.
             Node::Table(table) => visitor.visit_seq(Keys::new(table)),
+            Node::List(_) => self.deserialize_any(visitor),
             Node::Toml(text) => self.toml(text)?.deserialize_seq(visitor).map_err(from_toml),
             Node::Typed(typed) => Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor)),
         }
@@ -271,6 +279,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
                 }
                 _ => Err(Wrong::custom("a table that holds one key was expected")),
             },
+            Node::List(_) => self.deserialize_any(visitor),
             Node::Toml(text) => {
                 let read = self.toml(text)?.deserialize_enum(name, variants, visitor);
                 read.map_err(from_toml)
@@ -341,6 +350,24 @@ impl<'de> SeqAccess<'de> for Keys<'de> {
         };
         let read = seed.deserialize(Reader(entry));
         read.map(Some).map_err(|wrong| wrong.at(entry).under(key))
+    }
+}
+
+/// The values of a list, read one after another.
+struct Items<'a>(std::slice::Iter<'a, Entry>);
+
+impl<'de> SeqAccess<'de> for Items<'de> {
+    type Error = Wrong;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Wrong> {
+        let Some(entry) = self.0.next() else {
+            return Ok(None);
+        };
+        let read = seed.deserialize(Reader(entry));
+        read.map(Some).map_err(|wrong| wrong.at(entry))
     }
 }
 

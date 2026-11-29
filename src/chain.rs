@@ -9,6 +9,7 @@ use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
 use std::{env, fs};
 
+use toml::Spanned;
 use toml::de::{DeArray, DeTable, DeValue};
 
 /// The keys of a table, each with what it holds.
@@ -24,8 +25,11 @@ pub(crate) struct Entry {
 
 pub(crate) enum Node {
     Table(Table),
-    /// A value that is written in TOML, which is not a table: one of a
-    /// file, or one of an operation that is a quoted string or a list.
+    /// The values of a list, each with where it was written, as a value
+    /// that is not in a list has it.
+    List(Vec<Entry>),
+    /// A value that is written in TOML, which is not a table or a list:
+    /// one of a file, or one of an operation that is a quoted string.
     Toml(String),
     /// The value of an operation as it was typed, which is read as what
     /// its key takes.
@@ -163,7 +167,7 @@ fn given(value: &str, from: &Rc<Origin>) -> Result<Node, String> {
     match parsed.get_ref() {
         DeValue::Table(inside) => Ok(Node::Table(table(inside, value, from, false)?)),
         DeValue::Array(list) if holds_table(list) => Err(named()),
-        _ => Ok(Node::Toml(value.to_owned())),
+        _ => Ok(plain(&parsed, value, from, false)),
     }
 }
 
@@ -259,7 +263,7 @@ fn table(
         let node = match value.get_ref() {
             DeValue::Table(inside) => Node::Table(table(inside, text, from, placed)?),
             DeValue::Array(list) if holds_table(list) => return Err(shown(named())),
-            _ => Node::Toml(text[value.span()].to_owned()),
+            _ => plain(value, text, from, placed),
         };
         let entry = Entry {
             node,
@@ -269,6 +273,20 @@ fn table(
         held.insert(key.get_ref().to_string(), entry);
     }
     Ok(held)
+}
+
+/// The tree of a value that is not a table, parsed from `text`: a list
+/// gives each of its values, with where it was written.
+fn plain(value: &Spanned<DeValue<'_>>, text: &str, from: &Rc<Origin>, placed: bool) -> Node {
+    let DeValue::Array(list) = value.get_ref() else {
+        return Node::Toml(text[value.span()].to_owned());
+    };
+    let item = |item: &Spanned<DeValue<'_>>| Entry {
+        node: plain(item, text, from, placed),
+        from: Rc::clone(from),
+        at: placed.then_some(item.span().start),
+    };
+    Node::List(list.iter().map(item).collect())
 }
 
 /// Whether a list holds a table, itself or in a list that it holds.
