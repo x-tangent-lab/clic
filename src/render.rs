@@ -486,6 +486,7 @@ enum RenderedValue {
     Bool(bool),
     Null,
     List(Vec<RenderedValue>),
+    EmptyTable,
 }
 
 fn build_effective_view(
@@ -672,16 +673,22 @@ fn parse_default_value(display: &str, ty: &TypeSpec) -> RenderedValue {
             .parse::<bool>()
             .map(RenderedValue::Bool)
             .unwrap_or_else(|_| RenderedValue::String(display.to_owned())),
+        TypeSpec::Integer(_) if display == "default" => RenderedValue::Int(0),
         TypeSpec::Integer(_) => display
             .parse::<i128>()
             .map(RenderedValue::Int)
             .or_else(|_| display.parse::<u128>().map(RenderedValue::Uint))
             .unwrap_or_else(|_| RenderedValue::String(display.to_owned())),
+        TypeSpec::Float(_) if display == "default" => RenderedValue::Float(0.0),
         TypeSpec::Float(_) => display
             .parse::<f64>()
             .map(RenderedValue::Float)
             .unwrap_or_else(|_| RenderedValue::String(display.to_owned())),
         TypeSpec::List(_) if display == "default" => RenderedValue::List(Vec::new()),
+        TypeSpec::Map(_) if display == "default" => RenderedValue::EmptyTable,
+        TypeSpec::String | TypeSpec::Path | TypeSpec::Written if display == "default" => {
+            RenderedValue::String(String::new())
+        }
         TypeSpec::Enum(variants) => {
             RenderedValue::String(normalize_enum_default(display, variants))
         }
@@ -692,6 +699,13 @@ fn parse_default_value(display: &str, ty: &TypeSpec) -> RenderedValue {
 fn format_default_display(display: &str, ty: &TypeSpec) -> String {
     match unwrap_secret(ty) {
         TypeSpec::Enum(variants) => normalize_enum_default(display, variants),
+        TypeSpec::List(_) if display == "default" => "[]".to_owned(),
+        TypeSpec::Map(_) if display == "default" => "{}".to_owned(),
+        TypeSpec::String | TypeSpec::Path | TypeSpec::Written if display == "default" => {
+            "\"\"".to_owned()
+        }
+        TypeSpec::Integer(_) if display == "default" => "0".to_owned(),
+        TypeSpec::Float(_) if display == "default" => "0.0".to_owned(),
         _ => display.to_owned(),
     }
 }
@@ -990,6 +1004,7 @@ fn emit_json_value(out: &mut String, value: &RenderedValue) {
         RenderedValue::Float(_) | RenderedValue::Null => out.push_str("null"),
         RenderedValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         RenderedValue::List(items) => emit_json_list(out, items),
+        RenderedValue::EmptyTable => out.push_str("{}"),
     }
 }
 
@@ -1048,6 +1063,7 @@ fn format_toml_value(value: &RenderedValue) -> String {
         RenderedValue::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
         RenderedValue::Null => "\"null\"".to_owned(),
         RenderedValue::List(items) => format_toml_list(items),
+        RenderedValue::EmptyTable => "{}".to_owned(),
     }
 }
 

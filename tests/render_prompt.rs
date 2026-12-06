@@ -4,19 +4,19 @@
 
 #![cfg(feature = "derive")]
 
-use std::collections::VecDeque;
-#[cfg(any(feature = "json", all(feature = "serde", feature = "toml")))]
+use std::collections::{BTreeMap, VecDeque};
+#[cfg(any(feature = "json", feature = "toml"))]
 use std::fs;
 use std::io;
-#[cfg(any(feature = "json", all(feature = "serde", feature = "toml")))]
+#[cfg(any(feature = "json", feature = "toml"))]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-#[cfg(any(feature = "json", all(feature = "serde", feature = "toml")))]
+#[cfg(any(feature = "json", feature = "toml"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clic::{Clic, ErrorKind, Outcome, ParseOptions, Prompter, Secret, exit};
 
-#[cfg(any(feature = "json", all(feature = "serde", feature = "toml")))]
+#[cfg(any(feature = "json", feature = "toml"))]
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -57,6 +57,9 @@ enum SubCmd {
         /// Allowed hosts
         #[clic(default)]
         hosts: Vec<String>,
+        /// Extra labels
+        #[clic(default)]
+        labels: BTreeMap<String, String>,
         /// Target path
         #[clic(positional)]
         root: Option<clic::Path>,
@@ -175,6 +178,7 @@ port = 9090
         assert!(stdout.contains("port = 9090  # from"), "{stdout}");
         assert!(stdout.contains("tls = true  # from cli --tls"), "{stdout}");
         assert!(stdout.contains("level = \"low\"  # default"), "{stdout}");
+        assert!(stdout.contains("labels = {}  # default"), "{stdout}");
         // Raw secret values must NEVER leak.
         assert!(!stdout.contains("top-secret-token"), "{stdout}");
         assert!(!stdout.contains("db-secret-value"), "{stdout}");
@@ -241,8 +245,21 @@ fn print_default_config_generates_toml_template_and_valid_json() {
     assert!(stdout.contains("host = \"localhost\""), "{stdout}");
     assert!(stdout.contains("[serve]"), "{stdout}");
     assert!(stdout.contains("port = 8080"), "{stdout}");
+    assert!(stdout.contains("labels = {}"), "{stdout}");
+    assert!(!stdout.contains("labels = \"default\""), "{stdout}");
     // `cli_only` field must not be emitted into config templates.
     assert!(!stdout.contains("dry_run"), "{stdout}");
+
+    // The generated TOML template must parse cleanly as valid TOML.
+    #[cfg(feature = "toml")]
+    {
+        let dir = temp_dir("default-toml");
+        let path = dir.join("template.toml");
+        fs::write(&path, &stdout).unwrap();
+        let table = clic::FormatRegistry::defaults().parse_file(&path).unwrap();
+        assert!(table.contains_key("serve"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[cfg(feature = "json")]
     {
