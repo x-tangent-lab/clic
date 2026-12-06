@@ -55,7 +55,6 @@ pub struct FieldDef {
     pub key: String,
     pub span: Span,
     pub ty: Vec<TokenTree>,
-    pub is_vec: bool,
     pub doc: String,
     pub attrs: FieldAttrs,
 }
@@ -95,9 +94,11 @@ pub struct ContainerAttrs {
     pub no_config_flag: bool,
     pub short_config: bool,
     pub short_version: bool,
+    pub short_help: bool,
+    pub unset: bool,
     pub print_config: bool,
-    pub completions: bool,
-    pub meta_interactive: bool,
+    pub no_completions: bool,
+    pub no_meta_interactive: bool,
 }
 
 impl Default for ContainerAttrs {
@@ -117,9 +118,11 @@ impl Default for ContainerAttrs {
             no_config_flag: false,
             short_config: true,
             short_version: true,
+            short_help: true,
+            unset: true,
             print_config: true,
-            completions: true,
-            meta_interactive: true,
+            no_completions: false,
+            no_meta_interactive: false,
         }
     }
 }
@@ -465,21 +468,19 @@ fn parse_named_fields(stream: TokenStream) -> Result<Vec<FieldDef>, DeriveError>
                 format!("expected `:` after field `{ident_str}`"),
             ));
         }
-        let ty = collect_until_top_level_comma(&mut cur);
+        let ty = collect_type_tokens(&mut cur);
         if ty.is_empty() {
             return Err(DeriveError::new(
                 ident.span(),
                 format!("expected type for field `{ident_str}`"),
             ));
         }
-        let is_vec = is_vec_type(&ty);
         cur.eat_punct(',');
         fields.push(FieldDef {
             ident: ident_str,
             key,
             span: ident.span(),
             ty,
-            is_vec,
             doc,
             attrs,
         });
@@ -525,7 +526,7 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
                 let mut tcur = Cursor::new(tuple.stream());
                 let _inner_attrs = parse_outer_attrs(&mut tcur)?;
                 skip_visibility(&mut tcur);
-                let ty = collect_until_top_level_comma(&mut tcur);
+                let ty = collect_type_tokens(&mut tcur);
                 tcur.eat_punct(',');
                 if ty.is_empty() || !tcur.is_eof() {
                     return Err(DeriveError::new(
@@ -604,7 +605,9 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
             ));
         };
         let key_str = key.to_string();
-        attrs.has_root_attr = true;
+        if key_str != "about" {
+            attrs.has_root_attr = true;
+        }
         match key_str.as_str() {
             "name" => {
                 let val = expect_eq_string(&mut cur, key.span(), "name")?;
@@ -732,14 +735,20 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
             "no_short_version" => {
                 attrs.short_version = false;
             }
+            "no_short_help" => {
+                attrs.short_help = false;
+            }
+            "no_unset" => {
+                attrs.unset = false;
+            }
             "no_print_config" => {
                 attrs.print_config = false;
             }
             "no_completions" => {
-                attrs.completions = false;
+                attrs.no_completions = true;
             }
             "no_interactive" => {
-                attrs.meta_interactive = false;
+                attrs.no_meta_interactive = true;
             }
             other => {
                 return Err(DeriveError::new(
@@ -790,7 +799,7 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
             "count" => attrs.count = true,
             "default" => {
                 if cur.eat_punct('=') {
-                    let expr = collect_until_top_level_comma(&mut cur);
+                    let expr = collect_expr_tokens(&mut cur);
                     if expr.is_empty() {
                         return Err(DeriveError::new(
                             key.span(),
@@ -814,6 +823,12 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 }
             }
             "env" => {
+                if matches!(attrs.env, FieldEnvAttr::Disabled) {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "cannot combine `env = ...` with `no_env`",
+                    ));
+                }
                 let val = expect_eq_string(&mut cur, key.span(), "env")?;
                 if val.is_empty() {
                     return Err(DeriveError::new(
@@ -824,8 +839,22 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 attrs.env = FieldEnvAttr::Custom(val);
             }
             "no_env" => {
+                if matches!(attrs.env, FieldEnvAttr::Custom(_)) {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "cannot combine `no_env` with `env = ...`",
+                    ));
+                }
+                if attrs.source == FieldSourceAttr::EnvOnly {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "conflicting source restriction attributes: cannot combine `no_env` with `env_only`",
+                    ));
+                }
                 attrs.env = FieldEnvAttr::Disabled;
-                set_source_rule(attrs, FieldSourceAttr::NoEnv, key.span())?;
+                if attrs.source == FieldSourceAttr::Any {
+                    attrs.source = FieldSourceAttr::NoEnv;
+                }
             }
             "prompt" => {
                 if cur.eat_punct('=') {
@@ -852,7 +881,7 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                         "expected `validate = path::to::fn`",
                     ));
                 }
-                let path = collect_until_top_level_comma(&mut cur);
+                let path = collect_expr_tokens(&mut cur);
                 if path.is_empty() {
                     return Err(DeriveError::new(
                         key.span(),
@@ -887,6 +916,19 @@ fn set_source_rule(
     rule: FieldSourceAttr,
     span: Span,
 ) -> Result<(), DeriveError> {
+    if matches!(attrs.env, FieldEnvAttr::Disabled) && rule == FieldSourceAttr::EnvOnly {
+        return Err(DeriveError::new(
+            span,
+            "conflicting source restriction attributes: cannot combine `env_only` with `no_env`",
+        ));
+    }
+    // Allow combining `no_env` with `config_only` or `cli_only` (both already forbid env).
+    if attrs.source == FieldSourceAttr::NoEnv
+        && matches!(rule, FieldSourceAttr::ConfigOnly | FieldSourceAttr::CliOnly)
+    {
+        attrs.source = rule;
+        return Ok(());
+    }
     if attrs.source != FieldSourceAttr::Any && attrs.source != rule {
         return Err(DeriveError::new(
             span,
@@ -897,7 +939,7 @@ fn set_source_rule(
     Ok(())
 }
 
-fn collect_until_top_level_comma(cur: &mut Cursor) -> Vec<TokenTree> {
+fn collect_type_tokens(cur: &mut Cursor) -> Vec<TokenTree> {
     let mut out = Vec::new();
     let mut angle_depth: usize = 0;
     while let Some(tok) = cur.peek() {
@@ -912,6 +954,38 @@ fn collect_until_top_level_comma(cur: &mut Cursor) -> Vec<TokenTree> {
                 out.push(cur.next().unwrap());
             }
             _ => out.push(cur.next().unwrap()),
+        }
+    }
+    out
+}
+
+fn collect_expr_tokens(cur: &mut Cursor) -> Vec<TokenTree> {
+    let mut out = Vec::new();
+    let mut turbofish_depth: usize = 0;
+    let mut prev_colons: u8 = 0;
+    while let Some(tok) = cur.peek() {
+        match tok {
+            TokenTree::Punct(p) if p.as_char() == ',' && turbofish_depth == 0 => break,
+            TokenTree::Punct(p) if p.as_char() == ':' => {
+                prev_colons = prev_colons.saturating_add(1);
+                out.push(cur.next().unwrap());
+            }
+            TokenTree::Punct(p) if p.as_char() == '<' => {
+                if prev_colons >= 2 || turbofish_depth > 0 {
+                    turbofish_depth += 1;
+                }
+                prev_colons = 0;
+                out.push(cur.next().unwrap());
+            }
+            TokenTree::Punct(p) if p.as_char() == '>' => {
+                turbofish_depth = turbofish_depth.saturating_sub(1);
+                prev_colons = 0;
+                out.push(cur.next().unwrap());
+            }
+            _ => {
+                prev_colons = 0;
+                out.push(cur.next().unwrap());
+            }
         }
     }
     out
@@ -967,10 +1041,16 @@ fn expect_eq_number(cur: &mut Cursor, span: Span, name: &str) -> Result<BoundNum
     let raw = lit.to_string().replace('_', "");
     let signed = if negative { format!("-{raw}") } else { raw };
     if signed.contains('.') || signed.contains('e') || signed.contains('E') {
-        signed
+        let value = signed
             .parse::<f64>()
-            .map(BoundNum::Float)
-            .map_err(|_| DeriveError::new(lit.span(), format!("invalid float bound `{signed}`")))
+            .map_err(|_| DeriveError::new(lit.span(), format!("invalid float bound `{signed}`")))?;
+        if !value.is_finite() {
+            return Err(DeriveError::new(
+                lit.span(),
+                format!("float bound `{signed}` must be finite"),
+            ));
+        }
+        Ok(BoundNum::Float(value))
     } else {
         signed
             .parse::<i128>()
@@ -1032,6 +1112,12 @@ fn unescape_rust_str(s: &str, span: Span) -> Result<String, DeriveError> {
                     chars.next();
                 }
             }
+            Some('\r') if chars.peek() == Some(&'\n') => {
+                chars.next();
+                while matches!(chars.peek(), Some(' ' | '\t' | '\r' | '\n')) {
+                    chars.next();
+                }
+            }
             Some('x') => {
                 let hi = chars
                     .next()
@@ -1067,21 +1153,6 @@ fn unescape_rust_str(s: &str, span: Span) -> Result<String, DeriveError> {
         }
     }
     Ok(out)
-}
-
-fn is_vec_type(ty: &[TokenTree]) -> bool {
-    let mut last_ident: Option<String> = None;
-    for tok in ty {
-        match tok {
-            TokenTree::Ident(id) => last_ident = Some(id.to_string()),
-            TokenTree::Punct(p) if p.as_char() == '<' => {
-                return last_ident.as_deref() == Some("Vec");
-            }
-            TokenTree::Punct(p) if p.as_char() == ':' => {}
-            _ => return false,
-        }
-    }
-    false
 }
 
 fn tokens_to_display(tokens: &[TokenTree]) -> String {
