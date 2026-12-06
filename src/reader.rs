@@ -279,8 +279,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
             // A table that holds one key is the variant of that name.
             Node::Table(table) => match table.iter().next() {
                 Some((variant, entry)) if table.len() == 1 => {
-                    let held = Reader(entry);
-                    visitor.visit_enum(Variant { variant, held })
+                    visitor.visit_enum(Variant { variant, entry })
                 }
                 _ => Err(Wrong::custom("a table that holds one key was expected")),
             },
@@ -379,35 +378,49 @@ impl<'de> SeqAccess<'de> for Items<'de> {
 /// A variant of an enum that is given as a table of one key.
 struct Variant<'a> {
     variant: &'a str,
-    held: Reader<'a>,
+    entry: &'a Entry,
 }
 
 impl<'de> EnumAccess<'de> for Variant<'de> {
     type Error = Wrong;
-    type Variant = Reader<'de>;
+    type Variant = Variant<'de>;
 
     fn variant_seed<V: DeserializeSeed<'de>>(
         self,
         seed: V,
-    ) -> Result<(V::Value, Reader<'de>), Wrong> {
+    ) -> Result<(V::Value, Variant<'de>), Wrong> {
         let named: StrDeserializer<'_, Wrong> = self.variant.into_deserializer();
-        Ok((seed.deserialize(named)?, self.held))
+        let variant = seed
+            .deserialize(named)
+            .map_err(|wrong| wrong.at(self.entry))?;
+        Ok((variant, self))
     }
 }
 
-impl<'de> VariantAccess<'de> for Reader<'de> {
+impl<'de> VariantAccess<'de> for Variant<'de> {
     type Error = Wrong;
 
     fn unit_variant(self) -> Result<(), Wrong> {
-        Ok(())
+        let reader = Reader(self.entry);
+        match &self.entry.node {
+            Node::Table(table) if table.is_empty() => Ok(()),
+            Node::Table(_) => Err(Wrong::custom("expected empty table")),
+            Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &"unit variant")),
+            Node::Toml(text) => reader.toml(text)?.deserialize_any(Unit).map_err(from_toml),
+            Node::Typed(typed) => Err(Wrong::invalid_type(Unexpected::Str(typed), &"unit variant")),
+        }
+        .map_err(|wrong| wrong.at(self.entry).under(self.variant))
     }
 
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Wrong> {
-        seed.deserialize(self)
+        seed.deserialize(Reader(self.entry))
+            .map_err(|wrong| wrong.at(self.entry).under(self.variant))
     }
 
     fn tuple_variant<V: Visitor<'de>>(self, _length: usize, visitor: V) -> Result<V::Value, Wrong> {
-        self.deserialize_seq(visitor)
+        Reader(self.entry)
+            .deserialize_seq(visitor)
+            .map_err(|wrong| wrong.at(self.entry).under(self.variant))
     }
 
     fn struct_variant<V: Visitor<'de>>(
@@ -415,6 +428,19 @@ impl<'de> VariantAccess<'de> for Reader<'de> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Wrong> {
-        self.deserialize_map(visitor)
+        Reader(self.entry)
+            .deserialize_map(visitor)
+            .map_err(|wrong| wrong.at(self.entry).under(self.variant))
+    }
+}
+
+/// Refuses any scalar value where a unit variant was expected.
+struct Unit;
+
+impl<'de> Visitor<'de> for Unit {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("unit variant")
     }
 }

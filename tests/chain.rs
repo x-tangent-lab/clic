@@ -500,3 +500,81 @@ fn what_is_wrong_is_said_with_its_place() {
     let syntax = read(&[&broken]);
     assert!(syntax.starts_with(&format!("{broken}: ")) && syntax.contains("1 | listen ="));
 }
+
+/// Enum variants given as a table validate unit payloads and keep the variant
+/// key and origin in errors.
+#[test]
+fn enum_variants_validate_payloads_and_report_their_place() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct WithInput {
+        input: Input,
+    }
+    let case = Case::new("enum");
+
+    // Unit variant accepts a string or an empty table.
+    let empty = case.file("empty.toml", "[input.nothing]\n");
+    assert_eq!(
+        described::<WithInput>([&empty]).unwrap().input,
+        Input::Nothing
+    );
+    assert_eq!(
+        described::<WithInput>(["input=nothing"]).unwrap().input,
+        Input::Nothing
+    );
+
+    // Unit variant refuses non-empty tables, lists, and scalars.
+    let populated = case.file("populated.toml", "[input.nothing]\nbogus = 1\n");
+    let wrong = described::<WithInput>([&populated]).unwrap_err();
+    assert_eq!(
+        wrong,
+        format!("{populated}: `input.nothing`: expected empty table\n1 | [input.nothing]")
+    );
+    let scalar = case.file("scalar.toml", "input = { nothing = 42 }\n");
+    let wrong = described::<WithInput>([&scalar]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!(
+            "{scalar}: `input.nothing`: invalid type: integer `42`"
+        )),
+        "{wrong}"
+    );
+    let wrong = described::<WithInput>(["input.nothing=extra"]).unwrap_err();
+    assert!(
+        wrong.starts_with("`input.nothing=extra`: `input.nothing`: invalid type: string"),
+        "{wrong}"
+    );
+    let wrong = described::<WithInput>(["input={nothing=[1]}"]).unwrap_err();
+    assert!(
+        wrong.starts_with("`input={nothing=[1]}`: `input.nothing`: invalid type: sequence"),
+        "{wrong}"
+    );
+
+    // Variant errors keep the variant key and blame the file that wrote the variant.
+    let bad_field = case.file(
+        "bad_field.toml",
+        "[input.terminal]\nrows = 'bad'\ncolumns = 80\n",
+    );
+    let wrong = described::<WithInput>([&bad_field]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!(
+            "{bad_field}: `input.terminal.rows`: invalid type: string \"bad\""
+        )),
+        "{wrong}"
+    );
+    assert!(wrong.ends_with("\n2 | rows = 'bad'"), "{wrong}");
+
+    let base = case.file("base.toml", "[input]\n");
+    let missing = case.file("missing.toml", "[input.terminal]\nrows = 24\n");
+    let wrong = described::<WithInput>([&base, &missing]).unwrap_err();
+    assert_eq!(
+        wrong,
+        format!("{missing}: `input.terminal`: missing field `columns`\n1 | [input.terminal]")
+    );
+
+    let unknown = case.file("unknown.toml", "[input.bogus]\n");
+    let wrong = described::<WithInput>([&base, &unknown]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!("{unknown}: `input`: unknown variant `bogus`")),
+        "{wrong}"
+    );
+    assert!(wrong.ends_with("\n1 | [input.bogus]"), "{wrong}");
+}
