@@ -6,7 +6,7 @@ publish = false
 description = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework driven by a single typed Rust structure."
 
 [workspace]
-members = [".", "derive"]
+members = [".", "derive", "ffi"]
 
 [workspace.dependencies]
 clic-derive = { path = "derive", version = "1.0.0" }

@@ -1,0 +1,20 @@
+[package]
+name = "clic-ffi"
+version = "1.0.0"
+edition = "2024"
+publish = false
+description = "C-ABI bridge exposing clic's runtime CLI, config, env, and prompt engine to non-Rust bindings."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["toml", "json", "interactive", "completions"]
+toml = ["clic/toml"]
+json = ["clic/json"]
+yaml = ["clic/yaml"]
+interactive = ["clic/interactive"]
+completions = ["clic/completions"]
+
+[dependencies]
+clic = { path = "..", default-features = false }
