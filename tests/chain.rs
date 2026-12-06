@@ -578,3 +578,36 @@ fn enum_variants_validate_payloads_and_report_their_place() {
     );
     assert!(wrong.ends_with("\n1 | [input.bogus]"), "{wrong}");
 }
+
+/// A visitor that requests raw bytes receives `visit_bytes` for typed values.
+#[test]
+fn typed_values_visit_bytes_for_byte_deserializers() {
+    #[derive(Debug, PartialEq)]
+    struct BytesOnly(Vec<u8>);
+
+    impl<'de> Deserialize<'de> for BytesOnly {
+        fn deserialize<D: serde::Deserializer<'de>>(data: D) -> Result<Self, D::Error> {
+            struct BytesVisitor;
+            impl serde::de::Visitor<'_> for BytesVisitor {
+                type Value = BytesOnly;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("raw bytes")
+                }
+
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(BytesOnly(v.to_vec()))
+                }
+            }
+            data.deserialize_bytes(BytesVisitor)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Raw {
+        data: BytesOnly,
+    }
+
+    let read: Raw = described(["data=hello"]).unwrap();
+    assert_eq!(read.data, BytesOnly(b"hello".to_vec()));
+}

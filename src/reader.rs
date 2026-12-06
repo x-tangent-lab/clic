@@ -176,8 +176,22 @@ impl<'de> Deserializer<'de> for Reader<'de> {
         deserialize_str,
         deserialize_string,
         deserialize_identifier,
-        deserialize_bytes,
-        deserialize_byte_buf,
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+        match &self.0.node {
+            Node::Typed(typed) => visitor.visit_bytes(typed.as_bytes()),
+            Node::Toml(text) => self
+                .toml(text)?
+                .deserialize_bytes(visitor)
+                .map_err(from_toml),
+            Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &visitor)),
+            Node::List(_) => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
+        self.deserialize_bytes(visitor)
     }
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
