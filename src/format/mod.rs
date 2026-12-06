@@ -62,13 +62,13 @@ pub mod yaml;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fs;
 use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
-use std::{env, fs};
 
 use crate::error::{Error, ErrorKind, Issue};
 use crate::schema::CommandSpec;
-use crate::tree::{Node, Origin, Table, validate_no_table_in_list};
+use crate::tree::{Node, Origin, Table, validate_no_table_in_list, validate_node_no_table_in_list};
 
 /// A pluggable parser for a configuration file format (such as TOML, JSON,
 /// YAML, or a user-defined format).
@@ -114,12 +114,12 @@ impl FormatRegistry {
         self.formats.push(format);
     }
 
-    /// All registered file extensions in registration order (deduplicated).
+    /// All registered file extensions in registration order (case-insensitively deduplicated).
     pub fn extensions(&self) -> Vec<&str> {
-        let mut out = Vec::new();
+        let mut out: Vec<&str> = Vec::new();
         for format in &self.formats {
             for ext in format.extensions() {
-                if !out.contains(ext) {
+                if !out.iter().any(|seen| seen.eq_ignore_ascii_case(ext)) {
                     out.push(*ext);
                 }
             }
@@ -193,53 +193,8 @@ pub fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Erro
             Node::typed(value)
         }
     };
-    reject_inline_table_in_list(&node, origin)?;
+    validate_node_no_table_in_list(&node, origin)?;
     Ok(node)
-}
-
-fn reject_inline_table_in_list(node: &Node, origin: &Rc<Origin>) -> Result<(), Error> {
-    if !matches!(node, Node::Table(_) | Node::List(_)) {
-        return Ok(());
-    }
-    let mut wrapper = Table::new();
-    wrapper.insert(
-        String::new(),
-        crate::tree::Entry::new(node.clone(), Rc::clone(origin), None),
-    );
-    if let Err(err) = validate_no_table_in_list(&wrapper) {
-        let issues = err
-            .issues()
-            .iter()
-            .map(|issue| {
-                let mut trimmed = issue.path().to_vec();
-                if trimmed.first().is_some_and(String::is_empty) {
-                    trimmed.remove(0);
-                }
-                let mut rebuilt = Issue::new(issue.kind(), issue.message()).with_path(trimmed);
-                if let Some(org) = issue.origin() {
-                    rebuilt = rebuilt.with_origin(org);
-                }
-                rebuilt
-            })
-            .collect();
-        return Err(Error::from_issues(issues).unwrap());
-    }
-    Ok(())
-}
-
-/// Discovers config files for `spec` using the process environment and `/etc`.
-pub fn discover_files(
-    spec: &CommandSpec,
-    registry: &FormatRegistry,
-    cwd: &Path,
-) -> Result<Vec<PathBuf>, Error> {
-    discover_files_in(
-        spec,
-        registry,
-        cwd,
-        |key| env::var_os(key),
-        Path::new("/etc"),
-    )
 }
 
 /// Pure, testable config file auto-discovery in exact precedence order
@@ -279,13 +234,26 @@ pub fn discover_files_in(
         push_unique(path);
     }
 
-    // 2. User (XDG): `$XDG_CONFIG_HOME/<name>/config.<ext>` or `$HOME/.config/<name>/config.<ext>`
+    // 2. User (XDG on Unix, APPDATA / USERPROFILE fallback on Windows):
+    //    `$XDG_CONFIG_HOME/<name>/config.<ext>` (must be absolute per XDG spec)
+    //    or `$HOME/.config/<name>/config.<ext>`.
     if discover.user {
         let user_dir = env_lookup("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .or_else(|| {
                 env_lookup("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| PathBuf::from(home).join(".config"))
+            })
+            .or_else(|| {
+                env_lookup("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                env_lookup("USERPROFILE")
                     .filter(|v| !v.is_empty())
                     .map(|home| PathBuf::from(home).join(".config"))
             });

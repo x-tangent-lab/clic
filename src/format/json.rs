@@ -128,7 +128,13 @@ impl<'a> Parser<'a> {
             b'f' => self.expect_literal(b"false", Scalar::Bool(false)),
             b'n' => self.expect_literal(b"null", Scalar::Null),
             b'-' | b'0'..=b'9' => self.parse_number().map(Node::Scalar),
-            _ => Err(self.syntax_at(self.pos, format!("unexpected character `{}`", byte as char))),
+            _ => {
+                let shown = self.src[self.pos..]
+                    .chars()
+                    .next()
+                    .map_or_else(|| format!("0x{byte:02x}"), |c| c.to_string());
+                Err(self.syntax_at(self.pos, format!("unexpected character `{shown}`")))
+            }
         }
     }
 
@@ -267,9 +273,13 @@ impl<'a> Parser<'a> {
                             out.push(ch);
                         }
                         _ => {
+                            let shown = self.src[self.pos - 1..]
+                                .chars()
+                                .next()
+                                .map_or_else(|| format!("0x{esc:02x}"), |c| c.to_string());
                             return Err(self.syntax_at(
                                 esc_pos,
-                                format!("invalid escape sequence `\\{}`", esc as char),
+                                format!("invalid escape sequence `\\{shown}`"),
                             ));
                         }
                     }
@@ -278,9 +288,15 @@ impl<'a> Parser<'a> {
                     return Err(self.syntax_at(self.pos, "unescaped control character in string"));
                 }
                 _ => {
-                    let ch = self.src[self.pos..].chars().next().unwrap();
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    let chunk_start = self.pos;
+                    while self.pos < self.bytes.len() {
+                        let b = self.bytes[self.pos];
+                        if b == b'"' || b == b'\\' || b < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    out.push_str(&self.src[chunk_start..self.pos]);
                 }
             }
         }
@@ -290,6 +306,10 @@ impl<'a> Parser<'a> {
     fn parse_hex4(&mut self, at: usize) -> Result<u16, Error> {
         if self.pos + 4 > self.bytes.len() {
             return Err(self.syntax_at(at, "incomplete `\\uXXXX` escape"));
+        }
+        let raw = &self.bytes[self.pos..self.pos + 4];
+        if !raw.iter().all(u8::is_ascii_hexdigit) {
+            return Err(self.syntax_at(at, "invalid hex digits in `\\uXXXX` escape"));
         }
         let slice = &self.src[self.pos..self.pos + 4];
         let code = u16::from_str_radix(slice, 16)

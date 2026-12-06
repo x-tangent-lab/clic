@@ -18,8 +18,9 @@
 //! error: `token`: missing field `token`
 //! `--port 0`: `serve.port`: value 0 must be at least 1
 //!
-//! # Interactive EOF / Ctrl-D -> exit 130 (`exit::signaled(2)`)
-//! $ demo < /dev/null
+//! # Pressing Ctrl-D (EOF) at an interactive terminal prompt -> exit 130 (`exit::signaled(2)`)
+//! $ demo
+//! API access token: ^D
 //! error: interactive prompt cancelled
 //! ```
 //!
@@ -185,13 +186,16 @@ impl Error {
         &self.issues
     }
 
-    /// Standardized process exit code for this error (`USAGE` = `2`,
-    /// `Cancelled` = `130`, all other errors = `1`).
+    /// Standardized process exit code for this error, computed deterministically
+    /// across all collected issues (`Cancelled` = `130`, any `Usage` = `2`,
+    /// otherwise `ERROR` = `1`).
     pub fn exit_code(&self) -> u8 {
-        match self.kind() {
-            ErrorKind::Usage => exit::USAGE,
-            ErrorKind::Cancelled => exit::signaled(2),
-            _ => exit::ERROR,
+        if self.issues.iter().any(|i| i.kind == ErrorKind::Cancelled) {
+            exit::signaled(2)
+        } else if self.issues.iter().any(|i| i.kind == ErrorKind::Usage) {
+            exit::USAGE
+        } else {
+            exit::ERROR
         }
     }
 }
@@ -266,25 +270,56 @@ impl fmt::Display for Warning {
 /// (Damerau-Levenshtein) distance, returning `None` when nothing is close
 /// enough to be a plausible typo.
 pub fn suggest<'a>(input: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let needle: Vec<char> = input.chars().map(|c| c.to_ascii_lowercase()).collect();
-    if needle.len() < 2 {
+    const MAX_LEN: usize = 128;
+    let needle: Vec<char> = input
+        .chars()
+        .take(MAX_LEN + 1)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if needle.len() < 2 || needle.len() > MAX_LEN {
         return None;
     }
     let limit = (needle.len() / 2).clamp(1, 3);
     let mut best: Option<(usize, &'a str)> = None;
+    let mut hay = Vec::new();
+    let mut prev2 = Vec::new();
+    let mut prev1 = Vec::new();
+    let mut curr = Vec::new();
+
     for candidate in candidates {
-        let hay: Vec<char> = candidate.chars().map(|c| c.to_ascii_lowercase()).collect();
-        let dist = osa_distance(&needle, &hay);
-        if dist <= limit && best.is_none_or(|(best_dist, _)| dist < best_dist) {
+        hay.clear();
+        let mut too_long = false;
+        for ch in candidate.chars() {
+            if hay.len() >= needle.len() + limit {
+                too_long = true;
+                break;
+            }
+            hay.push(ch.to_ascii_lowercase());
+        }
+        if too_long || needle.len().abs_diff(hay.len()) > limit {
+            continue;
+        }
+        let dist = osa_distance(&needle, &hay, &mut prev2, &mut prev1, &mut curr);
+        if dist > 0 && dist <= limit && best.is_none_or(|(best_dist, _)| dist < best_dist) {
             best = Some((dist, candidate));
+            if dist == 1 {
+                // Can't beat distance 1 without being identical.
+                break;
+            }
         }
     }
     best.map(|(_, candidate)| candidate)
 }
 
 /// Optimal string alignment distance (insertions, deletions, substitutions,
-/// and adjacent transpositions).
-fn osa_distance(a: &[char], b: &[char]) -> usize {
+/// and adjacent transpositions), reusing caller-provided row buffers.
+fn osa_distance(
+    a: &[char],
+    b: &[char],
+    prev2: &mut Vec<usize>,
+    prev1: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+) -> usize {
     let (m, n) = (a.len(), b.len());
     if m == 0 {
         return n;
@@ -292,9 +327,11 @@ fn osa_distance(a: &[char], b: &[char]) -> usize {
     if n == 0 {
         return m;
     }
-    let mut prev2 = vec![0usize; n + 1];
-    let mut prev1: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
+    prev2.resize(n + 1, 0);
+    prev2.fill(0);
+    prev1.clear();
+    prev1.extend(0..=n);
+    curr.resize(n + 1, 0);
     for i in 1..=m {
         curr[0] = i;
         for j in 1..=n {
@@ -305,8 +342,8 @@ fn osa_distance(a: &[char], b: &[char]) -> usize {
             }
             curr[j] = best;
         }
-        std::mem::swap(&mut prev2, &mut prev1);
-        std::mem::swap(&mut prev1, &mut curr);
+        std::mem::swap(prev2, prev1);
+        std::mem::swap(prev1, curr);
     }
     prev1[n]
 }
@@ -316,10 +353,10 @@ pub mod exit {
     /// Success (including meta-actions such as `--help` and `--version`).
     pub const OK: u8 = 0;
 
-    /// General application or runtime error.
+    /// General application, I/O, config syntax, deserialization, or validation error.
     pub const ERROR: u8 = 1;
 
-    /// CLI argument, config file, environment variable, or validation error.
+    /// CLI invocation / usage error (such as an unknown option or missing subcommand).
     pub const USAGE: u8 = 2;
 
     /// A wrapper command could not launch or run the requested program (matching

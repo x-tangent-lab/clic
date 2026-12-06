@@ -2,6 +2,7 @@
 //! variables, CLI arguments, and interactive prompts.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry as MapEntry;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -39,16 +40,25 @@ pub struct Origin {
     pub folder: Option<PathBuf>,
     /// Source text of a config file for formatting `line_number | line`.
     pub text: Option<String>,
+    /// Precomputed byte offsets of each 1-based line start in `text`.
+    line_starts: Vec<usize>,
 }
 
 impl Origin {
     /// Origin representing a config file.
     pub fn file(name: impl Into<String>, folder: PathBuf, text: String) -> Rc<Self> {
+        let mut line_starts = vec![0usize];
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(idx + 1);
+            }
+        }
         Rc::new(Self {
             kind: SourceKind::File,
             name: name.into(),
             folder: Some(folder),
             text: Some(text),
+            line_starts,
         })
     }
 
@@ -59,6 +69,7 @@ impl Origin {
             name: format!("env {}", var.as_ref()),
             folder: Some(cwd),
             text: None,
+            line_starts: Vec::new(),
         })
     }
 
@@ -69,6 +80,7 @@ impl Origin {
             name: format!("`{}`", arg.as_ref()),
             folder: Some(cwd),
             text: None,
+            line_starts: Vec::new(),
         })
     }
 
@@ -79,53 +91,85 @@ impl Origin {
             name: "prompt".to_owned(),
             folder: Some(cwd),
             text: None,
+            line_starts: Vec::new(),
         })
     }
 
-    /// Origin representing a schema default.
-    pub fn default_origin() -> Rc<Self> {
+    /// Origin representing a schema default value (used for validating default
+    /// values against declarative constraints).
+    pub(crate) fn default_origin() -> Rc<Self> {
         Rc::new(Self {
             kind: SourceKind::Default,
             name: "default".to_owned(),
             folder: None,
             text: None,
+            line_starts: Vec::new(),
         })
+    }
+
+    /// Byte offset of the start of a 1-based line number inside [`Self::text`].
+    pub fn line_start(&self, line_1based: usize) -> Option<usize> {
+        let idx = line_1based.checked_sub(1)?;
+        self.line_starts.get(idx).copied()
     }
 
     /// 1-based line number of byte offset `at` inside [`Self::text`].
     pub fn line_number(&self, at: usize) -> Option<usize> {
-        let before = self.text.as_deref()?.get(..at)?;
-        Some(before.matches('\n').count() + 1)
+        let text = self.text.as_deref()?;
+        if at > text.len() || !text.is_char_boundary(at) {
+            return None;
+        }
+        let line = self.line_starts.partition_point(|&start| start <= at);
+        Some(line.max(1))
     }
 
     /// Formatted source line (`"<number> | <line>"`) for byte offset `at`.
     pub fn line(&self, at: usize) -> Option<String> {
         let text = self.text.as_deref()?;
-        let before = text.get(..at)?;
-        let number = before.matches('\n').count() + 1;
-        let start = before.rfind('\n').map_or(0, |end| end + 1);
+        let number = self.line_number(at)?;
+        let start = self.line_starts[number - 1];
         let line = text[start..].lines().next().unwrap_or_default();
         Some(format!("{number} | {line}"))
     }
 
     /// Short provenance tag for `--print-config` comments (such as
     /// `from base.toml:4`, `from env APP_PORT`, `from cli --port`, `from prompt`,
-    /// or `default`).
-    pub fn provenance(&self, at: Option<usize>) -> String {
+    /// or `default`). When `is_secret` is true, CLI argument values are omitted.
+    pub fn provenance(&self, at: Option<usize>, is_secret: bool) -> String {
+        let clean_name = sanitize_comment(&self.name);
         match self.kind {
             SourceKind::Default => "default".to_owned(),
             SourceKind::File => match at.and_then(|offset| self.line_number(offset)) {
-                Some(number) => format!("from {}:{number}", self.name),
-                None => format!("from {}", self.name),
+                Some(number) => format!("from {clean_name}:{number}"),
+                None => format!("from {clean_name}"),
             },
-            SourceKind::Env => format!("from {}", self.name),
+            SourceKind::Env => format!("from {clean_name}"),
             SourceKind::Cli => {
-                let raw = self.name.trim_matches('`');
-                format!("from cli {raw}")
+                if is_secret {
+                    "from cli".to_owned()
+                } else {
+                    let raw = clean_name
+                        .strip_prefix('`')
+                        .and_then(|s| s.strip_suffix('`'))
+                        .unwrap_or(&clean_name);
+                    format!("from cli {raw}")
+                }
             }
             SourceKind::Prompt => "from prompt".to_owned(),
         }
     }
+}
+
+fn sanitize_comment(raw: &str) -> String {
+    if !raw.contains(['\n', '\r']) {
+        return raw.to_owned();
+    }
+    raw.chars()
+        .map(|c| match c {
+            '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect()
 }
 
 /// One value in the merged tree together with its origin and optional byte offset.
@@ -145,11 +189,33 @@ impl Entry {
 
     /// Builds an [`Issue`] located at this entry and `path`.
     pub fn issue(&self, kind: ErrorKind, path: Vec<String>, message: impl Into<String>) -> Issue {
+        self.issue_maybe_secret(kind, path, message, false)
+    }
+
+    /// Builds an [`Issue`] located at this entry and `path`, suppressing
+    /// cleartext CLI values and source snippets when `is_secret` is true.
+    pub fn issue_maybe_secret(
+        &self,
+        kind: ErrorKind,
+        path: Vec<String>,
+        message: impl Into<String>,
+        is_secret: bool,
+    ) -> Issue {
+        let origin_label = if is_secret && self.from.kind == SourceKind::Cli {
+            "cli".to_owned()
+        } else {
+            self.from.name.clone()
+        };
         let mut issue = Issue::new(kind, message)
-            .with_origin(self.from.name.clone())
+            .with_origin(origin_label)
             .with_path(path);
-        if let Some(line) = self.at.and_then(|at| self.from.line(at)) {
+        if !is_secret && let Some(line) = self.at.and_then(|at| self.from.line(at)) {
             issue = issue.with_line(line);
+        } else if is_secret
+            && self.from.kind == SourceKind::File
+            && let Some(num) = self.at.and_then(|at| self.from.line_number(at))
+        {
+            issue = issue.with_origin(format!("{}:{num}", self.from.name));
         }
         issue
     }
@@ -227,7 +293,7 @@ pub fn is_bare(one: char) -> bool {
 }
 
 /// Formats keys as a dotted path, quoting any segment that is empty or
-/// contains non-bare characters (such as `.`, `=`, or spaces).
+/// contains non-bare characters using valid TOML/JSON basic-string escaping.
 pub fn format_path<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
     let mut out = String::new();
     for (index, key) in keys.into_iter().enumerate() {
@@ -237,32 +303,55 @@ pub fn format_path<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
         if !key.is_empty() && key.chars().all(is_bare) {
             out.push_str(key);
         } else {
-            let _ = write!(out, "{key:?}");
+            push_quoted_key(&mut out, key);
         }
     }
     out
 }
 
+/// Appends `text` as a TOML/JSON basic string (`"..."`) with valid escapes.
+pub(crate) fn push_quoted_key(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\u{7F}' => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 /// Parses a non-empty dotted key path from the start of `input`, returning the
-/// segments and whatever text follows them.
+/// segments and whatever text follows them. Double-quoted segments unescape
+/// `\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, and `\uXXXX`.
 pub fn parse_key_path(input: &str) -> Option<(Vec<String>, &str)> {
     let mut keys = Vec::new();
     let mut rest = input;
     loop {
         let (key, after) = match rest.chars().next()? {
-            quote @ ('"' | '\'') => {
-                let end = rest[1..].find(quote)? + 1;
-                (&rest[1..end], &rest[end + 1..])
+            '"' => parse_double_quoted_segment(rest)?,
+            '\'' => {
+                let end = rest[1..].find('\'')? + 1;
+                (rest[1..end].to_owned(), &rest[end + 1..])
             }
             _ => {
                 let end = rest.find(|one| !is_bare(one)).unwrap_or(rest.len());
                 if end == 0 {
                     return None;
                 }
-                (&rest[..end], &rest[end..])
+                (rest[..end].to_owned(), &rest[end..])
             }
         };
-        keys.push(key.to_owned());
+        keys.push(key);
         match after.strip_prefix('.') {
             Some(more) => rest = more,
             None => return Some((keys, after)),
@@ -270,27 +359,84 @@ pub fn parse_key_path(input: &str) -> Option<(Vec<String>, &str)> {
     }
 }
 
+fn parse_double_quoted_segment(input: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut chars = input[1..].char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, &input[idx + 2..])),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{08}'),
+                    'f' => out.push('\u{0C}'),
+                    'u' => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            hex.push(chars.next()?.1);
+                        }
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Recursively strips `Scalar::Null` entries from a freshly inserted table so
+/// JSON/YAML `null` behaves identically whether or not a lower layer existed.
+fn strip_nulls(table: Table) -> Table {
+    let mut out = Table::new();
+    for (key, mut entry) in table {
+        match entry.node {
+            Node::Scalar(Scalar::Null) => continue,
+            Node::Table(inner) => {
+                entry.node = Node::Table(strip_nulls(inner));
+                out.insert(key, entry);
+            }
+            _ => {
+                out.insert(key, entry);
+            }
+        }
+    }
+    out
+}
+
 /// Merges `over` onto `under`: tables merge recursively key-by-key,
 /// `Scalar::Null` removes the key from `under`, and all other nodes replace
 /// what was there whole.
 pub fn lay(under: &mut Table, over: Table) {
-    for (key, entry) in over {
+    for (key, mut entry) in over {
         if matches!(entry.node, Node::Scalar(Scalar::Null)) {
             under.remove(&key);
             continue;
         }
-        match (under.get_mut(&key), entry) {
+        match (under.get_mut(&key), entry.node) {
             (
                 Some(Entry {
                     node: Node::Table(below),
                     ..
                 }),
-                Entry {
-                    node: Node::Table(above),
-                    ..
-                },
+                Node::Table(above),
             ) => lay(below, above),
-            (_, entry) => {
+            (_, Node::Table(above)) => {
+                entry.node = Node::Table(strip_nulls(above));
+                under.insert(key, entry);
+            }
+            (_, node) => {
+                entry.node = node;
                 under.insert(key, entry);
             }
         }
@@ -298,20 +444,25 @@ pub fn lay(under: &mut Table, over: Table) {
 }
 
 /// Sets `entry` at `path` inside `root`, creating intermediate tables as needed.
-/// If `entry.node` is `Scalar::Null`, removes the leaf if present.
-pub fn set_at(root: &mut Table, path: &[String], entry: Entry) -> Result<(), Issue> {
+/// If `entry.node` is `Scalar::Null`, removes the leaf if present without
+/// creating missing intermediate tables.
+pub fn set_at(root: &mut Table, path: &[String], mut entry: Entry) -> Result<(), Issue> {
     let Some((last, around)) = path.split_last() else {
         return Ok(());
     };
+    let is_null = matches!(entry.node, Node::Scalar(Scalar::Null));
     let mut inside = root;
     for (depth, key) in around.iter().enumerate() {
-        if !inside.contains_key(key) {
-            inside.insert(
-                key.clone(),
-                Entry::new(Node::Table(Table::new()), Rc::clone(&entry.from), None),
-            );
-        }
-        match &mut inside.get_mut(key).unwrap().node {
+        let slot = match inside.entry(key.clone()) {
+            MapEntry::Occupied(occ) => occ.into_mut(),
+            MapEntry::Vacant(_) if is_null => return Ok(()),
+            MapEntry::Vacant(vac) => vac.insert(Entry::new(
+                Node::Table(Table::new()),
+                Rc::clone(&entry.from),
+                None,
+            )),
+        };
+        match &mut slot.node {
             Node::Table(next) => inside = next,
             _ => {
                 let prefix = format_path(around[..=depth].iter().map(String::as_str));
@@ -324,9 +475,12 @@ pub fn set_at(root: &mut Table, path: &[String], entry: Entry) -> Result<(), Iss
             }
         }
     }
-    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+    if is_null {
         inside.remove(last);
     } else {
+        if let Node::Table(inner) = entry.node {
+            entry.node = Node::Table(strip_nulls(inner));
+        }
         inside.insert(last.clone(), entry);
     }
     Ok(())
@@ -373,6 +527,34 @@ pub fn validate_no_table_in_list(table: &Table) -> Result<(), Error> {
     let mut issues = Vec::new();
     let mut prefix = Vec::new();
     check_table_lists(table, &mut prefix, &mut issues);
+    match Error::from_issues(issues) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Verifies that a standalone [`Node`] (such as an inline CLI/env value) does
+/// not contain any list holding a table, without cloning `node`.
+pub(crate) fn validate_node_no_table_in_list(
+    node: &Node,
+    origin: &Rc<Origin>,
+) -> Result<(), Error> {
+    let mut issues = Vec::new();
+    let mut prefix = Vec::new();
+    match node {
+        Node::Table(table) => check_table_lists(table, &mut prefix, &mut issues),
+        Node::List(items) if list_holds_table(items) => {
+            issues.push(
+                Issue::new(
+                    ErrorKind::Deserialize,
+                    "a list holds plain values. Things that have keys are each written as a \
+                     table with a name, such as `[forwards.web]`",
+                )
+                .with_origin(origin.name.clone()),
+            );
+        }
+        _ => {}
+    }
     match Error::from_issues(issues) {
         Some(error) => Err(error),
         None => Ok(()),
