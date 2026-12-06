@@ -1,174 +1,251 @@
-//! Tests for the crate surface that works without the `chain` feature:
-//! `path` and `written` read outside a chain, `chain`, `files`, and `ordered`.
+//! Core property and edge-case tests for `clic` 1.0: errors, warnings,
+//! suggestions, exit codes, explicit ordering, and origin-tracked tree merging.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clic::ErrorKind;
-use serde::{Deserialize, Serialize};
+use clic::tree::{
+    Entry, Node, Origin, Scalar, Table, format_path, lay, parse_key_path, set_at, unset_at,
+    validate_no_table_in_list,
+};
+use clic::{Error, ErrorKind, Issue, Warning, exit, ordered, suggest};
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-struct Outside {
-    #[serde(deserialize_with = "clic::path")]
-    path: PathBuf,
-    wrapped: clic::Path,
-    optional: Option<clic::Path>,
-    #[serde(deserialize_with = "clic::written")]
-    #[serde(skip_serializing)]
-    written: (String, Option<PathBuf>),
+#[test]
+fn error_collects_multiple_issues_with_provenance_and_quotes_non_bare_keys() {
+    let first = Issue::new(ErrorKind::Deserialize, "expected u16")
+        .with_origin("base.toml")
+        .with_path(vec!["env".into(), "A.B".into()])
+        .with_line("4 | \"A.B\" = \"bad\"");
+    let second = Issue::new(ErrorKind::Validation, "must be non-empty")
+        .with_origin("env APP_NAME")
+        .with_path(vec!["name".into()]);
+
+    assert!(Error::from_issues(Vec::new()).is_none());
+    let err = Error::from_issues(vec![first, second]).unwrap();
+    assert_eq!(err.kind(), ErrorKind::Deserialize);
+    assert_eq!(err.issues().len(), 2);
+    let _: &dyn std::error::Error = &err;
+    assert_eq!(
+        err.to_string(),
+        "base.toml: `env.\"A.B\"`: expected u16\n4 | \"A.B\" = \"bad\"\n\
+         env APP_NAME: `name`: must be non-empty"
+    );
+
+    let warn =
+        Warning::new("unknown variable; did you mean `APP_LISTEN`?").with_origin("env APP_LITSEN");
+    assert_eq!(
+        warn.to_string(),
+        "warning: env APP_LITSEN: unknown variable; did you mean `APP_LISTEN`?"
+    );
 }
 
-/// Outside a chain, `clic::Path`, `clic::path`, and `clic::written` read plain
-/// strings with no base folder and refuse non-string values such as arrays.
 #[test]
-fn placed_outside_a_chain_refuses_non_strings() {
-    let read: Outside = toml::from_str(
-        "path = 'rel/file'\nwrapped = 'wrap/file'\noptional = 'opt'\nwritten = 'name'\n",
-    )
-    .unwrap();
-    assert_eq!(read.path, PathBuf::from("rel/file"));
-    assert_eq!(read.wrapped, PathBuf::from("wrap/file"));
-    assert_eq!(read.wrapped.file_name().unwrap(), "file");
-    assert_eq!(read.optional, Some(clic::Path::from("opt")));
-    assert_eq!(read.written, ("name".into(), None));
-    assert_eq!(
-        PathBuf::from(read.wrapped.clone()),
-        PathBuf::from("wrap/file")
-    );
-    assert_eq!(
-        read.wrapped.clone().into_inner(),
-        PathBuf::from("wrap/file")
-    );
-    let serialized = toml::Value::try_from(&read).unwrap();
-    assert_eq!(serialized["wrapped"].as_str(), Some("wrap/file"));
+fn suggest_handles_transpositions_edits_and_rejects_unrelated_words() {
+    let candidates = ["listen", "port", "workers", "strict", "verbose"];
+    assert_eq!(suggest("litsen", candidates), Some("listen"));
+    assert_eq!(suggest("prots", candidates), Some("port"));
+    assert_eq!(suggest("WORKRES", candidates), Some("workers"));
+    assert_eq!(suggest("stric", candidates), Some("strict"));
+    assert_eq!(suggest("a", candidates), None);
+    assert_eq!(suggest("completely-different", candidates), None);
+}
 
-    // A sequence must not be mistaken for `(text, folder)`.
-    for bad in [
-        "path = ['evil', '/etc']\nwrapped = 'ok'\nwritten = 'ok'\n",
-        "path = ['only']\nwrapped = 'ok'\nwritten = 'ok'\n",
-        "path = []\nwrapped = 'ok'\nwritten = 'ok'\n",
-        "path = 42\nwrapped = 'ok'\nwritten = 'ok'\n",
-        "path = 'ok'\nwrapped = ['evil', '/etc']\nwritten = 'ok'\n",
-        "path = 'ok'\nwrapped = 'ok'\nwritten = ['evil', '/etc']\n",
-        "path = 'ok'\nwrapped = 'ok'\nwritten = { a = 'b' }\n",
-    ] {
-        assert!(toml::from_str::<Outside>(bad).is_err(), "accepted: {bad}");
+#[test]
+fn exit_codes_clamp_boundaries() {
+    assert_eq!(exit::OK, 0);
+    assert_eq!(exit::ERROR, 1);
+    assert_eq!(exit::USAGE, 2);
+    assert_eq!(exit::FAILED, 125);
+    for code in 0..=255 {
+        assert_eq!(exit::exited(code), code as u8);
+    }
+    for bad in [i32::MIN, -1, 256, i32::MAX] {
+        assert_eq!(exit::exited(bad), u8::MAX);
+    }
+    for sig in 1..=127 {
+        assert_eq!(exit::signaled(sig), 128 + sig as u8);
+    }
+    for bad in [i32::MIN, -128, -1, 0, 128, i32::MAX] {
+        assert_eq!(exit::signaled(bad), u8::MAX);
     }
 }
 
-/// `ordered` returns values in the requested order, drops unmentioned entries,
-/// allows omitting the order for zero or one entry, and refuses duplicates,
-/// unknown names, and unordered multi-entry maps.
 #[test]
-fn ordered_sorts_omits_and_refuses_invalid_orders() {
+fn ordered_handles_empty_single_reordering_omission_and_errors() {
     let empty: BTreeMap<String, u8> = BTreeMap::new();
-    assert_eq!(clic::ordered(empty, None).unwrap(), Vec::<u8>::new());
+    assert_eq!(ordered(empty, None).unwrap(), Vec::<u8>::new());
 
     let one: BTreeMap<String, u8> = [("only".into(), 1)].into();
-    assert_eq!(clic::ordered(one, None).unwrap(), [1]);
+    assert_eq!(ordered(one, None).unwrap(), [1]);
 
     let make = || -> BTreeMap<String, u8> {
         [("c", 3), ("a", 1), ("b", 2)]
             .map(|(k, v)| (k.into(), v))
             .into()
     };
-
-    let err = clic::ordered(make(), None).unwrap_err();
+    let err = ordered(make(), None).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Order);
-    let _: &dyn std::error::Error = &err;
     assert_eq!(
-        err.message(),
+        err.to_string(),
         "`a`, `b`, `c` are several, and nothing says their order"
     );
     assert_eq!(
-        clic::ordered(make(), Some(vec!["c".into(), "a".into()])).unwrap(),
+        ordered(make(), Some(vec!["c".into(), "a".into()])).unwrap(),
         [3, 1]
     );
-    assert_eq!(clic::ordered(make(), Some(Vec::new())).unwrap(), []);
-    let dup = clic::ordered(make(), Some(vec!["a".into(), "b".into(), "a".into()])).unwrap_err();
+    assert_eq!(ordered(make(), Some(Vec::new())).unwrap(), []);
+
+    let dup = ordered(make(), Some(vec!["a".into(), "a".into()])).unwrap_err();
     assert_eq!(dup.kind(), ErrorKind::Order);
-    assert_eq!(dup.message(), "`a` is in the order twice");
-    let unknown = clic::ordered(make(), Some(vec!["a".into(), "missing".into()])).unwrap_err();
-    assert_eq!(unknown.kind(), ErrorKind::Order);
+    assert_eq!(dup.to_string(), "`a` is in the order twice");
+
+    let missing = ordered(make(), Some(vec!["missing".into()])).unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::Order);
     assert_eq!(
-        unknown.message(),
+        missing.to_string(),
         "`missing` is in the order, and nothing has that name"
     );
 }
 
-/// `chain` splits a verb from its chain arguments and `files` returns only file
-/// arguments in order across bare, quoted, malformed-operation, and non-UTF-8
-/// inputs.
 #[test]
-fn chain_finds_verb_and_files_skips_operations() {
-    let usage = "usage: greet say|wave [<file> | <operation>]...";
-    let err = clic::chain("greet", &["say", "wave"], Vec::<OsString>::new()).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Usage);
-    assert_eq!(err.message(), usage);
-    let err = clic::chain("greet", &["say", "wave"], ["shout"]).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Usage);
-    assert_eq!(String::from(err), usage);
+fn tree_merges_unsets_with_null_and_rejects_lists_of_tables() {
+    let file1 = Origin::file(
+        "base.toml",
+        PathBuf::from("/cfg"),
+        "port = 8080\n[forwards.web]\nlisten = \"a\"\nto = \"b\"\n".into(),
+    );
+    let file2 = Origin::file(
+        "override.json",
+        PathBuf::from("/cfg/sub"),
+        "{\"port\": null, \"forwards\": {\"web\": {\"to\": \"c\"}}}".into(),
+    );
+    let cli = Origin::cli("--forwards.web.to=d", PathBuf::from("/work"));
 
-    let (verb, rest) =
-        clic::chain("greet", &["say", "wave"], ["wave", "base.toml", "word=hi"]).unwrap();
-    assert_eq!(verb, "wave");
-    assert_eq!(
-        rest,
-        [OsString::from("base.toml"), OsString::from("word=hi")]
+    let mut base = Table::new();
+    set_at(
+        &mut base,
+        &["port".into()],
+        Entry::new(Node::Scalar(Scalar::Uint(8080)), file1.clone(), Some(0)),
+    )
+    .unwrap();
+    set_at(
+        &mut base,
+        &["forwards".into(), "web".into(), "listen".into()],
+        Entry::new(
+            Node::Scalar(Scalar::String("a".into())),
+            file1.clone(),
+            Some(27),
+        ),
+    )
+    .unwrap();
+    set_at(
+        &mut base,
+        &["forwards".into(), "web".into(), "to".into()],
+        Entry::new(
+            Node::Scalar(Scalar::String("b".into())),
+            file1.clone(),
+            Some(40),
+        ),
+    )
+    .unwrap();
+
+    let mut over = Table::new();
+    set_at(
+        &mut over,
+        &["forwards".into(), "web".into(), "to".into()],
+        Entry::new(
+            Node::Scalar(Scalar::String("c".into())),
+            file2.clone(),
+            Some(40),
+        ),
+    )
+    .unwrap();
+    over.insert(
+        "port".into(),
+        Entry::new(Node::Scalar(Scalar::Null), file2.clone(), Some(1)),
     );
 
-    let args = [
-        "base.toml",
-        "word=hi",
-        "+times=2",
-        "~word=bye",
-        "-times",
-        "--flag",
-        r#""a=b"=1"#,
-        r#"+'c=d'=2"#,
-        r#"-"a=b""#,
-        r#"""=empty"#,
-        "./a=b",
-        "-path=value",
-        "key = value",
-        "+base.toml",
-        "~base.toml",
-        "-",
-        "=1",
-        ".a=1",
-        "a.=1",
-        "\"unclosed=1",
-    ];
-    let expected = [
-        "base.toml",
-        "./a=b",
-        "-path=value",
-        "key = value",
-        "+base.toml",
-        "~base.toml",
-        "-",
-        "=1",
-        ".a=1",
-        "a.=1",
-        "\"unclosed=1",
-    ]
-    .map(PathBuf::from);
-    assert_eq!(clic::files(args), expected);
+    lay(&mut base, over);
+    assert!(!base.contains_key("port"), "Null must unset inherited key");
+    let Node::Table(forwards) = &base["forwards"].node else {
+        panic!("expected forwards table");
+    };
+    let Node::Table(web) = &forwards["web"].node else {
+        panic!("expected web table");
+    };
+    assert_eq!(web["listen"].node, Node::Scalar(Scalar::String("a".into())));
+    assert_eq!(web["to"].node, Node::Scalar(Scalar::String("c".into())));
+    assert_eq!(
+        web["listen"].from.provenance(web["listen"].at),
+        "from base.toml:3"
+    );
 
-    #[cfg(unix)]
-    {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
+    // Unset removes an existing key and fails on missing or non-table intermediates.
+    unset_at(
+        &mut base,
+        &["forwards".into(), "web".into(), "to".into()],
+        &cli,
+    )
+    .unwrap();
+    let missing = unset_at(
+        &mut base,
+        &["forwards".into(), "web".into(), "to".into()],
+        &cli,
+    )
+    .unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::Operation);
+    assert_eq!(
+        missing.to_string(),
+        "`--forwards.web.to=d`: nothing is at `forwards.web.to`"
+    );
 
-        let raw = OsStr::from_bytes(b"cfg-\xff.toml").to_os_string();
-        let err = clic::chain("greet", &["say"], [raw.clone()]).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Usage);
-        assert_eq!(err.message(), "usage: greet say [<file> | <operation>]...");
-        let (verb, rest) =
-            clic::chain("greet", &["say"], [OsString::from("say"), raw.clone()]).unwrap();
-        assert_eq!(verb, "say");
-        assert_eq!(clic::files(&rest), [PathBuf::from(&raw)]);
-        assert_eq!(rest, [raw]);
-    }
+    let into_scalar = set_at(
+        &mut base,
+        &[
+            "forwards".into(),
+            "web".into(),
+            "listen".into(),
+            "nested".into(),
+        ],
+        Entry::new(Node::typed("x"), cli.clone(), None),
+    )
+    .unwrap_err();
+    assert_eq!(into_scalar.kind(), ErrorKind::Operation);
+    assert!(
+        into_scalar
+            .to_string()
+            .contains("`forwards.web.listen` is a value"),
+        "{into_scalar}"
+    );
+
+    // Lists holding tables (direct or nested) are rejected with full key paths.
+    let bad_file = Origin::file(
+        "bad.toml",
+        PathBuf::from("/cfg"),
+        "[a]\nitems = [{}]\n".into(),
+    );
+    let mut bad = Table::new();
+    let inner_table = Entry::new(Node::Table(Table::new()), bad_file.clone(), Some(13));
+    let nested_list = Entry::new(Node::List(vec![inner_table]), bad_file.clone(), Some(4));
+    set_at(
+        &mut bad,
+        &["a".into(), "items".into()],
+        Entry::new(Node::List(vec![nested_list]), bad_file.clone(), Some(4)),
+    )
+    .unwrap();
+    let err = validate_no_table_in_list(&bad).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Deserialize);
+    assert!(
+        err.to_string()
+            .starts_with("bad.toml: `a.items`: a list holds plain values"),
+        "{err}"
+    );
+    assert!(err.to_string().ends_with("\n2 | items = [{}]"), "{err}");
+
+    // Path formatting & parsing round-trip bare and quoted keys.
+    assert_eq!(
+        parse_key_path(r#"env."a.b".'c=d'=val"#),
+        Some((vec!["env".into(), "a.b".into(), "c=d".into()], "=val"))
+    );
+    assert_eq!(format_path(["env", "a.b", ""]), "env.\"a.b\".\"\"");
 }

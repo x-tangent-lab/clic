@@ -1,0 +1,299 @@
+//! Errors, warnings, nearest-match suggestions, and standardized exit codes.
+
+use std::fmt;
+
+use crate::tree::format_path;
+
+/// The category of a [`clic::Error`](Error) or [`Issue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// Missing or unknown command verb, subcommand, or CLI usage error.
+    Usage,
+    /// Could not read a file or inspect the filesystem.
+    Io,
+    /// Invalid config or inline value syntax.
+    Syntax,
+    /// Invalid operation against the merged tree (such as `--unset` on a
+    /// missing path, descending into a non-table, or passing a secret on CLI).
+    Operation,
+    /// Disallowed tree shape (such as a list of tables) or type mismatch.
+    Deserialize,
+    /// Constraint, custom validator, or cross-field validation failure.
+    Validation,
+    /// Invalid explicit ordering in [`crate::ordered`].
+    Order,
+    /// Interactive prompting was cancelled (EOF or interrupt).
+    Cancelled,
+}
+
+/// One diagnostic item inside a [`Error`], carrying exact provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    kind: ErrorKind,
+    origin: Option<String>,
+    path: Vec<String>,
+    message: String,
+    line: Option<String>,
+}
+
+impl Issue {
+    /// Creates an issue with no origin, path, or source line yet.
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            origin: None,
+            path: Vec::new(),
+            message: message.into(),
+            line: None,
+        }
+    }
+
+    /// Attaches the human-readable origin (file path, `env VAR`, CLI arg, or `prompt`).
+    pub fn with_origin(mut self, origin: impl Into<String>) -> Self {
+        let origin = origin.into();
+        if !origin.is_empty() {
+            self.origin = Some(origin);
+        }
+        self
+    }
+
+    /// Attaches the dotted key path leading to this issue.
+    pub fn with_path(mut self, path: Vec<String>) -> Self {
+        self.path = path;
+        self
+    }
+
+    /// Attaches the formatted source line (such as `5 | port = "bad"`).
+    pub fn with_line(mut self, line: impl Into<String>) -> Self {
+        self.line = Some(line.into());
+        self
+    }
+
+    /// The category of this issue.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// Where the offending value came from, if known.
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
+    }
+
+    /// The keys leading to the offending value.
+    pub fn path(&self) -> &[String] {
+        &self.path
+    }
+
+    /// The core error message without origin, path, or line prefix/suffix.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The formatted source line of a config file, if known.
+    pub fn line(&self) -> Option<&str> {
+        self.line.as_deref()
+    }
+}
+
+impl fmt::Display for Issue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys = if self.path.is_empty() {
+            String::new()
+        } else {
+            format!("`{}`: ", format_path(self.path.iter().map(String::as_str)))
+        };
+        match (&self.origin, &self.line) {
+            (Some(origin), Some(line)) => {
+                write!(formatter, "{origin}: {keys}{}\n{line}", self.message)
+            }
+            (Some(origin), None) => write!(formatter, "{origin}: {keys}{}", self.message),
+            (None, Some(line)) => write!(formatter, "{keys}{}\n{line}", self.message),
+            (None, None) => write!(formatter, "{keys}{}", self.message),
+        }
+    }
+}
+
+/// One or more issues encountered while parsing or validating a command's input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    issues: Vec<Issue>,
+}
+
+impl Error {
+    /// Creates a single-issue error.
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            issues: vec![Issue::new(kind, message)],
+        }
+    }
+
+    /// Wraps one [`Issue`] into an [`Error`].
+    pub fn from_issue(issue: Issue) -> Self {
+        Self {
+            issues: vec![issue],
+        }
+    }
+
+    /// Wraps a non-empty list of [`Issue`]s into an [`Error`], returning `None`
+    /// if the list is empty.
+    pub fn from_issues(issues: Vec<Issue>) -> Option<Self> {
+        (!issues.is_empty()).then_some(Self { issues })
+    }
+
+    /// The category of the primary (first) issue.
+    pub fn kind(&self) -> ErrorKind {
+        self.issues[0].kind
+    }
+
+    /// All collected issues in order.
+    pub fn issues(&self) -> &[Issue] {
+        &self.issues
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, issue) in self.issues.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str("\n")?;
+            }
+            fmt::Display::fmt(issue, formatter)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<Error> for String {
+    fn from(error: Error) -> Self {
+        error.to_string()
+    }
+}
+
+/// A non-fatal diagnostic emitted during parsing (such as an unknown prefixed
+/// environment variable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    origin: Option<String>,
+    message: String,
+}
+
+impl Warning {
+    /// Creates a warning with a message.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            origin: None,
+            message: message.into(),
+        }
+    }
+
+    /// Attaches the origin of the warning (such as `env APP_LITSEN`).
+    pub fn with_origin(mut self, origin: impl Into<String>) -> Self {
+        let origin = origin.into();
+        if !origin.is_empty() {
+            self.origin = Some(origin);
+        }
+        self
+    }
+
+    /// Where the warning came from, if known.
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
+    }
+
+    /// The warning message without prefix.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for Warning {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.origin {
+            Some(origin) => write!(formatter, "warning: {origin}: {}", self.message),
+            None => write!(formatter, "warning: {}", self.message),
+        }
+    }
+}
+
+/// Finds the closest candidate to `input` using optimal string alignment
+/// (Damerau-Levenshtein) distance, returning `None` when nothing is close
+/// enough to be a plausible typo.
+pub fn suggest<'a>(input: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let needle: Vec<char> = input.chars().map(|c| c.to_ascii_lowercase()).collect();
+    if needle.len() < 2 {
+        return None;
+    }
+    let limit = (needle.len() / 2).clamp(1, 3);
+    let mut best: Option<(usize, &'a str)> = None;
+    for candidate in candidates {
+        let hay: Vec<char> = candidate.chars().map(|c| c.to_ascii_lowercase()).collect();
+        let dist = osa_distance(&needle, &hay);
+        if dist <= limit && best.is_none_or(|(best_dist, _)| dist < best_dist) {
+            best = Some((dist, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// Optimal string alignment distance (insertions, deletions, substitutions,
+/// and adjacent transpositions).
+fn osa_distance(a: &[char], b: &[char]) -> usize {
+    let (m, n) = (a.len(), b.len());
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev2 = vec![0usize; n + 1];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            curr[j] = best;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut curr);
+    }
+    prev1[n]
+}
+
+/// Standardized process exit codes and child-process exit status helpers.
+pub mod exit {
+    /// Success (including meta-actions such as `--help` and `--version`).
+    pub const OK: u8 = 0;
+
+    /// General application or runtime error.
+    pub const ERROR: u8 = 1;
+
+    /// CLI argument, config file, environment variable, or validation error.
+    pub const USAGE: u8 = 2;
+
+    /// A wrapper command could not launch or run the requested program (matching
+    /// `timeout` and `env`).
+    pub const FAILED: u8 = 125;
+
+    /// Shell-compatible status for a child process that exited with `code`.
+    /// Out-of-range codes clamp to `255`.
+    pub fn exited(code: i32) -> u8 {
+        u8::try_from(code).unwrap_or(u8::MAX)
+    }
+
+    /// Shell-compatible status (`128 + signal`) for a child process terminated
+    /// by `signal`. Non-positive or overflowing signals clamp to `255`.
+    pub fn signaled(signal: i32) -> u8 {
+        const SIGNALED: i32 = 128;
+        if signal <= 0 {
+            return u8::MAX;
+        }
+        exited(SIGNALED.saturating_add(signal))
+    }
+}
