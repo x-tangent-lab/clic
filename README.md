@@ -32,7 +32,7 @@ greet say base.toml friends.toml word=hello
 - **File or operation.** An argument is an operation when it starts with a path (after an optional `+` or `~`) followed by `=`, or starts with `-` followed by a path. Anything else is a file. A file whose name looks like an operation is given as `./name`.
 - **The value of an operation** is read as what its key takes: a text as it is typed, a number, `true` or `false`. A value that is written in TOML is read as TOML: a text between quotes, a list between brackets, a table between braces.
 - **A list holds plain values**, and a later one replaces it whole. Things that have keys of their own are not written as a list, which a chain could not merge: each is a table under a name, such as `[people.ann]`, read into a `BTreeMap`. A later file or operation then changes one of them, adds one or removes one. A description for which their order matters also has a key that lists their names, passed to `clic::ordered`.
-- **A path of the file system** that has no root starts where it is written: at the folder of the file that gives it, whichever file of the chain that is, or at the folder that the command works in when an operation gives it. That holds for a path in a list too. A description marks such a key, or the type of what the list holds, with `clic::path`.
+- **A path of the file system** that has no root starts where it is written: at the folder of the file that gives it, whichever file of the chain that is, or at the folder that the command works in when an operation gives it. That holds for paths inside `Option`, lists, and maps too. Use `clic::Path` directly as the field or element type, or mark a `PathBuf` field with `clic::path` (`clic::written` returns the raw string and folder apart).
 - **Read once.** The description is read from what the whole chain leaves, so a file may leave out what another argument gives. A key that the description does not have is an error.
 
 ## What it does not do
@@ -40,7 +40,7 @@ greet say base.toml friends.toml word=hello
 - Decide what a description means, or which keys it has. The type of the caller does.
 - Read another format than TOML.
 - Take options: every argument of a chain is a file or an operation.
-- Preserve typed CLI scalars or `clic::path`/`clic::written` base folders across `serde` attributes that buffer via `deserialize_any` (`#[serde(flatten)]`, internally tagged, and untagged enums).
+- Preserve typed CLI scalars or `clic::Path`/`clic::path`/`clic::written` base folders across `serde` attributes that buffer via `deserialize_any` (`#[serde(flatten)]`, internally tagged, and untagged enums).
 
 ## What it must not know
 
