@@ -67,17 +67,18 @@ use crate::cli::{MetaAction, apply_cli_ops, parse_args};
 use crate::env::parse_env;
 use crate::error::{Error, ErrorKind, Issue, exit};
 use crate::format::{ConfigFormat, FormatRegistry, discover_files_in};
-use crate::prompt::{NoPrompt, Prompter, prompt_missing};
+use crate::prompt::{NoPrompt, Prompter, prompt_missing_with_hook};
 use crate::render::{
     render_completions, render_help, render_print_config, render_print_default_config,
     render_version,
 };
 use crate::schema::CommandSpec;
-use crate::tree::{Table, lay, validate_no_table_in_list};
+use crate::tree::{Entry, Node, SourceKind, Table, lay, validate_no_table_in_list};
 use crate::value::ReadCtx;
 use crate::{Outcome, Parsed};
 
-/// Options controlling pure parsing via [`Clic::parse_with`].
+/// Options controlling parsing via [`Clic::parse_with`],
+/// [`Clic::parse_with_options`], and [`Clic::parse_details_with`].
 pub struct ParseOptions {
     /// Registered configuration file formats (defaults to enabled built-ins).
     pub formats: FormatRegistry,
@@ -86,8 +87,10 @@ pub struct ParseOptions {
     pub cwd: Option<PathBuf>,
     /// System configuration directory root (defaults to `/etc`).
     pub system_config_dir: Option<PathBuf>,
-    /// Interactive prompter (defaults to [`NoPrompt`] in pure entrypoints).
-    pub prompter: Box<dyn Prompter>,
+    /// Interactive prompter (`None` uses [`NoPrompt`] in pure entrypoints and
+    /// `TerminalPrompter` when the `interactive` feature is enabled in process
+    /// entrypoints).
+    pub prompter: Option<Box<dyn Prompter>>,
 }
 
 impl Default for ParseOptions {
@@ -96,7 +99,7 @@ impl Default for ParseOptions {
             formats: FormatRegistry::defaults(),
             cwd: None,
             system_config_dir: None,
-            prompter: Box::new(NoPrompt),
+            prompter: None,
         }
     }
 }
@@ -133,7 +136,7 @@ impl ParseOptions {
 
     /// Injects a custom [`Prompter`] for interactive missing-field prompts.
     pub fn with_prompter(mut self, prompter: impl Prompter + 'static) -> Self {
-        self.prompter = Box::new(prompter);
+        self.prompter = Some(Box::new(prompter));
         self
     }
 }
@@ -141,7 +144,8 @@ impl ParseOptions {
 /// Root command interface implemented by `#[derive(Clic)]` structs.
 ///
 /// Provides zero-boilerplate process entrypoints ([`Clic::parse`],
-/// [`Clic::parse_details`]) alongside pure, testable library entrypoints
+/// [`Clic::parse_details`], [`Clic::parse_with_options`],
+/// [`Clic::parse_details_with`]) alongside pure, testable library entrypoints
 /// ([`Clic::parse_from`], [`Clic::parse_with`]).
 pub trait Clic: Sized {
     /// Complete validated static command specification.
@@ -163,12 +167,26 @@ pub trait Clic: Sized {
     /// Same as [`Clic::parse`], returning the full [`Parsed`] result including
     /// loaded config file paths and non-fatal warnings.
     fn parse_details() -> Parsed<Self> {
+        Self::parse_details_with(ParseOptions::default())
+    }
+
+    /// Like [`Clic::parse`], applying custom [`ParseOptions`] (such as a custom
+    /// [`ConfigFormat`] or [`Prompter`]) while keeping standard process
+    /// argument/env reading, printing, and exit codes.
+    fn parse_with_options(options: ParseOptions) -> Self {
+        Self::parse_details_with(options).value
+    }
+
+    /// Like [`Clic::parse_details`], applying custom [`ParseOptions`].
+    fn parse_details_with(options: ParseOptions) -> Parsed<Self> {
         let args: Vec<OsString> = env::args_os().skip(1).collect();
         let vars: Vec<(OsString, OsString)> = env::vars_os().collect();
         #[cfg(feature = "interactive")]
-        let options = ParseOptions::default().with_prompter(crate::prompt::TerminalPrompter);
-        #[cfg(not(feature = "interactive"))]
-        let options = ParseOptions::default();
+        let options = if options.prompter.is_none() {
+            options.with_prompter(crate::prompt::TerminalPrompter)
+        } else {
+            options
+        };
 
         match Self::parse_with(args, vars, options) {
             Ok(Outcome::Run(parsed)) => {
@@ -234,7 +252,7 @@ pub trait Clic: Sized {
             .system_config_dir
             .unwrap_or_else(|| PathBuf::from("/etc"));
 
-        let mut prompter = options.prompter;
+        let mut prompter = options.prompter.unwrap_or_else(|| Box::new(NoPrompt));
         let spec = &Self::SPEC;
         let cli = parse_args(spec, &args_vec, &cwd)?;
 
@@ -296,6 +314,8 @@ pub trait Clic: Sized {
             config_paths.push(resolve_config_path(&cwd, path));
         }
 
+        let mut env_warnings = env_parsed.warnings;
+
         // Layer files, environment, and CLI operations into one tree.
         let mut tree = Table::new();
         let mut loaded_files = Vec::with_capacity(config_paths.len());
@@ -309,7 +329,10 @@ pub trait Clic: Sized {
         validate_no_table_in_list(&tree)?;
 
         // Prompt interactively for missing values when active and permitted.
-        prompt_missing(
+        // If prompting selects a subcommand that was not passed on the CLI,
+        // re-parse env bindings for that subcommand and layer them below CLI
+        // overrides before prompting its missing fields.
+        prompt_missing_with_hook(
             spec,
             &mut active_subcommands,
             &mut tree,
@@ -317,7 +340,14 @@ pub trait Clic: Sized {
             cli.interactive,
             &env_vec,
             &cwd,
+            |selected_subs, tree| {
+                let sub_env = parse_env(spec, selected_subs, &env_vec, &cwd)?;
+                merge_env_below_cli(tree, sub_env.table);
+                env_warnings = sub_env.warnings;
+                Ok(())
+            },
         )?;
+        validate_no_table_in_list(&tree)?;
 
         // Materialize the typed struct and collect all issues in one pass.
         let mut ctx = ReadCtx::new();
@@ -341,8 +371,28 @@ pub trait Clic: Sized {
         Ok(Outcome::Run(Parsed {
             value,
             files: loaded_files,
-            warnings: env_parsed.warnings,
+            warnings: env_warnings,
         }))
+    }
+}
+
+fn merge_env_below_cli(dst: &mut Table, src: Table) {
+    for (key, entry) in src {
+        match (dst.get_mut(&key), entry.node) {
+            (Some(existing), Node::Table(src_tbl)) if matches!(existing.node, Node::Table(_)) => {
+                if let Node::Table(dst_tbl) = &mut existing.node {
+                    merge_env_below_cli(dst_tbl, src_tbl);
+                }
+            }
+            (Some(existing), _)
+                if matches!(existing.from.kind, SourceKind::Cli | SourceKind::Prompt) =>
+            {
+                // Preserve higher-precedence CLI and prompt entries.
+            }
+            (_, node) => {
+                dst.insert(key, Entry::new(node, entry.from, entry.at));
+            }
+        }
     }
 }
 

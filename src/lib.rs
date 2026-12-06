@@ -1,3 +1,7 @@
+//! Unified CLI arguments, environment variables, multi-format configuration
+//! files, and TTY-safe interactive prompts from a single `#[derive(Clic)]`
+//! Rust struct.
+
 #![cfg_attr(
     all(feature = "derive", feature = "toml", feature = "json"),
     doc = include_str!("../README.md")
@@ -48,8 +52,8 @@ use std::path::PathBuf;
 /// # Container attributes (`#[clic(...)]` on structs)
 ///
 /// - `name = "..."` — Command name shown in usage, help, completions, and
-///   default config paths (defaults to `CARGO_PKG_NAME` or struct name in
-///   kebab-case).
+///   default config paths (defaults to `CARGO_BIN_NAME`, then `CARGO_PKG_NAME`,
+///   or the struct name in kebab-case).
 /// - `version` / `version = "..."` — Enables `-V` / `--version` (bare
 ///   `version` reads `CARGO_PKG_VERSION`).
 /// - `about = "..."` — One-line command summary (falls back to struct `///` doc).
@@ -70,9 +74,10 @@ use std::path::PathBuf;
 ///   and `--clic-completions`).
 /// - `config_flag = "..."` / `no_config_flag` / `no_short_config` — Renames or
 ///   disables `--config`, or frees `-c`.
-/// - `no_short_version` — Frees `-V` while keeping `--version`.
-/// - `no_print_config` / `no_completions` / `no_interactive` — Disables
-///   individual built-in meta-flags.
+/// - `no_short_version` / `no_short_help` — Frees `-V` or `-h` while keeping
+///   `--version` and `--help`.
+/// - `no_unset` / `no_print_config` / `no_completions` / `no_interactive` —
+///   Disables individual built-in meta-flags.
 ///
 /// # Field attributes (`#[clic(...)]` on struct or variant fields)
 ///
@@ -82,10 +87,11 @@ use std::path::PathBuf;
 /// - `subcommand` — Marks a subcommand enum field (`Cmd` or `Option<Cmd>`).
 /// - `flatten` — Lifts another `#[derive(Clic)]` struct or standard option pack
 ///   ([`Verbosity`], [`Color`], [`Format`]) into the parent scope.
-/// - `count` — Countable flag (e.g. `-v`, `-vvv` -> `1`, `3`).
+/// - `count` — Countable flag (e.g. `-v`, `-vvv` -> `1`, `3`; implicitly
+///   defaults to `0`).
 /// - `default` / `default = <expr>` — Fallback value when omitted (`bool`,
-///   `Option<T>`, [`Verbosity`], [`Color`], and [`Format`] have implicit
-///   defaults automatically).
+///   `Option<T>`, all-defaulted nested structs, [`Verbosity`], [`Color`], and
+///   [`Format`] have implicit defaults automatically).
 /// - `env = "VAR"` / `no_env` — Custom env variable name or disable env binding.
 /// - `prompt` / `prompt = "Label"` / `no_prompt` — Per-field interactive prompt
 ///   control.
@@ -152,7 +158,7 @@ use std::path::PathBuf;
 /// #[derive(Clic)]
 /// #[clic(name = "bad")]
 /// struct Bad {
-///     interactive: bool,
+///     config: String,
 /// }
 /// ```
 ///
