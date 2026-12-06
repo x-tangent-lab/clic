@@ -131,6 +131,8 @@ fn help_and_version_render_root_subcommand_hidden_and_meta_prefix() {
     assert!(stdout.contains("min: 1; max: 65535"), "{stdout}");
     assert!(stdout.contains("possible values: low, high"), "{stdout}");
     assert!(stdout.contains("Global options:"), "{stdout}");
+    assert!(stdout.contains("env: SVC_DB"), "{stdout}");
+    assert!(!stdout.contains("env: SVCDB"), "{stdout}");
 }
 
 #[test]

@@ -186,10 +186,11 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
 
     // Global / inherited options when viewing a subcommand's help
     if !active.is_empty() {
+        let root_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &[]);
         let mut globals: Vec<(&FieldSpec, Option<String>)> = Vec::new();
         for field in spec.fields {
             if !field.positional && !field.hidden && field.source.exposes_on_cli() {
-                globals.push((field, env_prefix.clone()));
+                globals.push((field, root_env_prefix.clone()));
             }
         }
         for depth in 0..active.len().saturating_sub(1) {

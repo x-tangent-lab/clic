@@ -174,7 +174,7 @@ pub trait Clic: Sized {
             Ok(Outcome::Run(parsed)) => {
                 let mut stderr = io::stderr().lock();
                 for warning in &parsed.warnings {
-                    let _ = writeln!(stderr, "warning: {warning}");
+                    let _ = writeln!(stderr, "{warning}");
                 }
                 parsed
             }
