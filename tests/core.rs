@@ -2,17 +2,21 @@
 //! suggestions, exit codes, explicit ordering, and origin-tracked tree merging.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use clic::schema::{
-    CommandSpec, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig, PromptMode, SourceRule,
-    SubcommandSpec, TypeSpec, validate_command_spec,
+    CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig, PromptMode,
+    SourceRule, SubcommandSpec, TypeSpec, validate_command_spec,
 };
 use clic::tree::{
     Entry, Node, Origin, Scalar, Table, format_path, lay, parse_key_path, set_at, unset_at,
     validate_no_table_in_list,
 };
-use clic::{Error, ErrorKind, Issue, Warning, exit, ordered, suggest};
+use clic::value::ReadCtx;
+use clic::{Error, ErrorKind, Issue, Secret, Value, Warning, Written, exit, ordered, suggest};
 
 #[test]
 fn error_collects_multiple_issues_with_provenance_and_quotes_non_bare_keys() {
@@ -372,4 +376,239 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         Some("MY_TOOL")
     );
     assert_eq!(EnvPrefix::Disabled.resolve("my-tool"), None);
+}
+
+#[test]
+fn value_readers_enforce_types_collect_all_errors_and_preserve_non_utf8_paths() {
+    let file = Origin::file("app.toml", PathBuf::from("/etc/app"), "x = 1\n".into());
+    let cli = Origin::cli("--port=8080", PathBuf::from("/work"));
+    let env = Origin::env("APP_TOKEN", PathBuf::from("/work"));
+
+    // Primitives, NonZero, network addresses, tuples, Vec, BTreeMap, custom FromStr.
+    #[derive(Debug, PartialEq)]
+    struct Tag(String);
+    impl FromStr for Tag {
+        type Err = &'static str;
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            if s.starts_with('#') {
+                Ok(Self(s.to_owned()))
+            } else {
+                Err("must start with `#`")
+            }
+        }
+    }
+    clic::impl_value_from_str!(Tag, "tag");
+
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        u16::read(
+            &Entry::new(Node::Scalar(Scalar::Int(8080)), file.clone(), Some(0)),
+            &mut ctx
+        ),
+        Some(8080)
+    );
+    assert_eq!(
+        NonZeroU16::read(&Entry::new(Node::typed("443"), cli.clone(), None), &mut ctx),
+        NonZeroU16::new(443)
+    );
+    assert_eq!(
+        f64::read(
+            &Entry::new(Node::Scalar(Scalar::Int(2)), file.clone(), None),
+            &mut ctx
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        IpAddr::read(&Entry::new(Node::typed("::1"), cli.clone(), None), &mut ctx),
+        Some("::1".parse().unwrap())
+    );
+    assert_eq!(
+        SocketAddr::read(
+            &Entry::new(Node::typed("[::1]:80"), cli.clone(), None),
+            &mut ctx
+        ),
+        Some("[::1]:80".parse().unwrap())
+    );
+    assert_eq!(
+        Tag::read(&Entry::new(Node::typed("#v1"), cli.clone(), None), &mut ctx),
+        Some(Tag("#v1".into()))
+    );
+    let pair_entry = Entry::new(
+        Node::List(vec![
+            Entry::new(Node::typed("eth0"), cli.clone(), None),
+            Entry::new(Node::typed("24"), cli.clone(), None),
+        ]),
+        cli.clone(),
+        None,
+    );
+    assert_eq!(
+        <(String, u8)>::read(&pair_entry, &mut ctx),
+        Some(("eth0".into(), 24))
+    );
+    assert!(ctx.finish().is_ok());
+
+    // Relative paths resolve against file dir or cwd; rooted paths stay unchanged.
+    let mut ctx = ReadCtx::new();
+    let rel_file = clic::Path::read(
+        &Entry::new(
+            Node::Scalar(Scalar::String("sub/data.db".into())),
+            file.clone(),
+            None,
+        ),
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(rel_file, Path::new("/etc/app/sub/data.db"));
+    let abs_file = clic::Path::read(
+        &Entry::new(
+            Node::Scalar(Scalar::String("/var/log/a".into())),
+            file.clone(),
+            None,
+        ),
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(abs_file, Path::new("/var/log/a"));
+    let written = Written::read(
+        &Entry::new(Node::typed("local.txt"), cli.clone(), None),
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(written.resolve(), PathBuf::from("/work/local.txt"));
+    assert!(ctx.finish().is_ok());
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let raw_dir = PathBuf::from(OsStr::from_bytes(b"/tmp/dir-\xff-raw"));
+        let raw_origin = Origin::file("cfg.toml", raw_dir.clone(), String::new());
+        let mut ctx = ReadCtx::new();
+        let resolved = clic::Path::read(
+            &Entry::new(
+                Node::Scalar(Scalar::String("leaf".into())),
+                raw_origin,
+                None,
+            ),
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(resolved, raw_dir.join("leaf"));
+        assert!(ctx.finish().is_ok());
+    }
+
+    // Secrets redact in Debug, refuse CLI by default, accept env/file, and honor allow_cli.
+    let secret = Secret::new("top-secret".to_owned());
+    assert_eq!(format!("{secret:?}"), "\"<redacted>\"");
+    assert_eq!(secret.expose(), "top-secret");
+
+    let mut ctx = ReadCtx::new();
+    let from_env =
+        Secret::<String>::read(&Entry::new(Node::typed("abc"), env.clone(), None), &mut ctx);
+    assert_eq!(from_env.unwrap().into_inner(), "abc");
+    let from_cli_allowed = ctx.with_allow_cli_secret(true, |ctx| {
+        Secret::<String>::read(&Entry::new(Node::typed("ok"), cli.clone(), None), ctx)
+    });
+    assert_eq!(from_cli_allowed.unwrap().into_inner(), "ok");
+    assert!(ctx.finish().is_ok());
+
+    let mut ctx = ReadCtx::new();
+    ctx.push("token");
+    assert!(
+        Secret::<String>::read(
+            &Entry::new(Node::typed("leak"), cli.clone(), None),
+            &mut ctx
+        )
+        .is_none()
+    );
+    ctx.pop();
+    let err = ctx.finish().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Operation);
+    assert!(
+        err.to_string()
+            .contains("secret value cannot be passed via CLI"),
+        "{err}"
+    );
+
+    // Multi-error collection, strict shape rules, malformed inline TOML, and constraints.
+    let mut ctx = ReadCtx::new();
+    ctx.push("ports");
+    let bad_list = Entry::new(
+        Node::List(vec![
+            Entry::new(Node::typed("not-a-port"), cli.clone(), None),
+            Entry::new(Node::Scalar(Scalar::Int(-5)), file.clone(), Some(0)),
+        ]),
+        cli.clone(),
+        None,
+    );
+    assert!(Vec::<u16>::read(&bad_list, &mut ctx).is_none());
+    ctx.pop();
+
+    ctx.push("bad_table");
+    let malformed = Entry::new(
+        Node::Typed {
+            value: "{a=1 b=2}".into(),
+            parse_error: Some("expected `}`".into()),
+        },
+        cli.clone(),
+        None,
+    );
+    assert!(BTreeMap::<String, u16>::read(&malformed, &mut ctx).is_none());
+    ctx.pop();
+
+    ctx.push("zero");
+    assert!(NonZeroU16::read(&Entry::new(Node::typed("0"), cli.clone(), None), &mut ctx).is_none());
+    ctx.pop();
+
+    ctx.push("table_for_list");
+    assert!(
+        Vec::<String>::read(
+            &Entry::new(Node::Table(Table::new()), file.clone(), None),
+            &mut ctx
+        )
+        .is_none()
+    );
+    ctx.pop();
+
+    ctx.push("list_for_map");
+    assert!(
+        BTreeMap::<String, String>::read(
+            &Entry::new(Node::List(Vec::new()), file.clone(), None),
+            &mut ctx
+        )
+        .is_none()
+    );
+    ctx.pop();
+
+    let err = ctx.finish().unwrap_err();
+    assert_eq!(err.issues().len(), 6, "{err}");
+    assert_eq!(err.issues()[2].kind(), ErrorKind::Syntax);
+    assert_eq!(err.issues()[3].kind(), ErrorKind::Validation);
+
+    // Constraints, source rules, unknown key hints, and cross-field relations.
+    let mut ctx = ReadCtx::new();
+    let entry = Entry::new(Node::typed("200"), cli.clone(), None);
+    ctx.push("workers");
+    assert!(!ctx.check_source(&entry, SourceRule::ConfigOnly));
+    assert!(!ctx.check_int_constraints(
+        &entry,
+        200,
+        &[Constraint::MinI128(1), Constraint::MaxI128(64)]
+    ));
+    assert!(!ctx.check_non_empty(&entry, true, &[Constraint::NonEmpty]));
+    ctx.pop();
+    ctx.unknown_key(&entry, "wrokers", &["workers", "port"]);
+
+    let mut tbl = Table::new();
+    tbl.insert("a".into(), entry.clone());
+    tbl.insert("b".into(), entry.clone());
+    ctx.check_relations(&tbl, "a", &["b"], &["c"]);
+    let err = ctx.finish().unwrap_err();
+    assert_eq!(err.issues().len(), 6, "{err}");
+    assert!(err.to_string().contains("did you mean `workers`"), "{err}");
+    assert!(
+        err.to_string().contains("cannot be used together with `b`"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("requires `c`"), "{err}");
 }
