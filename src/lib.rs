@@ -31,9 +31,10 @@ pub use crate::placed::{path, written};
 ///   `~path=value` where something must be already;
 /// - `-path` removes what is at a path, where something must be.
 ///
-/// An argument is an operation when what stands before its first `=`, or
-/// after its `-`, is a path of keys, and it is a file otherwise: a file
-/// whose name looks like an operation is given as `./name`.
+/// An argument is an operation when it starts with a path of keys (after an
+/// optional `+` or `~`) followed by `=`, or starts with `-` followed by a
+/// path of keys, and it is a file otherwise: a file whose name looks like an
+/// operation is given as `./name`.
 ///
 /// The description is read once, from what the whole chain leaves. An
 /// error says what is wrong after the file or the argument that wrote it,
