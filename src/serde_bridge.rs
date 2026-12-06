@@ -1,5 +1,30 @@
 //! Optional `serde` bridge (`serde` feature) allowing any `serde::Deserialize`
 //! type to be read from `clic`'s merged tree via [`Serde<T>`].
+//!
+//! Enable the opt-in `serde` Cargo feature and wrap any
+//! `serde::de::DeserializeOwned` type in [`Serde<T>`] inside a
+//! `#[derive(Clic)]` struct to deserialize directly from `clic`'s merged
+//! TOML/JSON/YAML/env/CLI tree while preserving provenance on errors.
+//!
+//! ```rust
+//! use std::path::PathBuf;
+//! use clic::Serde;
+//! use clic::tree::{Entry, Node, Origin, Scalar};
+//! use clic::value::{ReadCtx, Value};
+//!
+//! let entry = Entry::new(
+//!     Node::List(vec![
+//!         Entry::new(Node::Scalar(Scalar::Int(10)), Origin::cli("10", PathBuf::from(".")), None),
+//!         Entry::new(Node::Scalar(Scalar::Int(20)), Origin::cli("20", PathBuf::from(".")), None),
+//!     ]),
+//!     Origin::cli("[10, 20]", PathBuf::from(".")),
+//!     None,
+//! );
+//! let mut ctx = ReadCtx::new();
+//! let parsed = Serde::<Vec<u16>>::read(&entry, &mut ctx).unwrap();
+//! assert_eq!(parsed.into_inner(), [10, 20]);
+//! assert!(ctx.finish().is_ok());
+//! ```
 
 use std::fmt::{self, Display};
 use std::ops::{Deref, DerefMut};

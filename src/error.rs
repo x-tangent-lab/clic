@@ -1,4 +1,22 @@
 //! Errors, warnings, nearest-match suggestions, and standardized exit codes.
+//!
+//! Every [`Error`] collects one or more [`Issue`]s (each carrying an
+//! [`ErrorKind`], optional origin such as `file.toml:4` or `env APP_PORT`, and
+//! dotted key path) so users see every invalid or missing setting in a single
+//! run. Non-fatal diagnostics (such as unknown `<PREFIX>_*` environment
+//! variables) are reported as [`Warning`]s.
+//!
+//! ```rust
+//! use clic::{Error, ErrorKind, exit, suggest};
+//!
+//! // Nearest-match suggestion for typos in flags, config keys, env vars, and enums.
+//! assert_eq!(suggest("litsen", ["listen", "port"]), Some("listen"));
+//!
+//! // Standardized exit codes.
+//! assert_eq!(Error::new(ErrorKind::Usage, "bad flag").exit_code(), exit::USAGE);
+//! assert_eq!(Error::new(ErrorKind::Cancelled, "eof").exit_code(), exit::signaled(2));
+//! assert_eq!(exit::signaled(9), 137);
+//! ```
 
 use std::fmt;
 

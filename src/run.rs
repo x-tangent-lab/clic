@@ -1,6 +1,61 @@
 //! Root [`Clic`] trait, [`ParseOptions`], and the unified layering pipeline
 //! combining auto-discovered config files, explicit config files, environment
-//! variables, and CLI arguments.
+//! variables, CLI arguments, and optional interactive prompts.
+//!
+//! # Layer precedence (lowest -> highest)
+//!
+//! 1. Schema defaults (`#[clic(default)]`, `#[clic(default = ...)]`, and
+//!    implicit defaults on `Option<T>`, `bool`, and standard option packs)
+//! 2. Auto-discovered config files (opt-in via `#[clic(discover(...))]`,
+//!    skipped when `--no-config` is passed): `system` -> `user` -> `walk_up` ->
+//!    `local`
+//! 3. Explicit config files: `<PREFIX>_CONFIG` environment variable, then
+//!    `-c` / `--config` CLI flags in order
+//! 4. Environment variables (`<PREFIX>_*` and explicit `#[clic(env = "...")]`)
+//! 5. CLI arguments (flags, dotted nested overrides, positionals, `--unset`)
+//!    applied left-to-right
+//! 6. Interactive prompts (TTY-only, when active) for remaining missing fields
+//!
+//! # Entrypoints
+//!
+//! - [`Clic::parse`] / [`Clic::parse_details`] read `std::env::args_os()` and
+//!   `std::env::vars_os()`, print warnings or diagnostics to `stderr`, handle
+//!   meta-actions (`--help`, `--version`, etc.) on `stdout`, and exit with
+//!   standardized [`crate::exit`] codes.
+//! - [`Clic::parse_from`] / [`Clic::parse_with`] are pure and non-exiting for
+//!   libraries and tests, returning `Result<`[`Outcome`]`<Self>, `[`Error`]`>`.
+//!
+//! ```rust
+//! # #[cfg(feature = "derive")]
+//! # fn main() {
+//! use clic::{Clic, Outcome, ParseOptions};
+//!
+//! #[derive(Debug, PartialEq, Clic)]
+//! #[clic(name = "app", version = "1.0.0")]
+//! struct App {
+//!     #[clic(short = 'p', default = 8080)]
+//!     port: u16,
+//! }
+//!
+//! // Pure parsing via `parse_from`: env overrides defaults, CLI overrides env.
+//! let Outcome::Run(parsed) = App::parse_from(["--port", "9090"], [("APP_PORT", "7000")]).unwrap()
+//! else {
+//!     panic!("expected Run");
+//! };
+//! assert_eq!(parsed.value.port, 9090);
+//!
+//! // Meta-actions return `Outcome::Exit` instead of terminating the process.
+//! let Outcome::Exit { stdout, code } =
+//!     App::parse_with(["--version"], Vec::<(&str, &str)>::new(), ParseOptions::new()).unwrap()
+//! else {
+//!     panic!("expected Exit");
+//! };
+//! assert_eq!(code, 0);
+//! assert_eq!(stdout, "app 1.0.0\n");
+//! # }
+//! # #[cfg(not(feature = "derive"))]
+//! # fn main() {}
+//! ```
 
 use std::env;
 use std::ffi::OsString;

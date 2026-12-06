@@ -1,5 +1,43 @@
 //! Direct typed readers from `clic`'s merged tree, multi-error collection,
 //! built-in path/secret wrappers, and field constraint checks.
+//!
+//! # Supported types
+//!
+//! - **Primitives:** `bool`, `i8`..`i128`, `isize`, `u8`..`u128`, `usize`,
+//!   `f32`, `f64`, `char`, `String`.
+//! - **Standard library:** `Option<T>`, `Box<T>`, `Vec<T>`, `BTreeMap<String, T>`,
+//!   tuples `(A, B)` and `(A, B, C)`, `PathBuf`, `IpAddr`, `Ipv4Addr`,
+//!   `Ipv6Addr`, `SocketAddr`, and all `NonZero*` integers.
+//! - **`clic` wrappers:** [`Path`] (resolves relative paths against the file or
+//!   working directory where the value was written), [`Written`] (retains the
+//!   raw text plus origin folder), and [`Secret<T>`] (redacts `Debug` and
+//!   `--print-config`, refuses CLI arguments unless `#[clic(allow_cli)]`).
+//! - **Custom leaves:** implement [`Value`] directly or via
+//!   [`crate::impl_value_from_str!`] for any [`FromStr`] type.
+//!
+//! ```rust
+//! use std::path::PathBuf;
+//! use std::str::FromStr;
+//! use clic::tree::{Entry, Node, Origin};
+//! use clic::value::{ReadCtx, Value};
+//!
+//! #[derive(Debug, PartialEq)]
+//! struct Port(u16);
+//!
+//! impl FromStr for Port {
+//!     type Err = std::num::ParseIntError;
+//!     fn from_str(s: &str) -> Result<Self, Self::Err> {
+//!         s.parse::<u16>().map(Self)
+//!     }
+//! }
+//!
+//! clic::impl_value_from_str!(Port, "port");
+//!
+//! let entry = Entry::new(Node::typed("8080"), Origin::cli("--port 8080", PathBuf::from(".")), None);
+//! let mut ctx = ReadCtx::new();
+//! assert_eq!(Port::read(&entry, &mut ctx), Some(Port(8080)));
+//! assert!(ctx.finish().is_ok());
+//! ```
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;

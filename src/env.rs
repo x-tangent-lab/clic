@@ -1,6 +1,61 @@
 //! Schema-guided environment variable mapper supporting `<PREFIX>_*` with `__`
 //! nesting, explicit custom env names, `<PREFIX>_CONFIG`, sibling-subcommand
 //! awareness, and unknown-variable warnings (or hard errors under `strict_env`).
+//!
+//! # Mapping rules
+//!
+//! - The default prefix is the command's `name` in `SCREAMING_SNAKE_CASE`
+//!   (customizable via `#[clic(env_prefix = "...")]` or disabled with
+//!   `#[clic(no_env)]`).
+//! - Single `_` separates words inside a field name (`APP_READ_TIMEOUT`);
+//!   double `__` descends into nested structs, subcommands, and `BTreeMap` keys
+//!   (`APP_SERVE__ROUTES__API__TARGET`, with dynamic map keys lowercased).
+//! - `<PREFIX>_CONFIG` accepts a platform path-list (`:` on Unix, `;` on
+//!   Windows) of explicit config files.
+//! - Variables targeting inactive sibling subcommands are silently ignored.
+//! - Unknown `<PREFIX>_*` variables emit a [`Warning`] with a nearest-match
+//!   suggestion by default, or fail with [`ErrorKind::Deserialize`] under
+//!   `#[clic(strict_env)]`.
+//!
+//! ```rust
+//! # #[cfg(feature = "derive")]
+//! # fn main() {
+//! use std::collections::BTreeMap;
+//! use clic::{Clic, Outcome};
+//!
+//! #[derive(Debug, PartialEq, Clic)]
+//! #[clic(name = "svc")]
+//! struct Svc {
+//!     #[clic(default = 8080)]
+//!     port: u16,
+//!     #[clic(env = "CUSTOM_HOST", default = "127.0.0.1")]
+//!     host: String,
+//!     #[clic(default)]
+//!     labels: BTreeMap<String, String>,
+//! }
+//!
+//! let Outcome::Run(parsed) = Svc::parse_from(
+//!     Vec::<&str>::new(),
+//!     [
+//!         ("SVC_PORT", "9000"),
+//!         ("CUSTOM_HOST", "0.0.0.0"),
+//!         ("SVC_LABELS__ENV", "prod"),
+//!         ("SVC_PROT", "1234"), // typo -> non-fatal warning with suggestion
+//!     ],
+//! )
+//! .unwrap()
+//! else {
+//!     panic!("expected Run");
+//! };
+//! assert_eq!(parsed.value.port, 9000);
+//! assert_eq!(parsed.value.host, "0.0.0.0");
+//! assert_eq!(parsed.value.labels["env"], "prod");
+//! assert_eq!(parsed.warnings.len(), 1);
+//! assert!(parsed.warnings[0].to_string().contains("SVC_PORT"));
+//! # }
+//! # #[cfg(not(feature = "derive"))]
+//! # fn main() {}
+//! ```
 
 use std::collections::BTreeSet;
 use std::env;

@@ -2,6 +2,70 @@
 //! boolean negation (`--no-flag`), repeatable list flags, countable flags,
 //! dotted nested overrides (`--a.b.c=val`), `--unset`, positionals, `--`,
 //! subcommand trees, and built-in meta-flags.
+//!
+//! # Supported CLI grammar
+//!
+//! - **Long & short flags:** `--port 8080`, `--port=8080`, `-p 8080`, `-p8080`,
+//!   and clustered booleans/counters (`-vq`, `-vvv`).
+//! - **Boolean negation:** every `bool` flag automatically accepts `--no-<flag>`
+//!   as well as `--<flag>=true|false`.
+//! - **Lists:** repeat a flag (`--allow a --allow b`) or pass an inline array
+//!   (`--allow='["a", "b"]'`). Any CLI occurrence replaces lower-layer lists whole.
+//! - **Dotted nested overrides:** `--section.key=value`, `--map.name.field=value`,
+//!   or inline tables `--map.name='{ target = "127.0.0.1:80" }'`.
+//! - **Removing inherited keys:** `--unset <path>` clears a key written by a
+//!   lower layer or earlier CLI argument.
+//! - **End-of-flags `--`:** treats all subsequent tokens as positional values.
+//!
+//! ```rust
+//! # #[cfg(feature = "derive")]
+//! # fn main() {
+//! use clic::{Clic, Outcome};
+//!
+//! #[derive(Debug, PartialEq, Clic)]
+//! struct Nested {
+//!     host: String,
+//! }
+//!
+//! #[derive(Debug, PartialEq, Clic)]
+//! #[clic(name = "cli-demo")]
+//! struct Demo {
+//!     #[clic(short = 'v', count, default = 0)]
+//!     verbose: u8,
+//!     #[clic(default = true)]
+//!     strict: bool,
+//!     #[clic(default)]
+//!     tags: Vec<String>,
+//!     net: Nested,
+//!     #[clic(positional, default)]
+//!     extra: Vec<String>,
+//! }
+//!
+//! let Outcome::Run(parsed) = Demo::parse_from(
+//!     [
+//!         "-vvv",
+//!         "--no-strict",
+//!         "--tags", "one",
+//!         "--tags", "two",
+//!         "--net.host=localhost",
+//!         "--",
+//!         "-literal",
+//!     ],
+//!     Vec::<(&str, &str)>::new(),
+//! )
+//! .unwrap()
+//! else {
+//!     panic!("expected Run");
+//! };
+//! assert_eq!(parsed.value.verbose, 3);
+//! assert!(!parsed.value.strict);
+//! assert_eq!(parsed.value.tags, ["one", "two"]);
+//! assert_eq!(parsed.value.net.host, "localhost");
+//! assert_eq!(parsed.value.extra, ["-literal"]);
+//! # }
+//! # #[cfg(not(feature = "derive"))]
+//! # fn main() {}
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

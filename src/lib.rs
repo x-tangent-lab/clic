@@ -27,6 +27,121 @@ use std::path::PathBuf;
 /// Derives [`Clic`], [`Value`], [`Flatten`] (on structs), and [`Subcommand`]
 /// (on enums), checking CLI flag collisions at compile time.
 ///
+/// Doc comments (`///`) on structs, fields, and enum variants automatically
+/// populate `--help`, interactive prompt labels, and `--print-default-config`
+/// templates.
+///
+/// # Naming conventions
+///
+/// Every struct field maps automatically to one canonical name per surface:
+///
+/// | Rust field | Config key | CLI flag | Env var (prefix `APP`) |
+/// |---|---|---|---|
+/// | `read_timeout` | `read_timeout` | `--read-timeout` | `APP_READ_TIMEOUT` |
+/// | `server.read_timeout` | `server.read_timeout` | `--server.read-timeout` | `APP_SERVER__READ_TIMEOUT` |
+/// | `routes["api"].target` | `routes.api.target` | `--routes.api.target` | `APP_ROUTES__API__TARGET` |
+///
+/// Enum variants map from `PascalCase` to `kebab-case` on the CLI and in value
+/// enums (`DbMigrate` -> `db-migrate`) and `snake_case` in config/env sections
+/// (`db_migrate`, `APP_DB_MIGRATE__*`).
+///
+/// # Container attributes (`#[clic(...)]` on structs)
+///
+/// - `name = "..."` — Command name shown in usage, help, completions, and
+///   default config paths (defaults to `CARGO_PKG_NAME` or struct name in
+///   kebab-case).
+/// - `version` / `version = "..."` — Enables `-V` / `--version` (bare
+///   `version` reads `CARGO_PKG_VERSION`).
+/// - `about = "..."` — One-line command summary (falls back to struct `///` doc).
+/// - `env_prefix = "APP"` / `no_env` — Environment variable prefix (defaults to
+///   uppercase snake_case of `name`), or disables automatic env binding.
+/// - `strict_env` — Promotes unknown `<PREFIX>_*` env var warnings to hard
+///   [`ErrorKind::Deserialize`] errors.
+/// - `discover(system, user, walk_up, local)` — Opt-in config file
+///   auto-discovery layers (any non-empty subset).
+/// - `config_name = "app"` — Stem searched by `walk_up` / `local` discovery
+///   (defaults to `name`).
+/// - `interactive` — Prompts on a terminal for missing required fields (still
+///   gated on TTY, `CI`, and `--no-interactive`).
+/// - `meta_prefix` / `meta_prefix = "prefix"` — Namespaces `clic`-specific
+///   built-in flags under `--<prefix>-*` (bare `meta_prefix` defaults to
+///   `"clic"`, yielding `--clic-interactive`, `--clic-unset`,
+///   `--clic-no-config`, `--clic-print-config`, `--clic-print-default-config`,
+///   and `--clic-completions`).
+/// - `config_flag = "..."` / `no_config_flag` / `no_short_config` — Renames or
+///   disables `--config`, or frees `-c`.
+/// - `no_short_version` — Frees `-V` while keeping `--version`.
+/// - `no_print_config` / `no_completions` / `no_interactive` — Disables
+///   individual built-in meta-flags.
+///
+/// # Field attributes (`#[clic(...)]` on struct or variant fields)
+///
+/// - `short = 'p'` / `long = "name"` — Short flag (`-p`) and custom long flag.
+/// - `positional` — Positional CLI argument (a trailing `Vec<T>` collects
+///   remaining positionals).
+/// - `subcommand` — Marks a subcommand enum field (`Cmd` or `Option<Cmd>`).
+/// - `flatten` — Lifts another `#[derive(Clic)]` struct or standard option pack
+///   ([`Verbosity`], [`Color`], [`Format`]) into the parent scope.
+/// - `count` — Countable flag (e.g. `-v`, `-vvv` -> `1`, `3`).
+/// - `default` / `default = <expr>` — Fallback value when omitted (`bool`,
+///   `Option<T>`, [`Verbosity`], [`Color`], and [`Format`] have implicit
+///   defaults automatically).
+/// - `env = "VAR"` / `no_env` — Custom env variable name or disable env binding.
+/// - `prompt` / `prompt = "Label"` / `no_prompt` — Per-field interactive prompt
+///   control.
+/// - `cli_only` / `config_only` / `env_only` / `no_cli` / `no_config` — Source
+///   layer restrictions.
+/// - `allow_cli` — Allows a [`Secret<T>`] field to be passed on the CLI.
+/// - `min = <n>` / `max = <n>` / `non_empty` — Built-in declarative bounds.
+/// - `validate = path::to::fn` — Custom validator `fn(&T) -> Result<(), E>`
+///   where `E: ToString`.
+/// - `conflicts_with = "other"` / `requires = "other"` — Cross-field relations
+///   (repeatable).
+/// - `hidden` — Omits the option from `--help` and completions while still
+///   accepting it.
+///
+/// # Variant attributes (`#[clic(...)]` on enum variants)
+///
+/// - `name = "..."` — Overrides the derived kebab-case CLI / variant name.
+///
+/// # Example
+///
+/// ```rust
+/// use clic::{Clic, Outcome};
+///
+/// #[derive(Debug, PartialEq, Clic)]
+/// enum Mode {
+///     Fast,
+///     Safe,
+/// }
+///
+/// #[derive(Debug, PartialEq, Clic)]
+/// #[clic(name = "demo", version = "1.0.0")]
+/// struct Demo {
+///     /// Listening port
+///     #[clic(short = 'p', default = 8080, min = 1, max = 65535)]
+///     port: u16,
+///     /// Execution mode
+///     #[clic(default = Mode::Fast)]
+///     mode: Mode,
+///     /// Positional input files
+///     #[clic(positional, default)]
+///     files: Vec<String>,
+/// }
+///
+/// let Outcome::Run(parsed) =
+///     Demo::parse_from(["-p", "3000", "--mode", "safe", "a.txt", "b.txt"], Vec::<(&str, &str)>::new())
+///         .unwrap()
+/// else {
+///     panic!("expected Run");
+/// };
+/// assert_eq!(parsed.value.port, 3000);
+/// assert_eq!(parsed.value.mode, Mode::Safe);
+/// assert_eq!(parsed.value.files, ["a.txt", "b.txt"]);
+/// ```
+///
+/// # Compile-time conflict checks
+///
 /// Built-in flag collisions fail at compile time unless resolved with
 /// `#[clic(meta_prefix)]`, `#[clic(long = "...")]`, `#[clic(config_only)]`, or
 /// opt-out attributes:
@@ -158,6 +273,17 @@ pub enum Outcome<T> {
 ///
 /// Without `order`, maps of zero or one entry succeed and maps with multiple
 /// entries return [`ErrorKind::Order`].
+///
+/// ```rust
+/// use std::collections::BTreeMap;
+///
+/// let routes: BTreeMap<String, &str> =
+///     [("web".into(), ":80"), ("api".into(), ":8080"), ("admin".into(), ":9090")].into();
+///
+/// // Select and order specific keys; unlisted keys are omitted.
+/// let active = clic::ordered(routes, Some(vec!["api".into(), "web".into()])).unwrap();
+/// assert_eq!(active, [":8080", ":80"]);
+/// ```
 pub fn ordered<T>(
     mut named: BTreeMap<String, T>,
     order: Option<Vec<String>>,

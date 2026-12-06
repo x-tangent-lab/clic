@@ -1,5 +1,48 @@
 //! Built-in meta-action renderers: `--help`, `--version`, `--print-config`,
 //! `--print-default-config`, and `--completions`.
+//!
+//! All meta-actions are enabled by default on `#[derive(Clic)]` commands,
+//! honor `#[clic(meta_prefix)]` namespacing and individual opt-outs
+//! (`no_print_config`, `no_completions`, `no_interactive`), and exit with code
+//! `0` ([`crate::exit::OK`]).
+//!
+//! - `--help` / `-h` — root or subcommand usage, options, defaults, env vars,
+//!   constraints, possible enum values, and active built-in flags.
+//! - `--version` / `-V` — `<name> <version>`.
+//! - `--print-config [toml|json]` — effective merged configuration with loaded
+//!   file list, per-key provenance comments (`# from file:line`, `# from env`,
+//!   `# from cli`, `# from prompt`, `# default`), and universal `"<redacted>"`
+//!   secret redaction.
+//! - `--print-default-config [toml|json]` — starter configuration template
+//!   generated from the schema and `///` doc comments.
+//! - `--completions <bash|zsh|fish>` — self-contained shell completion scripts
+//!   (enabled by the default `completions` feature).
+//!
+//! ```rust
+//! # #[cfg(feature = "derive")]
+//! # fn main() {
+//! use clic::{Clic, Outcome, exit};
+//!
+//! /// Toy daemon.
+//! #[derive(Clic)]
+//! #[clic(name = "toy", version = "1.0.0")]
+//! struct Toy {
+//!     /// Listening port
+//!     #[clic(short = 'p', default = 8080)]
+//!     port: u16,
+//! }
+//!
+//! let Outcome::Exit { stdout, code } =
+//!     Toy::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
+//! else {
+//!     panic!("expected Exit");
+//! };
+//! assert_eq!(code, exit::OK);
+//! assert!(stdout.contains("port = 8080"));
+//! # }
+//! # #[cfg(not(feature = "derive"))]
+//! # fn main() {}
+//! ```
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

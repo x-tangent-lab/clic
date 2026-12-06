@@ -1,5 +1,56 @@
-//! TTY-safe interactive prompting (`Prompter` trait, `NoPrompt`,
+//! TTY-safe interactive prompting ([`Prompter`] trait, [`NoPrompt`],
 //! `TerminalPrompter`, and schema-guided missing-field prompt orchestration).
+//!
+//! # Activation and safety rules
+//!
+//! Prompting runs only when **both** of the following hold:
+//! 1. Prompting is requested via `#[clic(interactive)]` on the root struct,
+//!    `#[clic(prompt)]` / `#[clic(prompt = "Label")]` on a field, or the
+//!    `--interactive` CLI flag.
+//! 2. The session is interactive: [`Prompter::is_interactive`] is `true`
+//!    (`TerminalPrompter` checks `std::io::IsTerminal` on both `stdin` and
+//!    `stderr`), the `CI` environment variable is unset/empty, and
+//!    `--no-interactive` was not passed.
+//!
+//! Prompts write to `stderr` and read from `stdin`, keeping `stdout` clean for
+//! pipelines such as `tool --interactive --print-config > config.toml`. Invalid
+//! answers re-prompt immediately; EOF returns [`ErrorKind::Cancelled`].
+//!
+//! ```rust
+//! # #[cfg(feature = "derive")]
+//! # fn main() {
+//! use std::collections::VecDeque;
+//! use std::io;
+//! use clic::{Clic, Outcome, ParseOptions, Prompter, Secret};
+//!
+//! #[derive(Debug, PartialEq, Clic)]
+//! #[clic(name = "login", interactive)]
+//! struct Login {
+//!     username: String,
+//!     password: Secret<String>,
+//! }
+//!
+//! struct Mock(VecDeque<String>);
+//! impl Prompter for Mock {
+//!     fn is_interactive(&self) -> bool { true }
+//!     fn prompt_line(&mut self, _: &str) -> io::Result<Option<String>> { Ok(self.0.pop_front()) }
+//! }
+//!
+//! let Outcome::Run(parsed) = Login::parse_with(
+//!     Vec::<&str>::new(),
+//!     Vec::<(&str, &str)>::new(),
+//!     ParseOptions::new().with_prompter(Mock(["alice".into(), "s3cr3t".into()].into())),
+//! )
+//! .unwrap()
+//! else {
+//!     panic!("expected Run");
+//! };
+//! assert_eq!(parsed.value.username, "alice");
+//! assert_eq!(parsed.value.password.expose(), "s3cr3t");
+//! # }
+//! # #[cfg(not(feature = "derive"))]
+//! # fn main() {}
+//! ```
 
 use std::ffi::OsString;
 use std::io;

@@ -1,5 +1,25 @@
 //! Opt-in standard CLI option packs: [`Verbosity`] / [`LogLevel`], [`Color`],
 //! and [`Format`].
+//!
+//! Embed any pack in a `#[derive(Clic)]` struct either via `#[clic(flatten)]`
+//! (lifting its flags directly into the command) or as a regular field:
+//!
+//! - [`Verbosity`] adds `-v`/`--verbose` (repeatable), `-q`/`--quiet`, and
+//!   `verbosity = "quiet"|"error"|"warn"|"info"|"debug"|"trace"`, resolving to
+//!   [`LogLevel`].
+//! - [`Color`] adds `--color auto|always|never` (default `auto`) and computes
+//!   terminal color enablement while honoring `NO_COLOR` and `CLICOLOR_FORCE`.
+//! - [`Format`] adds `--format text|json` (default `text`).
+//!
+//! ```rust
+//! use std::ffi::OsString;
+//! use clic::Color;
+//!
+//! // `Color::Auto` enables colors on a TTY unless `NO_COLOR` is set.
+//! assert!(Color::Auto.use_color_with(true, |_| None));
+//! assert!(!Color::Auto.use_color_with(true, |k| (k == "NO_COLOR").then(|| OsString::from("1"))));
+//! assert!(Color::Auto.use_color_with(false, |k| (k == "CLICOLOR_FORCE").then(|| OsString::from("1"))));
+//! ```
 
 use std::env;
 use std::ffi::OsString;

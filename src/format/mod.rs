@@ -1,5 +1,57 @@
 //! Config file format registry, pluggable [`ConfigFormat`] trait, inline
 //! structured value parsing, and opt-in config file auto-discovery.
+//!
+//! # Supported formats
+//!
+//! - **TOML** (`.toml`, feature `toml`, enabled by default) — exact key/value
+//!   line spans (`file.toml:line`).
+//! - **JSON** (`.json`, feature `json`, enabled by default) — built-in
+//!   zero-dependency RFC 8259 parser with exact line spans; `null` unsets an
+//!   inherited key from lower layers.
+//! - **YAML** (`.yaml` / `.yml`, feature `yaml`, opt-in) — YAML 1.2 with
+//!   anchors/aliases and `null` unsetting.
+//! - **Custom formats** — implement [`ConfigFormat`] and register it on a
+//!   [`FormatRegistry`] or [`crate::ParseOptions::with_format`].
+//!
+//! # Auto-discovery
+//!
+//! Opt in via `#[clic(discover(system, user, walk_up, local))]`. Missing files
+//! are skipped silently; if two enabled formats share the same stem in the same
+//! directory (for example `app.toml` and `app.json`), discovery fails
+//! explicitly rather than guessing.
+//!
+//! # Custom format example
+//!
+//! ```rust
+//! use std::rc::Rc;
+//! use clic::tree::{Entry, Node, Origin, Scalar, Table};
+//! use clic::{ConfigFormat, Error, FormatRegistry};
+//!
+//! struct KvFormat;
+//!
+//! impl ConfigFormat for KvFormat {
+//!     fn extensions(&self) -> &[&str] {
+//!         &["kv"]
+//!     }
+//!
+//!     fn parse(&self, origin: &Rc<Origin>, text: &str) -> Result<Table, Error> {
+//!         let mut table = Table::new();
+//!         for line in text.lines().filter(|l| !l.trim().is_empty()) {
+//!             if let Some((k, v)) = line.split_once('=') {
+//!                 table.insert(
+//!                     k.trim().to_owned(),
+//!                     Entry::new(Node::Scalar(Scalar::String(v.trim().to_owned())), Rc::clone(origin), None),
+//!                 );
+//!             }
+//!         }
+//!         Ok(table)
+//!     }
+//! }
+//!
+//! let mut registry = FormatRegistry::defaults();
+//! registry.register(Box::new(KvFormat));
+//! assert!(registry.for_extension("kv").is_some());
+//! ```
 
 #[cfg(feature = "json")]
 pub mod json;
