@@ -20,6 +20,7 @@ version = "1.0.0-dev"
 dependencies = [
  "clic-derive",
  "saphyr",
+ "serde",
  "toml",
 ]
 
@@ -123,6 +124,15 @@ checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
 dependencies = [
  "arraydeque",
  "thiserror",
+]
+
+[[package]]
+name = "serde"
+version = "1.0.229"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+dependencies = [
+ "serde_core",
 ]
 
 [[package]]

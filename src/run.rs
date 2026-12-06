@@ -12,6 +12,11 @@ use crate::cli::{MetaAction, apply_cli_ops, parse_args};
 use crate::env::parse_env;
 use crate::error::{Error, ErrorKind, Issue, exit};
 use crate::format::{ConfigFormat, FormatRegistry, discover_files_in};
+use crate::prompt::{NoPrompt, Prompter, prompt_missing};
+use crate::render::{
+    render_completions, render_help, render_print_config, render_print_default_config,
+    render_version,
+};
 use crate::schema::CommandSpec;
 use crate::tree::{Table, lay, validate_no_table_in_list};
 use crate::value::ReadCtx;
@@ -26,6 +31,8 @@ pub struct ParseOptions {
     pub cwd: Option<PathBuf>,
     /// System configuration directory root (defaults to `/etc`).
     pub system_config_dir: Option<PathBuf>,
+    /// Interactive prompter (defaults to [`NoPrompt`] in pure entrypoints).
+    pub prompter: Box<dyn Prompter>,
 }
 
 impl Default for ParseOptions {
@@ -34,6 +41,7 @@ impl Default for ParseOptions {
             formats: FormatRegistry::defaults(),
             cwd: None,
             system_config_dir: None,
+            prompter: Box::new(NoPrompt),
         }
     }
 }
@@ -67,6 +75,12 @@ impl ParseOptions {
         self.system_config_dir = Some(dir.into());
         self
     }
+
+    /// Injects a custom [`Prompter`] for interactive missing-field prompts.
+    pub fn with_prompter(mut self, prompter: impl Prompter + 'static) -> Self {
+        self.prompter = Box::new(prompter);
+        self
+    }
 }
 
 /// Root command interface implemented by `#[derive(Clic)]` structs.
@@ -96,7 +110,12 @@ pub trait Clic: Sized {
     fn parse_details() -> Parsed<Self> {
         let args: Vec<OsString> = env::args_os().skip(1).collect();
         let vars: Vec<(OsString, OsString)> = env::vars_os().collect();
-        match Self::parse_with(args, vars, ParseOptions::default()) {
+        #[cfg(feature = "interactive")]
+        let options = ParseOptions::default().with_prompter(crate::prompt::TerminalPrompter);
+        #[cfg(not(feature = "interactive"))]
+        let options = ParseOptions::default();
+
+        match Self::parse_with(args, vars, options) {
             Ok(Outcome::Run(parsed)) => {
                 let mut stderr = io::stderr().lock();
                 for warning in &parsed.warnings {
@@ -160,6 +179,7 @@ pub trait Clic: Sized {
             .system_config_dir
             .unwrap_or_else(|| PathBuf::from("/etc"));
 
+        let mut prompter = options.prompter;
         let spec = &Self::SPEC;
         let cli = parse_args(spec, &args_vec, &cwd)?;
 
@@ -167,21 +187,26 @@ pub trait Clic: Sized {
         if let Some(meta) = &cli.meta {
             match meta {
                 MetaAction::Version => {
-                    let ver = spec.version.unwrap_or_default();
                     return Ok(Outcome::Exit {
-                        stdout: format!("{} {ver}\n", spec.name),
+                        stdout: render_version(spec),
                         code: exit::OK,
                     });
                 }
                 MetaAction::Help { subcommand_path } => {
                     return Ok(Outcome::Exit {
-                        stdout: basic_help(spec, subcommand_path),
+                        stdout: render_help(spec, subcommand_path),
                         code: exit::OK,
                     });
                 }
-                MetaAction::PrintDefaultConfig { .. } | MetaAction::Completions { .. } => {
+                MetaAction::PrintDefaultConfig { format } => {
                     return Ok(Outcome::Exit {
-                        stdout: String::new(),
+                        stdout: render_print_default_config(spec, format.as_deref())?,
+                        code: exit::OK,
+                    });
+                }
+                MetaAction::Completions { shell } => {
+                    return Ok(Outcome::Exit {
+                        stdout: render_completions(spec, shell)?,
                         code: exit::OK,
                     });
                 }
@@ -190,7 +215,8 @@ pub trait Clic: Sized {
         }
 
         // Parse environment variables against active subcommands.
-        let env_parsed = parse_env(spec, &cli.subcommands, &env_vec, &cwd)?;
+        let mut active_subcommands = cli.subcommands;
+        let env_parsed = parse_env(spec, &active_subcommands, &env_vec, &cwd)?;
 
         // Collect config files in exact precedence order:
         // discovered -> <PREFIX>_CONFIG -> --config / -c
@@ -227,15 +253,32 @@ pub trait Clic: Sized {
         apply_cli_ops(&mut tree, cli.ops)?;
         validate_no_table_in_list(&tree)?;
 
+        // Prompt interactively for missing values when active and permitted.
+        prompt_missing(
+            spec,
+            &mut active_subcommands,
+            &mut tree,
+            prompter.as_mut(),
+            cli.interactive,
+            &env_vec,
+            &cwd,
+        )?;
+
         // Materialize the typed struct and collect all issues in one pass.
         let mut ctx = ReadCtx::new();
-        let value = Self::from_merged(&tree, &cli.subcommands, &mut ctx);
+        let value = Self::from_merged(&tree, &active_subcommands, &mut ctx);
         ctx.finish()?;
         let value = value.expect("Clic::from_merged returned None without recording an issue");
 
-        if let Some(MetaAction::PrintConfig { .. }) = cli.meta {
+        if let Some(MetaAction::PrintConfig { format }) = cli.meta {
             return Ok(Outcome::Exit {
-                stdout: String::new(),
+                stdout: render_print_config(
+                    spec,
+                    &active_subcommands,
+                    &tree,
+                    &loaded_files,
+                    format.as_deref(),
+                )?,
                 code: exit::OK,
             });
         }
@@ -254,25 +297,4 @@ fn resolve_config_path(cwd: &Path, path: PathBuf) -> PathBuf {
     } else {
         path
     }
-}
-
-fn basic_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
-    let mut out = String::new();
-    out.push_str(spec.name);
-    for seg in subcommand_path {
-        out.push(' ');
-        out.push_str(seg);
-    }
-    if let Some(ver) = spec.version
-        && subcommand_path.is_empty()
-    {
-        out.push(' ');
-        out.push_str(ver);
-    }
-    out.push('\n');
-    if !spec.about.is_empty() && subcommand_path.is_empty() {
-        out.push_str(spec.about);
-        out.push('\n');
-    }
-    out
 }
