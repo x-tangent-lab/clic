@@ -36,6 +36,7 @@ const FORWARD_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     },
     FieldSpec {
         name: "to",
@@ -57,6 +58,7 @@ const FORWARD_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     },
 ];
 
@@ -84,6 +86,7 @@ const ROOT_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     },
     FieldSpec {
         name: "verbose",
@@ -105,6 +108,7 @@ const ROOT_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &["quiet"],
         requires: &[],
+        validator: None,
     },
     FieldSpec {
         name: "quiet",
@@ -126,6 +130,7 @@ const ROOT_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &["verbose"],
         requires: &[],
+        validator: None,
     },
     FieldSpec {
         name: "api_token",
@@ -147,6 +152,7 @@ const ROOT_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     },
 ];
 
@@ -171,6 +177,7 @@ const SERVE_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     },
     FieldSpec {
         name: "strict",
@@ -192,6 +199,7 @@ const SERVE_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     },
     FieldSpec {
         name: "allow",
@@ -213,6 +221,7 @@ const SERVE_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     },
     FieldSpec {
         name: "forwards",
@@ -234,6 +243,7 @@ const SERVE_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     },
     FieldSpec {
         name: "files",
@@ -255,6 +265,7 @@ const SERVE_FIELDS: &[FieldSpec] = &[
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     },
 ];
 
@@ -278,6 +289,7 @@ const CHECK_FIELDS: &[FieldSpec] = &[FieldSpec {
     constraints: &[],
     conflicts_with: &[],
     requires: &[],
+    validator: None,
 }];
 
 const SPEC: CommandSpec = CommandSpec {
@@ -289,7 +301,11 @@ const SPEC: CommandSpec = CommandSpec {
     discover: Discover::NONE,
     config_name: None,
     interactive: false,
-    meta: MetaConfig::DEFAULT,
+    meta: MetaConfig {
+        completions: true,
+        interactive: true,
+        ..MetaConfig::DEFAULT
+    },
     fields: ROOT_FIELDS,
     subcommands: &[
         SubcommandSpec {
@@ -463,7 +479,7 @@ fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
     let prefixed = CommandSpec {
         meta: MetaConfig {
             prefix: Some("clic"),
-            ..MetaConfig::DEFAULT
+            ..SPEC.meta
         },
         ..SPEC
     };
@@ -692,5 +708,199 @@ fn standard_option_packs_resolve_verbosity_color_and_format() {
         Color::read(&env_tbl["color"], &mut ctx),
         Some(Color::Always)
     );
+    assert!(ctx.finish().is_ok());
+
+    // `Color::Auto` also disables colors for `CLICOLOR=0` and `TERM=dumb`.
+    assert!(!Color::Auto.use_color_with(true, |k| (k == "CLICOLOR").then(|| "0".into())));
+    assert!(!Color::Auto.use_color_with(true, |k| (k == "TERM").then(|| "dumb".into())));
+
+    // `Verbosity`: CLI `--verbosity debug` overrides config `quiet = true`;
+    // `quiet = false` does NOT conflict with `-v`; `verbose` from config file fails `CliOnly`;
+    // table form rejects unknown keys.
+    let file_origin = Origin::file("cfg.toml", PathBuf::from("/cfg"), "quiet = true\n".into());
+    let mut layered = Table::new();
+    layered.insert(
+        "quiet".into(),
+        Entry::new(Node::Scalar(Scalar::Bool(true)), file_origin.clone(), None),
+    );
+    layered.insert(
+        "verbosity".into(),
+        Entry::new(
+            Node::typed("debug"),
+            Origin::cli("--verbosity debug", PathBuf::from("/work")),
+            None,
+        ),
+    );
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        Verbosity::read_flattened(&layered, &mut ctx)
+            .unwrap()
+            .level(),
+        LogLevel::Debug
+    );
+    assert!(ctx.finish().is_ok());
+
+    let mut no_conflict = Table::new();
+    no_conflict.insert(
+        "quiet".into(),
+        Entry::new(Node::Scalar(Scalar::Bool(false)), file_origin.clone(), None),
+    );
+    no_conflict.insert(
+        "verbose".into(),
+        Entry::new(
+            Node::Scalar(Scalar::Uint(1)),
+            Origin::cli("-v", PathBuf::from("/work")),
+            None,
+        ),
+    );
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        Verbosity::read_flattened(&no_conflict, &mut ctx)
+            .unwrap()
+            .level(),
+        LogLevel::Info
+    );
+    assert!(ctx.finish().is_ok());
+
+    let mut bad_file_verbose = Table::new();
+    bad_file_verbose.insert(
+        "verbose".into(),
+        Entry::new(Node::Scalar(Scalar::Uint(2)), file_origin.clone(), None),
+    );
+    let mut ctx = ReadCtx::new();
+    assert!(Verbosity::read_flattened(&bad_file_verbose, &mut ctx).is_none());
+    assert_eq!(ctx.finish().unwrap_err().kind(), ErrorKind::Operation);
+
+    let mut unknown_tbl = Table::new();
+    unknown_tbl.insert(
+        "bogus".into(),
+        Entry::new(Node::Scalar(Scalar::Bool(true)), file_origin.clone(), None),
+    );
+    let mut ctx = ReadCtx::new();
+    let _ = Verbosity::read(
+        &Entry::new(Node::Table(unknown_tbl), file_origin, None),
+        &mut ctx,
+    );
+    assert_eq!(ctx.finish().unwrap_err().kind(), ErrorKind::Deserialize);
+}
+
+#[test]
+fn cli_and_env_schema_guided_literals_negative_positionals_and_builtins() {
+    let cwd = Path::new("/work");
+
+    // 1. Schema-guided CLI & env preserve raw bracket/quote literals on scalar fields,
+    //    allow `[::1]:8080` single list elements, and append after inline `--allow='["a"]'`.
+    let parsed = parse_args(
+        &SPEC,
+        &os_args(&[
+            "serve",
+            "--allow=[\"a\",\"b\"]",
+            "--allow",
+            "[::1]:8080",
+            "--forwards.web.listen=[]",
+            "--forwards.web.to={}",
+            "-5",
+            "\"quoted\"",
+        ]),
+        cwd,
+    )
+    .unwrap();
+    let mut tree = Table::new();
+    apply_cli_ops(&mut tree, parsed.ops).unwrap();
+    let Node::Table(serve) = &tree["serve"].node else {
+        panic!("expected serve table");
+    };
+    let mut ctx = ReadCtx::new();
+    #[cfg(any(feature = "toml", feature = "json"))]
+    assert_eq!(
+        Vec::<String>::read(&serve["allow"], &mut ctx),
+        Some(vec!["a".into(), "b".into(), "[::1]:8080".into()])
+    );
+    #[cfg(not(any(feature = "toml", feature = "json")))]
+    assert_eq!(
+        Vec::<String>::read(&serve["allow"], &mut ctx),
+        Some(vec!["[\"a\",\"b\"]".into(), "[::1]:8080".into()])
+    );
+    assert_eq!(
+        Vec::<String>::read(&serve["files"], &mut ctx),
+        Some(vec!["-5".into(), "\"quoted\"".into()])
+    );
+    let Node::Table(fwds) = &serve["forwards"].node else {
+        panic!("expected forwards");
+    };
+    let Node::Table(web) = &fwds["web"].node else {
+        panic!("expected web");
+    };
+    assert_eq!(String::read(&web["listen"], &mut ctx), Some("[]".into()));
+    assert_eq!(String::read(&web["to"], &mut ctx), Some("{}".into()));
+    assert!(ctx.finish().is_ok());
+
+    // 2. Built-in flags reject `=value` cleanly and `-hv` cluster prints help.
+    let help_val = parse_args(&SPEC, &os_args(&["--help=1"]), cwd).unwrap_err();
+    assert_eq!(help_val.kind(), ErrorKind::Usage);
+    assert!(
+        help_val.to_string().contains("does not take a value"),
+        "{help_val}"
+    );
+
+    let ver_val = parse_args(&SPEC, &os_args(&["--version=1"]), cwd).unwrap_err();
+    assert_eq!(ver_val.kind(), ErrorKind::Usage);
+    assert!(
+        ver_val.to_string().contains("does not take a value"),
+        "{ver_val}"
+    );
+
+    let hv = parse_args(&SPEC, &os_args(&["-hv"]), cwd).unwrap();
+    assert_eq!(
+        hv.meta,
+        Some(MetaAction::Help {
+            subcommand_path: Vec::new()
+        })
+    );
+
+    // Invalid dotted option root with no value reports unknown root rather than missing value.
+    let bad_dotted = parse_args(&SPEC, &os_args(&["--bogus.key"]), cwd).unwrap_err();
+    assert!(
+        bad_dotted.to_string().contains("unknown option root"),
+        "{bad_dotted}"
+    );
+
+    // 3. Env preserves raw string literals (`'secret'`, `[]`) and normalizes trailing `_`
+    //    in `EnvPrefix::Custom("MYTOOL_")`.
+    let spec_trailing = CommandSpec {
+        env_prefix: EnvPrefix::Custom("MYTOOL_"),
+        ..SPEC
+    };
+    let env_parsed = parse_env(
+        &spec_trailing,
+        &["serve".into()],
+        &[
+            (
+                OsString::from("CUSTOM_API_TOKEN"),
+                OsString::from("'secret'"),
+            ),
+            (
+                OsString::from("MYTOOL_SERVE__FORWARDS__WEB__LISTEN"),
+                OsString::from("[]"),
+            ),
+        ],
+        cwd,
+    )
+    .unwrap();
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        String::read(&env_parsed.table["api_token"], &mut ctx),
+        Some("'secret'".into())
+    );
+    let Node::Table(serve) = &env_parsed.table["serve"].node else {
+        panic!("expected serve");
+    };
+    let Node::Table(fwds) = &serve["forwards"].node else {
+        panic!("expected forwards");
+    };
+    let Node::Table(web) = &fwds["web"].node else {
+        panic!("expected web");
+    };
+    assert_eq!(String::read(&web["listen"], &mut ctx), Some("[]".into()));
     assert!(ctx.finish().is_ok());
 }

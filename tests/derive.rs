@@ -506,12 +506,13 @@ fn derive_meta_prefix_and_collision_resolutions() {
     };
     assert!(parsed.value.session.interactive);
 
-    // 2. Default `#[clic(meta_prefix)]` frees `--interactive` and moves built-in to `--clic-interactive`.
-    let prefixed = PrefixedInteractiveCli::parse_from(
-        ["--interactive", "--clic-no-interactive"],
-        Vec::<(&str, &str)>::new(),
-    )
-    .unwrap();
+    // 2. Default `#[clic(meta_prefix)]` frees `--interactive` and moves built-in flags under `--clic-*`.
+    #[cfg(feature = "interactive")]
+    let prefixed_args = ["--interactive", "--clic-no-interactive"];
+    #[cfg(not(feature = "interactive"))]
+    let prefixed_args = ["--interactive"];
+    let prefixed =
+        PrefixedInteractiveCli::parse_from(prefixed_args, Vec::<(&str, &str)>::new()).unwrap();
     let Outcome::Run(parsed) = prefixed else {
         panic!("expected Run");
     };
@@ -604,4 +605,176 @@ fn derive_value_enums_cover_unit_newtype_struct_and_suggestions() {
     let bad = EnumApp::parse_from(["--mode", "fsat"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(bad.kind(), ErrorKind::Deserialize);
     assert!(bad.to_string().contains("did you mean `fast`"), "{bad}");
+}
+
+/// Nested struct with `#[clic(about = "...")]` and a field named `help` must
+/// not trigger false root built-in collision errors.
+#[derive(Debug, PartialEq, Clic)]
+#[clic(about = "Defaulted server settings")]
+struct AllDefaultedNet {
+    #[clic(default = "127.0.0.1")]
+    host: String,
+    #[clic(default = 8080)]
+    port: u16,
+    #[clic(default = false)]
+    help: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct FirstPos {
+    #[clic(positional)]
+    first: String,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum NestedDb {
+    Migrate {
+        #[clic(default = false)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum RootCmd {
+    Db {
+        #[clic(subcommand)]
+        action: NestedDb,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(
+    name = "edgeapp",
+    no_short_help,
+    no_unset,
+    no_config_flag,
+    env_prefix = "EDGE_"
+)]
+struct EdgeCli {
+    /// Freed `-h` short flag via `no_short_help`.
+    #[clic(short = 'h', default = "localhost")]
+    host: String,
+    /// Freed `--unset` flag via `no_unset`.
+    unset: bool,
+    /// Freed `EDGE_CONFIG` env var via `no_config_flag`.
+    #[clic(default = "none")]
+    config: String,
+    /// `#[clic(count)]` implicitly defaults to 0 without explicit `default = 0`.
+    #[clic(short = 'v', count)]
+    verbose: u8,
+    /// Bitshift expression in `default` followed by another attribute.
+    #[clic(default = 1 << 20, short = 'b')]
+    buf_size: u64,
+    /// Raw Rust keyword identifier.
+    #[clic(default = "plain")]
+    r#type: String,
+    /// Omitted all-defaulted nested struct materializes its `#[clic(default = ...)]` fields.
+    net: AllDefaultedNet,
+    /// `config_only` + `no_env` combination enforced recursively into nested maps.
+    #[clic(config_only, no_env, default)]
+    internal_map: BTreeMap<String, String>,
+    /// `Option<Vec<String>>` supports repeatable flags.
+    tags: Option<Vec<String>>,
+    /// Flattened positional appears BEFORE own positional in declaration order.
+    #[clic(flatten)]
+    first_pos: FirstPos,
+    #[clic(positional)]
+    second: String,
+    #[clic(subcommand)]
+    cmd: Option<RootCmd>,
+}
+
+#[test]
+fn derive_edge_cases_cover_count_no_short_help_all_defaulted_nested_and_source_rules() {
+    // 1. Freed `-h`, `--unset`, `EDGE_CONFIG`, implicit count=0, `1 << 20`,
+    //    all-defaulted nested struct, raw ident, `Option<Vec<T>>`, flattened positional order,
+    //    and positional-before-subcommand + nested subcommand dotted override!
+    let Outcome::Run(parsed) = EdgeCli::parse_from(
+        [
+            "-h",
+            "0.0.0.0",
+            "--unset",
+            "--type",
+            "json",
+            "--tags",
+            "alpha",
+            "--tags",
+            "beta",
+            "one",
+            "two",
+            "db",
+            "--migrate.dry-run=true",
+            "migrate",
+        ],
+        [("EDGE_CONFIG", "from-env")],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.host, "0.0.0.0");
+    assert!(parsed.value.unset);
+    assert_eq!(parsed.value.config, "from-env");
+    assert_eq!(parsed.value.verbose, 0);
+    assert_eq!(parsed.value.buf_size, 1 << 20);
+    assert_eq!(parsed.value.r#type, "json");
+    assert_eq!(
+        parsed.value.net,
+        AllDefaultedNet {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            help: false,
+        }
+    );
+    assert_eq!(parsed.value.tags, Some(vec!["alpha".into(), "beta".into()]));
+    assert_eq!(parsed.value.first_pos.first, "one");
+    assert_eq!(parsed.value.second, "two");
+    assert_eq!(
+        parsed.value.cmd,
+        Some(RootCmd::Db {
+            action: NestedDb::Migrate { dry_run: true }
+        })
+    );
+
+    // 2. `Secret<T>` rejected on CLI does NOT leak the secret value in stderr text.
+    let secret_err = AppCli::parse_from(
+        ["--token=TOP_SECRET_12345", "status"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(!secret_err.contains("TOP_SECRET_12345"), "{secret_err}");
+
+    // 3. `#[clic(config_only)]` on a nested struct rejects CLI overrides of its children
+    //    even when a config file creates the parent table.
+    #[cfg(feature = "toml")]
+    {
+        #[derive(Debug, PartialEq, Clic)]
+        #[clic(name = "cfgonly")]
+        struct CfgOnlyCli {
+            #[clic(config_only)]
+            net: AllDefaultedNet,
+        }
+
+        let dir = temp_dir("cfgonly-nested");
+        fs::write(dir.join("base.toml"), "[net]\nport = 9000\n").unwrap();
+        let err = CfgOnlyCli::parse_with(
+            ["-c", "base.toml", "--net.host=evil"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 4. Default values are validated against declarative `min`/`max`/`non_empty` constraints.
+    #[allow(dead_code)]
+    #[derive(Debug, Clic)]
+    #[clic(name = "baddef")]
+    struct BadDefault {
+        #[clic(default = 0, min = 1)]
+        workers: u16,
+    }
+    let err = BadDefault::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
 }

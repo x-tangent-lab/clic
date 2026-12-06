@@ -112,7 +112,9 @@ fn help_and_version_render_root_subcommand_hidden_and_meta_prefix() {
     assert!(stdout.contains("serve"), "{stdout}");
     assert!(stdout.contains("status"), "{stdout}");
     assert!(stdout.contains("env: SVC_TOKEN"), "{stdout}");
-    // Respects `meta_prefix` (`--clic-interactive`, `--clic-unset`, etc.).
+    // Respects `meta_prefix` (`--clic-unset`, `--clic-print-config`, and `--clic-interactive`).
+    assert!(stdout.contains("--clic-unset"), "{stdout}");
+    #[cfg(feature = "interactive")]
     assert!(stdout.contains("--clic-interactive"), "{stdout}");
     assert!(stdout.contains("--clic-print-config"), "{stdout}");
     // Hidden field must not appear in help output.
@@ -605,7 +607,363 @@ fn serde_bridge_deserializes_custom_serde_types_with_provenance() {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Deserialize);
         assert!(err.to_string().contains("bad.toml"), "{err}");
+        assert!(
+            err.to_string().contains("rule.limit"),
+            "expected nested path: {err}"
+        );
+
+        // Serde enum (unit + newtype + struct variants) and malformed inline `{...}` syntax.
+        #[derive(Debug, PartialEq)]
+        enum SerdeMode {
+            Auto,
+            Fixed(u16),
+            Range { min: u16, max: u16 },
+        }
+        impl<'de> serde::Deserialize<'de> for SerdeMode {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                use serde::de::{self, EnumAccess, MapAccess, VariantAccess, Visitor};
+                struct ModeVisitor;
+                impl<'de> Visitor<'de> for ModeVisitor {
+                    type Value = SerdeMode;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("SerdeMode")
+                    }
+                    fn visit_enum<A: EnumAccess<'de>>(
+                        self,
+                        data: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let (variant, access): (String, _) = data.variant()?;
+                        match variant.as_str() {
+                            "auto" => {
+                                access.unit_variant()?;
+                                Ok(SerdeMode::Auto)
+                            }
+                            "fixed" => Ok(SerdeMode::Fixed(access.newtype_variant()?)),
+                            "range" => {
+                                struct RangeVis;
+                                impl<'de> Visitor<'de> for RangeVis {
+                                    type Value = (u16, u16);
+                                    fn expecting(
+                                        &self,
+                                        f: &mut std::fmt::Formatter<'_>,
+                                    ) -> std::fmt::Result {
+                                        f.write_str("range map")
+                                    }
+                                    fn visit_map<M: MapAccess<'de>>(
+                                        self,
+                                        mut map: M,
+                                    ) -> Result<Self::Value, M::Error>
+                                    {
+                                        let (mut min, mut max) = (None, None);
+                                        while let Some(k) = map.next_key::<String>()? {
+                                            match k.as_str() {
+                                                "min" => min = Some(map.next_value()?),
+                                                "max" => max = Some(map.next_value()?),
+                                                _ => {
+                                                    let _: de::IgnoredAny = map.next_value()?;
+                                                }
+                                            }
+                                        }
+                                        Ok((
+                                            min.ok_or_else(|| de::Error::missing_field("min"))?,
+                                            max.ok_or_else(|| de::Error::missing_field("max"))?,
+                                        ))
+                                    }
+                                }
+                                let (min, max) =
+                                    access.struct_variant(&["min", "max"], RangeVis)?;
+                                Ok(SerdeMode::Range { min, max })
+                            }
+                            other => Err(de::Error::custom(format!("unknown {other}"))),
+                        }
+                    }
+                }
+                deserializer.deserialize_enum("SerdeMode", &["auto", "fixed", "range"], ModeVisitor)
+            }
+        }
+
+        #[derive(Debug, PartialEq, Clic)]
+        #[clic(name = "serdeenum")]
+        struct SerdeEnumCli {
+            mode: Serde<SerdeMode>,
+        }
+        let Outcome::Run(p1) =
+            SerdeEnumCli::parse_from(["--mode", "auto"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(p1.value.mode.into_inner(), SerdeMode::Auto);
+
+        let Outcome::Run(p2) =
+            SerdeEnumCli::parse_from(["--mode={ fixed = 7 }"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(p2.value.mode.into_inner(), SerdeMode::Fixed(7));
+
+        let Outcome::Run(p3) = SerdeEnumCli::parse_from(
+            ["--mode={ range = { min = 1, max = 9 } }"],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            p3.value.mode.into_inner(),
+            SerdeMode::Range { min: 1, max: 9 }
+        );
+
+        let bad_syn =
+            SerdeEnumCli::parse_from(["--mode={ broken"], Vec::<(&str, &str)>::new()).unwrap_err();
+        assert_eq!(bad_syn.kind(), ErrorKind::Syntax);
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcommand_env() {
+    // 1. Secret redaction across Vec<Secret>, (Secret, u16), payload enum variants,
+    //    Option<Secret>, and CLI allow_cli provenance.
+    #[derive(Debug, PartialEq, Clic)]
+    enum Auth {
+        Bearer(Secret<String>),
+        Basic { user: String, pass: Secret<String> },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "vault")]
+    struct VaultCli {
+        #[clic(allow_cli)]
+        keys: Vec<Secret<String>>,
+        #[clic(allow_cli)]
+        pair: (Secret<String>, u16),
+        #[clic(allow_cli)]
+        auth: Auth,
+        #[clic(default = Secret::new("def-secret".into()))]
+        fallback: Secret<String>,
+    }
+
+    #[cfg(feature = "toml")]
+    {
+        let Outcome::Exit { stdout, code } = VaultCli::parse_from(
+            [
+                "--keys",
+                "K1_SECRET",
+                "--pair=[\"P_SECRET\", 8080]",
+                "--auth={ basic = { user = \"alice\", pass = \"PASS_SECRET\" } }",
+                "--print-config",
+            ],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected Exit");
+        };
+        assert_eq!(code, exit::OK);
+        for leaked in ["K1_SECRET", "P_SECRET", "PASS_SECRET", "def-secret"] {
+            assert!(
+                !stdout.contains(leaked),
+                "secret `{leaked}` leaked:\n{stdout}"
+            );
+        }
+        assert!(stdout.contains("<redacted>"), "{stdout}");
+        assert!(stdout.contains("alice"), "{stdout}");
+
+        // `--print-default-config` also redacts secret defaults.
+        let Outcome::Exit { stdout: tpl, .. } =
+            VaultCli::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected Exit");
+        };
+        assert!(!tpl.contains("def-secret"), "{tpl}");
+        assert!(tpl.contains("<redacted>"), "{tpl}");
+    }
+
+    // 2. `--print-default-config` with Verbosity, Option<Struct>, EnvOnly, and numeric/expr defaults
+    //    produces valid TOML that parses cleanly even with `-v` on CLI!
+    #[cfg(feature = "toml")]
+    {
+        #[derive(Debug, PartialEq, Clic)]
+        struct TlsOpt {
+            cert: String,
+        }
+        #[derive(Debug, PartialEq, Clic)]
+        #[clic(name = "tplapp")]
+        struct TplApp {
+            #[clic(flatten)]
+            verbosity: clic::Verbosity,
+            #[clic(default = 1_000)]
+            limit: u32,
+            #[clic(default = 1 << 10)]
+            computed: u32,
+            #[clic(env_only, default = "env-val")]
+            only_env: String,
+            tls: Option<TlsOpt>,
+        }
+        let Outcome::Exit { stdout: tpl, .. } =
+            TplApp::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected Exit");
+        };
+        assert!(tpl.contains("limit = 1000"), "{tpl}");
+        assert!(!tpl.contains("only_env ="), "{tpl}");
+        assert!(tpl.contains("# [tls]"), "{tpl}");
+        assert!(tpl.contains("# computed ="), "{tpl}");
+
+        let dir = temp_dir("tpl-roundtrip");
+        fs::write(dir.join("default.toml"), &tpl).unwrap();
+        let Outcome::Run(parsed) = TplApp::parse_with(
+            ["-c", "default.toml", "-v"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(parsed.value.verbosity.level(), clic::LogLevel::Info);
+        assert_eq!(parsed.value.limit, 1000);
+        assert_eq!(parsed.value.computed, 1024);
+        assert_eq!(parsed.value.tls, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 3. Nested 2-level subcommand completions (Bash, Zsh, Fish) with non-ident binary name,
+    //    escaped Fish quotes/backslashes, and hidden `!allow_cli` secrets.
+    #[cfg(feature = "completions")]
+    {
+        #[allow(dead_code)]
+        #[derive(Debug, Clic)]
+        enum DbSub {
+            /// Run schema migrations (path: C:\db's)
+            Migrate {
+                #[clic(default = false)]
+                dry_run: bool,
+            },
+        }
+        #[allow(dead_code)]
+        #[derive(Debug, Clic)]
+        enum TopSub {
+            /// Database tools
+            Db {
+                #[clic(subcommand)]
+                sub: DbSub,
+            },
+        }
+        #[allow(dead_code)]
+        #[derive(Debug, Clic)]
+        #[clic(name = "my.tool")]
+        struct DeepCli {
+            /// Secret token (not on CLI)
+            token: Secret<String>,
+            #[clic(subcommand)]
+            cmd: TopSub,
+        }
+
+        for shell in ["bash", "zsh", "fish"] {
+            let Outcome::Exit { stdout, .. } =
+                DeepCli::parse_from(["--completions", shell], Vec::<(&str, &str)>::new()).unwrap()
+            else {
+                panic!("expected Exit for {shell}");
+            };
+            assert!(stdout.contains("migrate"), "{shell}:\n{stdout}");
+            assert!(stdout.contains("dry-run"), "{shell}:\n{stdout}");
+            assert!(
+                !stdout.contains("--token"),
+                "non-allow_cli secret advertised in {shell}:\n{stdout}"
+            );
+            if shell == "bash" {
+                assert!(stdout.contains("_my_tool_completions()"), "{stdout}");
+                assert!(stdout.contains("db:migrate"), "{stdout}");
+            }
+            if shell == "fish" {
+                assert!(stdout.contains(r"C:\\db\'s"), "{stdout}");
+            }
+        }
+    }
+
+    // 4. Interactive prompting:
+    //    - `Option<NestedStruct>` is NOT force-prompted when absent.
+    //    - `PromptMode::Always` prompts even when root `interactive` is off, and `CI=0` allows it.
+    //    - `FieldSpec.validator` re-prompts on `u16` overflow and custom `validate` failures.
+    //    - Interactive subcommand selection loads `<PREFIX>_<SUB>__*` env vars before prompting!
+    fn check_even_port(p: &u16) -> Result<(), String> {
+        if p.is_multiple_of(2) {
+            Ok(())
+        } else {
+            Err("port must be even".into())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct OptTls {
+        cert: String,
+    }
+    #[derive(Debug, PartialEq, Clic)]
+    enum InteractiveSub {
+        Serve {
+            #[clic(validate = check_even_port)]
+            port: u16,
+            host: String,
+        },
+    }
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "iapp", interactive)]
+    struct InteractiveApp {
+        tls: Option<OptTls>,
+        #[clic(subcommand)]
+        cmd: InteractiveSub,
+    }
+
+    // Subcommand selected interactively -> `IAPP_SERVE__HOST` loaded from env automatically,
+    // so only `port` is prompted; `99999` (u16 overflow) and `8081` (odd) both re-prompt until `8080`!
+    let (mock, log) = MockPrompter::new([Some("serve"), Some("99999"), Some("8081"), Some("8080")]);
+    let Outcome::Run(parsed) = InteractiveApp::parse_with(
+        Vec::<&str>::new(),
+        [("CI", "false"), ("IAPP_SERVE__HOST", "env-host")],
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.tls, None);
+    assert_eq!(
+        parsed.value.cmd,
+        InteractiveSub::Serve {
+            port: 8080,
+            host: "env-host".into(),
+        }
+    );
+    let recorded = log.lock().unwrap();
+    assert!(
+        recorded
+            .errors
+            .iter()
+            .any(|e| e.contains("port must be even")),
+        "expected validator re-prompt error, got: {:?}",
+        recorded.errors
+    );
+    assert_eq!(
+        recorded.errors.len(),
+        2,
+        "expected 2 re-prompts (overflow + odd): {:?}",
+        recorded.errors
+    );
+
+    // `PromptMode::Always` works even when root struct does NOT set `#[clic(interactive)]`.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "alwaysapp")]
+    struct AlwaysPromptCli {
+        #[clic(prompt = "Enter API key")]
+        key: String,
+    }
+    let (mock, _) = MockPrompter::new([Some("my-key")]);
+    let Outcome::Run(parsed) = AlwaysPromptCli::parse_with(
+        Vec::<&str>::new(),
+        [("CI", "0")],
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.key, "my-key");
 }
