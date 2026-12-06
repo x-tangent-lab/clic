@@ -2,13 +2,16 @@
 //! a path: one that has no root starts at the folder of the file that gives
 //! it, or at the folder that the command works in when an argument gives it.
 
+use std::borrow::Borrow;
 #[cfg(feature = "chain")]
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::fmt;
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{self, PathBuf};
 
-use serde::Deserializer;
 use serde::de::Visitor;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The name under which a string is asked for with the folder where it was
 /// written. A reader that does not know the name gives the string alone.
@@ -45,6 +48,107 @@ fn take_folder() -> Option<PathBuf> {
     #[cfg(not(feature = "chain"))]
     {
         None
+    }
+}
+
+/// A filesystem path resolved relative to the file or working directory where
+/// it was written when deserialized from a chain.
+///
+/// Works directly as a field type or inside `Option`, `Vec`, `BTreeMap`, and
+/// nested containers without `#[serde(deserialize_with = ...)]`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Path(pub PathBuf);
+
+impl Path {
+    /// Returns the inner [`PathBuf`].
+    pub fn into_inner(self) -> PathBuf {
+        self.0
+    }
+}
+
+impl Deref for Path {
+    type Target = path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<path::Path> for Path {
+    fn as_ref(&self) -> &path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<OsStr> for Path {
+    fn as_ref(&self) -> &OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Borrow<path::Path> for Path {
+    fn borrow(&self) -> &path::Path {
+        &self.0
+    }
+}
+
+impl From<PathBuf> for Path {
+    fn from(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl From<&path::Path> for Path {
+    fn from(path: &path::Path) -> Self {
+        Self(path.to_path_buf())
+    }
+}
+
+impl From<&str> for Path {
+    fn from(path: &str) -> Self {
+        Self(PathBuf::from(path))
+    }
+}
+
+impl From<String> for Path {
+    fn from(path: String) -> Self {
+        Self(PathBuf::from(path))
+    }
+}
+
+impl From<Path> for PathBuf {
+    fn from(path: Path) -> Self {
+        path.0
+    }
+}
+
+impl PartialEq<PathBuf> for Path {
+    fn eq(&self, other: &PathBuf) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<path::Path> for Path {
+    fn eq(&self, other: &path::Path) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&path::Path> for Path {
+    fn eq(&self, other: &&path::Path) -> bool {
+        self.0 == *other
+    }
+}
+
+impl Serialize for Path {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Path {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        path(deserializer).map(Self)
     }
 }
 

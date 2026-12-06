@@ -399,31 +399,45 @@ fn a_path_starts_where_it_is_written() {
     struct Paths {
         #[serde(deserialize_with = "clic::path")]
         first: PathBuf,
-        #[serde(deserialize_with = "clic::path")]
-        second: PathBuf,
-        #[serde(deserialize_with = "clic::path")]
-        typed: PathBuf,
-        #[serde(deserialize_with = "clic::path")]
-        rooted: PathBuf,
-        listed: Vec<Vec<Listed>>,
+        second: clic::Path,
+        typed: clic::Path,
+        rooted: clic::Path,
+        optional: Option<clic::Path>,
+        listed: Vec<Vec<clic::Path>>,
+        #[serde(default)]
+        mapped: BTreeMap<String, clic::Path>,
     }
-    #[derive(Debug, PartialEq, Deserialize)]
-    struct Listed(#[serde(deserialize_with = "clic::path")] PathBuf);
     let case = Case::new("paths");
-    let first = case.file("first.toml", "first = 'here'\nsecond = 'replaced'\n");
+    let first = case.file(
+        "first.toml",
+        "first = 'here'\nsecond = 'replaced'\nmapped.a = 'in-first'\n",
+    );
     let second = case.file(
         "sub/second.toml",
-        "second = '../up/there'\nrooted = '/etc/hosts'\nlisted = [['near', '/far'], []]\n",
+        "second = '../up/there'\nrooted = '/etc/hosts'\noptional = 'opt'\n\
+         listed = [['near', '/far'], []]\nmapped.b = 'in-second'\n",
     );
-    let read: Paths = described([&first, &second, "typed=work/out"]).unwrap();
+    let read: Paths = described([&first, &second, "typed=work/out", "mapped.c=in-op"]).unwrap();
     assert_eq!(read.first, case.0.join("here"));
     assert_eq!(read.second, case.0.join("sub/../up/there"));
     assert_eq!(read.typed, env::current_dir().unwrap().join("work/out"));
     assert_eq!(read.rooted, Path::new("/etc/hosts"));
-    let listed = [Listed(case.0.join("sub/near")), Listed("/far".into())];
+    assert_eq!(
+        read.optional,
+        Some(clic::Path::from(case.0.join("sub/opt")))
+    );
+    let listed = [
+        clic::Path::from(case.0.join("sub/near")),
+        clic::Path::from("/far"),
+    ];
     assert_eq!(read.listed, [listed.into(), Vec::new()]);
-    let read: Paths = described([&first, &second, "typed=x", "listed=[['out']]"]).unwrap();
-    let out = Listed(env::current_dir().unwrap().join("out"));
+    assert_eq!(read.mapped["a"], case.0.join("in-first"));
+    assert_eq!(read.mapped["b"], case.0.join("sub/in-second"));
+    assert_eq!(read.mapped["c"], env::current_dir().unwrap().join("in-op"));
+    let read: Paths =
+        described([&first, &second, "typed=x", "listed=[['out']]", "-optional"]).unwrap();
+    assert_eq!(read.optional, None);
+    let out = clic::Path::from(env::current_dir().unwrap().join("out"));
     assert_eq!(read.listed, [[out]]);
 
     // `clic::written` exposes the raw string and base folder apart, and rejects non-strings.

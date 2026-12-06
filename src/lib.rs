@@ -16,7 +16,7 @@ use std::path::PathBuf;
 #[cfg(feature = "chain")]
 use serde::de::DeserializeOwned;
 
-pub use crate::placed::{path, written};
+pub use crate::placed::{Path, path, written};
 
 /// Reads the description that a chain of arguments gives.
 ///

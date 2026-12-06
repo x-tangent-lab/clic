@@ -5,32 +5,52 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Outside {
     #[serde(deserialize_with = "clic::path")]
     path: PathBuf,
+    wrapped: clic::Path,
+    optional: Option<clic::Path>,
     #[serde(deserialize_with = "clic::written")]
+    #[serde(skip_serializing)]
     written: (String, Option<PathBuf>),
 }
 
-/// Outside a chain, `clic::path` and `clic::written` read plain strings with no
-/// base folder and refuse non-string values such as arrays.
+/// Outside a chain, `clic::Path`, `clic::path`, and `clic::written` read plain
+/// strings with no base folder and refuse non-string values such as arrays.
 #[test]
 fn placed_outside_a_chain_refuses_non_strings() {
-    let read: Outside = toml::from_str("path = 'rel/file'\nwritten = 'name'\n").unwrap();
+    let read: Outside = toml::from_str(
+        "path = 'rel/file'\nwrapped = 'wrap/file'\noptional = 'opt'\nwritten = 'name'\n",
+    )
+    .unwrap();
     assert_eq!(read.path, PathBuf::from("rel/file"));
+    assert_eq!(read.wrapped, PathBuf::from("wrap/file"));
+    assert_eq!(read.wrapped.file_name().unwrap(), "file");
+    assert_eq!(read.optional, Some(clic::Path::from("opt")));
     assert_eq!(read.written, ("name".into(), None));
+    assert_eq!(
+        PathBuf::from(read.wrapped.clone()),
+        PathBuf::from("wrap/file")
+    );
+    assert_eq!(
+        read.wrapped.clone().into_inner(),
+        PathBuf::from("wrap/file")
+    );
+    let serialized = toml::Value::try_from(&read).unwrap();
+    assert_eq!(serialized["wrapped"].as_str(), Some("wrap/file"));
 
     // A sequence must not be mistaken for `(text, folder)`.
     for bad in [
-        "path = ['evil', '/etc']\nwritten = 'ok'\n",
-        "path = ['only']\nwritten = 'ok'\n",
-        "path = []\nwritten = 'ok'\n",
-        "path = 42\nwritten = 'ok'\n",
-        "path = 'ok'\nwritten = ['evil', '/etc']\n",
-        "path = 'ok'\nwritten = { a = 'b' }\n",
+        "path = ['evil', '/etc']\nwrapped = 'ok'\nwritten = 'ok'\n",
+        "path = ['only']\nwrapped = 'ok'\nwritten = 'ok'\n",
+        "path = []\nwrapped = 'ok'\nwritten = 'ok'\n",
+        "path = 42\nwrapped = 'ok'\nwritten = 'ok'\n",
+        "path = 'ok'\nwrapped = ['evil', '/etc']\nwritten = 'ok'\n",
+        "path = 'ok'\nwrapped = 'ok'\nwritten = ['evil', '/etc']\n",
+        "path = 'ok'\nwrapped = 'ok'\nwritten = { a = 'b' }\n",
     ] {
         assert!(toml::from_str::<Outside>(bad).is_err(), "accepted: {bad}");
     }
