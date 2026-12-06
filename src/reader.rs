@@ -111,7 +111,7 @@ impl<'a> Reader<'a> {
     /// The text of a value, for a key that takes a text.
     fn text(&self) -> Result<String, Wrong> {
         match &self.0.node {
-            Node::Typed(typed) => Ok(typed.clone()),
+            Node::Typed { value, .. } => Ok(value.clone()),
             Node::Toml(text) => String::deserialize(self.toml(text)?).map_err(from_toml),
             Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &"a string")),
             Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &"a string")),
@@ -124,7 +124,7 @@ macro_rules! number {
     ($($method:ident $visit:ident $kind:ty,)*) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
             match &self.0.node {
-                Node::Typed(typed) => match typed.parse::<$kind>() {
+                Node::Typed { value: typed, .. } => match typed.parse::<$kind>() {
                     Ok(number) => visitor.$visit(number),
                     Err(_) => Err(Wrong::invalid_value(Unexpected::Str(typed), &visitor)),
                 },
@@ -141,7 +141,7 @@ macro_rules! text {
     ($($method:ident,)*) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
             match &self.0.node {
-                Node::Typed(typed) => visitor.visit_str(typed),
+                Node::Typed { value: typed, .. } => visitor.visit_str(typed),
                 Node::Toml(text) => self.toml(text)?.$method(visitor).map_err(from_toml),
                 Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &visitor)),
                 Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &visitor)),
@@ -178,7 +178,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
         match &self.0.node {
-            Node::Typed(typed) => visitor.visit_bytes(typed.as_bytes()),
+            Node::Typed { value: typed, .. } => visitor.visit_bytes(typed.as_bytes()),
             Node::Toml(text) => self
                 .toml(text)?
                 .deserialize_bytes(visitor)
@@ -197,7 +197,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
             Node::Table(table) => visitor.visit_map(Keys::new(table)),
             Node::List(list) => visitor.visit_seq(Items(list.iter())),
             Node::Toml(text) => self.toml(text)?.deserialize_any(visitor).map_err(from_toml),
-            Node::Typed(typed) => visitor.visit_str(typed),
+            Node::Typed { value: typed, .. } => visitor.visit_str(typed),
         }
     }
 
@@ -206,7 +206,13 @@ impl<'de> Deserializer<'de> for Reader<'de> {
             Node::Table(table) => visitor.visit_map(Keys::new(table)),
             Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &visitor)),
             Node::Toml(text) => self.toml(text)?.deserialize_map(visitor).map_err(from_toml),
-            Node::Typed(typed) => Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor)),
+            Node::Typed {
+                value,
+                toml_error: Some(error),
+            } if value.starts_with('{') => Err(Wrong::custom(error)),
+            Node::Typed { value: typed, .. } => {
+                Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor))
+            }
         }
     }
 
@@ -230,7 +236,13 @@ impl<'de> Deserializer<'de> for Reader<'de> {
             Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &visitor)),
             Node::List(_) => self.deserialize_any(visitor),
             Node::Toml(text) => self.toml(text)?.deserialize_seq(visitor).map_err(from_toml),
-            Node::Typed(typed) => Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor)),
+            Node::Typed {
+                value,
+                toml_error: Some(error),
+            } if value.starts_with('[') => Err(Wrong::custom(error)),
+            Node::Typed { value: typed, .. } => {
+                Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor))
+            }
         }
     }
 
@@ -299,7 +311,11 @@ impl<'de> Deserializer<'de> for Reader<'de> {
                 let read = self.toml(text)?.deserialize_enum(name, variants, visitor);
                 read.map_err(from_toml)
             }
-            Node::Typed(typed) => {
+            Node::Typed {
+                value,
+                toml_error: Some(error),
+            } if value.starts_with('{') => Err(Wrong::custom(error)),
+            Node::Typed { value: typed, .. } => {
                 let named: StrDeserializer<'_, Wrong> = typed.as_str().into_deserializer();
                 visitor.visit_enum(named)
             }
@@ -402,7 +418,9 @@ impl<'de> VariantAccess<'de> for Variant<'de> {
             Node::Table(_) => Err(Wrong::custom("expected empty table")),
             Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &"unit variant")),
             Node::Toml(text) => reader.toml(text)?.deserialize_any(Unit).map_err(from_toml),
-            Node::Typed(typed) => Err(Wrong::invalid_type(Unexpected::Str(typed), &"unit variant")),
+            Node::Typed { value: typed, .. } => {
+                Err(Wrong::invalid_type(Unexpected::Str(typed), &"unit variant"))
+            }
         }
         .map_err(|wrong| wrong.at(self.entry).under(self.variant))
     }

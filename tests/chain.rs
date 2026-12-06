@@ -682,3 +682,54 @@ fn quoted_keys_work_in_operations() {
         .into();
     assert_eq!(read.env, expected);
 }
+
+/// Malformed inline TOML in an operation still falls back to a string when a
+/// string is expected, but surfaces the actual TOML syntax error when a map,
+/// struct, list, or table-form enum is expected.
+#[test]
+fn malformed_toml_operations_report_syntax_errors_for_tables_and_lists() {
+    // Unquoted values starting with `[` or `{` keep working as strings.
+    let served: Served = described(["listen=[::1]:80"]).unwrap();
+    assert_eq!(served.listen, "[::1]:80");
+    let served: Served = described(["listen={not a table}"]).unwrap();
+    assert_eq!(served.listen, "{not a table}");
+
+    // A malformed inline table targeting a struct surfaces the TOML syntax error.
+    let bad_table = "forwards.web={listen='a' to='b'}";
+    let wrong = described::<Served>(["listen=x", bad_table]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!("`{bad_table}`: `forwards.web`: ")),
+        "{wrong}"
+    );
+    assert!(!wrong.contains("invalid type: string"), "{wrong}");
+
+    // A malformed inline array targeting a list surfaces the TOML syntax error.
+    let bad_list = "allow=['a', 'b'";
+    let wrong = described::<Served>(["listen=x", bad_list]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!("`{bad_list}`: `allow`: ")),
+        "{wrong}"
+    );
+    assert!(!wrong.contains("invalid type: string"), "{wrong}");
+
+    // A malformed inline table targeting an enum surfaces the TOML syntax error.
+    #[derive(Debug, Deserialize)]
+    struct WithInput {
+        #[allow(dead_code)]
+        input: Input,
+    }
+    let bad_enum = "input={terminal={rows=24 columns=80}}";
+    let wrong = described::<WithInput>([bad_enum]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!("`{bad_enum}`: `input`: ")),
+        "{wrong}"
+    );
+    assert!(!wrong.contains("unknown variant"), "{wrong}");
+
+    // An IPv6-like value passed where a struct is expected still reports type mismatch.
+    let wrong = described::<Served>(["listen=x", "forwards.web=[::1]:80"]).unwrap_err();
+    assert!(
+        wrong.starts_with("`forwards.web=[::1]:80`: `forwards.web`: invalid type: string"),
+        "{wrong}"
+    );
+}

@@ -64,8 +64,13 @@ pub(crate) enum Node {
     /// one of a file, or one of an operation that is a quoted string.
     Toml(Raw),
     /// The value of an operation as it was typed, which is read as what
-    /// its key takes.
-    Typed(String),
+    /// its key takes. When it began like a TOML value (`{`, `[`, `"`, `'`)
+    /// and failed to parse, `toml_error` keeps the syntax error so maps,
+    /// structs, lists, and table-form enums can report why parsing failed.
+    Typed {
+        value: String,
+        toml_error: Option<String>,
+    },
 }
 
 /// Where a part of the tree was written: a file, or an argument.
@@ -302,9 +307,20 @@ fn path(keys: &[String]) -> String {
 /// string between quotes. Anything else is kept as it was typed.
 #[cfg(feature = "chain")]
 fn given(value: &str, keys: &KeyPath, from: &Rc<Origin>) -> Result<Node, String> {
-    let as_toml = value.starts_with(['{', '[', '"', '\'']);
-    let Some(parsed) = as_toml.then(|| DeValue::parse(value).ok()).flatten() else {
-        return Ok(Node::Typed(value.to_owned()));
+    if !value.starts_with(['{', '[', '"', '\'']) {
+        return Ok(Node::Typed {
+            value: value.to_owned(),
+            toml_error: None,
+        });
+    }
+    let parsed = match DeValue::parse(value) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return Ok(Node::Typed {
+                value: value.to_owned(),
+                toml_error: Some(error.message().to_owned()),
+            });
+        }
     };
     match parsed.get_ref() {
         DeValue::Table(inside) => {
