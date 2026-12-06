@@ -12,12 +12,25 @@ from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 from .ffi import ffi_run, ffi_validate
 from .schema import (
     ScopePlan,
+    ValidatorMap,
     build_command_schema,
     materialize_scope,
-    run_python_validators,
+    materialize_value,
     serialize_scope,
 )
-from .types import ClicError, Discover, Exit, Issue, Meta, Outcome, Parsed, Run, exit
+from .types import (
+    ClicError,
+    ConfigFormat,
+    Discover,
+    Exit,
+    Issue,
+    Meta,
+    Outcome,
+    ParseOptions,
+    Parsed,
+    Prompter,
+    Run,
+)
 
 C = TypeVar("C", bound=type[Any])
 
@@ -30,6 +43,22 @@ def subcommand(*, name: str | None = None) -> Callable[[C], C]:
             cls = dataclass(cls)
         if name is not None:
             setattr(cls, "__clic_subcommand_name__", name)
+        return cls
+
+    return decorator
+
+
+def variant(*, name: str | None = None, newtype: bool = False) -> Callable[[C], C]:
+    """Optional decorator configuring a value-enum variant dataclass's CLI name
+    or marking a single-field dataclass as a newtype payload variant."""
+
+    def decorator(cls: C) -> C:
+        if not is_dataclass(cls):
+            cls = dataclass(cls)
+        if name is not None:
+            setattr(cls, "__clic_variant_name__", name)
+        if newtype:
+            setattr(cls, "__clic_variant_newtype__", True)
         return cls
 
     return decorator
@@ -50,7 +79,7 @@ def command(
     meta: Meta | None = None,
 ) -> Callable[[C], C]:
     """Marks a dataclass as a `clic` root command and attaches `.parse()`,
-    `.parse_details()`, `.parse_from()`, `.parse_with()`, and `.validate()`."""
+    `.parse_details()`, `.parse_from()`, and `.validate()`."""
 
     def decorator(cls: C) -> C:
         if not is_dataclass(cls):
@@ -61,7 +90,7 @@ def command(
         if frame is not None and frame.f_back is not None:
             caller_locals = dict(frame.f_back.f_locals)
 
-        schema_dict, scope_plan = build_command_schema(
+        schema_dict, scope_plan, validators = build_command_schema(
             cls,
             name=name,
             version=version,
@@ -79,49 +108,62 @@ def command(
 
         setattr(cls, "__clic_schema__", schema_dict)
         setattr(cls, "__clic_plan__", scope_plan)
-
-        @classmethod
-        def parse_with(
-            sub_cls: type[Any],
-            args: Sequence[str],
-            env: Mapping[str, str] | Iterable[tuple[str, str]] = (),
-            *,
-            cwd: str | os.PathLike[str] | None = None,
-            system_config_dir: str | os.PathLike[str] | None = None,
-            interactive_tty: bool = False,
-            mock_prompts: Sequence[str | None] | None = None,
-        ) -> Outcome[Any]:
-            return _parse_with(
-                schema_dict,
-                scope_plan,
-                args,
-                env,
-                cwd=cwd,
-                system_config_dir=system_config_dir,
-                interactive_tty=interactive_tty,
-                mock_prompts=mock_prompts,
-            )
+        setattr(cls, "__clic_validators__", validators)
 
         @classmethod
         def parse_from(
             sub_cls: type[Any],
             args: Sequence[str],
             env: Mapping[str, str] | Iterable[tuple[str, str]] = (),
+            *,
+            options: ParseOptions | None = None,
+            cwd: str | os.PathLike[str] | None = None,
+            system_config_dir: str | os.PathLike[str] | None = None,
+            formats: Sequence[ConfigFormat] | None = None,
+            prompter: Prompter | None = None,
+            mock_prompts: Sequence[str | None] | None = None,
         ) -> Outcome[Any]:
-            return _parse_with(schema_dict, scope_plan, args, env)
+            opts = _merge_options(
+                options,
+                cwd=cwd,
+                system_config_dir=system_config_dir,
+                formats=formats,
+                prompter=prompter,
+                mock_prompts=mock_prompts,
+            )
+            return _run_pure(
+                schema_dict,
+                scope_plan,
+                validators,
+                args,
+                env,
+                opts,
+                interactive_tty=False,
+            )
 
         @classmethod
-        def parse_details(sub_cls: type[Any]) -> Parsed[Any]:
-            return _parse_process(schema_dict, scope_plan)
+        def parse_details(
+            sub_cls: type[Any], *, options: ParseOptions | None = None
+        ) -> Parsed[Any]:
+            return _run_process(
+                schema_dict,
+                scope_plan,
+                validators,
+                options if options is not None else ParseOptions(),
+            )
 
         @classmethod
-        def parse(sub_cls: type[Any]) -> Any:
-            return _parse_process(schema_dict, scope_plan).value
+        def parse(sub_cls: type[Any], *, options: ParseOptions | None = None) -> Any:
+            return _run_process(
+                schema_dict,
+                scope_plan,
+                validators,
+                options if options is not None else ParseOptions(),
+            ).value
 
         def validate(self: Any) -> None:
-            _validate_instance(schema_dict, scope_plan, self)
+            _validate_instance(schema_dict, scope_plan, validators, self)
 
-        setattr(cls, "parse_with", parse_with)
         setattr(cls, "parse_from", parse_from)
         setattr(cls, "parse_details", parse_details)
         setattr(cls, "parse", parse)
@@ -131,18 +173,78 @@ def command(
     return decorator
 
 
-def parse(cls: type[Any]) -> Any:
-    """Process entrypoint equivalent to `cls.parse()`."""
-    return cls.parse()
+def parse(cls: type[Any], *, options: ParseOptions | None = None) -> Any:
+    """Process entrypoint equivalent to `cls.parse(options=options)`."""
+    return cls.parse(options=options)
+
+
+def parse_details(
+    cls: type[Any], *, options: ParseOptions | None = None
+) -> Parsed[Any]:
+    """Process entrypoint equivalent to `cls.parse_details(options=options)`."""
+    return cls.parse_details(options=options)
+
+
+def parse_from(
+    cls: type[Any],
+    args: Sequence[str],
+    env: Mapping[str, str] | Iterable[tuple[str, str]] = (),
+    *,
+    options: ParseOptions | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    system_config_dir: str | os.PathLike[str] | None = None,
+    formats: Sequence[ConfigFormat] | None = None,
+    prompter: Prompter | None = None,
+    mock_prompts: Sequence[str | None] | None = None,
+) -> Outcome[Any]:
+    """Pure, non-exiting parse equivalent to `cls.parse_from(...)`."""
+    return cls.parse_from(
+        args,
+        env,
+        options=options,
+        cwd=cwd,
+        system_config_dir=system_config_dir,
+        formats=formats,
+        prompter=prompter,
+        mock_prompts=mock_prompts,
+    )
 
 
 def validate(instance: Any) -> None:
     """Runs declarative Rust and custom Python validators on an instantiated command."""
     schema_dict = getattr(type(instance), "__clic_schema__", None)
     scope_plan = getattr(type(instance), "__clic_plan__", None)
-    if schema_dict is None or scope_plan is None:
-        raise TypeError(f"{type(instance).__name__} is not decorated with @clic.command")
-    _validate_instance(schema_dict, scope_plan, instance)
+    validators = getattr(type(instance), "__clic_validators__", None)
+    if schema_dict is None or scope_plan is None or validators is None:
+        raise TypeError(
+            f"{type(instance).__name__} is not decorated with @clic.command"
+        )
+    _validate_instance(schema_dict, scope_plan, validators, instance)
+
+
+def _merge_options(
+    base: ParseOptions | None,
+    *,
+    cwd: str | os.PathLike[str] | None,
+    system_config_dir: str | os.PathLike[str] | None,
+    formats: Sequence[ConfigFormat] | None,
+    prompter: Prompter | None,
+    mock_prompts: Sequence[str | None] | None,
+) -> ParseOptions:
+    opts = base if base is not None else ParseOptions()
+    return ParseOptions(
+        cwd=cwd if cwd is not None else opts.cwd,
+        system_config_dir=(
+            system_config_dir
+            if system_config_dir is not None
+            else opts.system_config_dir
+        ),
+        formats=tuple(formats) if formats is not None else opts.formats,
+        prompter=prompter if prompter is not None else opts.prompter,
+        mock_prompts=(
+            tuple(mock_prompts) if mock_prompts is not None else opts.mock_prompts
+        ),
+    )
 
 
 def _normalize_env(
@@ -172,31 +274,108 @@ def _parse_error_response(resp: dict[str, Any]) -> ClicError:
     )
 
 
-def _parse_with(
+def _make_validate_handler(
+    validators: ValidatorMap,
+) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+    if not validators:
+        return None
+
+    def _handle(req: dict[str, Any]) -> dict[str, Any]:
+        vid = req["id"]
+        plan, fn = validators[vid]
+        typed = materialize_value(plan, req["value"])
+        res = fn(typed)
+        if isinstance(res, str) and res:
+            return {"err": res}
+        return {"ok": True}
+
+    return _handle
+
+
+def _make_prompter_handler(
+    prompter: Prompter | None,
+) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+    if prompter is None:
+        return None
+
+    def _handle(req: dict[str, Any]) -> dict[str, Any]:
+        op = req["op"]
+        if op == "is_interactive":
+            return {"ok": bool(prompter.is_interactive())}
+        if op == "prompt_line":
+            return {"ok": prompter.prompt_line(req["prompt"])}
+        if op == "prompt_secret":
+            fn = getattr(prompter, "prompt_secret", prompter.prompt_line)
+            return {"ok": fn(req["prompt"])}
+        if op == "report_error":
+            fn = getattr(prompter, "report_error", None)
+            if fn is not None:
+                fn(req["message"])
+            return {}
+        return {}
+
+    return _handle
+
+
+def _make_format_handler(
+    formats: Sequence[ConfigFormat],
+) -> tuple[list[dict[str, Any]], Callable[[dict[str, Any]], dict[str, Any]] | None]:
+    if not formats:
+        return [], None
+    by_id: dict[str, ConfigFormat] = {}
+    descs: list[dict[str, Any]] = []
+    for i, fmt in enumerate(formats):
+        fid = f"fmt{i}"
+        by_id[fid] = fmt
+        descs.append({"id": fid, "extensions": [str(e) for e in fmt.extensions()]})
+
+    def _handle(req: dict[str, Any]) -> dict[str, Any]:
+        fmt = by_id[req["id"]]
+        parsed = fmt.parse(req["text"], name=req.get("name", ""))
+        if not isinstance(parsed, dict):
+            return {"err": "custom format parse() must return a dict"}
+        return {"ok": parsed}
+
+    return descs, _handle
+
+
+def _run_pure(
     schema_dict: dict[str, Any],
     scope_plan: ScopePlan,
+    validators: ValidatorMap,
     args: Sequence[str],
     env: Mapping[str, str] | Iterable[tuple[str, str]],
+    options: ParseOptions,
     *,
-    cwd: str | os.PathLike[str] | None = None,
-    system_config_dir: str | os.PathLike[str] | None = None,
-    interactive_tty: bool = False,
-    mock_prompts: Sequence[str | None] | None = None,
+    interactive_tty: bool,
 ) -> Outcome[Any]:
+    fmt_descs, fmt_handler = _make_format_handler(options.formats)
+    prompt_handler = _make_prompter_handler(options.prompter)
+    validate_handler = _make_validate_handler(validators)
+
     req: dict[str, Any] = {
         "schema": schema_dict,
         "args": [str(a) for a in args],
         "env": _normalize_env(env),
         "interactive_tty": interactive_tty,
     }
-    if cwd is not None:
-        req["cwd"] = os.fspath(cwd)
-    if system_config_dir is not None:
-        req["system_config_dir"] = os.fspath(system_config_dir)
-    if mock_prompts is not None:
-        req["mock_prompts"] = list(mock_prompts)
+    if options.cwd is not None:
+        req["cwd"] = os.fspath(options.cwd)
+    if options.system_config_dir is not None:
+        req["system_config_dir"] = os.fspath(options.system_config_dir)
+    if fmt_descs:
+        req["custom_formats"] = fmt_descs
+    if options.prompter is not None:
+        req["custom_prompter"] = True
+    elif options.mock_prompts is not None:
+        req["mock_prompts"] = list(options.mock_prompts)
 
-    resp = ffi_run(req)
+    resp = ffi_run(
+        req,
+        prompt_handler=prompt_handler,
+        format_handler=fmt_handler,
+        validate_handler=validate_handler,
+    )
     status = resp["status"]
     if status == "exit":
         return Exit(stdout=resp["stdout"], code=int(resp["code"]))
@@ -206,23 +385,25 @@ def _parse_with(
     instance = materialize_scope(
         scope_plan, resp["values"], list(resp.get("subcommands", ()))
     )
-    py_issues = run_python_validators(scope_plan, instance)
-    if py_issues:
-        msg = "\n".join(i.format_display() for i in py_issues)
-        raise ClicError("validation", exit.ERROR, msg, py_issues)
-
     files = tuple(pathlib.Path(p) for p in resp.get("files", ()))
     warnings = tuple(resp.get("warnings", ()))
     return Run(Parsed(value=instance, files=files, warnings=warnings))
 
 
-def _parse_process(schema_dict: dict[str, Any], scope_plan: ScopePlan) -> Parsed[Any]:
+def _run_process(
+    schema_dict: dict[str, Any],
+    scope_plan: ScopePlan,
+    validators: ValidatorMap,
+    options: ParseOptions,
+) -> Parsed[Any]:
     try:
-        outcome = _parse_with(
+        outcome = _run_pure(
             schema_dict,
             scope_plan,
+            validators,
             sys.argv[1:],
             os.environ,
+            options,
             interactive_tty=True,
         )
     except ClicError as err:
@@ -242,6 +423,7 @@ def _parse_process(schema_dict: dict[str, Any], scope_plan: ScopePlan) -> Parsed
 def _validate_instance(
     schema_dict: dict[str, Any],
     scope_plan: ScopePlan,
+    validators: ValidatorMap,
     instance: Any,
 ) -> None:
     values, active_subs = serialize_scope(scope_plan, instance)
@@ -250,15 +432,8 @@ def _validate_instance(
             "schema": schema_dict,
             "values": values,
             "subcommands": active_subs,
-        }
+        },
+        validate_handler=_make_validate_handler(validators),
     )
-
-    issues: list[Issue] = []
     if resp["status"] == "error":
-        err = _parse_error_response(resp)
-        issues.extend(err.issues)
-
-    issues.extend(run_python_validators(scope_plan, instance))
-    if issues:
-        msg = "\n".join(i.format_display() for i in issues)
-        raise ClicError("validation", exit.ERROR, msg, issues)
+        raise _parse_error_response(resp)

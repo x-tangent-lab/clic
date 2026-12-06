@@ -6,9 +6,97 @@ from dataclasses import dataclass, field
 from enum import Enum
 import os
 import pathlib
-from typing import Any, Callable, Generic, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Generic, Mapping, Protocol, Sequence, TypeVar
 
 T = TypeVar("T")
+
+
+class ConfigFormat(Protocol):
+    """Pluggable configuration file format parser registered via [`ParseOptions`]."""
+
+    def extensions(self) -> Sequence[str]:
+        """Lowercase file extensions handled by this format (without leading dots)."""
+        ...
+
+    def parse(self, text: str, *, name: str = "") -> dict[str, Any]:
+        """Parses file contents `text` into a JSON-compatible nested dictionary."""
+        ...
+
+
+class Prompter(Protocol):
+    """Pluggable interactive prompter registered via [`ParseOptions`]."""
+
+    def is_interactive(self) -> bool:
+        """Whether this prompter is connected to an interactive session."""
+        ...
+
+    def prompt_line(self, prompt: str) -> str | None:
+        """Displays `prompt` and returns one line of input, or `None` on EOF."""
+        ...
+
+    def prompt_secret(self, prompt: str) -> str | None:
+        """Displays `prompt` and reads a secret line (defaults to `prompt_line`)."""
+        ...
+
+    def report_error(self, message: str) -> None:
+        """Displays a validation or parse error before re-prompting."""
+        ...
+
+
+@dataclass(frozen=True)
+class ParseOptions:
+    """Options controlling parsing via `parse`, `parse_details`, and `parse_from`."""
+
+    cwd: str | os.PathLike[str] | None = None
+    system_config_dir: str | os.PathLike[str] | None = None
+    formats: tuple[ConfigFormat, ...] = ()
+    prompter: Prompter | None = None
+    mock_prompts: tuple[str | None, ...] | None = None
+
+    def with_cwd(self, cwd: str | os.PathLike[str]) -> ParseOptions:
+        return ParseOptions(
+            cwd=cwd,
+            system_config_dir=self.system_config_dir,
+            formats=self.formats,
+            prompter=self.prompter,
+            mock_prompts=self.mock_prompts,
+        )
+
+    def with_system_config_dir(self, path: str | os.PathLike[str]) -> ParseOptions:
+        return ParseOptions(
+            cwd=self.cwd,
+            system_config_dir=path,
+            formats=self.formats,
+            prompter=self.prompter,
+            mock_prompts=self.mock_prompts,
+        )
+
+    def with_format(self, fmt: ConfigFormat) -> ParseOptions:
+        return ParseOptions(
+            cwd=self.cwd,
+            system_config_dir=self.system_config_dir,
+            formats=(*self.formats, fmt),
+            prompter=self.prompter,
+            mock_prompts=self.mock_prompts,
+        )
+
+    def with_prompter(self, prompter: Prompter) -> ParseOptions:
+        return ParseOptions(
+            cwd=self.cwd,
+            system_config_dir=self.system_config_dir,
+            formats=self.formats,
+            prompter=prompter,
+            mock_prompts=None,
+        )
+
+    def with_mock_prompts(self, answers: Sequence[str | None]) -> ParseOptions:
+        return ParseOptions(
+            cwd=self.cwd,
+            system_config_dir=self.system_config_dir,
+            formats=self.formats,
+            prompter=None,
+            mock_prompts=tuple(answers),
+        )
 
 
 class exit:
@@ -250,7 +338,7 @@ class Opt:
     doc: str = ""
     positional: bool = False
     subcommand: bool = False
-    flatten: bool = False
+    flatten: bool | None = None
     count: bool = False
     env: str | None = None
     no_env: bool = False
@@ -279,7 +367,7 @@ def opt(
     doc: str = "",
     positional: bool = False,
     subcommand: bool = False,
-    flatten: bool = False,
+    flatten: bool | None = None,
     count: bool = False,
     env: str | None = None,
     no_env: bool = False,

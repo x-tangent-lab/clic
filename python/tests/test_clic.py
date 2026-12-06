@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import os
 import pathlib
+import subprocess
+import sys
 from typing import Annotated
 
 import pytest
@@ -17,6 +20,7 @@ from clic import (
     Format,
     LogLevel,
     Meta,
+    ParseOptions,
     Path,
     Run,
     Secret,
@@ -64,11 +68,10 @@ class Status:
 class ServiceCli:
     """Example service CLI."""
 
-    verbosity: Annotated[Verbosity, clic.opt(flatten=True)] = field(
-        default_factory=Verbosity
-    )
-    color: Annotated[Color, clic.opt(flatten=True)] = Color.AUTO
-    fmt: Annotated[Format, clic.opt(flatten=True)] = Format.TEXT
+    # Standard packs auto-flatten without needing `Annotated[..., clic.opt(flatten=True)]`.
+    verbosity: Verbosity = field(default_factory=Verbosity)
+    color: Color = Color.AUTO
+    fmt: Format = Format.TEXT
     token: Annotated[Secret[str], clic.opt(env="API_TOKEN", doc="API access token")]
     unset: str | None = None
     cmd: Annotated[Serve | Status, clic.opt(subcommand=True)]
@@ -90,7 +93,7 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions(
         encoding="utf-8",
     )
 
-    out = ServiceCli.parse_with(
+    out = ServiceCli.parse_from(
         [
             "-c",
             "cfg/override.json",
@@ -116,7 +119,9 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions(
     assert isinstance(out, Run)
     cli = out.value
     assert cli.verbosity == Verbosity(LogLevel.DEBUG)
+    assert cli.verbosity.level > LogLevel.INFO
     assert cli.color is Color.ALWAYS
+    assert cli.color.use_color(False) is True
     assert cli.fmt is Format.JSON
     assert cli.token.expose() == "top-secret"
     assert repr(cli.token) == '"<redacted>"'
@@ -134,13 +139,13 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions(
     assert routes[1].tls is True
 
     # Built-in meta-actions honor `meta(prefix=True, unset="clear")`.
-    help_out = ServiceCli.parse_with(["--help"], {}, cwd=tmp_path)
+    help_out = ServiceCli.parse_from(["--help"], {}, cwd=tmp_path)
     assert isinstance(help_out, Exit)
     assert help_out.code == clic_exit.OK
     assert "--clear <path>" in help_out.stdout
     assert "--clic-print-config" in help_out.stdout
 
-    print_out = ServiceCli.parse_with(
+    print_out = ServiceCli.parse_from(
         ["--clic-print-config", "serve"],
         {"API_TOKEN": "top-secret"},
         cwd=tmp_path,
@@ -149,17 +154,17 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions(
     assert 'token = "<redacted>"' in print_out.stdout
     assert "top-secret" not in print_out.stdout
 
-    tpl_out = ServiceCli.parse_with(["--clic-print-default-config"], {}, cwd=tmp_path)
+    tpl_out = ServiceCli.parse_from(["--clic-print-default-config"], {}, cwd=tmp_path)
     assert isinstance(tpl_out, Exit)
     assert "[serve]" in tpl_out.stdout
 
-    comp_out = ServiceCli.parse_with(["--clic-completions", "bash"], {}, cwd=tmp_path)
+    comp_out = ServiceCli.parse_from(["--clic-completions", "bash"], {}, cwd=tmp_path)
     assert isinstance(comp_out, Exit)
     assert "complete -F _svc_completions svc" in comp_out.stdout
 
     # Secret passed on CLI is rejected without leaking the secret value.
     with pytest.raises(ClicError) as exc_info:
-        ServiceCli.parse_with(
+        ServiceCli.parse_from(
             ["--token=NEVER_LEAK_THIS", "status"], {}, cwd=tmp_path
         )
     assert exc_info.value.kind == "operation"
@@ -222,12 +227,44 @@ def test_overrides_bare_and_both_syntaxes() -> None:
     assert both_out.value.extra == ["foo=bar"]
 
 
-def test_flattened_structs_written_tuples_prompts_and_direct_validate(
+def test_flattened_structs_written_tuples_custom_hooks_and_direct_validate(
     tmp_path: pathlib.Path,
 ) -> None:
     def must_be_even(n: int) -> None:
         if n % 2 != 0:
             raise ValueError(f"{n} must be even")
+
+    class KvFormat:
+        def extensions(self) -> tuple[str, ...]:
+            return ("kv",)
+
+        def parse(self, text: str, *, name: str = "") -> dict[str, str]:
+            out: dict[str, str] = {}
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped and "=" in stripped:
+                    k, v = stripped.split("=", 1)
+                    out[k.strip()] = v.strip()
+            return out
+
+    class RecordingPrompter:
+        def __init__(self, answers: list[str]) -> None:
+            self._answers = list(answers)
+            self.errors: list[str] = []
+            self.secret_prompts: list[str] = []
+
+        def is_interactive(self) -> bool:
+            return True
+
+        def prompt_line(self, prompt: str) -> str | None:
+            return self._answers.pop(0) if self._answers else None
+
+        def prompt_secret(self, prompt: str) -> str | None:
+            self.secret_prompts.append(prompt)
+            return self._answers.pop(0) if self._answers else None
+
+        def report_error(self, message: str) -> None:
+            self.errors.append(message)
 
     @dataclass
     class Auth:
@@ -243,25 +280,42 @@ def test_flattened_structs_written_tuples_prompts_and_direct_validate(
         beta: str | None = None
         auth: Annotated[Auth, clic.opt(flatten=True)] = field(default_factory=Auth)
         note: Written | None = None
+        root: Path | None = None
         pair: tuple[str, int] = ("a", 1)
         routes: dict[str, Route] = field(default_factory=dict)
 
-    # 1. Mock interactive prompts re-prompt on invalid bounds (`99` -> `4`) and collect secrets.
-    prompted = Wizard.parse_with(
-        ["--note", "hello.txt", "--pair", '["x", 2]'],
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "base.kv").write_text("root = data\n", encoding="utf-8")
+
+    # 1. Custom Prompter + custom ConfigFormat + live re-prompting on BOTH
+    #    declarative bounds (`99`) AND Python custom `validate` (`5` -> `4`)!
+    prompter = RecordingPrompter(["99", "5", "4", "4242"])
+    opts = (
+        ParseOptions()
+        .with_cwd(tmp_path)
+        .with_format(KvFormat())
+        .with_prompter(prompter)
+    )
+    prompted = Wizard.parse_from(
+        ["-c", "cfg/base.kv", "--note", "hello.txt", "--pair", '["x", 2]'],
         {},
-        cwd=tmp_path,
-        mock_prompts=["99", "4", "4242"],
+        options=opts,
     )
     assert isinstance(prompted, Run)
     assert prompted.value.workers == 4
     assert prompted.value.pin.expose() == 4242
+    assert prompted.value.root == Path(cfg_dir / "data")
     assert prompted.value.note == Written(text="hello.txt", folder=tmp_path)
     assert prompted.value.pair == ("x", 2)
+    assert len(prompter.errors) == 2
+    assert "at most 16" in prompter.errors[0]
+    assert "5 must be even" in prompter.errors[1]
+    assert len(prompter.secret_prompts) == 1
 
-    # 2. Python custom `validate` runs during `parse_from` too.
+    # 2. Python custom `validate` runs during non-interactive `parse_from` with provenance.
     with pytest.raises(ClicError) as exc_info:
-        Wizard.parse_with(
+        Wizard.parse_from(
             ["--workers", "5"], {"WIZ_PIN": "4242"}, cwd=tmp_path
         )
     assert exc_info.value.kind == "validation"
@@ -303,6 +357,58 @@ def test_flattened_structs_written_tuples_prompts_and_direct_validate(
         assert expected in rendered, f"missing `{expected}` in:\n{rendered}"
 
 
+def test_value_enums_with_unit_newtype_and_struct_payloads(
+    tmp_path: pathlib.Path,
+) -> None:
+    @dataclass
+    class Local:
+        """Run locally."""
+
+    @clic.variant(newtype=True)
+    @dataclass
+    class Remote:
+        """Connect to remote URL."""
+
+        url: Annotated[str, clic.opt(non_empty=True)]
+
+    @dataclass
+    class Ssh:
+        """Connect over SSH."""
+
+        host: Annotated[str, clic.opt(non_empty=True)]
+        port: Annotated[int, clic.opt(min=1, max=65535)] = 22
+
+    @clic.command(name="deploy")
+    @dataclass
+    class Deploy:
+        target: Local | Remote | Ssh = field(default_factory=Local)
+
+    # Unit variant
+    u_out = Deploy.parse_from(["--target", "local"])
+    assert isinstance(u_out, Run)
+    assert u_out.value.target == Local()
+
+    # Newtype variant via inline table
+    r_out = Deploy.parse_from(["--target", '{ remote = "https://api.example.com" }'])
+    assert isinstance(r_out, Run)
+    assert r_out.value.target == Remote(url="https://api.example.com")
+
+    # Struct variant via TOML config file
+    (tmp_path / "deploy.toml").write_text(
+        '[target.ssh]\nhost = "prod.internal"\nport = 2222\n', encoding="utf-8"
+    )
+    s_out = Deploy.parse_from(["-c", "deploy.toml"], cwd=tmp_path)
+    assert isinstance(s_out, Run)
+    assert s_out.value.target == Ssh(host="prod.internal", port=2222)
+
+    # Direct validation recurses into struct variant payload constraints.
+    Deploy(target=Ssh(host="ok", port=22)).validate()
+    with pytest.raises(ClicError) as bad_val:
+        Deploy(target=Ssh(host="", port=0)).validate()
+    assert "value must not be empty" in str(bad_val.value)
+    assert "at least 1" in str(bad_val.value)
+
+
 def test_ordered_helper_matches_rust_behavior() -> None:
     mapping = {"web": 1, "api": 2, "admin": 3}
     assert ordered(mapping, ["api", "web"]) == [2, 1]
@@ -338,7 +444,7 @@ def test_nested_subcommands_yaml_and_schema_collision_checks(
     cfg = tmp_path / "db.yaml"
     cfg.write_text("db:\n  run_migration:\n    steps: 3\n", encoding="utf-8")
 
-    out = DbCli.parse_with(
+    out = DbCli.parse_from(
         ["-c", "db.yaml", "db", "run-migration", "--dry-run"],
         {},
         cwd=tmp_path,
@@ -358,11 +464,7 @@ def test_nested_subcommands_yaml_and_schema_collision_checks(
     assert "collides with built-in `--config`" in str(err.value)
 
 
-def test_process_entrypoint_stdout_stderr_and_exit_codes() -> None:
-    import os
-    import subprocess
-    import sys
-
+def test_process_entrypoint_and_readme_example(tmp_path: pathlib.Path) -> None:
     script = (
         "from dataclasses import dataclass\n"
         "from typing import Annotated\n"
@@ -407,3 +509,31 @@ def test_process_entrypoint_stdout_stderr_and_exit_codes() -> None:
     assert bad.returncode == clic_exit.USAGE
     assert "did you mean `--port`" in bad.stderr
 
+    # Run the first example directly from `python/README.md`.
+    readme_path = pathlib.Path(__file__).resolve().parents[1] / "README.md"
+    readme = readme_path.read_text(encoding="utf-8")
+    marker = "```python\n"
+    start = readme.index(marker) + len(marker)
+    end = readme.index("\n```", start)
+    example_file = tmp_path / "svc.py"
+    example_file.write_text(readme[start:end] + "\n", encoding="utf-8")
+
+    ex_run = subprocess.run(
+        [
+            sys.executable,
+            str(example_file),
+            "-vv",
+            "serve",
+            "-p",
+            "9000",
+            "--mode",
+            "safe",
+            "--routes.web.target=127.0.0.1:80",
+        ],
+        env={**os.environ, "API_TOKEN": "secret"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ex_run.returncode == clic_exit.OK, ex_run.stderr
+    assert ex_run.stdout.strip() == "debug <redacted> 9000 safe"

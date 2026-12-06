@@ -1,5 +1,5 @@
-"""Dataclass schema introspection, materialization, serialization, and custom
-Python validator execution for `clic`."""
+"""Dataclass schema introspection, materialization, serialization, and validator
+registration for Python `clic`."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from .types import (
     Color,
     Discover,
     Format,
-    Issue,
     LogLevel,
     Meta,
     Opt,
@@ -23,6 +22,8 @@ from .types import (
     Verbosity,
     Written,
 )
+
+ValidatorMap = dict[str, tuple["TypePlan", Callable[[Any], Any]]]
 
 
 def to_kebab_case(name: str) -> str:
@@ -55,6 +56,18 @@ def clean_class_doc(cls: type[Any]) -> str:
 
 
 @dataclass(frozen=True)
+class EnumVariantPlan:
+    """One variant inside a Python algebraic value enum (unit, newtype, or struct)."""
+
+    name: str
+    cls: type[Any]
+    kind: str  # "unit" | "newtype" | "struct"
+    payload_plan: TypePlan | None = None
+    newtype_attr: str | None = None
+    struct_plan: ScopePlan | None = None
+
+
+@dataclass(frozen=True)
 class TypePlan:
     kind: str
     py_type: Any
@@ -62,6 +75,7 @@ class TypePlan:
     elems: tuple[TypePlan, ...] = ()
     enum_map: dict[str, Enum] | None = None
     enum_rev: dict[Enum, str] | None = None
+    union_variants: tuple[EnumVariantPlan, ...] = ()
     struct_plan: ScopePlan | None = None
 
 
@@ -70,8 +84,6 @@ class FieldBinding:
     attr_name: str
     key_name: str
     type_plan: TypePlan
-    validator: Callable[[Any], Any] | None = None
-    is_secret: bool = False
 
 
 @dataclass(frozen=True)
@@ -120,11 +132,14 @@ def build_command_schema(
     overrides: str,
     meta: Meta | None,
     localns: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], ScopePlan]:
+) -> tuple[dict[str, Any], ScopePlan, ValidatorMap]:
     if not is_dataclass(cls):
         raise TypeError(f"@clic.command requires a dataclass, got {cls!r}")
 
-    scope_schema, scope_plan = _build_scope(cls, localns=localns)
+    validators: ValidatorMap = {}
+    scope_schema, scope_plan = _build_scope(
+        cls, localns=localns, validators=validators
+    )
     cmd_name = name if name is not None else to_kebab_case(cls.__name__)
     cmd_about = about if about is not None else clean_class_doc(cls)
 
@@ -156,7 +171,7 @@ def build_command_schema(
     if meta is not None:
         schema["meta"] = meta.to_schema()
 
-    return schema, scope_plan
+    return schema, scope_plan, validators
 
 
 def _normalize_discover(
@@ -195,7 +210,11 @@ def _unwrap_annotated(tp: Any) -> tuple[Any, Opt]:
 
 
 def _build_scope(
-    cls: type[Any], *, localns: dict[str, Any] | None = None
+    cls: type[Any],
+    *,
+    localns: dict[str, Any] | None = None,
+    validators: ValidatorMap,
+    allow_auto_flatten_packs: bool = True,
 ) -> tuple[dict[str, Any], ScopePlan]:
     hints = get_type_hints(cls, localns=localns, include_extras=True)
     schema_fields: list[dict[str, Any]] = []
@@ -217,7 +236,9 @@ def _build_scope(
                     f"{cls.__name__} can have at most one `subcommand=True` field"
                 )
             subcommand_attr = f.name
-            sub_classes, is_opt = _extract_subcommand_classes(base_tp, cls.__name__, f.name)
+            sub_classes, is_opt = _extract_subcommand_classes(
+                base_tp, cls.__name__, f.name
+            )
             subcommand_optional = is_opt or (
                 f.default is not MISSING and f.default is None
             )
@@ -225,7 +246,9 @@ def _build_scope(
                 explicit = getattr(sub_cls, "__clic_subcommand_name__", None)
                 cli_name = explicit if explicit else to_kebab_case(sub_cls.__name__)
                 config_key = cli_name.replace("-", "_")
-                sub_schema, sub_plan = _build_scope(sub_cls, localns=localns)
+                sub_schema, sub_plan = _build_scope(
+                    sub_cls, localns=localns, validators=validators
+                )
                 schema_subcommands.append(
                     {
                         "name": cli_name,
@@ -246,21 +269,28 @@ def _build_scope(
                 )
             continue
 
-        if opt_meta.flatten:
-            if base_tp is Verbosity:
-                schema_fields.append({"name": f.name, "pack": "verbosity"})
-                pack_bindings.append(PackBinding(f.name, "verbosity"))
-                continue
-            if base_tp is Color:
-                schema_fields.append({"name": f.name, "pack": "color"})
-                pack_bindings.append(PackBinding(f.name, "color"))
-                continue
-            if base_tp is Format:
-                schema_fields.append({"name": f.name, "pack": "format"})
-                pack_bindings.append(PackBinding(f.name, "format"))
-                continue
+        is_pack = base_tp in (Verbosity, Color, Format)
+        should_flatten_pack = is_pack and (
+            opt_meta.flatten is True
+            or (opt_meta.flatten is None and allow_auto_flatten_packs)
+        )
+        if should_flatten_pack:
+            pack_kind = (
+                "verbosity"
+                if base_tp is Verbosity
+                else "color"
+                if base_tp is Color
+                else "format"
+            )
+            schema_fields.append({"name": f.name, "pack": pack_kind})
+            pack_bindings.append(PackBinding(f.name, pack_kind))
+            continue
+
+        if opt_meta.flatten is True:
             if is_dataclass(base_tp):
-                sub_schema, sub_plan = _build_scope(base_tp, localns=localns)
+                sub_schema, sub_plan = _build_scope(
+                    base_tp, localns=localns, validators=validators
+                )
                 if sub_schema["subcommands"]:
                     raise ValueError(
                         f"cannot flatten dataclass `{base_tp.__name__}` containing a subcommand"
@@ -272,7 +302,9 @@ def _build_scope(
                 f"field `{f.name}` with `flatten=True` must be a dataclass or option pack"
             )
 
-        type_schema, type_plan = _build_type(base_tp, opt_meta.bits, localns=localns)
+        type_schema, type_plan = _build_type(
+            base_tp, opt_meta.bits, localns=localns, validators=validators
+        )
         f_schema: dict[str, Any] = {
             "name": f.name,
             "doc": opt_meta.doc,
@@ -289,7 +321,9 @@ def _build_scope(
 
         has_default = f.default is not MISSING or f.default_factory is not MISSING
         if has_default:
-            raw_def = f.default_factory() if f.default_factory is not MISSING else f.default
+            raw_def = (
+                f.default_factory() if f.default_factory is not MISSING else f.default
+            )
             f_schema["has_default"] = True
             f_schema["default_value"] = serialize_value(type_plan, raw_def)
 
@@ -332,14 +366,17 @@ def _build_scope(
         if opt_meta.requires:
             f_schema["requires"] = list(opt_meta.requires)
 
+        if opt_meta.validate is not None:
+            vid = f"v{len(validators)}"
+            validators[vid] = (type_plan, opt_meta.validate)
+            f_schema["validator"] = vid
+
         schema_fields.append(f_schema)
         field_bindings.append(
             FieldBinding(
                 attr_name=f.name,
                 key_name=f.name,
                 type_plan=type_plan,
-                validator=opt_meta.validate,
-                is_secret=_type_is_secret(type_plan),
             )
         )
 
@@ -402,27 +439,121 @@ def _extract_subcommand_classes(
     return classes, is_opt
 
 
+def _build_union_value_enum(
+    variant_classes: list[type[Any]],
+    *,
+    localns: dict[str, Any] | None,
+    validators: ValidatorMap,
+) -> tuple[dict[str, Any], TypePlan]:
+    schema_variants: list[dict[str, Any]] = []
+    variant_plans: list[EnumVariantPlan] = []
+    for vcls in variant_classes:
+        explicit = getattr(vcls, "__clic_variant_name__", None)
+        vname = explicit if explicit else to_kebab_case(vcls.__name__)
+        vdoc = clean_class_doc(vcls)
+        vfields = fields(vcls)
+        is_newtype_marked = bool(getattr(vcls, "__clic_variant_newtype__", False))
+
+        if len(vfields) == 0:
+            schema_variants.append({"name": vname, "doc": vdoc, "payload": None})
+            variant_plans.append(EnumVariantPlan(name=vname, cls=vcls, kind="unit"))
+        elif len(vfields) == 1 and (is_newtype_marked or vfields[0].name == "value"):
+            f0 = vfields[0]
+            hints = get_type_hints(vcls, localns=localns, include_extras=True)
+            base_tp, opt_meta = _unwrap_annotated(hints.get(f0.name, Any))
+            p_schema, p_plan = _build_type(
+                base_tp, opt_meta.bits, localns=localns, validators=validators
+            )
+            schema_variants.append({"name": vname, "doc": vdoc, "payload": p_schema})
+            variant_plans.append(
+                EnumVariantPlan(
+                    name=vname,
+                    cls=vcls,
+                    kind="newtype",
+                    payload_plan=p_plan,
+                    newtype_attr=f0.name,
+                )
+            )
+        else:
+            s_schema, s_plan = _build_scope(
+                vcls,
+                localns=localns,
+                validators=validators,
+                allow_auto_flatten_packs=False,
+            )
+            if s_schema["subcommands"]:
+                raise TypeError(
+                    f"value enum variant `{vcls.__name__}` cannot declare a subcommand"
+                )
+            schema_variants.append(
+                {
+                    "name": vname,
+                    "doc": vdoc,
+                    "payload": {"kind": "struct", "fields": s_schema["fields"]},
+                }
+            )
+            variant_plans.append(
+                EnumVariantPlan(
+                    name=vname,
+                    cls=vcls,
+                    kind="struct",
+                    struct_plan=s_plan,
+                )
+            )
+
+    return (
+        {"kind": "enum", "variants": schema_variants},
+        TypePlan(
+            kind="union_enum",
+            py_type=Union[tuple(variant_classes)],
+            union_variants=tuple(variant_plans),
+        ),
+    )
+
+
 def _build_type(
-    tp: Any, bits: str | None = None, *, localns: dict[str, Any] | None = None
+    tp: Any,
+    bits: str | None = None,
+    *,
+    localns: dict[str, Any] | None = None,
+    validators: ValidatorMap,
 ) -> tuple[dict[str, Any], TypePlan]:
     origin = get_origin(tp)
     args = get_args(tp)
 
     if origin in (Union, types.UnionType):
+        has_none = type(None) in args
         non_none = [a for a in args if a is not type(None)]
-        if type(None) in args and len(non_none) == 1:
-            inner_schema, inner_plan = _build_type(non_none[0], bits, localns=localns)
+        if has_none and len(non_none) == 1:
+            inner_schema, inner_plan = _build_type(
+                non_none[0], bits, localns=localns, validators=validators
+            )
             return (
                 {"kind": "optional", "inner": inner_schema},
                 TypePlan(kind="optional", py_type=tp, inner=inner_plan),
             )
+        if len(non_none) >= 2 and all(
+            isinstance(a, type) and is_dataclass(a) for a in non_none
+        ):
+            enum_schema, enum_plan = _build_union_value_enum(
+                non_none, localns=localns, validators=validators
+            )
+            if has_none:
+                return (
+                    {"kind": "optional", "inner": enum_schema},
+                    TypePlan(kind="optional", py_type=tp, inner=enum_plan),
+                )
+            return enum_schema, enum_plan
         raise TypeError(
-            f"unsupported Union type {tp!r}; use `Optional[T]` or mark subcommand unions with `clic.opt(subcommand=True)`"
+            f"unsupported Union type {tp!r}; use `Optional[T]`, a union of dataclasses "
+            "for a value enum, or mark subcommand unions with `clic.opt(subcommand=True)`"
         )
 
     if origin is Secret or tp is Secret:
         inner_tp = args[0] if args else str
-        inner_schema, inner_plan = _build_type(inner_tp, bits, localns=localns)
+        inner_schema, inner_plan = _build_type(
+            inner_tp, bits, localns=localns, validators=validators
+        )
         return (
             {"kind": "secret", "inner": inner_schema},
             TypePlan(kind="secret", py_type=Secret, inner=inner_plan),
@@ -430,7 +561,9 @@ def _build_type(
 
     if origin is list:
         elem_tp = args[0] if args else str
-        inner_schema, inner_plan = _build_type(elem_tp, None, localns=localns)
+        inner_schema, inner_plan = _build_type(
+            elem_tp, None, localns=localns, validators=validators
+        )
         return (
             {"kind": "list", "inner": inner_schema},
             TypePlan(kind="list", py_type=list, inner=inner_plan),
@@ -440,7 +573,9 @@ def _build_type(
         if len(args) == 2 and args[0] is not str:
             raise TypeError(f"clic map keys must be `str`, got {args[0]!r}")
         val_tp = args[1] if len(args) == 2 else str
-        inner_schema, inner_plan = _build_type(val_tp, None, localns=localns)
+        inner_schema, inner_plan = _build_type(
+            val_tp, None, localns=localns, validators=validators
+        )
         return (
             {"kind": "map", "inner": inner_schema},
             TypePlan(kind="map", py_type=dict, inner=inner_plan),
@@ -452,7 +587,7 @@ def _build_type(
         elem_schemas = []
         elem_plans = []
         for elem in args:
-            es, ep = _build_type(elem, None, localns=localns)
+            es, ep = _build_type(elem, None, localns=localns, validators=validators)
             elem_schemas.append(es)
             elem_plans.append(ep)
         return (
@@ -507,7 +642,12 @@ def _build_type(
         )
 
     if isinstance(tp, type) and is_dataclass(tp):
-        sub_schema, sub_plan = _build_scope(tp, localns=localns)
+        sub_schema, sub_plan = _build_scope(
+            tp,
+            localns=localns,
+            validators=validators,
+            allow_auto_flatten_packs=False,
+        )
         if sub_schema["subcommands"]:
             raise TypeError(
                 f"nested table dataclass `{tp.__name__}` cannot declare a subcommand"
@@ -518,14 +658,6 @@ def _build_type(
         )
 
     raise TypeError(f"unsupported clic field type: {tp!r}")
-
-
-def _type_is_secret(plan: TypePlan) -> bool:
-    if plan.kind == "secret":
-        return True
-    if plan.kind == "optional" and plan.inner is not None:
-        return _type_is_secret(plan.inner)
-    return False
 
 
 def materialize_scope(
@@ -598,6 +730,18 @@ def materialize_value(plan: TypePlan, raw: Any) -> Any:
     if plan.kind == "enum":
         assert plan.enum_map is not None
         return plan.enum_map[raw]
+    if plan.kind == "union_enum":
+        if isinstance(raw, str):
+            v = next(x for x in plan.union_variants if x.name == raw)
+            return v.cls()
+        vname = raw["variant"]
+        vval = raw["value"]
+        v = next(x for x in plan.union_variants if x.name == vname)
+        if v.kind == "newtype":
+            assert v.payload_plan is not None and v.newtype_attr is not None
+            return v.cls(**{v.newtype_attr: materialize_value(v.payload_plan, vval)})
+        assert v.struct_plan is not None
+        return materialize_scope(v.struct_plan, vval, [])
     if plan.kind == "list":
         assert plan.inner is not None
         return [materialize_value(plan.inner, item) for item in raw]
@@ -619,7 +763,9 @@ def serialize_scope(plan: ScopePlan, instance: Any) -> tuple[dict[str, Any], lis
     for pack in plan.packs:
         val = getattr(instance, pack.attr_name)
         if pack.pack_kind == "verbosity":
-            out[pack.attr_name] = val.level.value if isinstance(val, Verbosity) else val.value
+            out[pack.attr_name] = (
+                val.level.value if isinstance(val, Verbosity) else val.value
+            )
         else:
             out[pack.attr_name] = val.value
 
@@ -669,7 +815,24 @@ def serialize_value(plan: TypePlan, value: Any) -> Any:
         return value.value
     if plan.kind == "enum":
         assert plan.enum_rev is not None
-        return plan.enum_rev[value]
+        return plan.enum_rev[value] if value in plan.enum_rev else str(value)
+    if plan.kind == "union_enum":
+        for v in plan.union_variants:
+            if type(value) is v.cls or isinstance(value, v.cls):
+                if v.kind == "unit":
+                    return v.name
+                if v.kind == "newtype":
+                    assert v.payload_plan is not None and v.newtype_attr is not None
+                    return {
+                        "variant": v.name,
+                        "value": serialize_value(
+                            v.payload_plan, getattr(value, v.newtype_attr)
+                        ),
+                    }
+                assert v.struct_plan is not None
+                s_vals, _ = serialize_scope(v.struct_plan, value)
+                return {"variant": v.name, "value": s_vals}
+        raise TypeError(f"unexpected variant instance {value!r}")
     if plan.kind == "list":
         assert plan.inner is not None
         return [serialize_value(plan.inner, item) for item in value]
@@ -685,78 +848,3 @@ def serialize_value(plan: TypePlan, value: Any) -> Any:
         vals, _ = serialize_scope(plan.struct_plan, value)
         return vals
     return value
-
-
-def run_python_validators(
-    plan: ScopePlan,
-    instance: Any,
-    path: list[str] | None = None,
-) -> list[Issue]:
-    """Recursively executes Python-side custom `validate` callbacks on `instance`."""
-    cur_path = [] if path is None else path
-    issues: list[Issue] = []
-
-    for flat in plan.flattened:
-        sub_inst = getattr(instance, flat.attr_name)
-        issues.extend(run_python_validators(flat.sub_plan, sub_inst, cur_path))
-
-    for binding in plan.fields:
-        val = getattr(instance, binding.attr_name)
-        field_path = [*cur_path, binding.key_name]
-        if binding.validator is not None:
-            try:
-                res = binding.validator(val)
-                if isinstance(res, str) and res:
-                    issues.append(Issue("validation", res, path=tuple(field_path)))
-            except Exception as exc:  # noqa: BLE001
-                issues.append(Issue("validation", str(exc), path=tuple(field_path)))
-        issues.extend(_validate_nested_value(binding.type_plan, val, field_path))
-
-    if plan.subcommand_attr is not None:
-        sub_inst = getattr(instance, plan.subcommand_attr)
-        if sub_inst is not None:
-            for variant in plan.subcommands:
-                if type(sub_inst) is variant.cls or isinstance(sub_inst, variant.cls):
-                    issues.extend(
-                        run_python_validators(
-                            variant.scope, sub_inst, [*cur_path, variant.config_key]
-                        )
-                    )
-                    break
-
-    return issues
-
-
-def _validate_nested_value(
-    plan: TypePlan, value: Any, path: list[str]
-) -> list[Issue]:
-    if value is None:
-        return []
-    if plan.kind == "optional":
-        assert plan.inner is not None
-        return _validate_nested_value(plan.inner, value, path)
-    if plan.kind == "secret":
-        assert plan.inner is not None
-        inner = value.expose() if isinstance(value, Secret) else value
-        return _validate_nested_value(plan.inner, inner, path)
-    if plan.kind == "list":
-        assert plan.inner is not None
-        out: list[Issue] = []
-        for idx, item in enumerate(value):
-            out.extend(_validate_nested_value(plan.inner, item, [*path, str(idx)]))
-        return out
-    if plan.kind == "map":
-        assert plan.inner is not None
-        out = []
-        for k, v in value.items():
-            out.extend(_validate_nested_value(plan.inner, v, [*path, str(k)]))
-        return out
-    if plan.kind == "tuple":
-        out = []
-        for idx, (ep, item) in enumerate(zip(plan.elems, value, strict=True)):
-            out.extend(_validate_nested_value(ep, item, [*path, str(idx)]))
-        return out
-    if plan.kind == "struct":
-        assert plan.struct_plan is not None
-        return run_python_validators(plan.struct_plan, value, path)
-    return []

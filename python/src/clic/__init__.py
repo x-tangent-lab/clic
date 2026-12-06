@@ -2,10 +2,19 @@
 multi-format configuration files, and TTY-safe interactive prompts from a
 single Python dataclass."""
 
-from .runtime import command, parse, subcommand, validate
+from .runtime import (
+    command,
+    parse,
+    parse_details,
+    parse_from,
+    subcommand,
+    validate,
+    variant,
+)
 from .types import (
     ClicError,
     Color,
+    ConfigFormat,
     Discover,
     Exit,
     Format,
@@ -14,8 +23,10 @@ from .types import (
     Meta,
     Opt,
     Outcome,
+    ParseOptions,
     Parsed,
     Path,
+    Prompter,
     Run,
     Secret,
     Verbosity,
@@ -28,6 +39,7 @@ from .types import (
 __all__ = [
     "ClicError",
     "Color",
+    "ConfigFormat",
     "Discover",
     "Exit",
     "Format",
@@ -36,8 +48,10 @@ __all__ = [
     "Meta",
     "Opt",
     "Outcome",
+    "ParseOptions",
     "Parsed",
     "Path",
+    "Prompter",
     "Run",
     "Secret",
     "Verbosity",
@@ -47,6 +61,9 @@ __all__ = [
     "opt",
     "ordered",
     "parse",
+    "parse_details",
+    "parse_from",
     "subcommand",
     "validate",
+    "variant",
 ]
