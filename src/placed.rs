@@ -11,14 +11,14 @@ use serde::de::{SeqAccess, Visitor};
 
 /// The name under which a text is asked for with the place where it was
 /// written. A reader that does not know the name gives the text alone.
-pub(crate) const WRITTEN: &str = "$cli_support::written";
+pub(crate) const WRITTEN: &str = "$clic::written";
 
 /// Reads a text, with the folder where a path that it gives without a root
 /// starts. That folder is known when the text comes from a chain of
 /// arguments, and is `None` when it is read from anything else.
 ///
 /// It is for a key that may hold a path of the host, in a description that
-/// `serde` derives: `#[serde(deserialize_with = "cli_support::written")]`.
+/// `serde` derives: `#[serde(deserialize_with = "clic::written")]`.
 pub fn written<'de, D: Deserializer<'de>>(data: D) -> Result<(String, Option<PathBuf>), D::Error> {
     data.deserialize_newtype_struct(WRITTEN, Text)
 }

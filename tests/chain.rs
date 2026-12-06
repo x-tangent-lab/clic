@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 
-use cli_support::described;
+use clic::described;
 use serde::{Deserialize, Serialize};
 use toml::Value;
 
@@ -30,7 +30,7 @@ struct Described {
     /// Things that have keys, which a file names.
     things: Vec<Thing>,
     input: Input,
-    #[serde(deserialize_with = "cli_support::path")]
+    #[serde(deserialize_with = "clic::path")]
     folder: PathBuf,
 }
 
@@ -196,7 +196,7 @@ struct Case(PathBuf);
 
 impl Case {
     fn new(name: &str) -> Case {
-        let folder = env::temp_dir().join(format!("cli-support-{name}-{}", process::id()));
+        let folder = env::temp_dir().join(format!("clic-{name}-{}", process::id()));
         fs::create_dir_all(folder.join("sub")).unwrap();
         Case(folder)
     }
@@ -230,12 +230,12 @@ fn a_description_is_read_the_same_whichever_way_it_is_written() {
     let line = |(path, value): &(String, String)| format!("{path} = {value}\n");
     let operations: Vec<String> = said.iter().map(|line| operation(line, &value)).collect();
 
-    let read: Described = cli_support::described(&operations).unwrap();
+    let read: Described = clic::described(&operations).unwrap();
     assert_eq!(read, described);
 
     let whole: String = said.iter().map(line).collect();
     let file = case.file("whole.toml", &whole);
-    let read: Described = cli_support::described([&file]).unwrap();
+    let read: Described = clic::described([&file]).unwrap();
     assert_eq!(read, described);
 
     // Each way of cutting it in two: the start in a file, the rest after.
@@ -243,7 +243,7 @@ fn a_description_is_read_the_same_whichever_way_it_is_written() {
         let start: String = said[..cut].iter().map(line).collect();
         let mut chain = vec![case.file("start.toml", &start)];
         chain.extend(operations[cut..].iter().cloned());
-        let read: Described = cli_support::described(&chain).unwrap();
+        let read: Described = clic::described(&chain).unwrap();
         assert_eq!(read, described, "cut at {cut}");
     }
 }
@@ -365,18 +365,18 @@ fn a_list_of_things_that_have_keys_is_refused() {
 fn a_path_starts_where_it_is_written() {
     #[derive(Debug, Deserialize)]
     struct Paths {
-        #[serde(deserialize_with = "cli_support::path")]
+        #[serde(deserialize_with = "clic::path")]
         first: PathBuf,
-        #[serde(deserialize_with = "cli_support::path")]
+        #[serde(deserialize_with = "clic::path")]
         second: PathBuf,
-        #[serde(deserialize_with = "cli_support::path")]
+        #[serde(deserialize_with = "clic::path")]
         typed: PathBuf,
-        #[serde(deserialize_with = "cli_support::path")]
+        #[serde(deserialize_with = "clic::path")]
         rooted: PathBuf,
         listed: Vec<Vec<Listed>>,
     }
     #[derive(Debug, PartialEq, Deserialize)]
-    struct Listed(#[serde(deserialize_with = "cli_support::path")] PathBuf);
+    struct Listed(#[serde(deserialize_with = "clic::path")] PathBuf);
     let case = Case::new("paths");
     let first = case.file("first.toml", "first = 'here'\nsecond = 'replaced'\n");
     let second = case.file(
