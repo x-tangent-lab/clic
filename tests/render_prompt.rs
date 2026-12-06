@@ -5,14 +5,18 @@
 #![cfg(feature = "derive")]
 
 use std::collections::VecDeque;
+#[cfg(any(feature = "json", all(feature = "serde", feature = "toml")))]
 use std::fs;
 use std::io;
+#[cfg(any(feature = "json", all(feature = "serde", feature = "toml")))]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+#[cfg(any(feature = "json", all(feature = "serde", feature = "toml")))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clic::{Clic, ErrorKind, Outcome, ParseOptions, Prompter, Secret, exit};
 
+#[cfg(any(feature = "json", all(feature = "serde", feature = "toml")))]
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -485,7 +489,7 @@ fn interactive_prompting_handles_missing_fields_reprompting_secrets_subcommands_
     assert!(log_no.lock().unwrap().prompts.is_empty());
 }
 
-#[cfg(feature = "serde")]
+#[cfg(all(feature = "serde", feature = "toml"))]
 #[test]
 fn serde_bridge_deserializes_custom_serde_types_with_provenance() {
     use clic::Serde;

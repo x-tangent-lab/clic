@@ -8,7 +8,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clic::{Clic, Color, ErrorKind, LogLevel, Outcome, ParseOptions, Secret, Verbosity};
+#[cfg(all(feature = "toml", feature = "json"))]
+use clic::LogLevel;
+use clic::{Clic, Color, ErrorKind, Outcome, ParseOptions, Secret, Verbosity};
 
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -477,6 +479,7 @@ struct CustomPrefixCli {
     label: String,
 }
 
+#[cfg(feature = "toml")]
 #[derive(Debug, PartialEq, Clic)]
 #[clic(name = "cfgonly")]
 struct ConfigOnlyInteractiveCli {
