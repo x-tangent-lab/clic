@@ -200,3 +200,13 @@ assert!(!stdout.contains("raw-secret"));
 | `completions` | On | `--completions <bash\|zsh\|fish>` shell completion scripts |
 | `yaml` | Off | `.yaml` / `.yml` config files via `saphyr` |
 | `serde` | Off | `clic::Serde<T>` adapter for `serde::Deserialize` types |
+
+## Documentation & Runnable Examples
+
+- Build and open the full API and attribute reference with `rustdoc`:
+  `cargo doc --all-features --no-deps --open`
+- Run the interactive CLI demos from a terminal:
+  `cargo run --example demo -- --help`
+  `cargo run --example custom_format -- --help`
+- Run all integration tests, doc examples, and example tests:
+  `cargo test --workspace --all-features && cargo test --examples`

@@ -36,3 +36,11 @@ clic-derive = { workspace = true, optional = true }
 saphyr = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 toml = { workspace = true, features = ["parse", "std"], optional = true }
+
+[[example]]
+name = "demo"
+required-features = ["derive", "toml", "json"]
+
+[[example]]
+name = "custom_format"
+required-features = ["derive"]
