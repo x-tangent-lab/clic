@@ -406,6 +406,54 @@ fn a_path_starts_where_it_is_written() {
     let read: Paths = described([&first, &second, "typed=x", "listed=[['out']]"]).unwrap();
     let out = Listed(env::current_dir().unwrap().join("out"));
     assert_eq!(read.listed, [[out]]);
+
+    // `clic::written` exposes the raw string and base folder apart, and rejects non-strings.
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Written {
+        #[serde(deserialize_with = "clic::written")]
+        from_file: (String, Option<PathBuf>),
+        #[serde(deserialize_with = "clic::written")]
+        from_op: (String, Option<PathBuf>),
+    }
+    let notes = case.file("sub/notes.toml", "from_file = 'rel/item'\n");
+    let read: Written = described([&notes, "from_op=arg/item"]).unwrap();
+    assert_eq!(
+        read.from_file,
+        ("rel/item".into(), Some(case.0.join("sub")))
+    );
+    assert_eq!(
+        read.from_op,
+        ("arg/item".into(), Some(env::current_dir().unwrap()))
+    );
+    let bad = case.file(
+        "bad_written.toml",
+        "from_file = ['a', '/etc']\nfrom_op = 'x'\n",
+    );
+    assert!(described::<Written>([&bad]).is_err());
+
+    // Non-UTF-8 directory paths pass through losslessly on Unix.
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = case.0.join(OsStr::from_bytes(b"dir-\xff-raw"));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cfg.toml");
+        fs::write(&file, "from_file = 'leaf'\nfrom_op = 'x'\n").unwrap();
+        let read: Written = described([&file]).unwrap();
+        assert_eq!(read.from_file, ("leaf".into(), Some(dir.clone())));
+
+        #[derive(Debug, Deserialize)]
+        struct OnePath {
+            #[serde(deserialize_with = "clic::path")]
+            from_file: PathBuf,
+            #[serde(rename = "from_op")]
+            _ignored: String,
+        }
+        let read: OnePath = described([&file]).unwrap();
+        assert_eq!(read.from_file, dir.join("leaf"));
+    }
 }
 
 /// What is wrong is said after the file or the argument that wrote it,

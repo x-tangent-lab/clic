@@ -11,16 +11,16 @@
 use std::fmt::{self, Display};
 use std::rc::Rc;
 
-use serde::de::value::{SeqDeserializer, StrDeserializer};
+use serde::de::value::StrDeserializer;
 use serde::de::{
     self, DeserializeSeed, EnumAccess, Error as _, IntoDeserializer, MapAccess, SeqAccess,
     Unexpected, VariantAccess, Visitor,
 };
-use serde::{Deserialize, Deserializer, forward_to_deserialize_any};
+use serde::{Deserialize, Deserializer};
 use toml::de::ValueDeserializer;
 
 use crate::chain::{Entry, Node, Origin, Table};
-use crate::placed::WRITTEN;
+use crate::placed::{self, WRITTEN};
 
 /// What is wrong in a chain, for the description that was asked.
 #[derive(Debug)]
@@ -115,8 +115,8 @@ impl<'a> Reader<'a> {
         match &self.0.node {
             Node::Typed(typed) => Ok(typed.clone()),
             Node::Toml(text) => String::deserialize(self.toml(text)?).map_err(from_toml),
-            Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &"a text")),
-            Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &"a text")),
+            Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &"a string")),
+            Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &"a string")),
         }
     }
 }
@@ -264,10 +264,9 @@ impl<'de> Deserializer<'de> for Reader<'de> {
         if name != WRITTEN {
             return visitor.visit_newtype_struct(self);
         }
-        // A text that is asked for with where it was written.
-        let folder = self.0.from.folder.to_string_lossy();
-        let placed = [self.text()?, folder.into_owned()];
-        visitor.visit_newtype_struct(Placed(placed))
+        // A string that is asked for with where it was written.
+        let text = self.text()?;
+        placed::with_folder(self.0.from.folder.clone(), || visitor.visit_string(text))
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
@@ -417,23 +416,5 @@ impl<'de> VariantAccess<'de> for Reader<'de> {
         visitor: V,
     ) -> Result<V::Value, Wrong> {
         self.deserialize_map(visitor)
-    }
-}
-
-/// A text with the folder where a path that it gives without a root
-/// starts, which are read as a list of the two.
-struct Placed([String; 2]);
-
-impl<'de> Deserializer<'de> for Placed {
-    type Error = Wrong;
-
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
-        visitor.visit_seq(SeqDeserializer::<_, Wrong>::new(self.0.into_iter()))
-    }
-
-    forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
-        option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum
-        identifier ignored_any
     }
 }

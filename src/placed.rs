@@ -1,20 +1,55 @@
-//! A text with the place where it was written, for a description that holds
+//! A string with the folder where it was written, for a description that holds
 //! a path: one that has no root starts at the folder of the file that gives
-//! it, or at the folder that the command works in when an argument gives
-//! it.
+//! it, or at the folder that the command works in when an argument gives it.
 
+#[cfg(feature = "chain")]
+use std::cell::Cell;
 use std::fmt;
 use std::path::PathBuf;
 
 use serde::Deserializer;
-use serde::de::{SeqAccess, Visitor};
+use serde::de::Visitor;
 
-/// The name under which a text is asked for with the place where it was
-/// written. A reader that does not know the name gives the text alone.
+/// The name under which a string is asked for with the folder where it was
+/// written. A reader that does not know the name gives the string alone.
 pub(crate) const WRITTEN: &str = "$clic::written";
 
-/// Reads a text, with the folder where a path that it gives without a root
-/// starts. That folder is known when the text comes from a chain of
+#[cfg(feature = "chain")]
+thread_local! {
+    /// The folder of the entry currently handed to [`Text`] by the chain
+    /// reader. Set only for the duration of that call so no other deserializer
+    /// can spoof a folder and non-UTF-8 paths pass through losslessly.
+    static FOLDER: Cell<Option<PathBuf>> = const { Cell::new(None) };
+}
+
+/// Runs `read` with `folder` available to [`Text`], restoring the previous
+/// slot value on exit.
+#[cfg(feature = "chain")]
+pub(crate) fn with_folder<T>(folder: PathBuf, read: impl FnOnce() -> T) -> T {
+    struct Reset(Option<PathBuf>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FOLDER.with(|slot| slot.set(self.0.take()));
+        }
+    }
+    let previous = FOLDER.with(|slot| slot.replace(Some(folder)));
+    let _reset = Reset(previous);
+    read()
+}
+
+fn take_folder() -> Option<PathBuf> {
+    #[cfg(feature = "chain")]
+    {
+        FOLDER.with(Cell::take)
+    }
+    #[cfg(not(feature = "chain"))]
+    {
+        None
+    }
+}
+
+/// Reads a string, with the folder where a path that it gives without a root
+/// starts. That folder is known when the string comes from a chain of
 /// arguments, and is `None` when it is read from anything else.
 ///
 /// It is for a key that may hold a path of the host, in a description that
@@ -33,31 +68,25 @@ pub fn path<'de, D: Deserializer<'de>>(data: D) -> Result<PathBuf, D::Error> {
     })
 }
 
-/// Reads a text alone, or a list of a text and of a folder.
+/// Reads a string, taking the folder set by the chain reader if any.
 struct Text;
 
 impl<'de> Visitor<'de> for Text {
     type Value = (String, Option<PathBuf>);
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a text")
+        formatter.write_str("a string")
     }
 
     fn visit_newtype_struct<D: Deserializer<'de>>(self, data: D) -> Result<Self::Value, D::Error> {
-        data.deserialize_any(self)
+        data.deserialize_string(self)
     }
 
     fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
-        Ok((text.to_owned(), None))
+        Ok((text.to_owned(), take_folder()))
     }
 
     fn visit_string<E>(self, text: String) -> Result<Self::Value, E> {
-        Ok((text, None))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut placed: A) -> Result<Self::Value, A::Error> {
-        let missing = || <A::Error as serde::de::Error>::custom("a text is missing");
-        let text = placed.next_element()?.ok_or_else(missing)?;
-        Ok((text, placed.next_element()?))
+        Ok((text, take_folder()))
     }
 }
