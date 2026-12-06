@@ -1,4 +1,11 @@
-#![doc = include_str!("../README.md")]
+#![cfg_attr(
+    all(feature = "derive", feature = "toml", feature = "json"),
+    doc = include_str!("../README.md")
+)]
+#![cfg_attr(
+    not(all(feature = "derive", feature = "toml", feature = "json")),
+    doc = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework."
+)]
 
 pub mod cli;
 pub mod env;

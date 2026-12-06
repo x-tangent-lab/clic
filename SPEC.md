@@ -226,15 +226,17 @@ A subcommand `enum` derives `Clic`:
 Two-crate workspace presenting one public library (`clic`):
 
 - `clic` (root crate):
-  - `src/lib.rs`: public entrypoints, `Clic` trait (and re-exported `#[derive(Clic)]`), `Parsed`, `Outcome`, `ParseOptions`, `ordered`.
+  - `src/lib.rs`: public exports, `Parsed`, `Outcome`, `ordered`, and re-exported `#[derive(Clic)]`.
+  - `src/run.rs`: `Clic` trait (`parse`, `parse_details`, `parse_from`, `parse_with`), `ParseOptions`, and the unified layering pipeline.
   - `src/error.rs`: `Error`, `ErrorKind`, `Issue`, `Warning`, `suggest`, and `exit`.
   - `src/tree.rs`: format-agnostic origin-tracked tree (`Table`, `Entry`, `Node`, `Scalar`, `Origin`, `SourceKind`), merging, path formatting/parsing, and list-of-tables validation.
-  - `src/schema.rs`: runtime schema representation (`CommandSpec`, `FieldSpec`, `SubcommandSpec`, `TypeSpec`, `VariantSpec`, `Constraint`, `SourceRule`, `Discover`, `MetaConfig`).
-  - `src/value.rs`: `Value` trait, `ReadCtx`, built-in readers, `Path`, `Written`, `Secret<T>`, and constraint checks.
-  - `src/format/`: `ConfigFormat`, discovery, `toml.rs`, zero-dep `json.rs`, optional `yaml.rs` (Milestone 2).
-  - `src/cli.rs`, `src/env.rs`, `src/packs.rs`: hybrid CLI parser, env mapper, and standard option packs (Milestone 3).
-  - `derive/` (`clic-derive`): zero-dependency `proc_macro` crate implementing `#[derive(Clic)]` (Milestone 4).
-  - `src/render.rs`, `src/prompt.rs`: `--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`, and `Prompter` / `TerminalPrompter` (Milestone 5).
+  - `src/schema.rs`: runtime schema representation (`CommandSpec`, `FieldSpec`, `SubcommandSpec`, `TypeSpec`, `VariantSpec`, `Constraint`, `SourceRule`, `Discover`, `MetaConfig`) and compile-time `assert_valid_spec`.
+  - `src/value.rs`: `Value`, `Flatten`, `Subcommand`, `SubcommandField`, `CheckConstraints`, `ReadCtx`, built-in readers, `Path`, `Written`, and `Secret<T>`.
+  - `src/format/`: `ConfigFormat`, `FormatRegistry`, discovery, `toml.rs`, zero-dep `json.rs`, and optional `yaml.rs`.
+  - `src/cli.rs`, `src/env.rs`, `src/packs.rs`: hybrid CLI parser, env mapper, and standard option packs (`Verbosity`/`LogLevel`, `Color`, `Format`).
+  - `src/render.rs`, `src/prompt.rs`: `--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`, and `Prompter` / `TerminalPrompter`.
+  - `src/serde_bridge.rs`: optional `clic::Serde<T>` adapter behind feature `serde`.
+- `derive/` (`clic-derive`): zero-dependency `proc_macro` crate implementing `#[derive(Clic)]`.
 - Features: `derive` (default), `toml` (default), `json` (default), `interactive` (default), `completions` (default), `yaml` (opt-in), `serde` (opt-in).
 
 ---
