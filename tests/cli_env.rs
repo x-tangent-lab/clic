@@ -1,0 +1,696 @@
+//! Tests for the schema-guided hybrid CLI parser, environment variable mapper
+//! (with warnings and `strict_env`), and opt-in standard option packs.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use clic::cli::{MetaAction, apply_cli_ops, parse_args};
+use clic::env::parse_env;
+use clic::schema::{
+    CommandSpec, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig, PromptMode, SourceRule,
+    SubcommandSpec, TypeSpec,
+};
+use clic::tree::{Entry, Node, Origin, Scalar, Table, lay};
+use clic::value::ReadCtx;
+use clic::{Color, ErrorKind, Format, LogLevel, Value, Verbosity};
+
+const FORWARD_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        name: "listen",
+        long: "listen",
+        short: None,
+        doc: "Listen address",
+        type_spec: TypeSpec::String,
+        required: true,
+        default_display: None,
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    },
+    FieldSpec {
+        name: "to",
+        long: "to",
+        short: None,
+        doc: "Target address",
+        type_spec: TypeSpec::String,
+        required: true,
+        default_display: None,
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    },
+];
+
+const FORWARD_SPEC: TypeSpec = TypeSpec::Struct(FORWARD_FIELDS);
+const STRING_SPEC: TypeSpec = TypeSpec::String;
+
+const ROOT_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        name: "work_dir",
+        long: "work-dir",
+        short: Some('w'),
+        doc: "Working directory",
+        type_spec: TypeSpec::Path,
+        required: false,
+        default_display: None,
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    },
+    FieldSpec {
+        name: "verbose",
+        long: "verbose",
+        short: Some('v'),
+        doc: "Increase verbosity",
+        type_spec: TypeSpec::Integer("u8"),
+        required: false,
+        default_display: Some("0"),
+        positional: false,
+        variadic: false,
+        countable: true,
+        env: EnvBinding::Disabled,
+        source: SourceRule::CliOnly,
+        prompt: PromptMode::Never,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &["quiet"],
+        requires: &[],
+    },
+    FieldSpec {
+        name: "quiet",
+        long: "quiet",
+        short: Some('q'),
+        doc: "Quiet output",
+        type_spec: TypeSpec::Bool,
+        required: false,
+        default_display: Some("false"),
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Never,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &["verbose"],
+        requires: &[],
+    },
+    FieldSpec {
+        name: "api_token",
+        long: "api-token",
+        short: None,
+        doc: "Custom env token",
+        type_spec: TypeSpec::String,
+        required: false,
+        default_display: None,
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Custom("CUSTOM_API_TOKEN"),
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: true,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    },
+];
+
+const SERVE_FIELDS: &[FieldSpec] = &[
+    FieldSpec {
+        name: "port",
+        long: "port",
+        short: Some('p'),
+        doc: "Port number",
+        type_spec: TypeSpec::Integer("u16"),
+        required: false,
+        default_display: Some("8080"),
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    },
+    FieldSpec {
+        name: "strict",
+        long: "strict",
+        short: Some('s'),
+        doc: "Strict mode",
+        type_spec: TypeSpec::Bool,
+        required: false,
+        default_display: Some("false"),
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    },
+    FieldSpec {
+        name: "allow",
+        long: "allow",
+        short: None,
+        doc: "Allowed origins",
+        type_spec: TypeSpec::List(&STRING_SPEC),
+        required: false,
+        default_display: None,
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    },
+    FieldSpec {
+        name: "forwards",
+        long: "forwards",
+        short: None,
+        doc: "Named port forwards",
+        type_spec: TypeSpec::Map(&FORWARD_SPEC),
+        required: false,
+        default_display: None,
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    },
+    FieldSpec {
+        name: "files",
+        long: "",
+        short: None,
+        doc: "Input files",
+        type_spec: TypeSpec::List(&STRING_SPEC),
+        required: false,
+        default_display: None,
+        positional: true,
+        variadic: true,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    },
+];
+
+const CHECK_FIELDS: &[FieldSpec] = &[FieldSpec {
+    name: "target",
+    long: "target",
+    short: None,
+    doc: "Target file",
+    type_spec: TypeSpec::Path,
+    required: true,
+    default_display: None,
+    positional: true,
+    variadic: false,
+    countable: false,
+    env: EnvBinding::Default,
+    source: SourceRule::Any,
+    prompt: PromptMode::Inherit,
+    secret: false,
+    allow_cli: false,
+    hidden: false,
+    constraints: &[],
+    conflicts_with: &[],
+    requires: &[],
+}];
+
+const SPEC: CommandSpec = CommandSpec {
+    name: "mytool",
+    version: Some("1.0.0"),
+    about: "Test CLI",
+    env_prefix: EnvPrefix::Auto,
+    strict_env: false,
+    discover: Discover::NONE,
+    config_name: None,
+    interactive: false,
+    meta: MetaConfig::DEFAULT,
+    fields: ROOT_FIELDS,
+    subcommands: &[
+        SubcommandSpec {
+            name: "serve",
+            config_key: "serve",
+            about: "Start server",
+            fields: SERVE_FIELDS,
+            subcommands: &[],
+            subcommand_required: false,
+        },
+        SubcommandSpec {
+            name: "check",
+            config_key: "check",
+            about: "Check config",
+            fields: CHECK_FIELDS,
+            subcommands: &[],
+            subcommand_required: false,
+        },
+    ],
+    subcommand_required: true,
+};
+
+fn os_args(items: &[&str]) -> Vec<OsString> {
+    items.iter().map(OsString::from).collect()
+}
+
+#[test]
+fn cli_parser_handles_hybrid_flags_negation_dotted_overrides_unset_and_positionals() {
+    let cwd = Path::new("/work");
+    let parsed = parse_args(
+        &SPEC,
+        &os_args(&[
+            "-c",
+            "base.toml",
+            "-vv",
+            "serve",
+            "-p9090",
+            "--work-dir",
+            "data",
+            "--strict",
+            "--no-strict",
+            "--allow",
+            "a",
+            "--allow=b",
+            "--forwards.web.listen=0.0.0.0:80",
+            "--forwards.web.to",
+            "127.0.0.1:9090",
+            "--unset",
+            "forwards.old",
+            "--",
+            "-dash-file.txt",
+            "second.txt",
+        ]),
+        cwd,
+    )
+    .unwrap();
+
+    assert_eq!(parsed.subcommands, ["serve"]);
+    assert_eq!(parsed.config_files, [PathBuf::from("base.toml")]);
+    assert!(parsed.meta.is_none());
+
+    // Pre-seed tree with inherited `forwards.old` and `allow` to verify `--unset` and list replacement.
+    let mut tree = Table::new();
+    let cfg = Origin::file("base.toml", PathBuf::from("/cfg"), String::new());
+    let mut old_fwd = Table::new();
+    old_fwd.insert(
+        "listen".into(),
+        Entry::new(
+            Node::Scalar(Scalar::String("old".into())),
+            cfg.clone(),
+            None,
+        ),
+    );
+    let mut fwds = Table::new();
+    fwds.insert(
+        "old".into(),
+        Entry::new(Node::Table(old_fwd), cfg.clone(), None),
+    );
+    let mut serve_tbl = Table::new();
+    serve_tbl.insert(
+        "forwards".into(),
+        Entry::new(Node::Table(fwds), cfg.clone(), None),
+    );
+    serve_tbl.insert(
+        "allow".into(),
+        Entry::new(
+            Node::List(vec![Entry::new(
+                Node::Scalar(Scalar::String("inherited".into())),
+                cfg.clone(),
+                None,
+            )]),
+            cfg.clone(),
+            None,
+        ),
+    );
+    tree.insert(
+        "serve".into(),
+        Entry::new(Node::Table(serve_tbl), cfg, None),
+    );
+
+    apply_cli_ops(&mut tree, parsed.ops).unwrap();
+
+    let mut ctx = ReadCtx::new();
+    assert_eq!(u8::read(&tree["verbose"], &mut ctx), Some(2));
+    assert_eq!(
+        clic::Path::read(&tree["work_dir"], &mut ctx),
+        Some(clic::Path::from("/work/data"))
+    );
+    let Node::Table(serve) = &tree["serve"].node else {
+        panic!("expected serve table");
+    };
+    assert_eq!(u16::read(&serve["port"], &mut ctx), Some(9090));
+    assert_eq!(bool::read(&serve["strict"], &mut ctx), Some(false));
+    assert_eq!(
+        Vec::<String>::read(&serve["allow"], &mut ctx),
+        Some(vec!["a".into(), "b".into()])
+    );
+    assert_eq!(
+        Vec::<String>::read(&serve["files"], &mut ctx),
+        Some(vec!["-dash-file.txt".into(), "second.txt".into()])
+    );
+    let Node::Table(forwards) = &serve["forwards"].node else {
+        panic!("expected forwards table");
+    };
+    assert!(!forwards.contains_key("old"));
+    let Node::Table(web) = &forwards["web"].node else {
+        panic!("expected web table");
+    };
+    assert_eq!(
+        String::read(&web["to"], &mut ctx),
+        Some("127.0.0.1:9090".into())
+    );
+    assert!(ctx.finish().is_ok());
+}
+
+#[test]
+fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
+    let cwd = Path::new("/work");
+
+    // Help captures active subcommand path.
+    let help = parse_args(&SPEC, &os_args(&["serve", "--help"]), cwd).unwrap();
+    assert_eq!(
+        help.meta,
+        Some(MetaAction::Help {
+            subcommand_path: vec!["serve".into()]
+        })
+    );
+
+    // Version and completions.
+    let ver = parse_args(&SPEC, &os_args(&["-V"]), cwd).unwrap();
+    assert_eq!(ver.meta, Some(MetaAction::Version));
+    let comp = parse_args(&SPEC, &os_args(&["--completions", "zsh"]), cwd).unwrap();
+    assert_eq!(
+        comp.meta,
+        Some(MetaAction::Completions {
+            shell: "zsh".into()
+        })
+    );
+
+    // Space-separated optional format after `--print-config`.
+    let spaced = parse_args(&SPEC, &os_args(&["--print-config", "json", "serve"]), cwd).unwrap();
+    assert_eq!(
+        spaced.meta,
+        Some(MetaAction::PrintConfig {
+            format: Some("json".into())
+        })
+    );
+    assert_eq!(spaced.subcommands, ["serve"]);
+
+    // Namespaced meta_prefix (`--clic-interactive`, `--clic-print-config=json`).
+    let prefixed = CommandSpec {
+        meta: MetaConfig {
+            prefix: Some("clic"),
+            ..MetaConfig::DEFAULT
+        },
+        ..SPEC
+    };
+    let res = parse_args(
+        &prefixed,
+        &os_args(&["--clic-interactive", "--clic-print-config=json", "serve"]),
+        cwd,
+    )
+    .unwrap();
+    assert_eq!(res.interactive, Some(true));
+    assert_eq!(
+        res.meta,
+        Some(MetaAction::PrintConfig {
+            format: Some("json".into())
+        })
+    );
+
+    // Unknown option and unknown subcommand give nearest-match suggestions.
+    let bad_opt = parse_args(&SPEC, &os_args(&["serve", "--prot", "80"]), cwd).unwrap_err();
+    assert_eq!(bad_opt.kind(), ErrorKind::Usage);
+    assert!(
+        bad_opt.to_string().contains("did you mean `--port`"),
+        "{bad_opt}"
+    );
+
+    let bad_sub = parse_args(&SPEC, &os_args(&["sevre"]), cwd).unwrap_err();
+    assert_eq!(bad_sub.kind(), ErrorKind::Usage);
+    assert!(
+        bad_sub.to_string().contains("did you mean `serve`"),
+        "{bad_sub}"
+    );
+}
+
+#[test]
+fn env_mapper_resolves_nested_maps_ignores_siblings_warns_by_default_and_errors_in_strict_mode() {
+    let cwd = Path::new("/work");
+    let joined_configs = std::env::join_paths(["a.toml", "b.json"]).unwrap();
+    let mut vars = vec![
+        (
+            OsString::from("CUSTOM_API_TOKEN"),
+            OsString::from("secret-123"),
+        ),
+        (OsString::from("MYTOOL_CONFIG"), joined_configs),
+        (OsString::from("MYTOOL_WORK_DIR"), OsString::from("env-dir")),
+        (OsString::from("MYTOOL_SERVE__PORT"), OsString::from("7000")),
+        (
+            OsString::from("MYTOOL_SERVE__FORWARDS__WEB__TO"),
+            OsString::from("127.0.0.1:7000"),
+        ),
+        // Sibling subcommand var: must NOT warn when running `serve`.
+        (
+            OsString::from("MYTOOL_CHECK__TARGET"),
+            OsString::from("file.toml"),
+        ),
+        // Unknown typo var: warns by default, errors in `strict_env`.
+        (OsString::from("MYTOOL_SERVE__PROT"), OsString::from("9999")),
+        // Unrelated env var: completely ignored.
+        (OsString::from("PATH"), OsString::from("/usr/bin")),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        // Non-UTF-8 path through CLI and env preserves bytes losslessly.
+        let raw_dir = OsString::from_vec(b"raw-\xff-dir".to_vec());
+        let cli_raw =
+            parse_args(&SPEC, &[OsString::from("--work-dir"), raw_dir.clone()], cwd).unwrap();
+        let mut raw_tree = Table::new();
+        apply_cli_ops(&mut raw_tree, cli_raw.ops).unwrap();
+        let mut ctx = ReadCtx::default();
+        let resolved = clic::Path::read(&raw_tree["work_dir"], &mut ctx).unwrap();
+        assert_eq!(resolved.as_os_str(), Path::new("/work").join(&raw_dir));
+        assert!(ctx.finish().is_ok());
+
+        let env_raw = parse_env(
+            &SPEC,
+            &[],
+            &[(OsString::from("MYTOOL_WORK_DIR"), raw_dir.clone())],
+            cwd,
+        )
+        .unwrap();
+        let mut ctx = ReadCtx::default();
+        let resolved = clic::Path::read(&env_raw.table["work_dir"], &mut ctx).unwrap();
+        assert_eq!(resolved.as_os_str(), Path::new("/work").join(&raw_dir));
+        assert!(ctx.finish().is_ok());
+    }
+    let _ = &mut vars;
+
+    let env_res = parse_env(&SPEC, &["serve".into()], &vars, cwd).unwrap();
+    assert_eq!(
+        env_res.config_files,
+        [PathBuf::from("a.toml"), PathBuf::from("b.json")]
+    );
+    assert_eq!(env_res.warnings.len(), 1, "{:?}", env_res.warnings);
+    assert!(
+        env_res.warnings[0]
+            .to_string()
+            .contains("did you mean `MYTOOL_SERVE__PORT`"),
+        "{}",
+        env_res.warnings[0]
+    );
+
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        String::read(&env_res.table["api_token"], &mut ctx),
+        Some("secret-123".into())
+    );
+    assert_eq!(
+        clic::Path::read(&env_res.table["work_dir"], &mut ctx),
+        Some(clic::Path::from("/work/env-dir"))
+    );
+    let Node::Table(serve) = &env_res.table["serve"].node else {
+        panic!("expected serve table");
+    };
+    assert_eq!(u16::read(&serve["port"], &mut ctx), Some(7000));
+    let Node::Table(forwards) = &serve["forwards"].node else {
+        panic!("expected forwards table");
+    };
+    let Node::Table(web) = &forwards["web"].node else {
+        panic!("expected lowercased web key");
+    };
+    assert_eq!(
+        String::read(&web["to"], &mut ctx),
+        Some("127.0.0.1:7000".into())
+    );
+    assert!(ctx.finish().is_ok());
+
+    // Strict mode turns unknown MYTOOL_* vars into hard errors.
+    let strict = CommandSpec {
+        strict_env: true,
+        ..SPEC
+    };
+    let err = parse_env(&strict, &["serve".into()], &vars, cwd).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Deserialize);
+    assert!(
+        err.to_string()
+            .contains("did you mean `MYTOOL_SERVE__PORT`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn standard_option_packs_resolve_verbosity_color_and_format() {
+    // Verbosity: `-vv` -> Debug, `-q` -> Quiet, conflict between `-v` and `-q`.
+    let cli = Origin::cli("-vv", PathBuf::from("/work"));
+    let mut tbl = Table::new();
+    tbl.insert(
+        "verbose".into(),
+        Entry::new(Node::Scalar(Scalar::Uint(2)), cli.clone(), None),
+    );
+    let mut ctx = ReadCtx::new();
+    let v = Verbosity::read_flattened(&tbl, &mut ctx).unwrap();
+    assert_eq!(v.level(), LogLevel::Debug);
+    assert!(ctx.finish().is_ok());
+
+    // `-v` + `-q` conflict produces a Validation error.
+    let mut conflict = Table::new();
+    conflict.insert(
+        "verbose".into(),
+        Entry::new(Node::Scalar(Scalar::Uint(1)), cli.clone(), None),
+    );
+    conflict.insert(
+        "quiet".into(),
+        Entry::new(Node::Scalar(Scalar::Bool(true)), cli.clone(), None),
+    );
+    let mut ctx = ReadCtx::new();
+    let _ = Verbosity::read_flattened(&conflict, &mut ctx);
+    let err = ctx.finish().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
+
+    // Explicit `verbosity = "trace"` when neither `-v` nor `-q` is set.
+    let mut explicit = Table::new();
+    explicit.insert(
+        "verbosity".into(),
+        Entry::new(Node::typed("trace"), cli.clone(), None),
+    );
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        Verbosity::read_flattened(&explicit, &mut ctx)
+            .unwrap()
+            .level(),
+        LogLevel::Trace
+    );
+    assert!(ctx.finish().is_ok());
+
+    // Color honors NO_COLOR and CLICOLOR_FORCE in Auto mode.
+    assert!(Color::Always.use_color_with(false, |_| Some("1".into())));
+    assert!(!Color::Never.use_color_with(true, |_| Some("1".into())));
+    assert!(Color::Auto.use_color_with(true, |_| None));
+    assert!(!Color::Auto.use_color_with(false, |_| None));
+    assert!(!Color::Auto.use_color_with(true, |k| (k == "NO_COLOR").then(|| "1".into())));
+    assert!(Color::Auto.use_color_with(false, |k| (k == "CLICOLOR_FORCE").then(|| "1".into())));
+    assert!(!Color::Auto.use_color_with(false, |k| (k == "CLICOLOR_FORCE").then(|| "0".into())));
+
+    // Format parses `text`/`json` and suggests on typos.
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        Format::read(
+            &Entry::new(Node::typed("json"), cli.clone(), None),
+            &mut ctx
+        ),
+        Some(Format::Json)
+    );
+    assert!(ctx.finish().is_ok());
+
+    let mut ctx = ReadCtx::new();
+    assert!(Format::read(&Entry::new(Node::typed("jsno"), cli, None), &mut ctx).is_none());
+    let err = ctx.finish().unwrap_err();
+    assert!(err.to_string().contains("did you mean `json`"), "{err}");
+
+    // Ensure layer precedence (env -> CLI) integrates cleanly via `lay`.
+    let mut env_tbl = Table::new();
+    let env_origin = Origin::env("APP_COLOR", PathBuf::from("/work"));
+    env_tbl.insert(
+        "color".into(),
+        Entry::new(Node::typed("never"), env_origin, None),
+    );
+    let mut cli_tbl: BTreeMap<String, Entry> = BTreeMap::new();
+    let cli_origin = Origin::cli("--color=always", PathBuf::from("/work"));
+    cli_tbl.insert(
+        "color".into(),
+        Entry::new(Node::typed("always"), cli_origin, None),
+    );
+    lay(&mut env_tbl, cli_tbl);
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        Color::read(&env_tbl["color"], &mut ctx),
+        Some(Color::Always)
+    );
+    assert!(ctx.finish().is_ok());
+}
