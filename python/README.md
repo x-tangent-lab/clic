@@ -77,7 +77,7 @@ $ python svc.py --completions bash
 ### 2. Payload value enums, custom formats, custom prompter, and live custom validation
 
 ```python
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated
 import clic
 
@@ -87,18 +87,14 @@ class Local:
     """Unit variant (0 fields)."""
 
 
-@clic.variant(newtype=True)
+@clic.variant(newtype=True)  # single-value newtype variant
 @dataclass
 class Remote:
-    """Single-value newtype variant."""
-
     url: str
 
 
 @dataclass
-class Ssh:
-    """Multi-field struct variant."""
-
+class Ssh:  # multi-field struct variant
     host: Annotated[str, clic.opt(non_empty=True)]
     port: Annotated[int, clic.opt(min=1, max=65535)] = 22
 
@@ -108,11 +104,11 @@ def must_be_even(n: int) -> None:
         raise ValueError(f"{n} must be even")
 
 
-@clic.command(name="job", interactive=True)
+@clic.command(name="job", interactive=True)  # TTY-safe interactive prompting
 @dataclass
 class Job:
-    workers: Annotated[int, clic.opt(min=2, max=16, validate=must_be_even)]
-    target: Local | Remote | Ssh = Local()
+    workers: Annotated[int, clic.opt(min=2, max=16, validate=must_be_even)]  # bounds + live custom validator
+    target: Local | Remote | Ssh = field(default_factory=Local)  # algebraic payload value enum
 ```
 
 Directly instantiated dataclasses run the exact same declarative, enum, cross-field, and custom checks via `job.validate()`.

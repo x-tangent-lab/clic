@@ -509,14 +509,15 @@ def test_process_entrypoint_and_readme_example(tmp_path: pathlib.Path) -> None:
     assert bad.returncode == clic_exit.USAGE
     assert "did you mean `--port`" in bad.stderr
 
-    # Run the first example directly from `python/README.md`.
+    # Run both examples directly from `python/README.md`.
     readme_path = pathlib.Path(__file__).resolve().parents[1] / "README.md"
     readme = readme_path.read_text(encoding="utf-8")
     marker = "```python\n"
-    start = readme.index(marker) + len(marker)
-    end = readme.index("\n```", start)
+    blocks = [chunk.split("\n```", 1)[0] for chunk in readme.split(marker)[1:]]
+    assert len(blocks) == 2
+
     example_file = tmp_path / "svc.py"
-    example_file.write_text(readme[start:end] + "\n", encoding="utf-8")
+    example_file.write_text(blocks[0] + "\n", encoding="utf-8")
 
     ex_run = subprocess.run(
         [
@@ -537,3 +538,21 @@ def test_process_entrypoint_and_readme_example(tmp_path: pathlib.Path) -> None:
     )
     assert ex_run.returncode == clic_exit.OK, ex_run.stderr
     assert ex_run.stdout.strip() == "debug <redacted> 9000 safe"
+
+    example2 = tmp_path / "job.py"
+    example2.write_text(
+        blocks[1]
+        + "\njob = Job(workers=4, target=Ssh(host='box', port=22))\n"
+        + "job.validate()\n"
+        + "print(job.target.host)\n",
+        encoding="utf-8",
+    )
+    ex2_run = subprocess.run(
+        [sys.executable, str(example2)],
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ex2_run.returncode == clic_exit.OK, ex2_run.stderr
+    assert ex2_run.stdout.strip() == "box"
