@@ -78,7 +78,7 @@ enum Action {
     version = "1.0.0",
     discover(system, user, walk_up, local),
     config_name = "gateway",
-    meta_prefix,
+    meta(prefix),
     interactive
 )]
 struct GatewayCli {

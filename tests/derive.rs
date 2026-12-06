@@ -1,5 +1,5 @@
 //! Integration tests for `#[derive(Clic)]`, the `Clic` orchestration
-//! pipeline, nested subcommands, value enums, validation, and `meta_prefix`.
+//! pipeline, nested subcommands, value enums, validation, `meta(...)`, and `overrides`.
 
 #![cfg(feature = "derive")]
 
@@ -465,14 +465,14 @@ struct OuterWithNestedInteractive {
 }
 
 #[derive(Debug, PartialEq, Clic)]
-#[clic(name = "prefixed", meta_prefix)]
+#[clic(name = "prefixed", meta(prefix))]
 struct PrefixedInteractiveCli {
-    /// User's own `--interactive` flag enabled via `meta_prefix` (`--clic-interactive`).
+    /// User's own `--interactive` flag enabled via `meta(prefix)` (`--clic-interactive`).
     interactive: bool,
 }
 
 #[derive(Debug, PartialEq, Clic)]
-#[clic(name = "custom", meta_prefix = "my")]
+#[clic(name = "custom", meta(prefix = "my"))]
 struct CustomPrefixCli {
     interactive: bool,
     #[clic(default = "a")]
@@ -488,7 +488,7 @@ struct ConfigOnlyInteractiveCli {
 }
 
 #[derive(Debug, PartialEq, Clic)]
-#[clic(name = "nointer", no_interactive)]
+#[clic(name = "nointer", meta(interactive = false))]
 struct OptOutInteractiveCli {
     interactive: bool,
 }
@@ -506,7 +506,7 @@ fn derive_meta_prefix_and_collision_resolutions() {
     };
     assert!(parsed.value.session.interactive);
 
-    // 2. Default `#[clic(meta_prefix)]` frees `--interactive` and moves built-in flags under `--clic-*`.
+    // 2. Default `#[clic(meta(prefix))]` frees `--interactive` and moves built-in flags under `--clic-*`.
     #[cfg(feature = "interactive")]
     let prefixed_args = ["--interactive", "--clic-no-interactive"];
     #[cfg(not(feature = "interactive"))]
@@ -518,7 +518,7 @@ fn derive_meta_prefix_and_collision_resolutions() {
     };
     assert!(parsed.value.interactive);
 
-    // 3. Custom `#[clic(meta_prefix = "my")]` moves `--unset` to `--my-unset`.
+    // 3. Custom `#[clic(meta(prefix = "my"))]` moves `--unset` to `--my-unset`.
     let custom = CustomPrefixCli::parse_from(
         [
             "--interactive",
@@ -536,7 +536,7 @@ fn derive_meta_prefix_and_collision_resolutions() {
     assert!(parsed.value.interactive);
     assert_eq!(parsed.value.label, "a");
 
-    // 4. `config_only` field named `interactive` works without `meta_prefix`.
+    // 4. `config_only` field named `interactive` works without `meta(prefix)`.
     #[cfg(feature = "toml")]
     {
         let dir = temp_dir("cfgonly");
@@ -554,7 +554,7 @@ fn derive_meta_prefix_and_collision_resolutions() {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // 5. `#[clic(no_interactive)]` opts out of built-in and lets user claim `--interactive`.
+    // 5. `#[clic(meta(interactive = false))]` opts out of built-in and lets user claim `--interactive`.
     let optout =
         OptOutInteractiveCli::parse_from(["--interactive"], Vec::<(&str, &str)>::new()).unwrap();
     let Outcome::Run(parsed) = optout else {
@@ -645,18 +645,16 @@ enum RootCmd {
 #[derive(Debug, PartialEq, Clic)]
 #[clic(
     name = "edgeapp",
-    no_short_help,
-    no_unset,
-    no_config_flag,
+    meta(short_help = false, unset = false, config = false),
     env_prefix = "EDGE_"
 )]
 struct EdgeCli {
-    /// Freed `-h` short flag via `no_short_help`.
+    /// Freed `-h` short flag via `meta(short_help = false)`.
     #[clic(short = 'h', default = "localhost")]
     host: String,
-    /// Freed `--unset` flag via `no_unset`.
+    /// Freed `--unset` flag via `meta(unset = false)`.
     unset: bool,
-    /// Freed `EDGE_CONFIG` env var via `no_config_flag`.
+    /// Freed `EDGE_CONFIG` env var via `meta(config = false)`.
     #[clic(default = "none")]
     config: String,
     /// `#[clic(count)]` implicitly defaults to 0 without explicit `default = 0`.
@@ -777,4 +775,366 @@ fn derive_edge_cases_cover_count_no_short_help_all_defaulted_nested_and_source_r
     }
     let err = BadDefault::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Validation);
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(
+    name = "renamed",
+    version = "2.0.0",
+    discover(local),
+    meta(
+        prefix = "my",
+        help = "usage",
+        version = "ver",
+        config = "cfg",
+        unset = "clear",
+        interactive = "ask",
+        print_config = "dump",
+        print_default_config = "init",
+        completions = "gen",
+    )
+)]
+struct RenamedMetaCli {
+    /// User fields claiming the original default built-in flag names.
+    #[clic(default = "none")]
+    help: String,
+    #[clic(default = "none")]
+    version: String,
+    #[clic(default = "none")]
+    config: String,
+    #[clic(default = "none")]
+    unset: String,
+    interactive: bool,
+    #[clic(default = "default-label")]
+    label: String,
+}
+
+#[test]
+fn derive_meta_renames_prefix_precedence_and_help_completions() {
+    // 1. Original names bind to user fields while renamed built-ins (`--clear`, `--my-no-config`, `--no-ask`) work.
+    let Outcome::Run(parsed) = RenamedMetaCli::parse_from(
+        [
+            "--help",
+            "user-help",
+            "--version",
+            "user-ver",
+            "--config",
+            "user-cfg",
+            "--unset",
+            "user-unset",
+            "--interactive",
+            "--label",
+            "temp",
+            "--clear",
+            "label",
+            "--my-no-config",
+            "--no-ask",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.help, "user-help");
+    assert_eq!(parsed.value.version, "user-ver");
+    assert_eq!(parsed.value.config, "user-cfg");
+    assert_eq!(parsed.value.unset, "user-unset");
+    assert!(parsed.value.interactive);
+    assert_eq!(parsed.value.label, "default-label");
+
+    // 2. Renamed `--ver`, `--usage`, `--dump`, `--init`, and `--gen` work and render new names.
+    let Outcome::Exit { stdout: ver, .. } =
+        RenamedMetaCli::parse_from(["--ver"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected version Exit");
+    };
+    assert_eq!(ver, "renamed 2.0.0\n");
+
+    let Outcome::Exit { stdout: help, .. } =
+        RenamedMetaCli::parse_from(["--usage"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    for expected in [
+        "-h, --usage",
+        "-V, --ver",
+        "-c, --cfg <file>",
+        "--my-no-config",
+        "--clear <path>",
+        "--ask",
+        "--no-ask",
+        "--dump [toml|json]",
+        "--init [toml|json]",
+    ] {
+        assert!(help.contains(expected), "missing `{expected}` in:\n{help}");
+    }
+
+    let Outcome::Exit { stdout: dump, .. } =
+        RenamedMetaCli::parse_from(["--dump", "--label", "live"], Vec::<(&str, &str)>::new())
+            .unwrap()
+    else {
+        panic!("expected dump Exit");
+    };
+    assert!(dump.contains("label = \"live\""), "{dump}");
+
+    let Outcome::Exit { stdout: init, .. } =
+        RenamedMetaCli::parse_from(["--init"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected init Exit");
+    };
+    assert!(init.contains("label = \"default-label\""), "{init}");
+
+    #[cfg(feature = "completions")]
+    for shell in ["bash", "zsh", "fish"] {
+        let Outcome::Exit { stdout: comp, .. } =
+            RenamedMetaCli::parse_from(["--gen", shell], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected completions Exit for {shell}");
+        };
+        for expected in [
+            "usage",
+            "ver",
+            "cfg",
+            "my-no-config",
+            "clear",
+            "ask",
+            "no-ask",
+            "dump",
+            "init",
+            "gen",
+        ] {
+            assert!(
+                comp.contains(expected),
+                "{shell} missing `{expected}`:\n{comp}"
+            );
+        }
+    }
+
+    // 3. `print_config = false` disables both print-config and print-default-config,
+    //    while explicit `print_default_config = "init"` keeps `--init`.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "pc", meta(print_config = false, print_default_config = "init"))]
+    struct PrintSplit {
+        print_config: bool,
+    }
+    let Outcome::Run(p) =
+        PrintSplit::parse_from(["--print-config"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert!(p.value.print_config);
+    let Outcome::Exit { stdout, .. } =
+        PrintSplit::parse_from(["--init"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(stdout.contains("print_config = false"), "{stdout}");
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct BareRoute {
+    #[clic(default = "127.0.0.1:80")]
+    target: String,
+    tls: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum BareCmd {
+    /// Run workers
+    Run {
+        #[clic(default = 2)]
+        workers: u16,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "bareapp", version = "1.0.0", overrides = "bare")]
+struct BareApp {
+    /// Listening port
+    #[clic(short = 'p', default = 8080)]
+    port: u16,
+    /// User fields that would otherwise collide with built-in flags
+    unset: Option<String>,
+    help: bool,
+    config: Option<String>,
+    interactive: bool,
+    /// Repeatable tags
+    #[clic(default)]
+    tags: Vec<String>,
+    /// Named routes
+    #[clic(default)]
+    routes: BTreeMap<String, BareRoute>,
+    /// Secret allowed via CLI (must still redact in provenance)
+    #[clic(allow_cli)]
+    secret_key: Option<Secret<String>>,
+    /// Positional target
+    #[clic(positional)]
+    target: Option<String>,
+    #[clic(subcommand)]
+    cmd: Option<BareCmd>,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "bothapp", overrides = "both")]
+struct BothApp {
+    #[clic(short = 'p', default = 8080)]
+    port: u16,
+    #[clic(default)]
+    routes: BTreeMap<String, BareRoute>,
+    #[clic(positional, default)]
+    extra: Vec<String>,
+}
+
+#[test]
+fn derive_overrides_bare_and_both_syntaxes() {
+    // 1. Bare mode: user fields `unset`/`help`/`config`/`interactive` coexist with `--unset`/`--help`/`--config`.
+    let Outcome::Run(parsed) = BareApp::parse_from(
+        [
+            "port=9000",
+            "unset=user-val",
+            "help=true",
+            "config=user-cfg",
+            "interactive=true",
+            "tags=one",
+            "tags=two",
+            "routes.web.tls=true",
+            "routes.\"api.v1\".target=10.0.0.1:443",
+            "secret_key=SUPER_SECRET",
+            "https://example.com/?a=1",
+            "--unset",
+            "config",
+            "run",
+            "workers=6",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.port, 9000);
+    assert_eq!(parsed.value.unset.as_deref(), Some("user-val"));
+    assert!(parsed.value.help);
+    assert_eq!(parsed.value.config, None);
+    assert!(parsed.value.interactive);
+    assert_eq!(parsed.value.tags, ["one", "two"]);
+    assert!(parsed.value.routes["web"].tls);
+    assert_eq!(parsed.value.routes["api.v1"].target, "10.0.0.1:443");
+    assert_eq!(
+        parsed
+            .value
+            .secret_key
+            .as_ref()
+            .map(|s| s.expose().as_str()),
+        Some("SUPER_SECRET")
+    );
+    assert_eq!(
+        parsed.value.target.as_deref(),
+        Some("https://example.com/?a=1")
+    );
+    assert_eq!(parsed.value.cmd, Some(BareCmd::Run { workers: 6 }));
+
+    // 2. Bare mode: `--` allows passing literal `key=value` as a positional; `--print-config` redacts secret.
+    let Outcome::Run(after_dd) =
+        BareApp::parse_from(["--", "port=literal-pos"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(after_dd.value.port, 8080);
+    assert_eq!(after_dd.value.target.as_deref(), Some("port=literal-pos"));
+
+    let Outcome::Exit {
+        stdout: printed, ..
+    } = BareApp::parse_from(
+        ["secret_key=TOP_SECRET_BARE", "port=9001", "--print-config"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(
+        printed.contains("port = 9001  # from cli port=9001"),
+        "{printed}"
+    );
+    assert!(printed.contains("secret_key = \"<redacted>\""), "{printed}");
+    assert!(!printed.contains("TOP_SECRET_BARE"), "{printed}");
+
+    // 3. Bare mode rejects `--port` (with helpful hint), `-p`, and unknown bare `prot=80` (with suggestion).
+    let flag_err = BareApp::parse_from(["--port", "80"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(flag_err.kind(), ErrorKind::Usage);
+    assert!(flag_err.to_string().contains("port=<value>"), "{flag_err}");
+    let short_err = BareApp::parse_from(["-p", "80"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(short_err.kind(), ErrorKind::Usage);
+    let typo_err = BareApp::parse_from(["prot=80"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(typo_err.kind(), ErrorKind::Usage);
+    assert!(
+        typo_err.to_string().contains("did you mean `port`"),
+        "{typo_err}"
+    );
+
+    // 4. Bare mode `--help` and completions render `key=<type>` / `key=` instead of `--user-flag`.
+    let Outcome::Exit { stdout: help, .. } =
+        BareApp::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    assert!(
+        help.contains("Usage: bareapp [OPTIONS] [KEY=VALUE]..."),
+        "{help}"
+    );
+    assert!(help.contains("Options (key=value):"), "{help}");
+    assert!(help.contains("port=<u16>"), "{help}");
+    assert!(help.contains("help=<bool>"), "{help}");
+    assert!(!help.contains("--port"), "{help}");
+    assert!(!help.contains("--no-help"), "{help}");
+
+    #[cfg(feature = "completions")]
+    {
+        let Outcome::Exit { stdout: bash, .. } =
+            BareApp::parse_from(["--completions", "bash"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected bash Exit");
+        };
+        assert!(bash.contains("port="), "{bash}");
+        assert!(!bash.contains("--port"), "{bash}");
+        assert!(bash.contains("--unset"), "{bash}");
+
+        let Outcome::Exit { stdout: fish, .. } =
+            BareApp::parse_from(["--completions", "fish"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected fish Exit");
+        };
+        assert!(fish.contains("port="), "{fish}");
+        assert!(!fish.contains("-l port"), "{fish}");
+    }
+
+    // 5. `overrides = "both"` accepts both POSIX flags and bare `key=value`,
+    //    falling through unknown `foo=bar` to open positional slots.
+    let Outcome::Run(both) = BothApp::parse_from(
+        [
+            "--port",
+            "3000",
+            "routes.web.tls=true",
+            "foo=bar",
+            "baz=qux",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(both.value.port, 3000);
+    assert!(both.value.routes["web"].tls);
+    assert_eq!(both.value.extra, ["foo=bar", "baz=qux"]);
+
+    // In `both` mode with no positional slot, unknown `prot=80` suggests `port`.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "bothnopos", overrides = "both")]
+    struct BothNoPos {
+        #[clic(default = 8080)]
+        port: u16,
+    }
+    let err = BothNoPos::parse_from(["prot=80"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage);
+    assert!(err.to_string().contains("did you mean `port`"), "{err}");
 }

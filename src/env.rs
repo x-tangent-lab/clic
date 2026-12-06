@@ -125,7 +125,7 @@ pub fn parse_env(
         return finish(out, issues);
     };
     let full_prefix = format!("{prefix}_");
-    let config_var = spec.meta.config_flag.map(|_| format!("{prefix}_CONFIG"));
+    let config_var = spec.meta.config.map(|_| format!("{prefix}_CONFIG"));
     let mut known_env_names: Option<Vec<String>> = None;
 
     for &(k, v) in &sorted {
@@ -377,7 +377,7 @@ fn collect_active_env_names(
     prefix: &str,
 ) -> Vec<String> {
     let mut names = Vec::new();
-    if spec.meta.config_flag.is_some() {
+    if spec.meta.config.is_some() {
         names.push(format!("{prefix}_CONFIG"));
     }
     collect_field_env_names(spec.fields, prefix, &mut names);

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use clic::schema::{
-    CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig, PromptMode,
-    SourceRule, SubcommandSpec, TypeSpec, validate_command_spec,
+    CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig,
+    OverrideSyntax, PromptMode, SourceRule, SubcommandSpec, TypeSpec, validate_command_spec,
 };
 use clic::tree::{
     Entry, Node, Origin, Scalar, Table, format_path, lay, parse_key_path, set_at, unset_at,
@@ -317,17 +317,18 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
     };
 
     assert_eq!(
-        MetaConfig::DEFAULT.completions,
+        MetaConfig::DEFAULT.completions.is_some(),
         cfg!(feature = "completions")
     );
     assert_eq!(
-        MetaConfig::DEFAULT.interactive,
+        MetaConfig::DEFAULT.interactive.is_some(),
         cfg!(feature = "interactive")
     );
 
     let full_meta = MetaConfig {
-        completions: true,
-        interactive: true,
+        completions: Some("completions"),
+        interactive: Some("interactive"),
+        no_interactive: Some("no-interactive"),
         ..MetaConfig::DEFAULT
     };
     let base = CommandSpec {
@@ -339,6 +340,7 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         discover: Discover::NONE,
         config_name: None,
         interactive: false,
+        overrides: OverrideSyntax::Flag,
         meta: full_meta,
         fields: &[INTERACTIVE_FIELD],
         subcommands: &[],
@@ -348,18 +350,18 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
     // Plain default meta-flags collide with user's `interactive` field.
     let err = validate_command_spec(&base).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Usage);
-    assert!(err.to_string().contains("meta_prefix"), "{err}");
+    assert!(err.to_string().contains("meta(...)"), "{err}");
 
-    // Resolution 1: namespace clic's meta-flags (`meta_prefix = Some("clic")`).
+    // Resolution 1: namespace clic's meta-flags (`MetaConfig::CLIC_PREFIXED`).
     let prefixed = CommandSpec {
         meta: MetaConfig {
-            prefix: Some("clic"),
-            ..full_meta
+            interactive: Some("clic-interactive"),
+            no_interactive: Some("clic-no-interactive"),
+            ..MetaConfig::CLIC_PREFIXED
         },
         ..base
     };
     assert!(validate_command_spec(&prefixed).is_ok());
-    assert_eq!(prefixed.meta.meta_flag("interactive"), "clic-interactive");
 
     // Resolution 2: config-only field never collides on CLI.
     let cfg_only = CommandSpec {
@@ -371,12 +373,38 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
     // Resolution 3: disable built-in interactive flag.
     let no_builtin = CommandSpec {
         meta: MetaConfig {
-            interactive: false,
+            interactive: None,
+            no_interactive: None,
             ..full_meta
         },
         ..base
     };
     assert!(validate_command_spec(&no_builtin).is_ok());
+
+    // Resolution 4: `OverrideSyntax::Bare` isolates user fields from `--` meta-flags.
+    let bare = CommandSpec {
+        overrides: OverrideSyntax::Bare,
+        ..base
+    };
+    assert!(validate_command_spec(&bare).is_ok());
+
+    // Duplicate built-in meta-flag names are rejected.
+    let dup_meta = CommandSpec {
+        fields: &[],
+        meta: MetaConfig {
+            unset: Some("clear"),
+            config: Some("clear"),
+            ..full_meta
+        },
+        ..base
+    };
+    let dup_err = validate_command_spec(&dup_meta).unwrap_err();
+    assert!(
+        dup_err
+            .to_string()
+            .contains("duplicate built-in meta-flag `--clear`"),
+        "{dup_err}"
+    );
 
     // Subcommand shadowing a global flag is rejected.
     let shadowed = CommandSpec {
@@ -806,6 +834,7 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
         discover: Discover::NONE,
         config_name: None,
         interactive: false,
+        overrides: OverrideSyntax::Flag,
         meta: MetaConfig::DEFAULT,
         fields: &[
             FieldSpec {

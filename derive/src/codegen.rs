@@ -6,12 +6,15 @@ use std::fmt::Write as _;
 
 use crate::parse::{
     BoundNum, DefaultAttr, DeriveError, EnumItem, EnvPrefixAttr, FieldDef, FieldEnvAttr,
-    FieldPromptAttr, FieldSourceAttr, StructItem, VariantDef, VariantKind, strip_raw_ident,
-    to_kebab_case, tokens_to_string,
+    FieldPromptAttr, FieldSourceAttr, MetaAttrs, MetaFlagAttr, OverrideSyntaxAttr, StructItem,
+    VariantDef, VariantKind, strip_raw_ident, to_kebab_case, tokens_to_string,
 };
 
 pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
-    validate_fields(&item.fields)?;
+    validate_fields(
+        &item.fields,
+        item.attrs.overrides != OverrideSyntaxAttr::Bare,
+    )?;
 
     let subcommand = item.fields.iter().find(|f| f.attrs.subcommand);
 
@@ -178,12 +181,12 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
         EnvPrefixAttr::Disabled => "::clic::schema::EnvPrefix::Disabled".to_owned(),
     };
     let config_name_expr = opt_str(item.attrs.config_name.as_deref());
-    let meta_prefix_expr = opt_str(item.attrs.meta_prefix.as_deref());
-    let config_flag_expr = if item.attrs.no_config_flag {
-        "::core::option::Option::None".to_owned()
-    } else {
-        opt_str(item.attrs.config_flag.as_deref())
+    let overrides_expr = match item.attrs.overrides {
+        OverrideSyntaxAttr::Flag => "::clic::schema::OverrideSyntax::Flag",
+        OverrideSyntaxAttr::Bare => "::clic::schema::OverrideSyntax::Bare",
+        OverrideSyntaxAttr::Both => "::clic::schema::OverrideSyntax::Both",
     };
+    let meta_expr = emit_meta_config_expr(&item.attrs.meta, item.attrs.interactive);
 
     writeln!(out, "    impl ::clic::Clic for {ident} {{").unwrap();
     writeln!(out, "        const SPEC: ::clic::schema::CommandSpec = {{").unwrap();
@@ -218,28 +221,8 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
         item.attrs.interactive
     )
     .unwrap();
-    let completions_expr = if item.attrs.no_completions {
-        "false"
-    } else {
-        "::clic::schema::MetaConfig::DEFAULT.completions"
-    };
-    let meta_interactive_expr = if item.attrs.no_meta_interactive {
-        "false"
-    } else if item.attrs.interactive {
-        "true"
-    } else {
-        "::clic::schema::MetaConfig::DEFAULT.interactive"
-    };
-    writeln!(
-        out,
-        "                meta: ::clic::schema::MetaConfig {{\n                    prefix: {meta_prefix_expr},\n                    config_flag: {config_flag_expr},\n                    short_config: {},\n                    short_version: {},\n                    short_help: {},\n                    unset: {},\n                    print_config: {},\n                    completions: {completions_expr},\n                    interactive: {meta_interactive_expr},\n                }},",
-        item.attrs.short_config,
-        item.attrs.short_version,
-        item.attrs.short_help,
-        item.attrs.unset,
-        item.attrs.print_config,
-    )
-    .unwrap();
+    writeln!(out, "                overrides: {overrides_expr},").unwrap();
+    writeln!(out, "                meta: {meta_expr},").unwrap();
     writeln!(out, "                fields: __FIELDS,").unwrap();
     writeln!(out, "                subcommands: __SUBS,").unwrap();
     writeln!(out, "                subcommand_required: __SUB_REQ,").unwrap();
@@ -293,7 +276,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
             ));
         }
         if let VariantKind::Struct(fields) = &v.kind {
-            validate_fields(fields)?;
+            validate_fields(fields, true)?;
         }
     }
 
@@ -1085,7 +1068,101 @@ fn emit_default_validate(
     .unwrap();
 }
 
-fn validate_fields(fields: &[FieldDef]) -> Result<(), DeriveError> {
+fn emit_meta_config_expr(meta: &MetaAttrs, root_interactive: bool) -> String {
+    let prefixed = |base: &str| match &meta.prefix {
+        Some(pfx) => format!("{pfx}-{base}"),
+        None => base.to_owned(),
+    };
+    let resolve_opt = |attr: &MetaFlagAttr, default_name: String| -> String {
+        match attr {
+            MetaFlagAttr::Renamed(s) => format!("::core::option::Option::Some({})", rust_str(s)),
+            MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+            MetaFlagAttr::Default => {
+                format!("::core::option::Option::Some({})", rust_str(&default_name))
+            }
+        }
+    };
+    let resolve_gated = |attr: &MetaFlagAttr,
+                         default_name: String,
+                         gate: &str,
+                         force_on: bool|
+     -> String {
+        match attr {
+            MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+            MetaFlagAttr::Renamed(s) if force_on => {
+                format!("::core::option::Option::Some({})", rust_str(s))
+            }
+            MetaFlagAttr::Renamed(s) => format!(
+                "if ::clic::schema::MetaConfig::DEFAULT.{gate}.is_some() {{ ::core::option::Option::Some({}) }} else {{ ::core::option::Option::None }}",
+                rust_str(s)
+            ),
+            MetaFlagAttr::Default if force_on => {
+                format!("::core::option::Option::Some({})", rust_str(&default_name))
+            }
+            MetaFlagAttr::Default => format!(
+                "if ::clic::schema::MetaConfig::DEFAULT.{gate}.is_some() {{ ::core::option::Option::Some({}) }} else {{ ::core::option::Option::None }}",
+                rust_str(&default_name)
+            ),
+        }
+    };
+
+    let help = rust_str(meta.help.as_deref().unwrap_or("help"));
+    let version = rust_str(meta.version.as_deref().unwrap_or("version"));
+    let config = resolve_opt(&meta.config, "config".to_owned());
+    let no_config = resolve_opt(&meta.no_config, prefixed("no-config"));
+    let unset = resolve_opt(&meta.unset, prefixed("unset"));
+    let interactive = resolve_gated(
+        &meta.interactive,
+        prefixed("interactive"),
+        "interactive",
+        root_interactive || matches!(meta.interactive, MetaFlagAttr::Renamed(_)),
+    );
+    let no_interactive = match &meta.no_interactive {
+        MetaFlagAttr::Renamed(s) => format!("::core::option::Option::Some({})", rust_str(s)),
+        MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+        MetaFlagAttr::Default => match &meta.interactive {
+            MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+            MetaFlagAttr::Renamed(i) => format!(
+                "::core::option::Option::Some({})",
+                rust_str(&format!("no-{i}"))
+            ),
+            MetaFlagAttr::Default => resolve_gated(
+                &MetaFlagAttr::Default,
+                prefixed("no-interactive"),
+                "no_interactive",
+                root_interactive,
+            ),
+        },
+    };
+    let print_config = resolve_opt(&meta.print_config, prefixed("print-config"));
+    let print_default_config = match &meta.print_default_config {
+        MetaFlagAttr::Renamed(s) => format!("::core::option::Option::Some({})", rust_str(s)),
+        MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+        MetaFlagAttr::Default => {
+            if meta.print_config == MetaFlagAttr::Disabled {
+                "::core::option::Option::None".to_owned()
+            } else {
+                format!(
+                    "::core::option::Option::Some({})",
+                    rust_str(&prefixed("print-default-config"))
+                )
+            }
+        }
+    };
+    let completions = resolve_gated(
+        &meta.completions,
+        prefixed("completions"),
+        "completions",
+        false,
+    );
+
+    format!(
+        "::clic::schema::MetaConfig {{\n                    help: {help},\n                    short_help: {},\n                    version: {version},\n                    short_version: {},\n                    config: {config},\n                    short_config: {},\n                    no_config: {no_config},\n                    unset: {unset},\n                    interactive: {interactive},\n                    no_interactive: {no_interactive},\n                    print_config: {print_config},\n                    print_default_config: {print_default_config},\n                    completions: {completions},\n                }}",
+        meta.short_help, meta.short_version, meta.short_config,
+    )
+}
+
+fn validate_fields(fields: &[FieldDef], accepts_flags: bool) -> Result<(), DeriveError> {
     let mut subcommand_count = 0usize;
     let mut seen_longs = BTreeSet::new();
     let mut seen_shorts = BTreeSet::new();
@@ -1155,7 +1232,8 @@ fn validate_fields(fields: &[FieldDef]) -> Result<(), DeriveError> {
                 format!("duplicate CLI option `--{long}`"),
             ));
         }
-        if let Some((short, sp)) = f.attrs.short
+        if accepts_flags
+            && let Some((short, sp)) = f.attrs.short
             && !seen_shorts.insert(short)
         {
             return Err(DeriveError::new(

@@ -239,7 +239,7 @@ fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
     use std::ffi::OsString;
 
     use clic::format::discover_files_in;
-    use clic::schema::{CommandSpec, Discover, EnvPrefix, MetaConfig};
+    use clic::schema::{CommandSpec, Discover, EnvPrefix, MetaConfig, OverrideSyntax};
 
     let dir = TempDir::new("discover");
     let sys = dir.0.join("etc");
@@ -267,6 +267,7 @@ fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
         },
         config_name: None,
         interactive: false,
+        overrides: OverrideSyntax::Flag,
         meta: MetaConfig::DEFAULT,
         fields: &[],
         subcommands: &[],

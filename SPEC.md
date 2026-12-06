@@ -16,7 +16,7 @@
 - Combining defaults, opt-in discovered config files, explicit `--config` files, environment variables, CLI arguments, and opt-in TTY-safe interactive prompts with clear precedence and exact provenance.
 - Multi-format config files: **TOML** and **JSON** built-in (both with exact `file:line` spans), optional **YAML** behind a feature flag, and a small `ConfigFormat` trait for plugging in any other format.
 - Type checking, custom validation, cross-field constraints, and relative filesystem path resolution (`clic::Path`, `clic::Written`).
-- Automated standard CLI behaviors enabled by default (with opt-out and optional `meta_prefix` namespacing): `--help`, `--version`, `--config`, `--no-config`, `--unset`, `--interactive`, `--no-interactive`, `--print-config`, `--print-default-config`, `--completions`, `clic::Secret<T>`, standardized exit codes, and opt-in standard option packs (`Verbosity`, `Color`, `Format`).
+- Automated standard CLI behaviors enabled by default (with prefixing, individual renaming, and opt-out via `#[clic(meta(...))]`, plus optional bare `key=value` syntax via `#[clic(overrides = "bare" | "both")]`): `--help`, `--version`, `--config`, `--no-config`, `--unset`, `--interactive`, `--no-interactive`, `--print-config`, `--print-default-config`, `--completions`, `clic::Secret<T>`, standardized exit codes, and opt-in standard option packs (`Verbosity`, `Color`, `Format`).
 - Pure, testable library entrypoints (`parse_from`, `parse_with`) alongside zero-boilerplate `main()` entrypoints (`parse`, `parse_details`, `parse_with_options`, `parse_details_with`).
 
 ### Out of scope
@@ -46,10 +46,8 @@ The root `struct` declares command-level metadata via `#[clic(...)]`:
 | `discover(...)` | Opt-in config file auto-discovery layers (`system`, `user`, `local`, `walk_up`) | None (explicit `--config` only) |
 | `config_name = "app"` | Filename stem used by `local` / `walk_up` discovery (checks enabled extensions) | `<name>` |
 | `interactive` | Prompts on a TTY for any missing required fields (still respects `CI` and `--no-interactive`) | Off (enabled on demand via `--interactive` or per-field `prompt`) |
-| `meta_prefix` / `meta_prefix = "..."` | Namespaces `clic` meta-flags under `--<prefix>-*` (bare `meta_prefix` defaults to `"clic"`: `--clic-interactive`, `--clic-unset`, `--clic-print-config`, etc.) | Unprefixed (`--interactive`, `--unset`, etc.) |
-| `config_flag = "..."` / `no_config_flag` / `no_short_config` | Renames or disables `--config` (and `<PREFIX>_CONFIG`), or frees `-c` for a user field | `--config` / `-c` enabled |
-| `no_short_version` / `no_short_help` | Frees `-V` or `-h` for a user field (keeps `--version` / `--help`) | `-V` (if `version` set) and `-h` enabled |
-| `no_unset` / `no_print_config` / `no_completions` / `no_interactive` | Opts out of individual built-in meta-flags | Enabled when their feature is enabled |
+| `overrides = "flag" \| "bare" \| "both"` | Controls CLI syntax for user fields: POSIX `--flag` / `--a.b=v` (`"flag"`), bare `key=value` / `a.b=value` with `--...` reserved exclusively for built-in meta-flags (`"bare"`), or both (`"both"`) | `"flag"` |
+| `meta(...)` | Configures built-in meta-flags: `prefix` / `prefix = "..."` (bare `prefix` uses `"clic"`), individual renames (`help`, `version`, `config`, `no_config`, `unset`, `interactive`, `no_interactive`, `print_config`, `print_default_config`, `completions = "..."`), individual disables (`<flag> = false`), and short-flag disables (`short_help = false`, `short_version = false`, `short_config = false`) | Unprefixed defaults enabled when their feature is enabled |
 
 ### 2.2 Fields & naming conventions
 
@@ -156,6 +154,10 @@ A subcommand `enum` derives `Clic`:
 - **Schema-guided inline values:** Scalar fields (`String`, `Path`, numbers, `bool`, `FromStr` types, unit enums) preserve raw CLI/env text verbatim (so `--filter '[]'` and `API_TOKEN="'secret'"` stay literal strings). Structured targets (structs, maps, tuples, payload enums, `Serde<T>`, and `[...]` list overrides) parse inline TOML/JSON values; invalid structured syntax surfaces `ErrorKind::Syntax`.
 - **Negative numeric positionals:** Tokens like `-5` or `-3.14` flow to an open positional slot unless a matching short flag is declared.
 - **End-of-flags `--`:** Everything after `--` is parsed strictly as positional arguments.
+- **Override syntax (`#[clic(overrides = "flag" | "bare" | "both")]`):**
+  - `"flag"` (default): POSIX flags and dotted `--a.b.c=val` overrides.
+  - `"bare"`: `--...` and `-h`/`-V`/`-c` are reserved exclusively for built-in meta-flags; user fields use bare `key=value` / `a.b.c=value` assignments (including quoted map keys, repeatable lists `tags=a tags=b`, inline arrays/tables, and `--` to pass literal `key=value` positionals).
+  - `"both"`: accepts both POSIX flags and bare `key=value` overrides; an unknown `foo=bar` token falls through cleanly to an open positional slot.
 
 ### 3.4 Environment variable mapping
 
@@ -178,23 +180,23 @@ A subcommand `enum` derives `Clic`:
 
 ## 4. Built-in Standardized CLI Capabilities
 
-### 4.1 Built-in flags, namespacing & collision rules
+### 4.1 Built-in flags, customization & collision rules
 
-| Flag | Prefixed with `meta_prefix`? | Behavior | Exit code |
-|---|---|---|---|
-| `-h`, `--help` | No (universal) | Renders help for root or active subcommand | `0` |
-| `-V`, `--version` | No (universal) | Prints `<name> <version>` (when configured) | `0` |
-| `-c <file>`, `--config <file>` | No (overridable via `config_flag`) | Loads an explicit config file (repeatable) | — |
-| `--no-config` | Yes (`--<prefix>-no-config`) | Disables auto-discovered config files | — |
-| `--unset <path>` | Yes (`--<prefix>-unset`) | Removes an inherited key (repeatable) | — |
-| `--interactive` / `--no-interactive` | Yes (`--<prefix>-interactive` / `--<prefix>-no-interactive`) | Forces or disables interactive prompting | — |
-| `--print-config [toml\|json]` | Yes (`--<prefix>-print-config`) | Prints effective config with provenance and redacted secrets | `0` |
-| `--print-default-config [toml\|json]` | Yes (`--<prefix>-print-default-config`) | Prints generated config template from the schema | `0` |
-| `--completions <bash\|zsh\|fish>` | Yes (`--<prefix>-completions`) | Emits shell completion script | `0` |
+| Flag | `meta(...)` key | Prefixed by `meta(prefix)`? | Behavior | Exit code |
+|---|---|---|---|---|
+| `-h`, `--help` | `help`, `short_help` | No (universal; renameable) | Renders help for root or active subcommand | `0` |
+| `-V`, `--version` | `version`, `short_version` | No (universal; renameable) | Prints `<name> <version>` (when configured) | `0` |
+| `-c <file>`, `--config <file>` | `config`, `short_config` | No (universal; renameable/disableable) | Loads an explicit config file (repeatable) | — |
+| `--no-config` | `no_config` | Yes (`--<prefix>-no-config`) | Disables auto-discovered config files | — |
+| `--unset <path>` | `unset` | Yes (`--<prefix>-unset`) | Removes an inherited key (repeatable) | — |
+| `--interactive` / `--no-interactive` | `interactive`, `no_interactive` | Yes (`--<prefix>-interactive` / `--<prefix>-no-interactive`) | Forces or disables interactive prompting | — |
+| `--print-config [toml\|json]` | `print_config` | Yes (`--<prefix>-print-config`) | Prints effective config with provenance and redacted secrets | `0` |
+| `--print-default-config [toml\|json]` | `print_default_config` | Yes (`--<prefix>-print-default-config`) | Prints generated config template from the schema | `0` |
+| `--completions <bash\|zsh\|fish>` | `completions` | Yes (`--<prefix>-completions`) | Emits shell completion script | `0` |
 
 **Collision rules:**
 - Built-in flags are **CLI-only** (never occupy config file keys or env vars except `<PREFIX>_CONFIG`), so a `config_only` field named `interactive` never collides.
-- Any CLI flag conflict between a user field and an active built-in fails **at compile time** and points to the four resolutions: `#[clic(meta_prefix)]` / `#[clic(meta_prefix = "...")]`, renaming the field's CLI flag (`#[clic(long = "...")]`), marking the field `#[clic(config_only)]`, or disabling that built-in (`#[clic(no_interactive)]`, etc.).
+- Any CLI flag conflict between a user field and an active built-in (or duplicate built-in names in `meta(...)`) fails **at compile time** and points to the resolutions: `#[clic(meta(...))]` (prefix, individual rename, or disable), renaming the field's CLI flag (`#[clic(long = "...")]`), marking the field `#[clic(config_only)]`, or switching to `#[clic(overrides = "bare")]`.
 
 ### 4.2 Secrets (`clic::Secret<T>`)
 
@@ -232,7 +234,7 @@ Two-crate workspace presenting one public library (`clic`):
   - `src/run.rs`: `Clic` trait (`parse`, `parse_details`, `parse_from`, `parse_with`), `ParseOptions`, and the unified layering pipeline.
   - `src/error.rs`: `Error`, `ErrorKind`, `Issue`, `Warning`, `suggest`, and `exit`.
   - `src/tree.rs`: format-agnostic origin-tracked tree (`Table`, `Entry`, `Node`, `Scalar`, `Origin`, `SourceKind`), merging, path formatting/parsing, and list-of-tables validation.
-  - `src/schema.rs`: runtime schema representation (`CommandSpec`, `FieldSpec`, `SubcommandSpec`, `TypeSpec`, `VariantSpec`, `Constraint`, `SourceRule`, `Discover`, `MetaConfig`) and compile-time `assert_valid_spec`.
+  - `src/schema.rs`: runtime schema representation (`CommandSpec`, `FieldSpec`, `SubcommandSpec`, `TypeSpec`, `VariantSpec`, `Constraint`, `SourceRule`, `Discover`, `OverrideSyntax`, `MetaConfig`) and compile-time `assert_valid_spec`.
   - `src/value.rs`: `Value`, `Flatten`, `Subcommand`, `SubcommandField`, `CheckConstraints`, `ReadCtx`, built-in readers, `Path`, `Written`, and `Secret<T>`.
   - `src/format/`: `ConfigFormat`, `FormatRegistry`, discovery, `toml.rs`, zero-dep `json.rs`, and optional `yaml.rs`.
   - `src/cli.rs`, `src/env.rs`, `src/packs.rs`: hybrid CLI parser, env mapper, and standard option packs (`Verbosity`/`LogLevel`, `Color`, `Format`).
@@ -245,4 +247,4 @@ Two-crate workspace presenting one public library (`clic`):
 
 ## 6. Decisions
 
-- **1.0 unified CLI + config + env + prompt redesign (5 December 2026):** The owner approved replacing the `0.2` API with a single `#[derive(Clic)]` schema generating its own typed reader (no `serde` required by default) through a zero-dep internal `derive/` (`clic-derive`) crate; hybrid POSIX + dotted-override + `--unset` syntax; multi-format config files (TOML + zero-dep JSON + opt-in YAML + pluggable `ConfigFormat`); opt-in auto-discovery; unknown prefixed env vars as warnings (with opt-in `strict_env`); multi-error collection; default-on meta-flags with opt-in `meta_prefix` (defaulting to `"clic"` or custom prefix) keeping `--interactive`; TTY-safe line-oriented prompting via `Prompter`; `Secret<T>`; standard option packs; and standardized exit codes.
+- **1.0 unified CLI + config + env + prompt redesign (5 December 2026):** The owner approved replacing the `0.2` API with a single `#[derive(Clic)]` schema generating its own typed reader (no `serde` required by default) through a zero-dep internal `derive/` (`clic-derive`) crate; hybrid POSIX + dotted-override + `--unset` syntax plus opt-in `overrides = "bare" | "both"`; multi-format config files (TOML + zero-dep JSON + opt-in YAML + pluggable `ConfigFormat`); opt-in auto-discovery; unknown prefixed env vars as warnings (with opt-in `strict_env`); multi-error collection; unified `#[clic(meta(...))]` configuration (prefixing, individual renaming, and opt-outs); TTY-safe line-oriented prompting via `Prompter`; `Secret<T>`; standard option packs; and standardized exit codes.

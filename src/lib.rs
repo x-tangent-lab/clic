@@ -67,17 +67,25 @@ use std::path::PathBuf;
 ///   (defaults to `name`).
 /// - `interactive` — Prompts on a terminal for missing required fields (still
 ///   gated on TTY, `CI`, and `--no-interactive`).
-/// - `meta_prefix` / `meta_prefix = "prefix"` — Namespaces `clic`-specific
-///   built-in flags under `--<prefix>-*` (bare `meta_prefix` defaults to
-///   `"clic"`, yielding `--clic-interactive`, `--clic-unset`,
-///   `--clic-no-config`, `--clic-print-config`, `--clic-print-default-config`,
-///   and `--clic-completions`).
-/// - `config_flag = "..."` / `no_config_flag` / `no_short_config` — Renames or
-///   disables `--config`, or frees `-c`.
-/// - `no_short_version` / `no_short_help` — Frees `-V` or `-h` while keeping
-///   `--version` and `--help`.
-/// - `no_unset` / `no_print_config` / `no_completions` / `no_interactive` —
-///   Disables individual built-in meta-flags.
+/// - `overrides = "flag" | "bare" | "both"` — Controls how user fields are
+///   passed on the CLI: POSIX `--flag` / `--a.b=v` (`"flag"`, default), bare
+///   `key=value` / `a.b=value` with `--...` reserved strictly for built-in
+///   meta-flags (`"bare"`), or both (`"both"`).
+/// - `meta(...)` — Configures built-in meta-flags in one place:
+///   - `prefix` / `prefix = "my"` — Prefixes `clic`-specific built-ins
+///     (`no_config`, `unset`, `interactive`, `no_interactive`, `print_config`,
+///     `print_default_config`, `completions`) with `--<prefix>-*` (bare `prefix`
+///     uses `"clic"`; universal `--help`, `--version`, `--config` stay unprefixed
+///     unless explicitly renamed).
+///   - Individual renames: `help = "..."`, `version = "..."`, `config = "..."`,
+///     `no_config = "..."`, `unset = "..."`, `interactive = "..."` (also sets
+///     `no_interactive = "no-<name>"` unless set explicitly),
+///     `no_interactive = "..."`, `print_config = "..."`,
+///     `print_default_config = "..."`, `completions = "..."`. Explicit renames
+///     override `prefix`.
+///   - Individual disables: `<flag> = false` (except `help` and `version`),
+///     plus `short_help = false`, `short_version = false`,
+///     `short_config = false`.
 ///
 /// # Field attributes (`#[clic(...)]` on struct or variant fields)
 ///
@@ -149,8 +157,8 @@ use std::path::PathBuf;
 /// # Compile-time conflict checks
 ///
 /// Built-in flag collisions fail at compile time unless resolved with
-/// `#[clic(meta_prefix)]`, `#[clic(long = "...")]`, `#[clic(config_only)]`, or
-/// opt-out attributes:
+/// `#[clic(meta(...))]`, `#[clic(long = "...")]`, `#[clic(config_only)]`, or
+/// `#[clic(overrides = "bare")]`:
 ///
 /// ```compile_fail
 /// use clic::Clic;
@@ -159,6 +167,18 @@ use std::path::PathBuf;
 /// #[clic(name = "bad")]
 /// struct Bad {
 ///     config: String,
+/// }
+/// ```
+///
+/// Duplicate renamed built-in flags in `#[clic(meta(...))]` also fail at compile time:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad", meta(unset = "dup", config = "dup"))]
+/// struct BadMeta {
+///     port: u16,
 /// }
 /// ```
 ///

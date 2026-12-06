@@ -70,55 +70,129 @@ impl Discover {
     }
 }
 
-/// Configuration for `clic`'s built-in CLI meta-flags and optional namespacing.
+/// Syntax used to pass user field assignments on the CLI.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum OverrideSyntax {
+    /// Standard POSIX flags (`--port 8080`, `-p 8080`, `--routes.web.tls=true`).
+    #[default]
+    Flag,
+    /// Bare `key=value` / `section.key=value` assignments for user fields;
+    /// `--...` flags are reserved exclusively for built-in meta-flags.
+    Bare,
+    /// Accepts both POSIX `--flag` syntax and bare `key=value` / `section.key=value`
+    /// overrides.
+    Both,
+}
+
+impl OverrideSyntax {
+    /// Whether user fields are exposed as POSIX `--long` / `-short` CLI flags.
+    pub const fn accepts_flags(self) -> bool {
+        !matches!(self, Self::Bare)
+    }
+
+    /// Whether user fields may be assigned via bare `key=value` / `a.b=value`.
+    pub const fn accepts_bare(self) -> bool {
+        !matches!(self, Self::Flag)
+    }
+}
+
+/// Resolved built-in CLI meta-flag names and short-flag switches.
+///
+/// Every long flag is stored without leading `--` (`None` disables that
+/// built-in). Configured on `#[derive(Clic)]` structs via `#[clic(meta(...))]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetaConfig {
-    /// Optional prefix for `clic`-specific meta-flags (`None` -> `--interactive`,
-    /// `Some("clic")` -> `--clic-interactive`, `Some("app")` -> `--app-interactive`).
-    pub prefix: Option<&'static str>,
-    /// Long flag name for explicit config files (`Some("config")` by default,
-    /// `None` if disabled).
-    pub config_flag: Option<&'static str>,
-    /// Whether `-c` is bound alongside `config_flag`.
-    pub short_config: bool,
-    /// Whether `-V` is bound alongside `--version`.
-    pub short_version: bool,
-    /// Whether `-h` is bound alongside `--help`.
+    /// Long flag name for printing help (defaults to `"help"`).
+    pub help: &'static str,
+    /// Whether `-h` is bound alongside `help`.
     pub short_help: bool,
-    /// Whether `--unset` is enabled.
-    pub unset: bool,
-    /// Whether `--print-config` and `--print-default-config` are enabled.
-    pub print_config: bool,
-    /// Whether `--completions` is enabled.
-    pub completions: bool,
-    /// Whether `--interactive` and `--no-interactive` are enabled.
-    pub interactive: bool,
+    /// Long flag name for printing version when `CommandSpec::version` is set
+    /// (defaults to `"version"`).
+    pub version: &'static str,
+    /// Whether `-V` is bound alongside `version`.
+    pub short_version: bool,
+    /// Long flag name for explicit config files (`Some("config")` by default;
+    /// `None` disables `--config`, `-c`, and `<PREFIX>_CONFIG`).
+    pub config: Option<&'static str>,
+    /// Whether `-c` is bound alongside `config`.
+    pub short_config: bool,
+    /// Long flag name for disabling config auto-discovery (`Some("no-config")`
+    /// by default; active only when `CommandSpec::discover.any()` is true).
+    pub no_config: Option<&'static str>,
+    /// Long flag name for removing inherited keys (`Some("unset")` by default).
+    pub unset: Option<&'static str>,
+    /// Long flag name for forcing interactive prompting (`Some("interactive")`
+    /// when the `interactive` feature is enabled).
+    pub interactive: Option<&'static str>,
+    /// Long flag name for disabling interactive prompting
+    /// (`Some("no-interactive")` when the `interactive` feature is enabled).
+    pub no_interactive: Option<&'static str>,
+    /// Long flag name for printing effective configuration
+    /// (`Some("print-config")` by default).
+    pub print_config: Option<&'static str>,
+    /// Long flag name for printing generated default templates
+    /// (`Some("print-default-config")` by default).
+    pub print_default_config: Option<&'static str>,
+    /// Long flag name for shell completion generation (`Some("completions")`
+    /// when the `completions` feature is enabled).
+    pub completions: Option<&'static str>,
 }
 
 impl MetaConfig {
-    /// Standard default built-in flags (unprefixed; `completions` and
-    /// `interactive` track their Cargo features).
+    /// Standard default built-in flags (unprefixed; `completions`,
+    /// `interactive`, and `no_interactive` track their Cargo features).
     pub const DEFAULT: Self = Self {
-        prefix: None,
-        config_flag: Some("config"),
-        short_config: true,
-        short_version: true,
+        help: "help",
         short_help: true,
-        unset: true,
-        print_config: true,
-        completions: cfg!(feature = "completions"),
-        interactive: cfg!(feature = "interactive"),
+        version: "version",
+        short_version: true,
+        config: Some("config"),
+        short_config: true,
+        no_config: Some("no-config"),
+        unset: Some("unset"),
+        interactive: if cfg!(feature = "interactive") {
+            Some("interactive")
+        } else {
+            None
+        },
+        no_interactive: if cfg!(feature = "interactive") {
+            Some("no-interactive")
+        } else {
+            None
+        },
+        print_config: Some("print-config"),
+        print_default_config: Some("print-default-config"),
+        completions: if cfg!(feature = "completions") {
+            Some("completions")
+        } else {
+            None
+        },
     };
 
-    /// Returns the effective CLI long flag name (without leading `--`) for a
-    /// `clic`-specific meta-flag such as `"interactive"`, `"unset"`, or
-    /// `"print-config"`.
-    pub fn meta_flag(&self, base: &str) -> String {
-        match self.prefix {
-            Some(prefix) if !prefix.is_empty() => format!("{prefix}-{base}"),
-            _ => base.to_owned(),
-        }
-    }
+    /// Preset namespacing `clic`-specific built-in flags under `--clic-*` while
+    /// keeping universal `--help`, `--version`, and `--config` unprefixed.
+    pub const CLIC_PREFIXED: Self = Self {
+        no_config: Some("clic-no-config"),
+        unset: Some("clic-unset"),
+        interactive: if cfg!(feature = "interactive") {
+            Some("clic-interactive")
+        } else {
+            None
+        },
+        no_interactive: if cfg!(feature = "interactive") {
+            Some("clic-no-interactive")
+        } else {
+            None
+        },
+        print_config: Some("clic-print-config"),
+        print_default_config: Some("clic-print-default-config"),
+        completions: if cfg!(feature = "completions") {
+            Some("clic-completions")
+        } else {
+            None
+        },
+        ..Self::DEFAULT
+    };
 
     /// `const`-compatible check for whether `flag` (without leading `--`)
     /// matches any active built-in long flag.
@@ -128,36 +202,51 @@ impl MetaConfig {
         has_discover: bool,
         flag: &str,
     ) -> bool {
-        if str_eq(flag, "help") {
+        if str_eq(flag, self.help) {
             return true;
         }
-        if has_version && str_eq(flag, "version") {
+        if has_version && str_eq(flag, self.version) {
             return true;
         }
-        if let Some(cfg) = self.config_flag
+        if let Some(cfg) = self.config
             && str_eq(flag, cfg)
         {
             return true;
         }
-        if has_discover && str_eq_meta(flag, self.prefix, "no-config") {
-            return true;
-        }
-        if self.unset && str_eq_meta(flag, self.prefix, "unset") {
-            return true;
-        }
-        if self.interactive
-            && (str_eq_meta(flag, self.prefix, "interactive")
-                || str_eq_meta(flag, self.prefix, "no-interactive"))
+        if has_discover
+            && let Some(no_cfg) = self.no_config
+            && str_eq(flag, no_cfg)
         {
             return true;
         }
-        if self.print_config
-            && (str_eq_meta(flag, self.prefix, "print-config")
-                || str_eq_meta(flag, self.prefix, "print-default-config"))
+        if let Some(unset) = self.unset
+            && str_eq(flag, unset)
         {
             return true;
         }
-        if self.completions && str_eq_meta(flag, self.prefix, "completions") {
+        if let Some(int) = self.interactive
+            && str_eq(flag, int)
+        {
+            return true;
+        }
+        if let Some(no_int) = self.no_interactive
+            && str_eq(flag, no_int)
+        {
+            return true;
+        }
+        if let Some(pc) = self.print_config
+            && str_eq(flag, pc)
+        {
+            return true;
+        }
+        if let Some(pdc) = self.print_default_config
+            && str_eq(flag, pdc)
+        {
+            return true;
+        }
+        if let Some(comp) = self.completions
+            && str_eq(flag, comp)
+        {
             return true;
         }
         false
@@ -172,37 +261,41 @@ impl MetaConfig {
         if has_version && self.short_version && short == 'V' {
             return true;
         }
-        if self.config_flag.is_some() && self.short_config && short == 'c' {
+        if self.config.is_some() && self.short_config && short == 'c' {
             return true;
         }
         false
     }
 
     /// All active built-in long flag names (without leading `--`).
-    pub fn active_long_flags(&self, has_version: bool, has_discover: bool) -> Vec<String> {
-        let mut flags = vec!["help".to_owned()];
+    pub fn active_long_flags(&self, has_version: bool, has_discover: bool) -> Vec<&'static str> {
+        let mut flags = vec![self.help];
         if has_version {
-            flags.push("version".to_owned());
+            flags.push(self.version);
         }
-        if let Some(config) = self.config_flag {
-            flags.push(config.to_owned());
+        if let Some(config) = self.config {
+            flags.push(config);
         }
-        if has_discover {
-            flags.push(self.meta_flag("no-config"));
+        if has_discover && let Some(no_cfg) = self.no_config {
+            flags.push(no_cfg);
         }
-        if self.unset {
-            flags.push(self.meta_flag("unset"));
+        if let Some(unset) = self.unset {
+            flags.push(unset);
         }
-        if self.interactive {
-            flags.push(self.meta_flag("interactive"));
-            flags.push(self.meta_flag("no-interactive"));
+        if let Some(int) = self.interactive {
+            flags.push(int);
         }
-        if self.print_config {
-            flags.push(self.meta_flag("print-config"));
-            flags.push(self.meta_flag("print-default-config"));
+        if let Some(no_int) = self.no_interactive {
+            flags.push(no_int);
         }
-        if self.completions {
-            flags.push(self.meta_flag("completions"));
+        if let Some(pc) = self.print_config {
+            flags.push(pc);
+        }
+        if let Some(pdc) = self.print_default_config {
+            flags.push(pdc);
+        }
+        if let Some(comp) = self.completions {
+            flags.push(comp);
         }
         flags
     }
@@ -216,7 +309,7 @@ impl MetaConfig {
         if has_version && self.short_version {
             shorts.push('V');
         }
-        if self.config_flag.is_some() && self.short_config {
+        if self.config.is_some() && self.short_config {
             shorts.push('c');
         }
         shorts
@@ -240,6 +333,7 @@ pub struct CommandSpec {
     pub discover: Discover,
     pub config_name: Option<&'static str>,
     pub interactive: bool,
+    pub overrides: OverrideSyntax,
     pub meta: MetaConfig,
     pub fields: &'static [FieldSpec],
     pub subcommands: &'static [SubcommandSpec],
@@ -626,12 +720,14 @@ pub const fn assert_valid_positionals(fields: &[FieldSpec]) {
 pub const fn assert_valid_spec(spec: &CommandSpec) {
     let has_version = spec.version.is_some();
     let has_discover = spec.discover.any();
+    const_check_builtin_uniqueness(&spec.meta, has_version, has_discover);
     const_check_scope(
         spec.fields,
         spec.subcommands,
         &spec.meta,
         has_version,
         has_discover,
+        spec.overrides,
         &ScopeChain::Empty,
     );
     let root_chain = ScopeChain::Cons(spec.fields, &ScopeChain::Empty);
@@ -640,8 +736,43 @@ pub const fn assert_valid_spec(spec: &CommandSpec) {
         &spec.meta,
         has_version,
         has_discover,
+        spec.overrides,
         &root_chain,
     );
+}
+
+const fn const_check_builtin_uniqueness(meta: &MetaConfig, has_version: bool, has_discover: bool) {
+    let slots: [Option<&str>; 10] = [
+        Some(meta.help),
+        if has_version {
+            Some(meta.version)
+        } else {
+            None
+        },
+        meta.config,
+        if has_discover { meta.no_config } else { None },
+        meta.unset,
+        meta.interactive,
+        meta.no_interactive,
+        meta.print_config,
+        meta.print_default_config,
+        meta.completions,
+    ];
+    let mut i = 0;
+    while i < slots.len() {
+        if let Some(a) = slots[i] {
+            let mut j = i + 1;
+            while j < slots.len() {
+                if let Some(b) = slots[j]
+                    && str_eq(a, b)
+                {
+                    panic!("clic: duplicate built-in meta-flag name in #[clic(meta(...))]");
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
 }
 
 enum ScopeChain<'a> {
@@ -693,9 +824,11 @@ const fn const_check_scope(
     meta: &MetaConfig,
     has_version: bool,
     has_discover: bool,
+    overrides: OverrideSyntax,
     parents: &ScopeChain<'_>,
 ) {
     assert_valid_positionals(fields);
+    let accepts_flags = overrides.accepts_flags();
     let mut i = 0;
     while i < fields.len() {
         let field = &fields[i];
@@ -734,20 +867,23 @@ const fn const_check_scope(
 
         if field.source.exposes_on_cli() {
             if !field.positional && !field.long.is_empty() {
-                if meta.has_builtin_long(has_version, has_discover, field.long) {
-                    panic!(
-                        "clic: CLI flag collides with a built-in flag; enable #[clic(meta_prefix)], \
-                         rename the flag with #[clic(long = \"...\")], mark #[clic(config_only)], \
-                         or disable that built-in"
-                    );
-                }
-                if field.type_spec.is_bool() && has_builtin_negated(meta, has_discover, field.long)
-                {
-                    panic!(
-                        "clic: boolean flag's `--no-<flag>` negation collides with a built-in flag; \
-                         enable #[clic(meta_prefix)], rename with #[clic(long = \"...\")], \
-                         mark #[clic(config_only)], or disable that built-in"
-                    );
+                if accepts_flags {
+                    if meta.has_builtin_long(has_version, has_discover, field.long) {
+                        panic!(
+                            "clic: CLI flag collides with a built-in flag; configure #[clic(meta(...))], \
+                             rename the flag with #[clic(long = \"...\")], mark #[clic(config_only)], \
+                             or use #[clic(overrides = \"bare\")]"
+                        );
+                    }
+                    if field.type_spec.is_bool()
+                        && has_builtin_negated(meta, has_version, has_discover, field.long)
+                    {
+                        panic!(
+                            "clic: boolean flag's `--no-<flag>` negation collides with a built-in flag; \
+                             configure #[clic(meta(...))], rename with #[clic(long = \"...\")], \
+                             mark #[clic(config_only)], or use #[clic(overrides = \"bare\")]"
+                        );
+                    }
                 }
                 if parents.contains_long(field.long) {
                     panic!("clic: subcommand option shadows a global option");
@@ -760,7 +896,9 @@ const fn const_check_scope(
                             if j < i && str_eq(other.long, field.long) {
                                 panic!("clic: duplicate CLI long flag in command scope");
                             }
-                            if field.type_spec.is_bool() && str_eq_no_prefix(other.long, field.long)
+                            if accepts_flags
+                                && field.type_spec.is_bool()
+                                && str_eq_no_prefix(other.long, field.long)
                             {
                                 panic!(
                                     "clic: boolean flag's `--no-<flag>` negation collides with another CLI flag"
@@ -771,11 +909,11 @@ const fn const_check_scope(
                     j += 1;
                 }
             }
-            if let Some(short) = field.short {
+            if accepts_flags && let Some(short) = field.short {
                 if meta.has_builtin_short(has_version, short) {
                     panic!(
                         "clic: short flag collides with a built-in short flag (`-h`, `-V`, or `-c`); \
-                         choose another short flag or disable the built-in short flag"
+                         choose another short flag or disable it in #[clic(meta(...))]"
                     );
                 }
                 if parents.contains_short(short) {
@@ -815,6 +953,7 @@ const fn const_check_subcommands(
     meta: &MetaConfig,
     has_version: bool,
     has_discover: bool,
+    overrides: OverrideSyntax,
     parents: &ScopeChain<'_>,
 ) {
     let mut i = 0;
@@ -835,6 +974,7 @@ const fn const_check_subcommands(
             meta,
             has_version,
             has_discover,
+            overrides,
             parents,
         );
         let next_chain = ScopeChain::Cons(sub.fields, parents);
@@ -843,27 +983,45 @@ const fn const_check_subcommands(
             meta,
             has_version,
             has_discover,
+            overrides,
             &next_chain,
         );
         i += 1;
     }
 }
 
-const fn has_builtin_negated(meta: &MetaConfig, has_discover: bool, base: &str) -> bool {
-    if let Some(cfg) = meta.config_flag
-        && str_eq_no_prefix(cfg, base)
-    {
-        return true;
+const fn has_builtin_negated(
+    meta: &MetaConfig,
+    has_version: bool,
+    has_discover: bool,
+    base: &str,
+) -> bool {
+    let slots: [Option<&str>; 10] = [
+        Some(meta.help),
+        if has_version {
+            Some(meta.version)
+        } else {
+            None
+        },
+        meta.config,
+        if has_discover { meta.no_config } else { None },
+        meta.unset,
+        meta.interactive,
+        meta.no_interactive,
+        meta.print_config,
+        meta.print_default_config,
+        meta.completions,
+    ];
+    let mut i = 0;
+    while i < slots.len() {
+        if let Some(flag) = slots[i]
+            && str_eq_no_prefix(flag, base)
+        {
+            return true;
+        }
+        i += 1;
     }
-    if let Some(prefix) = meta.prefix
-        && !prefix.is_empty()
-    {
-        return false;
-    }
-    if has_discover && str_eq(base, "config") {
-        return true;
-    }
-    meta.interactive && str_eq(base, "interactive")
+    false
 }
 
 const fn str_eq_no_prefix(flag: &str, base: &str) -> bool {
@@ -901,49 +1059,22 @@ const fn str_eq(a: &str, b: &str) -> bool {
     true
 }
 
-const fn str_eq_meta(flag: &str, prefix: Option<&str>, base: &str) -> bool {
-    match prefix {
-        Some(p) if !p.is_empty() => {
-            let f = flag.as_bytes();
-            let pb = p.as_bytes();
-            let bb = base.as_bytes();
-            if f.len() != pb.len() + 1 + bb.len() {
-                return false;
-            }
-            let mut i = 0;
-            while i < pb.len() {
-                if f[i] != pb[i] {
-                    return false;
-                }
-                i += 1;
-            }
-            if f[pb.len()] != b'-' {
-                return false;
-            }
-            let mut j = 0;
-            while j < bb.len() {
-                if f[pb.len() + 1 + j] != bb[j] {
-                    return false;
-                }
-                j += 1;
-            }
-            true
-        }
-        _ => str_eq(flag, base),
-    }
-}
-
 /// Checks a [`CommandSpec`] for flag collisions, subcommand shadowing, and
 /// positional invariants. Collects every schema conflict found.
 pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
     let mut issues = Vec::new();
     let has_version = spec.version.is_some();
     let has_discover = spec.discover.any();
-    let builtin_longs: BTreeSet<String> = spec
-        .meta
-        .active_long_flags(has_version, has_discover)
-        .into_iter()
-        .collect();
+    let active_builtins = spec.meta.active_long_flags(has_version, has_discover);
+    let mut builtin_longs: BTreeSet<&'static str> = BTreeSet::new();
+    for flag in active_builtins {
+        if !builtin_longs.insert(flag) {
+            issues.push(Issue::new(
+                ErrorKind::Usage,
+                format!("`{}`: duplicate built-in meta-flag `--{flag}`", spec.name),
+            ));
+        }
+    }
     let builtin_shorts: BTreeSet<char> = spec
         .meta
         .active_short_flags(has_version)
@@ -956,6 +1087,7 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
         spec.name,
         spec.fields,
         spec.subcommands,
+        spec.overrides,
         &builtin_longs,
         &builtin_shorts,
         &BTreeSet::new(),
@@ -968,6 +1100,7 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
     check_subcommands(
         spec.name,
         spec.subcommands,
+        spec.overrides,
         &builtin_longs,
         &builtin_shorts,
         &root_longs,
@@ -986,7 +1119,8 @@ fn check_scope(
     scope: &str,
     fields: &[FieldSpec],
     subcommands: &[SubcommandSpec],
-    builtin_longs: &BTreeSet<String>,
+    overrides: OverrideSyntax,
+    builtin_longs: &BTreeSet<&'static str>,
     builtin_shorts: &BTreeSet<char>,
     parent_longs: &BTreeSet<String>,
     parent_shorts: &BTreeSet<char>,
@@ -994,6 +1128,7 @@ fn check_scope(
     seen_shorts: &mut BTreeSet<char>,
     issues: &mut Vec<Issue>,
 ) {
+    let accepts_flags = overrides.accepts_flags();
     let mut seen_names = BTreeSet::new();
     let sub_keys: BTreeSet<&str> = subcommands.iter().map(|s| s.config_key).collect();
     let all_field_names: BTreeSet<&str> = fields.iter().map(|f| f.name).collect();
@@ -1060,13 +1195,13 @@ fn check_scope(
             continue;
         }
         if !field.positional && !field.long.is_empty() {
-            if builtin_longs.contains(field.long) {
+            if accepts_flags && builtin_longs.contains(field.long) {
                 issues.push(Issue::new(
                     ErrorKind::Usage,
                     format!(
                         "`{scope}`: field `{}` (`--{}`) collides with built-in `--{}`; \
-                         enable `meta_prefix`, rename with `long = \"...\"`, mark `config_only`, \
-                         or disable the built-in",
+                         configure `meta(...)`, rename with `long = \"...\"`, mark `config_only`, \
+                         or use `overrides = \"bare\"`",
                         field.name, field.long, field.long
                     ),
                 ));
@@ -1084,9 +1219,9 @@ fn check_scope(
                     format!("`{scope}`: duplicate option `--{}`", field.long),
                 ));
             }
-            if field.type_spec.is_bool() {
+            if accepts_flags && field.type_spec.is_bool() {
                 let negated = format!("no-{}", field.long);
-                if builtin_longs.contains(&negated) {
+                if builtin_longs.contains(negated.as_str()) {
                     issues.push(Issue::new(
                         ErrorKind::Usage,
                         format!(
@@ -1105,7 +1240,7 @@ fn check_scope(
                 }
             }
         }
-        if let Some(short) = field.short {
+        if accepts_flags && let Some(short) = field.short {
             if builtin_shorts.contains(&short) {
                 issues.push(Issue::new(
                     ErrorKind::Usage,
@@ -1129,10 +1264,12 @@ fn check_scope(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_subcommands(
     parent_scope: &str,
     subcommands: &[SubcommandSpec],
-    builtin_longs: &BTreeSet<String>,
+    overrides: OverrideSyntax,
+    builtin_longs: &BTreeSet<&'static str>,
     builtin_shorts: &BTreeSet<char>,
     parent_longs: &BTreeSet<String>,
     parent_shorts: &BTreeSet<char>,
@@ -1154,6 +1291,7 @@ fn check_subcommands(
             &scope,
             sub.fields,
             sub.subcommands,
+            overrides,
             builtin_longs,
             builtin_shorts,
             parent_longs,
@@ -1169,6 +1307,7 @@ fn check_subcommands(
         check_subcommands(
             &scope,
             sub.subcommands,
+            overrides,
             builtin_longs,
             builtin_shorts,
             &combined_longs,

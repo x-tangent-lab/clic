@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use clic::cli::{MetaAction, apply_cli_ops, parse_args};
 use clic::env::parse_env;
 use clic::schema::{
-    CommandSpec, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig, PromptMode, SourceRule,
-    SubcommandSpec, TypeSpec,
+    CommandSpec, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig, OverrideSyntax,
+    PromptMode, SourceRule, SubcommandSpec, TypeSpec,
 };
 use clic::tree::{Entry, Node, Origin, Scalar, Table, lay};
 use clic::value::ReadCtx;
@@ -301,9 +301,11 @@ const SPEC: CommandSpec = CommandSpec {
     discover: Discover::NONE,
     config_name: None,
     interactive: false,
+    overrides: OverrideSyntax::Flag,
     meta: MetaConfig {
-        completions: true,
-        interactive: true,
+        completions: Some("completions"),
+        interactive: Some("interactive"),
+        no_interactive: Some("no-interactive"),
         ..MetaConfig::DEFAULT
     },
     fields: ROOT_FIELDS,
@@ -475,11 +477,13 @@ fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
     );
     assert_eq!(spaced.subcommands, ["serve"]);
 
-    // Namespaced meta_prefix (`--clic-interactive`, `--clic-print-config=json`).
+    // Namespaced `meta(prefix)` (`--clic-interactive`, `--clic-print-config=json`).
     let prefixed = CommandSpec {
         meta: MetaConfig {
-            prefix: Some("clic"),
-            ..SPEC.meta
+            interactive: Some("clic-interactive"),
+            no_interactive: Some("clic-no-interactive"),
+            completions: Some("clic-completions"),
+            ..MetaConfig::CLIC_PREFIXED
         },
         ..SPEC
     };

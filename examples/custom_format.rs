@@ -1,4 +1,4 @@
-//! Runnable CLI example demonstrating `#[clic(meta_prefix)]` collision-free
+//! Runnable CLI example demonstrating `#[clic(meta(prefix))]` collision-free
 //! flag namespacing, a custom pluggable [`clic::ConfigFormat`] (`.kv` files
 //! with line spans), and standardized [`clic::exit`] codes.
 //!
@@ -49,11 +49,11 @@ impl ConfigFormat for KvFormat {
     }
 }
 
-/// Tool owning its own `--interactive` flag via `#[clic(meta_prefix)]`
+/// Tool owning its own `--interactive` flag via `#[clic(meta(prefix))]`
 /// (moving `clic`'s built-ins to `--clic-interactive`, `--clic-print-config`,
 /// `--clic-unset`, etc.).
 #[derive(Debug, PartialEq, Clic)]
-#[clic(name = "kvtool", version = "1.0.0", meta_prefix)]
+#[clic(name = "kvtool", version = "1.0.0", meta(prefix))]
 struct KvTool {
     /// Enable the tool's own interactive shell mode
     interactive: bool,

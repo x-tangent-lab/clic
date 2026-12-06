@@ -12,7 +12,10 @@
 //! - **Lists:** repeat a flag (`--allow a --allow b`) or pass an inline array
 //!   (`--allow='["a", "b"]'`). Any CLI occurrence replaces lower-layer lists whole.
 //! - **Dotted nested overrides:** `--section.key=value`, `--map.name.field=value`,
-//!   or inline tables `--map.name='{ target = "127.0.0.1:80" }'`.
+//!   or inline tables `--map.name='{ target = "127.0.0.1:80" }'`. Commands may
+//!   opt into bare `key=value` / `section.key=value` assignments via
+//!   `#[clic(overrides = "bare")]` (reserving `--...` exclusively for built-in
+//!   meta-flags) or `#[clic(overrides = "both")]`.
 //! - **Removing inherited keys:** `--unset <path>` clears a key written by a
 //!   lower layer or earlier CLI argument.
 //! - **End-of-flags `--`:** treats all subsequent tokens as positional values.
@@ -74,7 +77,7 @@ use std::rc::Rc;
 
 use crate::error::{Error, ErrorKind, Issue, suggest};
 use crate::format::parse_inline_value;
-use crate::schema::{CommandSpec, FieldSpec, SubcommandSpec, TypeSpec};
+use crate::schema::{CommandSpec, FieldSpec, OverrideSyntax, SubcommandSpec, TypeSpec};
 use crate::tree::{Entry, Node, Origin, Scalar, Table, parse_key_path, set_at, unset_at};
 
 /// Built-in meta-action requested on the CLI.
@@ -144,14 +147,6 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
     let mut end_of_flags = false;
     let mut idx = 0;
 
-    let meta_no_config = spec.meta.meta_flag("no-config");
-    let meta_unset = spec.meta.meta_flag("unset");
-    let meta_interactive = spec.meta.meta_flag("interactive");
-    let meta_no_interactive = spec.meta.meta_flag("no-interactive");
-    let meta_print_config = spec.meta.meta_flag("print-config");
-    let meta_print_default = spec.meta.meta_flag("print-default-config");
-    let meta_completions = spec.meta.meta_flag("completions");
-
     while idx < args.len() {
         let raw_os = &args[idx];
         idx += 1;
@@ -176,23 +171,29 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
             let (flag_part, inline_val) = split_flag_value(long_body);
 
             // 1. Built-in long flags.
-            if flag_part == "help" {
+            if flag_part == spec.meta.help {
                 if inline_val.is_some() {
-                    return Err(usage_err(arg, "option `--help` does not take a value"));
+                    return Err(usage_err(
+                        arg,
+                        format!("option `--{}` does not take a value", spec.meta.help),
+                    ));
                 }
                 out.meta = Some(MetaAction::Help {
                     subcommand_path: out.subcommand_cli_names.clone(),
                 });
                 return Ok(out);
             }
-            if flag_part == "version" && spec.version.is_some() {
+            if flag_part == spec.meta.version && spec.version.is_some() {
                 if inline_val.is_some() {
-                    return Err(usage_err(arg, "option `--version` does not take a value"));
+                    return Err(usage_err(
+                        arg,
+                        format!("option `--{}` does not take a value", spec.meta.version),
+                    ));
                 }
                 out.meta = Some(MetaAction::Version);
                 return Ok(out);
             }
-            if spec.meta.config_flag == Some(flag_part) {
+            if spec.meta.config == Some(flag_part) {
                 let file = match inline_val {
                     Some(v) => PathBuf::from(v),
                     None => next_os_arg(args, &mut idx, arg)?.into(),
@@ -200,47 +201,47 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                 out.config_files.push(file);
                 continue;
             }
-            if spec.discover.any() && flag_part == meta_no_config {
+            if spec.discover.any() && spec.meta.no_config == Some(flag_part) {
                 if inline_val.is_some() {
                     return Err(usage_err(
                         arg,
-                        format!("option `--{meta_no_config}` does not take a value"),
+                        format!("option `--{flag_part}` does not take a value"),
                     ));
                 }
                 out.no_config = true;
                 continue;
             }
-            if spec.meta.interactive && flag_part == meta_interactive {
+            if spec.meta.interactive == Some(flag_part) {
                 if inline_val.is_some() {
                     return Err(usage_err(
                         arg,
-                        format!("option `--{meta_interactive}` does not take a value"),
+                        format!("option `--{flag_part}` does not take a value"),
                     ));
                 }
                 out.interactive = Some(true);
                 continue;
             }
-            if spec.meta.interactive && flag_part == meta_no_interactive {
+            if spec.meta.no_interactive == Some(flag_part) {
                 if inline_val.is_some() {
                     return Err(usage_err(
                         arg,
-                        format!("option `--{meta_no_interactive}` does not take a value"),
+                        format!("option `--{flag_part}` does not take a value"),
                     ));
                 }
                 out.interactive = Some(false);
                 continue;
             }
-            if spec.meta.unset && flag_part == meta_unset {
+            if spec.meta.unset == Some(flag_part) {
                 let raw_path = match inline_val {
                     Some(v) => v.to_owned(),
                     None => next_str_arg(args, &mut idx, arg)?,
                 };
-                let origin = Origin::cli(format!("--{meta_unset} {raw_path}"), cwd.to_path_buf());
+                let origin = Origin::cli(format!("--{flag_part} {raw_path}"), cwd.to_path_buf());
                 let path = resolve_unset_path(spec, &active_subs, &raw_path, &origin)?;
                 out.ops.push(CliOp::Unset { path, origin });
                 continue;
             }
-            if spec.meta.print_config && flag_part == meta_print_config {
+            if spec.meta.print_config == Some(flag_part) {
                 let format = match inline_val {
                     Some(v) => Some(v.to_owned()),
                     None => take_optional_format_arg(
@@ -252,7 +253,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                 out.meta = Some(MetaAction::PrintConfig { format });
                 continue;
             }
-            if spec.meta.print_config && flag_part == meta_print_default {
+            if spec.meta.print_default_config == Some(flag_part) {
                 let format = match inline_val {
                     Some(v) => Some(v.to_owned()),
                     None => take_optional_format_arg(
@@ -264,7 +265,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                 out.meta = Some(MetaAction::PrintDefaultConfig { format });
                 return Ok(out);
             }
-            if spec.meta.completions && flag_part == meta_completions {
+            if spec.meta.completions == Some(flag_part) {
                 let shell = match inline_val {
                     Some(v) => v.to_owned(),
                     None => next_str_arg(args, &mut idx, arg)?,
@@ -273,63 +274,76 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                 return Ok(out);
             }
 
-            // 2. Declared long flags (including `--no-<bool>`).
-            if let Some((prefix, field)) = find_long_field(spec, &active_subs, flag_part) {
-                let mut path = prefix;
-                path.push(field.name.to_owned());
-                handle_field_flag(field, path, arg, inline_val, args, &mut idx, cwd, &mut out)?;
-                continue;
-            }
-            if let Some(base) = flag_part.strip_prefix("no-")
-                && let Some((prefix, field)) = find_long_field(spec, &active_subs, base)
-                && field.type_spec.is_bool()
-            {
-                if inline_val.is_some() {
-                    return Err(usage_err(
-                        arg,
-                        format!("negated flag `--{flag_part}` does not take a value"),
-                    ));
+            // 2. Declared long flags (including `--no-<bool>`) and dotted overrides.
+            if spec.overrides.accepts_flags() {
+                if let Some((prefix, field)) = find_long_field(spec, &active_subs, flag_part) {
+                    let mut path = prefix;
+                    path.push(field.name.to_owned());
+                    handle_field_flag(field, path, arg, inline_val, args, &mut idx, cwd, &mut out)?;
+                    continue;
                 }
-                let mut path = prefix;
-                path.push(field.name.to_owned());
-                let origin = Origin::cli(arg, cwd.to_path_buf());
-                out.ops.push(CliOp::Set {
-                    path,
-                    entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
-                });
-                continue;
-            }
-
-            // 3. Dotted nested override (`--a.b.c=val` or `--a.b.c val`).
-            if long_body.contains('.')
-                && let Some((segments, trailing)) = parse_key_path(long_body)
-                && segments.len() >= 2
-                && (trailing.is_empty() || trailing.starts_with('='))
-            {
-                let Some(resolved) = resolve_schema_path(spec, &active_subs, &segments, true)
-                else {
-                    let first = &segments[0];
-                    let candidates = all_visible_long_flags(spec, &active_subs);
-                    let mut msg = format!("unknown option root `{first}`");
-                    if let Some(hint) = suggest(first, candidates.iter().map(String::as_str)) {
-                        msg.push_str(&format!("; did you mean `{hint}`?"));
+                if let Some(base) = flag_part.strip_prefix("no-")
+                    && let Some((prefix, field)) = find_long_field(spec, &active_subs, base)
+                    && field.type_spec.is_bool()
+                {
+                    if inline_val.is_some() {
+                        return Err(usage_err(
+                            arg,
+                            format!("negated flag `--{flag_part}` does not take a value"),
+                        ));
                     }
-                    return Err(usage_err(arg, msg));
-                };
-                let safe_flag = arg.split_once('=').map_or(arg, |(f, _)| f);
-                push_typed_cli_value(
-                    resolved.path,
-                    resolved.type_spec,
-                    resolved.is_secret,
-                    safe_flag,
+                    let mut path = prefix;
+                    path.push(field.name.to_owned());
+                    let origin = Origin::cli(arg, cwd.to_path_buf());
+                    out.ops.push(CliOp::Set {
+                        path,
+                        entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
+                    });
+                    continue;
+                }
+
+                // 3. Dotted nested override (`--a.b.c=val` or `--a.b.c val`).
+                if long_body.contains('.')
+                    && let Some((segments, trailing)) = parse_key_path(long_body)
+                    && segments.len() >= 2
+                    && (trailing.is_empty() || trailing.starts_with('='))
+                {
+                    let Some(resolved) = resolve_schema_path(spec, &active_subs, &segments, true)
+                    else {
+                        let first = &segments[0];
+                        let candidates = all_visible_long_flags(spec, &active_subs);
+                        let mut msg = format!("unknown option root `{first}`");
+                        if let Some(hint) = suggest(first, candidates.iter().map(String::as_str)) {
+                            msg.push_str(&format!("; did you mean `{hint}`?"));
+                        }
+                        return Err(usage_err(arg, msg));
+                    };
+                    let safe_flag = &arg[..arg.len() - trailing.len()];
+                    push_typed_cli_value(
+                        resolved.path,
+                        resolved.type_spec,
+                        resolved.is_secret,
+                        safe_flag,
+                        arg,
+                        trailing.strip_prefix('='),
+                        args,
+                        &mut idx,
+                        cwd,
+                        &mut out,
+                    )?;
+                    continue;
+                }
+            } else if let Some((segments, trailing)) = parse_key_path(long_body)
+                && (trailing.is_empty() || trailing.starts_with('='))
+                && resolve_schema_path(spec, &active_subs, &segments, true).is_some()
+            {
+                let bare_key = &long_body[..long_body.len() - trailing.len()];
+                return Err(usage_err(
                     arg,
-                    trailing.strip_prefix('='),
-                    args,
-                    &mut idx,
-                    cwd,
-                    &mut out,
-                )?;
-                continue;
+                    format!(
+                        "unknown option `--{flag_part}`; pass user options as `{bare_key}=<value>`"
+                    ),
+                ));
             }
 
             // Unknown long flag with nearest-match suggestion.
@@ -351,7 +365,8 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                 || (first_ch == '.'
                     && short_body.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
             if looks_negative_number
-                && find_short_field(spec, &active_subs, first_ch).is_none()
+                && (!spec.overrides.accepts_flags()
+                    || find_short_field(spec, &active_subs, first_ch).is_none())
                 && has_positional_slot(spec, &active_subs, pos_index)
             {
                 push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, &mut out)?;
@@ -370,7 +385,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     out.meta = Some(MetaAction::Version);
                     return Ok(out);
                 }
-                if ch == 'c' && spec.meta.config_flag.is_some() && spec.meta.short_config {
+                if ch == 'c' && spec.meta.config.is_some() && spec.meta.short_config {
                     let file = if !rest.is_empty() {
                         PathBuf::from(rest.strip_prefix('=').unwrap_or(rest))
                     } else {
@@ -380,6 +395,9 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     break;
                 }
 
+                if !spec.overrides.accepts_flags() {
+                    return Err(usage_err(arg, format!("unknown option `-{ch}`")));
+                }
                 let Some((prefix, field)) = find_short_field(spec, &active_subs, ch) else {
                     return Err(usage_err(arg, format!("unknown option `-{ch}`")));
                 };
@@ -420,6 +438,41 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                 break;
             }
             continue;
+        }
+
+        // Bare `key=value` / `a.b.c=value` overrides (when `overrides` is `"bare"` or `"both"`).
+        if spec.overrides.accepts_bare()
+            && arg.contains('=')
+            && let Some((segments, trailing)) = parse_key_path(arg)
+            && let Some(val) = trailing.strip_prefix('=')
+        {
+            if let Some(resolved) = resolve_schema_path(spec, &active_subs, &segments, true) {
+                let safe_flag = &arg[..arg.len() - trailing.len()];
+                push_typed_cli_value(
+                    resolved.path,
+                    resolved.type_spec,
+                    resolved.is_secret,
+                    safe_flag,
+                    arg,
+                    Some(val),
+                    args,
+                    &mut idx,
+                    cwd,
+                    &mut out,
+                )?;
+                continue;
+            }
+            if !(spec.overrides == OverrideSyntax::Both
+                && has_positional_slot(spec, &active_subs, pos_index))
+            {
+                let first = &segments[0];
+                let candidates = all_visible_bare_keys(spec, &active_subs, segments.len() >= 2);
+                let mut msg = format!("unknown option `{first}`");
+                if let Some(hint) = suggest(first, candidates.iter().copied()) {
+                    msg.push_str(&format!("; did you mean `{hint}`?"));
+                }
+                return Err(usage_err(arg, msg));
+            }
         }
 
         // Plain word: subcommand or positional argument.
@@ -842,10 +895,11 @@ fn resolve_schema_path<'a>(
                 is_secret: secret,
             });
         }
-        if let Some(sub) = active_subs[depth]
-            .subcommands
-            .iter()
-            .find(|s| s.name == first || s.config_key == first)
+        if (!require_cli_exposed || segments.len() >= 2)
+            && let Some(sub) = active_subs[depth]
+                .subcommands
+                .iter()
+                .find(|s| s.name == first || s.config_key == first)
         {
             let mut out: Vec<String> = active_subs[..=depth]
                 .iter()
@@ -876,11 +930,12 @@ fn resolve_schema_path<'a>(
             is_secret: secret,
         });
     }
-    // 3. Explicit root subcommand path (`--serve.port=8080`).
-    if let Some(sub) = spec
-        .subcommands
-        .iter()
-        .find(|s| s.name == first || s.config_key == first)
+    // 3. Explicit root subcommand path (`--serve.port=8080` or `serve.port=8080`).
+    if (!require_cli_exposed || segments.len() >= 2)
+        && let Some(sub) = spec
+            .subcommands
+            .iter()
+            .find(|s| s.name == first || s.config_key == first)
     {
         let mut out = vec![sub.config_key.to_owned()];
         let (ty, secret) =
@@ -922,7 +977,7 @@ fn find_field_by_cli_or_key<'a>(
     require_cli_exposed: bool,
 ) -> Option<&'a FieldSpec> {
     fields.iter().find(|f| {
-        (!require_cli_exposed || f.source.exposes_on_cli())
+        (!require_cli_exposed || (!f.positional && f.source.exposes_on_cli()))
             && (f.long == seg || eq_kebab_or_snake(f.name, seg))
     })
 }
@@ -1034,22 +1089,64 @@ fn take_optional_format_arg(
 }
 
 fn all_visible_long_flags(spec: &CommandSpec, active_subs: &[&SubcommandSpec]) -> Vec<String> {
-    let mut flags = spec
+    let mut flags: Vec<String> = spec
         .meta
-        .active_long_flags(spec.version.is_some(), spec.discover.any());
+        .active_long_flags(spec.version.is_some(), spec.discover.any())
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if spec.overrides.accepts_flags() {
+        for field in spec.fields {
+            if !field.positional && field.advertises_on_cli() {
+                flags.push(field.long.to_owned());
+            }
+        }
+        for sub in active_subs {
+            for field in sub.fields {
+                if !field.positional && field.advertises_on_cli() {
+                    flags.push(field.long.to_owned());
+                }
+            }
+        }
+    }
+    flags
+}
+
+fn all_visible_bare_keys<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+    include_subcommands: bool,
+) -> Vec<&'a str> {
+    let mut keys = Vec::new();
     for field in spec.fields {
         if !field.positional && field.advertises_on_cli() {
-            flags.push(field.long.to_owned());
+            keys.push(field.long);
+            if field.name != field.long {
+                keys.push(field.name);
+            }
         }
     }
     for sub in active_subs {
         for field in sub.fields {
             if !field.positional && field.advertises_on_cli() {
-                flags.push(field.long.to_owned());
+                keys.push(field.long);
+                if field.name != field.long {
+                    keys.push(field.name);
+                }
             }
         }
     }
-    flags
+    if include_subcommands {
+        for sub in spec.subcommands {
+            keys.push(sub.name);
+        }
+        for active in active_subs {
+            for sub in active.subcommands {
+                keys.push(sub.name);
+            }
+        }
+    }
+    keys
 }
 
 fn next_os_arg(args: &[OsString], idx: &mut usize, flag: &str) -> Result<OsString, Error> {

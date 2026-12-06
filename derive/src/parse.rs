@@ -79,6 +79,60 @@ pub enum EnvPrefixAttr {
     Disabled,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverrideSyntaxAttr {
+    #[default]
+    Flag,
+    Bare,
+    Both,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub enum MetaFlagAttr {
+    #[default]
+    Default,
+    Disabled,
+    Renamed(String),
+}
+
+pub struct MetaAttrs {
+    pub prefix: Option<String>,
+    pub help: Option<String>,
+    pub version: Option<String>,
+    pub short_help: bool,
+    pub short_version: bool,
+    pub short_config: bool,
+    pub config: MetaFlagAttr,
+    pub no_config: MetaFlagAttr,
+    pub unset: MetaFlagAttr,
+    pub interactive: MetaFlagAttr,
+    pub no_interactive: MetaFlagAttr,
+    pub print_config: MetaFlagAttr,
+    pub print_default_config: MetaFlagAttr,
+    pub completions: MetaFlagAttr,
+}
+
+impl Default for MetaAttrs {
+    fn default() -> Self {
+        Self {
+            prefix: None,
+            help: None,
+            version: None,
+            short_help: true,
+            short_version: true,
+            short_config: true,
+            config: MetaFlagAttr::Default,
+            no_config: MetaFlagAttr::Default,
+            unset: MetaFlagAttr::Default,
+            interactive: MetaFlagAttr::Default,
+            no_interactive: MetaFlagAttr::Default,
+            print_config: MetaFlagAttr::Default,
+            print_default_config: MetaFlagAttr::Default,
+            completions: MetaFlagAttr::Default,
+        }
+    }
+}
+
 pub struct ContainerAttrs {
     pub has_root_attr: bool,
     pub name: Option<String>,
@@ -89,16 +143,8 @@ pub struct ContainerAttrs {
     pub discover: DiscoverAttrs,
     pub config_name: Option<String>,
     pub interactive: bool,
-    pub meta_prefix: Option<String>,
-    pub config_flag: Option<String>,
-    pub no_config_flag: bool,
-    pub short_config: bool,
-    pub short_version: bool,
-    pub short_help: bool,
-    pub unset: bool,
-    pub print_config: bool,
-    pub no_completions: bool,
-    pub no_meta_interactive: bool,
+    pub overrides: OverrideSyntaxAttr,
+    pub meta: MetaAttrs,
 }
 
 impl Default for ContainerAttrs {
@@ -113,16 +159,8 @@ impl Default for ContainerAttrs {
             discover: DiscoverAttrs::default(),
             config_name: None,
             interactive: false,
-            meta_prefix: None,
-            config_flag: Some("config".to_owned()),
-            no_config_flag: false,
-            short_config: true,
-            short_version: true,
-            short_help: true,
-            unset: true,
-            print_config: true,
-            no_completions: false,
-            no_meta_interactive: false,
+            overrides: OverrideSyntaxAttr::Flag,
+            meta: MetaAttrs::default(),
         }
     }
 }
@@ -700,60 +738,153 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
             "interactive" => {
                 attrs.interactive = true;
             }
-            "meta_prefix" => {
-                if cur.eat_punct('=') {
-                    let val = expect_string_lit(&mut cur, key.span(), "meta_prefix")?;
-                    if val.is_empty() || val.starts_with('-') {
+            "overrides" => {
+                let val = expect_eq_string(&mut cur, key.span(), "overrides")?;
+                attrs.overrides = match val.as_str() {
+                    "flag" => OverrideSyntaxAttr::Flag,
+                    "bare" => OverrideSyntaxAttr::Bare,
+                    "both" => OverrideSyntaxAttr::Both,
+                    other => {
                         return Err(DeriveError::new(
                             key.span(),
-                            "`meta_prefix` must be a non-empty flag prefix without leading `-`",
+                            format!(
+                                "unknown `overrides` value `{other}` (expected `\"flag\"`, `\"bare\"`, or `\"both\"`)"
+                            ),
                         ));
                     }
-                    attrs.meta_prefix = Some(val);
-                } else {
-                    attrs.meta_prefix = Some("clic".to_owned());
-                }
+                };
             }
-            "config_flag" => {
-                let val = expect_eq_string(&mut cur, key.span(), "config_flag")?;
-                if val.is_empty() || val.starts_with('-') {
+            "meta" => {
+                let Some(TokenTree::Group(inner)) = cur.next() else {
                     return Err(DeriveError::new(
                         key.span(),
-                        "`config_flag` must be a non-empty flag name without leading `-`",
+                        "expected parenthesized list for `meta(...)`",
+                    ));
+                };
+                if inner.delimiter() != Delimiter::Parenthesis {
+                    return Err(DeriveError::new(
+                        inner.span(),
+                        "expected parenthesized list for `meta(...)`",
                     ));
                 }
-                attrs.config_flag = Some(val);
-                attrs.no_config_flag = false;
-            }
-            "no_config_flag" => {
-                attrs.config_flag = None;
-                attrs.no_config_flag = true;
-            }
-            "no_short_config" => {
-                attrs.short_config = false;
-            }
-            "no_short_version" => {
-                attrs.short_version = false;
-            }
-            "no_short_help" => {
-                attrs.short_help = false;
-            }
-            "no_unset" => {
-                attrs.unset = false;
-            }
-            "no_print_config" => {
-                attrs.print_config = false;
-            }
-            "no_completions" => {
-                attrs.no_completions = true;
-            }
-            "no_interactive" => {
-                attrs.no_meta_interactive = true;
+                parse_meta_attrs(inner, &mut attrs.meta)?;
             }
             other => {
                 return Err(DeriveError::new(
                     key.span(),
                     format!("unknown container attribute `#[clic({other})]`"),
+                ));
+            }
+        }
+        cur.eat_punct(',');
+    }
+    Ok(())
+}
+
+fn parse_meta_attrs(group: Group, meta: &mut MetaAttrs) -> Result<(), DeriveError> {
+    let mut cur = Cursor::new(group.stream());
+    if cur.is_eof() {
+        return Err(DeriveError::new(
+            group.span(),
+            "`meta(...)` requires at least one setting (such as `prefix`, `unset = \"...\"`, or `short_help = false`)",
+        ));
+    }
+    while !cur.is_eof() {
+        let Some(TokenTree::Ident(key)) = cur.next() else {
+            return Err(DeriveError::new(
+                cur.last_span(),
+                "expected setting name in `#[clic(meta(...))]`",
+            ));
+        };
+        match key.to_string().as_str() {
+            "prefix" => {
+                if cur.eat_punct('=') {
+                    let val = expect_string_lit(&mut cur, key.span(), "prefix")?;
+                    let trimmed = val.trim_end_matches('-');
+                    validate_flag_name(trimmed, key.span(), "prefix")?;
+                    meta.prefix = Some(trimmed.to_owned());
+                } else {
+                    meta.prefix = Some("clic".to_owned());
+                }
+            }
+            "help" => {
+                if !cur.eat_punct('=') {
+                    return Err(DeriveError::new(key.span(), "expected `help = \"...\"`"));
+                }
+                match cur.next() {
+                    Some(TokenTree::Ident(id)) if id.to_string() == "false" => {
+                        return Err(DeriveError::new(
+                            id.span(),
+                            "`help` cannot be disabled; rename it with `help = \"...\"` instead",
+                        ));
+                    }
+                    Some(TokenTree::Literal(lit)) => {
+                        let val = parse_string_lit(&lit)?;
+                        validate_flag_name(&val, lit.span(), "help")?;
+                        meta.help = Some(val);
+                    }
+                    _ => {
+                        return Err(DeriveError::new(
+                            key.span(),
+                            "expected string literal for `help`",
+                        ));
+                    }
+                }
+            }
+            "version" => {
+                if !cur.eat_punct('=') {
+                    return Err(DeriveError::new(key.span(), "expected `version = \"...\"`"));
+                }
+                match cur.next() {
+                    Some(TokenTree::Ident(id)) if id.to_string() == "false" => {
+                        return Err(DeriveError::new(
+                            id.span(),
+                            "`version` is enabled or disabled via container `#[clic(version)]`; rename it with `version = \"...\"` instead",
+                        ));
+                    }
+                    Some(TokenTree::Literal(lit)) => {
+                        let val = parse_string_lit(&lit)?;
+                        validate_flag_name(&val, lit.span(), "version")?;
+                        meta.version = Some(val);
+                    }
+                    _ => {
+                        return Err(DeriveError::new(
+                            key.span(),
+                            "expected string literal for `version`",
+                        ));
+                    }
+                }
+            }
+            "short_help" => meta.short_help = expect_eq_bool(&mut cur, key.span(), "short_help")?,
+            "short_version" => {
+                meta.short_version = expect_eq_bool(&mut cur, key.span(), "short_version")?;
+            }
+            "short_config" => {
+                meta.short_config = expect_eq_bool(&mut cur, key.span(), "short_config")?;
+            }
+            "config" => meta.config = expect_eq_meta_flag(&mut cur, key.span(), "config")?,
+            "no_config" => meta.no_config = expect_eq_meta_flag(&mut cur, key.span(), "no_config")?,
+            "unset" => meta.unset = expect_eq_meta_flag(&mut cur, key.span(), "unset")?,
+            "interactive" => {
+                meta.interactive = expect_eq_meta_flag(&mut cur, key.span(), "interactive")?;
+            }
+            "no_interactive" => {
+                meta.no_interactive = expect_eq_meta_flag(&mut cur, key.span(), "no_interactive")?;
+            }
+            "print_config" => {
+                meta.print_config = expect_eq_meta_flag(&mut cur, key.span(), "print_config")?;
+            }
+            "print_default_config" => {
+                meta.print_default_config =
+                    expect_eq_meta_flag(&mut cur, key.span(), "print_default_config")?;
+            }
+            "completions" => {
+                meta.completions = expect_eq_meta_flag(&mut cur, key.span(), "completions")?;
+            }
+            other => {
+                return Err(DeriveError::new(
+                    key.span(),
+                    format!("unknown meta setting `{other}` in `#[clic(meta(...))]`"),
                 ));
             }
         }
@@ -1007,6 +1138,65 @@ fn expect_string_lit(cur: &mut Cursor, span: Span, name: &str) -> Result<String,
         _ => Err(DeriveError::new(
             span,
             format!("expected string literal for `{name}`"),
+        )),
+    }
+}
+
+fn validate_flag_name(val: &str, span: Span, name: &str) -> Result<(), DeriveError> {
+    if val.is_empty()
+        || val.starts_with('-')
+        || val.contains('=')
+        || val.chars().any(char::is_whitespace)
+    {
+        return Err(DeriveError::new(
+            span,
+            format!(
+                "`{name}` must be a non-empty flag name without leading `-`, `=`, or whitespace"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn expect_eq_bool(cur: &mut Cursor, span: Span, name: &str) -> Result<bool, DeriveError> {
+    if !cur.eat_punct('=') {
+        return Err(DeriveError::new(
+            span,
+            format!("expected `{name} = true` or `{name} = false`"),
+        ));
+    }
+    match cur.next() {
+        Some(TokenTree::Ident(id)) if id.to_string() == "true" => Ok(true),
+        Some(TokenTree::Ident(id)) if id.to_string() == "false" => Ok(false),
+        _ => Err(DeriveError::new(
+            span,
+            format!("expected `true` or `false` for `{name}`"),
+        )),
+    }
+}
+
+fn expect_eq_meta_flag(
+    cur: &mut Cursor,
+    span: Span,
+    name: &str,
+) -> Result<MetaFlagAttr, DeriveError> {
+    if !cur.eat_punct('=') {
+        return Err(DeriveError::new(
+            span,
+            format!("expected `{name} = \"...\"` or `{name} = false`"),
+        ));
+    }
+    match cur.next() {
+        Some(TokenTree::Ident(id)) if id.to_string() == "false" => Ok(MetaFlagAttr::Disabled),
+        Some(TokenTree::Ident(id)) if id.to_string() == "true" => Ok(MetaFlagAttr::Default),
+        Some(TokenTree::Literal(lit)) => {
+            let val = parse_string_lit(&lit)?;
+            validate_flag_name(&val, lit.span(), name)?;
+            Ok(MetaFlagAttr::Renamed(val))
+        }
+        _ => Err(DeriveError::new(
+            span,
+            format!("expected string literal or `false` for `{name}`"),
         )),
     }
 }

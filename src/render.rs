@@ -2,9 +2,8 @@
 //! `--print-default-config`, and `--completions`.
 //!
 //! All meta-actions are enabled by default on `#[derive(Clic)]` commands,
-//! honor `#[clic(meta_prefix)]` namespacing and individual opt-outs
-//! (`no_print_config`, `no_completions`, `no_interactive`), and exit with code
-//! `0` ([`crate::exit::OK`]).
+//! honor `#[clic(meta(...))]` prefixing, individual renames, and opt-outs,
+//! and exit with code `0` ([`crate::exit::OK`]).
 //!
 //! - `--help` / `-h` — root or subcommand usage, options, defaults, env vars,
 //!   constraints, possible enum values, and active built-in flags.
@@ -65,7 +64,9 @@ use std::path::PathBuf;
 use crate::error::{Error, ErrorKind, Issue};
 #[cfg(feature = "completions")]
 use crate::schema::MetaConfig;
-use crate::schema::{CommandSpec, Constraint, EnvBinding, FieldSpec, SubcommandSpec, TypeSpec};
+use crate::schema::{
+    CommandSpec, Constraint, EnvBinding, FieldSpec, OverrideSyntax, SubcommandSpec, TypeSpec,
+};
 use crate::tree::{Entry, Node, Scalar, SourceKind, Table, format_path};
 
 /// Renders `--version` output (`<name> <version>\n`).
@@ -115,10 +116,47 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
         out.push('\n');
     }
 
+    let env_prefix = spec.env_prefix.resolve(spec.name);
+    let scope_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &active);
+
+    // Collect options early so Usage can show `[KEY=VALUE]...` in bare mode.
+    let mut visible_opts: Vec<HelpOptionRow<'_>> = Vec::new();
+    collect_help_options(
+        fields,
+        "",
+        scope_env_prefix.as_deref(),
+        spec.overrides,
+        &mut visible_opts,
+    );
+    let mut globals: Vec<HelpOptionRow<'_>> = Vec::new();
+    if !active.is_empty() {
+        let root_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &[]);
+        collect_help_options(
+            spec.fields,
+            "",
+            root_env_prefix.as_deref(),
+            spec.overrides,
+            &mut globals,
+        );
+        for depth in 0..active.len().saturating_sub(1) {
+            let pfx = build_scope_env_prefix(env_prefix.as_deref(), &active[..=depth]);
+            collect_help_options(
+                active[depth].fields,
+                "",
+                pfx.as_deref(),
+                spec.overrides,
+                &mut globals,
+            );
+        }
+    }
+
     // Usage
     out.push_str("\nUsage: ");
     out.push_str(&cmd_display);
     out.push_str(" [OPTIONS]");
+    if spec.overrides == OverrideSyntax::Bare && (!visible_opts.is_empty() || !globals.is_empty()) {
+        out.push_str(" [KEY=VALUE]...");
+    }
     for field in fields {
         if field.positional && !field.hidden && field.source.exposes_on_cli() {
             let upper = field.name.to_ascii_uppercase();
@@ -144,9 +182,6 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
     }
     out.push('\n');
 
-    let env_prefix = spec.env_prefix.resolve(spec.name);
-    let scope_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &active);
-
     // Arguments (positionals)
     let positionals: Vec<&FieldSpec> = fields
         .iter()
@@ -162,7 +197,14 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
                 (false, true) => format!("[{upper}]..."),
                 (false, false) => format!("[{upper}]"),
             };
-            render_field_help_line(&mut out, &label, "", field, scope_env_prefix.as_deref());
+            render_field_help_line(
+                &mut out,
+                &label,
+                "",
+                field,
+                scope_env_prefix.as_deref(),
+                spec.overrides,
+            );
         }
     }
 
@@ -186,10 +228,12 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
     }
 
     // Active scope options (expanding nested structs into dotted leaves)
-    let mut visible_opts: Vec<HelpOptionRow<'_>> = Vec::new();
-    collect_help_options(fields, "", scope_env_prefix.as_deref(), &mut visible_opts);
     if !visible_opts.is_empty() {
-        out.push_str("\nOptions:\n");
+        if spec.overrides == OverrideSyntax::Bare {
+            out.push_str("\nOptions (key=value):\n");
+        } else {
+            out.push_str("\nOptions:\n");
+        }
         for row in visible_opts {
             render_field_help_line(
                 &mut out,
@@ -197,30 +241,27 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
                 &row.long_prefix,
                 row.field,
                 row.env_prefix.as_deref(),
+                spec.overrides,
             );
         }
     }
 
     // Global / inherited options when viewing a subcommand's help
-    if !active.is_empty() {
-        let root_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &[]);
-        let mut globals: Vec<HelpOptionRow<'_>> = Vec::new();
-        collect_help_options(spec.fields, "", root_env_prefix.as_deref(), &mut globals);
-        for depth in 0..active.len().saturating_sub(1) {
-            let pfx = build_scope_env_prefix(env_prefix.as_deref(), &active[..=depth]);
-            collect_help_options(active[depth].fields, "", pfx.as_deref(), &mut globals);
-        }
-        if !globals.is_empty() {
+    if !globals.is_empty() {
+        if spec.overrides == OverrideSyntax::Bare {
+            out.push_str("\nGlobal options (key=value):\n");
+        } else {
             out.push_str("\nGlobal options:\n");
-            for row in globals {
-                render_field_help_line(
-                    &mut out,
-                    &row.label,
-                    &row.long_prefix,
-                    row.field,
-                    row.env_prefix.as_deref(),
-                );
-            }
+        }
+        for row in globals {
+            render_field_help_line(
+                &mut out,
+                &row.label,
+                &row.long_prefix,
+                row.field,
+                row.env_prefix.as_deref(),
+                spec.overrides,
+            );
         }
     }
 
@@ -242,6 +283,7 @@ fn collect_help_options<'a>(
     fields: &'a [FieldSpec],
     long_prefix: &str,
     env_prefix: Option<&str>,
+    overrides: OverrideSyntax,
     out: &mut Vec<HelpOptionRow<'a>>,
 ) {
     for field in fields {
@@ -254,11 +296,11 @@ fn collect_help_options<'a>(
         {
             let next_long = format!("{long_prefix}{}.", field.long);
             let next_env = env_prefix.map(|p| format!("{p}{}__", field.name.to_ascii_uppercase()));
-            collect_help_options(nested, &next_long, next_env.as_deref(), out);
+            collect_help_options(nested, &next_long, next_env.as_deref(), overrides, out);
             continue;
         }
         let label = if field.advertises_on_cli() {
-            format_option_label(field, long_prefix)
+            format_option_label(field, long_prefix, overrides)
         } else {
             format!("    {long_prefix}{} <secret>", field.name)
         };
@@ -271,7 +313,11 @@ fn collect_help_options<'a>(
     }
 }
 
-fn format_option_label(field: &FieldSpec, long_prefix: &str) -> String {
+fn format_option_label(field: &FieldSpec, long_prefix: &str, overrides: OverrideSyntax) -> String {
+    if !overrides.accepts_flags() {
+        let ty = field_value_placeholder(&field.type_spec);
+        return format!("    {long_prefix}{}=<{ty}>", field.long);
+    }
     let mut s = String::new();
     if long_prefix.is_empty()
         && let Some(ch) = field.short
@@ -303,6 +349,7 @@ fn render_field_help_line(
     long_prefix: &str,
     field: &FieldSpec,
     scope_env_prefix: Option<&str>,
+    overrides: OverrideSyntax,
 ) {
     let mut meta_tags = Vec::new();
     let is_secret = field.secret || field.type_spec.is_secret();
@@ -331,7 +378,11 @@ fn render_field_help_line(
         meta_tags.push("config/env/prompt only".to_owned());
     }
     if !field.positional && field.advertises_on_cli() {
-        if field.type_spec.is_bool() && !field.countable && long_prefix.is_empty() {
+        if overrides.accepts_flags()
+            && field.type_spec.is_bool()
+            && !field.countable
+            && long_prefix.is_empty()
+        {
             meta_tags.push(format!("--no-{}", field.long));
         }
         if field.type_spec.is_list() {
@@ -370,20 +421,20 @@ fn render_builtin_help(out: &mut String, spec: &CommandSpec) {
     let meta = &spec.meta;
     let mut rows: Vec<(String, String)> = Vec::new();
     let help_flag = if meta.short_help {
-        "-h, --help"
+        format!("-h, --{}", meta.help)
     } else {
-        "    --help"
+        format!("    --{}", meta.help)
     };
-    rows.push((help_flag.into(), "Print help".into()));
+    rows.push((help_flag, "Print help".into()));
     if spec.version.is_some() {
         let flag = if meta.short_version {
-            "-V, --version"
+            format!("-V, --{}", meta.version)
         } else {
-            "    --version"
+            format!("    --{}", meta.version)
         };
-        rows.push((flag.into(), "Print version".into()));
+        rows.push((flag, "Print version".into()));
     }
-    if let Some(cfg) = meta.config_flag {
+    if let Some(cfg) = meta.config {
         let flag = if meta.short_config {
             format!("-c, --{cfg} <file>")
         } else {
@@ -394,44 +445,47 @@ fn render_builtin_help(out: &mut String, spec: &CommandSpec) {
             "Load an explicit configuration file (repeatable)".into(),
         ));
     }
-    if spec.discover.any() {
+    if spec.discover.any()
+        && let Some(no_cfg) = meta.no_config
+    {
         rows.push((
-            format!("    --{}", meta.meta_flag("no-config")),
+            format!("    --{no_cfg}"),
             "Disable auto-discovered configuration files".into(),
         ));
     }
-    if meta.unset {
+    if let Some(unset) = meta.unset {
         rows.push((
-            format!("    --{} <path>", meta.meta_flag("unset")),
+            format!("    --{unset} <path>"),
             "Remove an inherited configuration key".into(),
         ));
     }
-    if meta.interactive {
+    if let Some(int) = meta.interactive {
         rows.push((
-            format!("    --{}", meta.meta_flag("interactive")),
+            format!("    --{int}"),
             "Prompt interactively for missing values on a terminal".into(),
         ));
+    }
+    if let Some(no_int) = meta.no_interactive {
         rows.push((
-            format!("    --{}", meta.meta_flag("no-interactive")),
+            format!("    --{no_int}"),
             "Disable interactive prompting".into(),
         ));
     }
-    if meta.print_config {
+    if let Some(pc) = meta.print_config {
         rows.push((
-            format!("    --{} [toml|json]", meta.meta_flag("print-config")),
+            format!("    --{pc} [toml|json]"),
             "Print effective configuration with provenance".into(),
         ));
+    }
+    if let Some(pdc) = meta.print_default_config {
         rows.push((
-            format!(
-                "    --{} [toml|json]",
-                meta.meta_flag("print-default-config")
-            ),
+            format!("    --{pdc} [toml|json]"),
             "Print generated default configuration template".into(),
         ));
     }
-    if meta.completions {
+    if let Some(comp) = meta.completions {
         rows.push((
-            format!("    --{} <bash|zsh|fish>", meta.meta_flag("completions")),
+            format!("    --{comp} <bash|zsh|fish>"),
             "Emit shell completion script".into(),
         ));
     }
@@ -1336,8 +1390,27 @@ fn sanitize_shell_ident(name: &str) -> String {
 }
 
 #[cfg(feature = "completions")]
+fn collect_bare_keys(fields: &[FieldSpec], prefix: &str, out: &mut Vec<(String, &'static str)>) {
+    for f in fields {
+        if f.positional || !f.advertises_on_cli() {
+            continue;
+        }
+        if let TypeSpec::Struct(nested) = f.type_spec.unwrap_wrappers()
+            && !nested.is_empty()
+            && !(f.secret || f.type_spec.is_secret())
+        {
+            let next = format!("{prefix}{}.", f.long);
+            collect_bare_keys(nested, &next, out);
+            continue;
+        }
+        out.push((format!("{prefix}{}=", f.long), f.doc));
+    }
+}
+
+#[cfg(feature = "completions")]
 fn collect_scope_flags(
     fields: &[FieldSpec],
+    overrides: OverrideSyntax,
     meta: Option<&MetaConfig>,
     has_version: bool,
     has_discover: bool,
@@ -1351,16 +1424,24 @@ fn collect_scope_flags(
             flags.push(format!("-{short}"));
         }
     }
-    for f in fields {
-        if f.positional || !f.advertises_on_cli() {
-            continue;
+    if overrides.accepts_flags() {
+        for f in fields {
+            if f.positional || !f.advertises_on_cli() {
+                continue;
+            }
+            flags.push(format!("--{}", f.long));
+            if f.type_spec.is_bool() {
+                flags.push(format!("--no-{}", f.long));
+            }
+            if let Some(ch) = f.short {
+                flags.push(format!("-{ch}"));
+            }
         }
-        flags.push(format!("--{}", f.long));
-        if f.type_spec.is_bool() {
-            flags.push(format!("--no-{}", f.long));
-        }
-        if let Some(ch) = f.short {
-            flags.push(format!("-{ch}"));
+    } else {
+        let mut bare = Vec::new();
+        collect_bare_keys(fields, "", &mut bare);
+        for (key_eq, _) in bare {
+            flags.push(key_eq);
         }
     }
     flags
@@ -1372,6 +1453,7 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
     let fn_name = format!("_{}_completions", sanitize_shell_ident(name));
     let root_flags = collect_scope_flags(
         spec.fields,
+        spec.overrides,
         Some(&spec.meta),
         spec.version.is_some(),
         spec.discover.any(),
@@ -1393,7 +1475,7 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
 
     // Value completions for built-ins, root options, and per-subcommand options.
     out.push_str("    case \"$cmd_path:$prev\" in\n");
-    if let Some(cfg) = spec.meta.config_flag {
+    if let Some(cfg) = spec.meta.config {
         let pat = if spec.meta.short_config {
             format!("*:-c|*:--{cfg}")
         } else {
@@ -1404,19 +1486,20 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
             "        {pat}) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;"
         );
     }
-    if spec.meta.completions {
+    if let Some(comp) = spec.meta.completions {
         let _ = writeln!(
             out,
-            "        *:--{}) COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"$cur\") ); return 0 ;;",
-            spec.meta.meta_flag("completions")
+            "        *:--{comp}) COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"$cur\") ); return 0 ;;"
         );
     }
-    emit_bash_value_cases(&mut out, "*", spec.fields);
-    emit_bash_subcommand_value_cases(&mut out, "", spec.subcommands);
+    if spec.overrides.accepts_flags() {
+        emit_bash_value_cases(&mut out, "*", spec.fields);
+        emit_bash_subcommand_value_cases(&mut out, "", spec.subcommands);
+    }
     out.push_str("    esac\n\n");
 
     out.push_str("    case \"$cmd_path\" in\n");
-    emit_bash_scope_cases(&mut out, "", &root_flags, spec.subcommands);
+    emit_bash_scope_cases(&mut out, "", &root_flags, spec.overrides, spec.subcommands);
     let mut top_words = root_flags;
     for sub in spec.subcommands {
         top_words.push(sub.name.to_owned());
@@ -1472,6 +1555,7 @@ fn emit_bash_scope_cases(
     out: &mut String,
     prefix: &str,
     inherited_flags: &[String],
+    overrides: OverrideSyntax,
     subs: &[SubcommandSpec],
 ) {
     for sub in subs {
@@ -1480,7 +1564,7 @@ fn emit_bash_scope_cases(
         } else {
             format!("{prefix}:{}", sub.name)
         };
-        let mut combined = collect_scope_flags(sub.fields, None, false, false);
+        let mut combined = collect_scope_flags(sub.fields, overrides, None, false, false);
         combined.extend(inherited_flags.iter().cloned());
         let mut words = combined.clone();
         for child in sub.subcommands {
@@ -1491,7 +1575,7 @@ fn emit_bash_scope_cases(
             "        \"{next}\") COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ) ;;",
             words.join(" ")
         );
-        emit_bash_scope_cases(out, &next, &combined, sub.subcommands);
+        emit_bash_scope_cases(out, &next, &combined, overrides, sub.subcommands);
     }
 }
 
@@ -1539,73 +1623,73 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
     out.push_str("    local -a opts commands\n");
     out.push_str("    opts=(\n");
     if spec.meta.short_help {
-        let _ = writeln!(out, "        '(-h --help)'{{-h,--help}}'[Print help]'");
+        let _ = writeln!(
+            out,
+            "        '(-h --{h})'{{-h,--{h}}}'[Print help]'",
+            h = spec.meta.help
+        );
     } else {
-        let _ = writeln!(out, "        '--help[Print help]'");
+        let _ = writeln!(out, "        '--{}[Print help]'", spec.meta.help);
     }
     if spec.version.is_some() {
         if spec.meta.short_version {
             let _ = writeln!(
                 out,
-                "        '(-V --version)'{{-V,--version}}'[Print version]'"
+                "        '(-V --{v})'{{-V,--{v}}}'[Print version]'",
+                v = spec.meta.version
             );
         } else {
-            let _ = writeln!(out, "        '--version[Print version]'");
+            let _ = writeln!(out, "        '--{}[Print version]'", spec.meta.version);
         }
     }
-    if let Some(cfg) = spec.meta.config_flag {
+    if let Some(cfg) = spec.meta.config {
         let _ = writeln!(out, "        '--{cfg}[Config file]:file:_files'");
         if spec.meta.short_config {
             let _ = writeln!(out, "        '-c[Config file]:file:_files'");
         }
     }
-    if spec.discover.any() {
-        let f = spec.meta.meta_flag("no-config");
-        let _ = writeln!(out, "        '--{f}[Disable config discovery]'");
+    if spec.discover.any()
+        && let Some(no_cfg) = spec.meta.no_config
+    {
+        let _ = writeln!(out, "        '--{no_cfg}[Disable config discovery]'");
     }
-    if spec.meta.unset {
-        let f = spec.meta.meta_flag("unset");
-        let _ = writeln!(out, "        '--{f}[Remove inherited key]:path:'");
+    if let Some(unset) = spec.meta.unset {
+        let _ = writeln!(out, "        '--{unset}[Remove inherited key]:path:'");
     }
-    if spec.meta.interactive {
+    if let Some(int) = spec.meta.interactive {
+        let _ = writeln!(out, "        '--{int}[Prompt interactively]'");
+    }
+    if let Some(no_int) = spec.meta.no_interactive {
+        let _ = writeln!(out, "        '--{no_int}[Disable interactive prompting]'");
+    }
+    if let Some(pc) = spec.meta.print_config {
         let _ = writeln!(
             out,
-            "        '--{}[Prompt interactively]'",
-            spec.meta.meta_flag("interactive")
-        );
-        let _ = writeln!(
-            out,
-            "        '--{}[Disable interactive prompting]'",
-            spec.meta.meta_flag("no-interactive")
+            "        '--{pc}[Print effective config]:format:(toml json)'"
         );
     }
-    if spec.meta.print_config {
+    if let Some(pdc) = spec.meta.print_default_config {
         let _ = writeln!(
             out,
-            "        '--{}[Print effective config]:format:(toml json)'",
-            spec.meta.meta_flag("print-config")
-        );
-        let _ = writeln!(
-            out,
-            "        '--{}[Print default config]:format:(toml json)'",
-            spec.meta.meta_flag("print-default-config")
+            "        '--{pdc}[Print default config]:format:(toml json)'"
         );
     }
-    if spec.meta.completions {
+    if let Some(comp) = spec.meta.completions {
         let _ = writeln!(
             out,
-            "        '--{}[Generate completions]:shell:(bash zsh fish)'",
-            spec.meta.meta_flag("completions")
+            "        '--{comp}[Generate completions]:shell:(bash zsh fish)'"
         );
     }
-    emit_zsh_field_specs(&mut out, spec.fields);
+    if spec.overrides.accepts_flags() {
+        emit_zsh_field_specs(&mut out, spec.fields);
+    }
     out.push_str("    )\n");
 
     emit_zsh_subcommand_dispatch(&mut out, &fn_name, spec.subcommands, "    ", "$opts");
     out.push_str("}\n");
 
     // Emit recursive helper functions for nested subcommands.
-    emit_zsh_subcommand_helpers(&mut out, &fn_name, spec.subcommands);
+    emit_zsh_subcommand_helpers(&mut out, &fn_name, spec.overrides, spec.subcommands);
 
     let _ = writeln!(out, "{fn_name} \"$@\"");
     out
@@ -1647,17 +1731,24 @@ fn emit_zsh_subcommand_dispatch(
 }
 
 #[cfg(feature = "completions")]
-fn emit_zsh_subcommand_helpers(out: &mut String, fn_prefix: &str, subcommands: &[SubcommandSpec]) {
+fn emit_zsh_subcommand_helpers(
+    out: &mut String,
+    fn_prefix: &str,
+    overrides: OverrideSyntax,
+    subcommands: &[SubcommandSpec],
+) {
     for sub in subcommands {
         let child_fn = format!("{fn_prefix}_{}", sanitize_shell_ident(sub.name));
         let _ = writeln!(out, "\n{child_fn}() {{");
         out.push_str("    local -a sub_opts commands\n");
         out.push_str("    sub_opts=(\n");
-        emit_zsh_field_specs(out, sub.fields);
+        if overrides.accepts_flags() {
+            emit_zsh_field_specs(out, sub.fields);
+        }
         out.push_str("    )\n");
         emit_zsh_subcommand_dispatch(out, &child_fn, sub.subcommands, "    ", "$opts $sub_opts");
         out.push_str("}\n");
-        emit_zsh_subcommand_helpers(out, &child_fn, sub.subcommands);
+        emit_zsh_subcommand_helpers(out, &child_fn, overrides, sub.subcommands);
     }
 }
 
@@ -1694,72 +1785,77 @@ fn render_fish_completions(spec: &CommandSpec) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Fish completions for {name}");
     if spec.meta.short_help {
-        let _ = writeln!(out, "complete -c {name} -s h -l help -d 'Print help'");
+        let _ = writeln!(
+            out,
+            "complete -c {name} -s h -l {} -d 'Print help'",
+            spec.meta.help
+        );
     } else {
-        let _ = writeln!(out, "complete -c {name} -l help -d 'Print help'");
+        let _ = writeln!(
+            out,
+            "complete -c {name} -l {} -d 'Print help'",
+            spec.meta.help
+        );
     }
     if spec.version.is_some() {
         let short = if spec.meta.short_version { "-s V " } else { "" };
         let _ = writeln!(
             out,
-            "complete -c {name} {short}-l version -d 'Print version'"
+            "complete -c {name} {short}-l {} -d 'Print version'",
+            spec.meta.version
         );
     }
-    if let Some(cfg) = spec.meta.config_flag {
+    if let Some(cfg) = spec.meta.config {
         let short = if spec.meta.short_config { "-s c " } else { "" };
         let _ = writeln!(
             out,
             "complete -c {name} {short}-l {cfg} -r -F -d 'Load config file'"
         );
     }
-    if spec.discover.any() {
+    if spec.discover.any()
+        && let Some(no_cfg) = spec.meta.no_config
+    {
         let _ = writeln!(
             out,
-            "complete -c {name} -l {} -d 'Disable config discovery'",
-            spec.meta.meta_flag("no-config")
+            "complete -c {name} -l {no_cfg} -d 'Disable config discovery'"
         );
     }
-    if spec.meta.unset {
+    if let Some(unset) = spec.meta.unset {
         let _ = writeln!(
             out,
-            "complete -c {name} -l {} -r -d 'Remove inherited key'",
-            spec.meta.meta_flag("unset")
+            "complete -c {name} -l {unset} -r -d 'Remove inherited key'"
         );
     }
-    if spec.meta.interactive {
+    if let Some(int) = spec.meta.interactive {
+        let _ = writeln!(out, "complete -c {name} -l {int} -d 'Prompt interactively'");
+    }
+    if let Some(no_int) = spec.meta.no_interactive {
         let _ = writeln!(
             out,
-            "complete -c {name} -l {} -d 'Prompt interactively'",
-            spec.meta.meta_flag("interactive")
-        );
-        let _ = writeln!(
-            out,
-            "complete -c {name} -l {} -d 'Disable interactive prompting'",
-            spec.meta.meta_flag("no-interactive")
+            "complete -c {name} -l {no_int} -d 'Disable interactive prompting'"
         );
     }
-    if spec.meta.print_config {
+    if let Some(pc) = spec.meta.print_config {
         let _ = writeln!(
             out,
-            "complete -c {name} -l {} -a 'toml json' -d 'Print effective config'",
-            spec.meta.meta_flag("print-config")
-        );
-        let _ = writeln!(
-            out,
-            "complete -c {name} -l {} -a 'toml json' -d 'Print default config'",
-            spec.meta.meta_flag("print-default-config")
+            "complete -c {name} -l {pc} -a 'toml json' -d 'Print effective config'"
         );
     }
-    if spec.meta.completions {
+    if let Some(pdc) = spec.meta.print_default_config {
         let _ = writeln!(
             out,
-            "complete -c {name} -l {} -x -a 'bash zsh fish' -d 'Generate shell completions'",
-            spec.meta.meta_flag("completions")
+            "complete -c {name} -l {pdc} -a 'toml json' -d 'Print default config'"
+        );
+    }
+    if let Some(comp) = spec.meta.completions {
+        let _ = writeln!(
+            out,
+            "complete -c {name} -l {comp} -x -a 'bash zsh fish' -d 'Generate shell completions'"
         );
     }
 
-    emit_fish_fields(&mut out, name, None, spec.fields);
-    emit_fish_subcommands(&mut out, name, &[], spec.subcommands);
+    emit_fish_fields(&mut out, name, None, spec.overrides, spec.fields);
+    emit_fish_subcommands(&mut out, name, &[], spec.overrides, spec.subcommands);
     out
 }
 
@@ -1768,6 +1864,7 @@ fn emit_fish_subcommands(
     out: &mut String,
     cmd: &str,
     ancestors: &[&str],
+    overrides: OverrideSyntax,
     subcommands: &[SubcommandSpec],
 ) {
     if subcommands.is_empty() {
@@ -1798,17 +1895,35 @@ fn emit_fish_subcommands(
             .map(|a| format!("__fish_seen_subcommand_from {a}"))
             .collect::<Vec<_>>()
             .join("; and ");
-        emit_fish_fields(out, cmd, Some(&field_cond), sub.fields);
-        emit_fish_subcommands(out, cmd, &next_ancestors, sub.subcommands);
+        emit_fish_fields(out, cmd, Some(&field_cond), overrides, sub.fields);
+        emit_fish_subcommands(out, cmd, &next_ancestors, overrides, sub.subcommands);
     }
 }
 
 #[cfg(feature = "completions")]
-fn emit_fish_fields(out: &mut String, cmd: &str, cond: Option<&str>, fields: &[FieldSpec]) {
+fn emit_fish_fields(
+    out: &mut String,
+    cmd: &str,
+    cond: Option<&str>,
+    overrides: OverrideSyntax,
+    fields: &[FieldSpec],
+) {
     let cond_arg = match cond {
         Some(c) => format!(" -n '{c}'"),
         None => String::new(),
     };
+    if !overrides.accepts_flags() {
+        let mut bare = Vec::new();
+        collect_bare_keys(fields, "", &mut bare);
+        for (key_eq, doc) in bare {
+            let desc = sanitize_fish_desc(doc);
+            let _ = writeln!(
+                out,
+                "complete -c {cmd}{cond_arg} -f -a '{key_eq}' -d '{desc}'"
+            );
+        }
+        return;
+    }
     for f in fields {
         if f.positional || !f.advertises_on_cli() {
             continue;

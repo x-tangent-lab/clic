@@ -6,7 +6,7 @@
 
 - **One schema (`#[derive(Clic)]`):** root options, nested structs, `BTreeMap` named collections, value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, and doc comments live in one typed Rust structure (with zero `serde` dependency by default).
 - **Format-agnostic merge with provenance:** every source writes into one origin-tracked tree (`file:line`, `env VAR`, `cli ...`, `prompt`, `default`). Type checks, defaults, and cross-field constraints run once on the merged result and collect all errors together.
-- **Built-in standard CLI features:** `--help`, `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` (with provenance and secret redaction), `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, optional `#[clic(meta_prefix)]` namespacing, and standardized `clic::exit` codes.
+- **Built-in standard CLI features:** `--help`, `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` (with provenance and secret redaction), `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, configurable `#[clic(meta(...))]` prefixing/renaming/opt-out, optional `#[clic(overrides = "bare" | "both")]` key=value syntax, and standardized `clic::exit` codes.
 
 **Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts.
 
@@ -298,41 +298,67 @@ error: `--workers 17`: `workers`: value 17 must be at most 16
 # exit code: 1 (`clic::exit::ERROR`)
 ```
 
-### Collision-free `meta_prefix` namespacing and built-in `--print-config`
+### Collision-free `meta(...)` customization, `overrides = "bare"`, and `--print-config`
 
 ```rust
 use clic::{Clic, Outcome, Secret, exit};
 
-// `meta_prefix` moves clic's own flags to `--clic-*`, freeing `--interactive` for user fields.
+// `meta(prefix, unset = "clear")` moves clic's flags under `--clic-*` and renames `--unset`,
+// freeing `--interactive` and `--unset` for user fields.
 #[derive(Debug, PartialEq, Clic)]
-#[clic(name = "tool", version = "1.0.0", meta_prefix)]
+#[clic(name = "tool", version = "1.0.0", meta(prefix, unset = "clear"))]
 struct Tool {
     /// User-defined `--interactive` flag
     interactive: bool,
+    /// User-defined `--unset` field
+    unset: Option<String>,
     /// Redacted automatically in `--clic-print-config`
     #[clic(env = "TOOL_KEY")]
     key: Secret<String>,
 }
 
-let Outcome::Exit { stdout, code } =
-    Tool::parse_from(["--interactive", "--clic-print-config"], [("TOOL_KEY", "raw-secret")])
-        .unwrap()
-else {
+let Outcome::Exit { stdout, code } = Tool::parse_from(
+    ["--interactive", "--unset", "draft", "--clic-print-config"],
+    [("TOOL_KEY", "raw-secret")],
+)
+.unwrap() else {
     panic!("expected Exit");
 };
 assert_eq!(code, exit::OK);
 assert!(stdout.contains("interactive = true  # from cli --interactive"));
+assert!(stdout.contains("unset = \"draft\"  # from cli --unset draft"));
 assert!(stdout.contains("key = \"<redacted>\"  # from env TOOL_KEY"));
 assert!(!stdout.contains("raw-secret"));
+
+// Or use `overrides = "bare"` so `--...` belongs exclusively to built-in meta-flags
+// while user fields use bare `key=value` / `section.key=value` assignments.
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "kv", overrides = "bare")]
+struct BareTool {
+    #[clic(default = 8080)]
+    port: u16,
+    unset: Option<String>,
+}
+
+let Outcome::Run(parsed) =
+    BareTool::parse_from(["port=9000", "unset=foo"], Vec::<(&str, &str)>::new()).unwrap()
+else {
+    panic!("expected Run");
+};
+assert_eq!(parsed.value.port, 9000);
+assert_eq!(parsed.value.unset.as_deref(), Some("foo"));
 ```
 
-From the shell, `--interactive` binds to the user's field while `clic`'s own flags live under `--clic-*`:
+From the shell, `--interactive` and `--unset` bind to user fields while `clic`'s own flags live under `--clic-*` (or, with `overrides = "bare"`, `--unset` remains a meta-flag while `unset=foo` assigns the user field):
 
 ```text
-$ TOOL_KEY=raw-secret tool --interactive --clic-print-config
+$ TOOL_KEY=raw-secret tool --interactive --unset draft --clic-print-config
 # Config files loaded: (none)
 interactive = true  # from cli --interactive
+unset = "draft"  # from cli --unset draft
 key = "<redacted>"  # from env TOOL_KEY
+
+$ kv --unset port port=9000 unset=foo
 ```
 
 ## Features

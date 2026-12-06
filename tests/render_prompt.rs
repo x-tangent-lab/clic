@@ -70,7 +70,7 @@ enum SubCmd {
 
 /// Service runner tool.
 #[derive(Debug, PartialEq, Clic)]
-#[clic(name = "svc", version = "1.2.3", meta_prefix)]
+#[clic(name = "svc", version = "1.2.3", meta(prefix))]
 struct ServiceCli {
     /// API access token
     #[clic(env = "SVC_TOKEN")]
@@ -112,7 +112,7 @@ fn help_and_version_render_root_subcommand_hidden_and_meta_prefix() {
     assert!(stdout.contains("serve"), "{stdout}");
     assert!(stdout.contains("status"), "{stdout}");
     assert!(stdout.contains("env: SVC_TOKEN"), "{stdout}");
-    // Respects `meta_prefix` (`--clic-unset`, `--clic-print-config`, and `--clic-interactive`).
+    // Respects `meta(prefix)` (`--clic-unset`, `--clic-print-config`, and `--clic-interactive`).
     assert!(stdout.contains("--clic-unset"), "{stdout}");
     #[cfg(feature = "interactive")]
     assert!(stdout.contains("--clic-interactive"), "{stdout}");
