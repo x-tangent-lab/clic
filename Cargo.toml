@@ -1,6 +1,6 @@
 [package]
 name = "clic"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 description = "What commands share: reading the description that a command is given, from files and from its arguments, and the status a command ends with."
