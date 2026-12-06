@@ -8,3 +8,18 @@ description = "Unified CLI, environment variable, multi-format config file, and 
 [workspace]
 
 [workspace.dependencies]
+saphyr = { version = "0.4.1", default-features = false }
+toml = { version = "1.2.3", default-features = false }
+
+[features]
+default = ["toml", "json"]
+# Parse `.toml` config files and inline TOML values.
+toml = ["dep:toml"]
+# Parse `.json` config files via the built-in zero-dependency parser.
+json = []
+# Parse `.yaml` / `.yml` config files via `saphyr`.
+yaml = ["dep:saphyr"]
+
+[dependencies]
+saphyr = { workspace = true, optional = true }
+toml = { workspace = true, features = ["parse", "std"], optional = true }
