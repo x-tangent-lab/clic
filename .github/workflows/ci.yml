@@ -56,9 +56,10 @@ jobs:
           cargo test --workspace --locked --no-default-features --features yaml
           cargo test --workspace --locked --no-default-features --features serde
 
-      - name: Build clic-ffi and run Python tests
+      - name: Build clic-ffi and run Python and Mojo tests
         run: |
           cargo build -p clic-ffi --locked --all-features
           python3 -m venv /tmp/clic-py-venv
-          /tmp/clic-py-venv/bin/pip install -q pytest
+          /tmp/clic-py-venv/bin/pip install -q pytest mojo-compiler
           PYTHONPATH="$PWD/python/src" /tmp/clic-py-venv/bin/pytest -v python/tests
+          PATH="/tmp/clic-py-venv/bin:$PATH" mojo -I mojo mojo/tests/test_clic.mojo
