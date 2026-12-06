@@ -277,11 +277,34 @@ pub trait Clic: Value {
 /// auto-discovery, explicit config files, merging, interactive prompting, and
 /// built-in meta-actions) against any [`CommandSpec`], materializing the final
 /// value with `materialize`.
+#[doc(hidden)]
 pub fn run_spec<T, A, Arg, E, K, V>(
     spec: &CommandSpec,
     args: A,
     env: E,
     options: ParseOptions,
+    materialize: impl FnOnce(&Table, &[String], &mut ReadCtx) -> Option<T>,
+) -> Result<Outcome<T>, Error>
+where
+    A: IntoIterator<Item = Arg>,
+    Arg: Into<OsString>,
+    E: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    run_spec_with_prompt_validator(spec, args, env, options, |_, _| Ok(()), materialize)
+}
+
+/// Like [`run_spec`], additionally invoking `prompt_validator` for each
+/// interactively prompted field so host-language custom validators can trigger
+/// live re-prompting.
+#[doc(hidden)]
+pub fn run_spec_with_prompt_validator<T, A, Arg, E, K, V>(
+    spec: &CommandSpec,
+    args: A,
+    env: E,
+    options: ParseOptions,
+    mut prompt_validator: impl FnMut(&[String], &Entry) -> Result<(), String>,
     materialize: impl FnOnce(&Table, &[String], &mut ReadCtx) -> Option<T>,
 ) -> Result<Outcome<T>, Error>
 where
@@ -400,6 +423,7 @@ where
             env_warnings = sub_env.warnings;
             Ok(())
         },
+        &mut prompt_validator,
     )?;
     validate_no_table_in_list(&tree)?;
 

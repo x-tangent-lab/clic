@@ -4,13 +4,13 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use clic::error::{Error, ErrorKind, Issue};
-use clic::packs::{Color, Format, LogLevel, Verbosity};
-use clic::schema::{
+use clic::__private::schema::{
     CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig,
     OverrideSyntax, PromptMode, SourceRule, SubcommandSpec, TypeSpec, VariantSpec,
     validate_command_spec,
 };
+use clic::error::{Error, ErrorKind, Issue};
+use clic::packs::{Color, Format, LogLevel, Verbosity};
 use clic::tree::{Entry, Node, Scalar, Table};
 
 use crate::json_out::JsonVal;
@@ -41,6 +41,36 @@ impl ScopePlan {
             ScopeItem::Pack { .. } => true,
             ScopeItem::Field(f) => f.has_default || f.countable || f.ty.has_implicit_default(),
         })
+    }
+
+    /// Resolves a dotted key path (such as `["serve", "port"]`) to its
+    /// [`FieldPlan`] for interactive prompt validation.
+    pub fn find_field(&self, path: &[String]) -> Option<&FieldPlan> {
+        let (head, tail) = path.split_first()?;
+        for item in &self.items {
+            if let ScopeItem::Field(f) = item
+                && f.name == head
+            {
+                if tail.is_empty() {
+                    return Some(f);
+                }
+                return find_field_in_type(&f.ty, tail);
+            }
+        }
+        for sub in &self.subcommands {
+            if sub.config_key == head {
+                return sub.scope.find_field(tail);
+            }
+        }
+        None
+    }
+}
+
+fn find_field_in_type<'a>(ty: &'a TypePlan, path: &[String]) -> Option<&'a FieldPlan> {
+    match ty {
+        TypePlan::Optional(inner) | TypePlan::Secret(inner) => find_field_in_type(inner, path),
+        TypePlan::Struct(scope) => scope.find_field(path),
+        _ => None,
     }
 }
 
@@ -78,6 +108,7 @@ pub struct FieldPlan {
     pub constraints: &'static [Constraint],
     pub conflicts_with: &'static [&'static str],
     pub requires: &'static [&'static str],
+    pub validator_id: Option<&'static str>,
 }
 
 /// Integer width tag for exact typed parsing and bounds checking.
@@ -401,6 +432,7 @@ fn parse_field(table: &Table) -> Result<(FieldPlan, FieldSpec), Error> {
     let constraints = leak_slice(parse_constraints(table.get("constraints"))?);
     let conflicts_with = leak_slice(parse_str_list(table.get("conflicts_with"))?);
     let requires = leak_slice(parse_str_list(table.get("requires"))?);
+    let validator_id = opt_str(table, "validator")?.map(leak_str);
 
     let spec = FieldSpec {
         name,
@@ -437,6 +469,7 @@ fn parse_field(table: &Table) -> Result<(FieldPlan, FieldSpec), Error> {
         constraints,
         conflicts_with,
         requires,
+        validator_id,
     };
 
     Ok((plan, spec))
@@ -969,6 +1002,7 @@ pub fn node_to_json(node: &Node) -> JsonVal {
                 .map(|(k, e)| (k.clone(), node_to_json(&e.node)))
                 .collect(),
         ),
+        _ => JsonVal::Null,
     }
 }
 

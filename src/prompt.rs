@@ -250,13 +250,18 @@ pub fn prompt_missing(
         env_vars,
         cwd,
         |_, _| Ok(()),
+        &mut |_, _| Ok(()),
     )
 }
+
+/// Dynamic field validator hook invoked during interactive prompting.
+type FieldValidator<'a> = dyn FnMut(&[String], &Entry) -> Result<(), String> + 'a;
 
 /// Like [`prompt_missing`], invoking `on_subcommand_selected` whenever
 /// interactive prompting selects a subcommand that was not given on the CLI so
 /// the caller can load that subcommand's environment bindings before prompting
-/// its missing fields.
+/// its missing fields, and `validate_field` for dynamic host-language field
+/// validators.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prompt_missing_with_hook<F>(
     spec: &CommandSpec,
@@ -267,6 +272,7 @@ pub(crate) fn prompt_missing_with_hook<F>(
     env_vars: &[(OsString, OsString)],
     cwd: &Path,
     mut on_subcommand_selected: F,
+    validate_field: &mut FieldValidator<'_>,
 ) -> Result<(), Error>
 where
     F: FnMut(&[String], &mut Table) -> Result<(), Error>,
@@ -293,6 +299,7 @@ where
         forced,
         global_active,
         cwd,
+        validate_field,
     )?;
 
     prompt_subcommand_chain(
@@ -307,6 +314,7 @@ where
         global_active,
         cwd,
         &mut on_subcommand_selected,
+        validate_field,
     )
 }
 
@@ -331,6 +339,7 @@ fn prompt_subcommand_chain<F>(
     global_active: bool,
     cwd: &Path,
     on_subcommand_selected: &mut F,
+    validate_field: &mut FieldValidator<'_>,
 ) -> Result<(), Error>
 where
     F: FnMut(&[String], &mut Table) -> Result<(), Error>,
@@ -356,7 +365,16 @@ where
             on_subcommand_selected(active_subcommands, tree)?;
         }
         path.push(sub.config_key.to_owned());
-        prompt_fields(sub.fields, path, tree, prompter, forced, global_active, cwd)?;
+        prompt_fields(
+            sub.fields,
+            path,
+            tree,
+            prompter,
+            forced,
+            global_active,
+            cwd,
+            validate_field,
+        )?;
         prompt_subcommand_chain(
             sub.subcommands,
             sub.subcommand_required,
@@ -369,6 +387,7 @@ where
             global_active,
             cwd,
             on_subcommand_selected,
+            validate_field,
         )?;
         path.pop();
     }
@@ -425,6 +444,7 @@ fn prompt_fields(
     forced: bool,
     global_active: bool,
     cwd: &Path,
+    validate_field: &mut FieldValidator<'_>,
 ) -> Result<(), Error> {
     for field in fields {
         if field.prompt == PromptMode::Never {
@@ -457,6 +477,7 @@ fn prompt_fields(
                     child_forced,
                     global_active || child_forced,
                     cwd,
+                    validate_field,
                 )?;
             }
             path.pop();
@@ -480,7 +501,9 @@ fn prompt_fields(
             }
         };
 
-        if should_prompt && let Some(node) = prompt_single_field(field, prompter, cwd)? {
+        if should_prompt
+            && let Some(node) = prompt_single_field(path, field, prompter, cwd, validate_field)?
+        {
             let origin = Origin::prompt(cwd.to_path_buf());
             set_at(tree, path, Entry::new(node, origin, None)).map_err(Error::from_issue)?;
         }
@@ -491,27 +514,59 @@ fn prompt_fields(
 }
 
 fn prompt_single_field(
+    path: &[String],
     field: &FieldSpec,
     prompter: &mut dyn Prompter,
     cwd: &Path,
+    validate_field: &mut FieldValidator<'_>,
 ) -> Result<Option<Node>, Error> {
     let label = field_prompt_label(field);
     let secret = field.secret || field.type_spec.contains_secret();
     let ty = field.type_spec.unwrap_wrappers();
 
     match ty {
-        TypeSpec::Bool => prompt_bool(&label, field, prompter),
-        TypeSpec::Enum(variants) => prompt_enum(&label, field, variants, secret, prompter, cwd),
-        TypeSpec::List(elem) => prompt_list(&label, field, elem, secret, prompter, cwd),
+        TypeSpec::Bool => prompt_bool(path, &label, field, prompter, cwd, validate_field),
+        TypeSpec::Enum(variants) => prompt_enum(
+            path,
+            &label,
+            field,
+            variants,
+            secret,
+            prompter,
+            cwd,
+            validate_field,
+        ),
+        TypeSpec::List(elem) => prompt_list(
+            path,
+            &label,
+            field,
+            elem,
+            secret,
+            prompter,
+            cwd,
+            validate_field,
+        ),
         TypeSpec::Tuple(_) | TypeSpec::Map(_) | TypeSpec::Struct(_) => Ok(None),
-        _ => prompt_scalar(&label, field, ty, secret, prompter, cwd),
+        _ => prompt_scalar(
+            path,
+            &label,
+            field,
+            ty,
+            secret,
+            prompter,
+            cwd,
+            validate_field,
+        ),
     }
 }
 
 fn prompt_bool(
+    path: &[String],
     label: &str,
     field: &FieldSpec,
     prompter: &mut dyn Prompter,
+    cwd: &Path,
+    validate_field: &mut FieldValidator<'_>,
 ) -> Result<Option<Node>, Error> {
     let default_true = field.default_display == Some("true");
     let hint = if default_true { "[Y/n]" } else { "[y/N]" };
@@ -522,21 +577,34 @@ fn prompt_bool(
         if trimmed.is_empty() {
             return Ok(None);
         }
-        match trimmed.to_ascii_lowercase().as_str() {
-            "y" | "yes" | "true" | "1" => return Ok(Some(Node::Scalar(Scalar::Bool(true)))),
-            "n" | "no" | "false" | "0" => return Ok(Some(Node::Scalar(Scalar::Bool(false)))),
-            _ => prompter.report_error("enter `y` or `n`"),
+        let parsed = match trimmed.to_ascii_lowercase().as_str() {
+            "y" | "yes" | "true" | "1" => Some(Node::Scalar(Scalar::Bool(true))),
+            "n" | "no" | "false" | "0" => Some(Node::Scalar(Scalar::Bool(false))),
+            _ => None,
+        };
+        let Some(node) = parsed else {
+            prompter.report_error("enter `y` or `n`");
+            continue;
+        };
+        let entry = Entry::new(node, Origin::prompt(cwd.to_path_buf()), None);
+        if let Err(msg) = validate_field(path, &entry) {
+            prompter.report_error(&msg);
+            continue;
         }
+        return Ok(Some(entry.node));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prompt_enum(
+    path: &[String],
     label: &str,
     field: &FieldSpec,
     variants: &[VariantSpec],
     secret: bool,
     prompter: &mut dyn Prompter,
     cwd: &Path,
+    validate_field: &mut FieldValidator<'_>,
 ) -> Result<Option<Node>, Error> {
     // Only prompt unit-only enums interactively; complex payload enums stay config/CLI.
     if variants.is_empty() || variants.iter().any(|v| v.payload.is_some()) {
@@ -604,25 +672,31 @@ fn prompt_enum(
             continue;
         };
         let node = Node::typed(name);
-        if let Some(validator) = field.validator {
-            let entry = Entry::new(node, Origin::prompt(cwd.to_path_buf()), None);
-            if let Err(msg) = validator(&entry) {
-                prompter.report_error(&msg);
-                continue;
-            }
-            return Ok(Some(entry.node));
+        let entry = Entry::new(node, Origin::prompt(cwd.to_path_buf()), None);
+        if let Some(validator) = field.validator
+            && let Err(msg) = validator(&entry)
+        {
+            prompter.report_error(&msg);
+            continue;
         }
-        return Ok(Some(node));
+        if let Err(msg) = validate_field(path, &entry) {
+            prompter.report_error(&msg);
+            continue;
+        }
+        return Ok(Some(entry.node));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prompt_list(
+    path: &[String],
     label: &str,
     field: &FieldSpec,
     elem_ty: &TypeSpec,
     secret: bool,
     prompter: &mut dyn Prompter,
     cwd: &Path,
+    validate_field: &mut FieldValidator<'_>,
 ) -> Result<Option<Node>, Error> {
     if matches!(
         elem_ty.unwrap_wrappers(),
@@ -665,9 +739,13 @@ fn prompt_list(
             .map(|p| Entry::new(Node::typed(*p), origin.clone(), None))
             .collect();
         let node = Node::List(entries);
+        let list_entry = Entry::new(node, origin, None);
         if let Some(validator) = field.validator {
-            let list_entry = Entry::new(node, origin, None);
             if let Err(msg) = validator(&list_entry) {
+                prompter.report_error(&msg);
+                continue;
+            }
+            if let Err(msg) = validate_field(path, &list_entry) {
                 prompter.report_error(&msg);
                 continue;
             }
@@ -684,17 +762,24 @@ fn prompt_list(
             prompter.report_error(&msg);
             continue;
         }
-        return Ok(Some(node));
+        if let Err(msg) = validate_field(path, &list_entry) {
+            prompter.report_error(&msg);
+            continue;
+        }
+        return Ok(Some(list_entry.node));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prompt_scalar(
+    path: &[String],
     label: &str,
     field: &FieldSpec,
     ty: &TypeSpec,
     secret: bool,
     prompter: &mut dyn Prompter,
     cwd: &Path,
+    validate_field: &mut FieldValidator<'_>,
 ) -> Result<Option<Node>, Error> {
     let suffix = match field.default_display {
         Some(_) if secret => " [default set]".to_owned(),
@@ -717,9 +802,13 @@ fn prompt_scalar(
             continue;
         }
         let node = Node::typed(trimmed);
+        let entry = Entry::new(node, Origin::prompt(cwd.to_path_buf()), None);
         if let Some(validator) = field.validator {
-            let entry = Entry::new(node, Origin::prompt(cwd.to_path_buf()), None);
             if let Err(msg) = validator(&entry) {
+                prompter.report_error(&msg);
+                continue;
+            }
+            if let Err(msg) = validate_field(path, &entry) {
                 prompter.report_error(&msg);
                 continue;
             }
@@ -729,7 +818,11 @@ fn prompt_scalar(
             prompter.report_error(&msg);
             continue;
         }
-        return Ok(Some(node));
+        if let Err(msg) = validate_field(path, &entry) {
+            prompter.report_error(&msg);
+            continue;
+        }
+        return Ok(Some(entry.node));
     }
 }
 

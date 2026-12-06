@@ -4,9 +4,9 @@
 
 use std::path::PathBuf;
 
+use clic::__private::schema::{Constraint, SourceRule};
 use clic::error::{ErrorKind, Issue};
 use clic::packs::{Color, Format, Verbosity};
-use clic::schema::{Constraint, SourceRule};
 use clic::tree::{Entry, Node, Origin, Scalar, SourceKind, Table};
 use clic::value::{
     CheckConstraints, Flatten, Path, ReadCtx, Value, Written, check_unit_variant_payload,
@@ -16,6 +16,43 @@ use clic::value::{
 use crate::json_out::JsonVal;
 use crate::schema::{FloatKind, IntKind, PackKind, ScopeItem, ScopePlan, TypePlan, node_to_json};
 
+/// Callback invoked for custom host-language field validators (`"validator": "<id>"`).
+pub type ValidatorFn<'a> = dyn FnMut(&str, &JsonVal) -> Result<(), String> + 'a;
+
+/// Validates an interactively prompted entry against its [`FieldPlan`] (type,
+/// declarative constraints, and custom host validator) so invalid answers
+/// trigger immediate re-prompting.
+pub fn validate_prompted_field(
+    root: &ScopePlan,
+    path: &[String],
+    entry: &Entry,
+    validator: &mut ValidatorFn<'_>,
+) -> Result<(), String> {
+    let Some(field) = root.find_field(path) else {
+        return Ok(());
+    };
+    let Some(vid) = field.validator_id else {
+        return Ok(());
+    };
+    let mut ctx = ReadCtx::new();
+    let parsed = ctx.with_secret(field.secret, |c| {
+        read_type(&field.ty, entry, c, &mut |_, _| Ok(()))
+    });
+    if let Some(val) = parsed {
+        let _ = ctx.with_secret(field.secret, |c| {
+            check_json_constraints(&val, &field.ty, entry, field.constraints, c)
+        });
+        if let Err(err) = ctx.finish() {
+            return Err(err.to_string());
+        }
+        return validator(vid, &val);
+    }
+    match ctx.finish() {
+        Ok(()) => Ok(()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// Materializes `table` + `active_subcommands` against `scope` into a
 /// resolved [`JsonVal::Object`], recording all diagnostics into `ctx`.
 pub fn materialize_scope(
@@ -24,6 +61,7 @@ pub fn materialize_scope(
     active_subcommands: &[String],
     container: Option<&Entry>,
     ctx: &mut ReadCtx,
+    validator: &mut ValidatorFn<'_>,
 ) -> Option<JsonVal> {
     check_unknown_keys(table, scope.fields_spec, scope.subcommands_spec, ctx);
 
@@ -65,10 +103,10 @@ pub fn materialize_scope(
                                 c.with_secret(f.secret, |c| {
                                     if f.allow_cli {
                                         c.with_allow_cli_secret(true, |c| {
-                                            read_type(&f.ty, entry, c)
+                                            read_type(&f.ty, entry, c, validator)
                                         })
                                     } else {
-                                        read_type(&f.ty, entry, c)
+                                        read_type(&f.ty, entry, c, validator)
                                     }
                                 })
                             })
@@ -83,6 +121,14 @@ pub fn materialize_scope(
                                         check_json_constraints(&v, &f.ty, entry, f.constraints, c)
                                     })
                                 {
+                                    field_ok = false;
+                                }
+                                if let Some(vid) = f.validator_id
+                                    && let Err(msg) = validator(vid, &v)
+                                {
+                                    ctx.with_secret(f.secret, |c| {
+                                        c.error(entry, ErrorKind::Validation, msg);
+                                    });
                                     field_ok = false;
                                 }
                                 field_ok.then_some(v)
@@ -100,13 +146,14 @@ pub fn materialize_scope(
                         };
                         match fallback {
                             Some(v) => {
-                                if !f.constraints.is_empty() {
-                                    let def_entry = Entry::new(
-                                        Node::Scalar(Scalar::Null),
-                                        Origin::file("default", PathBuf::new(), String::new()),
-                                        None,
-                                    );
-                                    if !ctx.with_secret(f.secret, |c| {
+                                let def_entry = Entry::new(
+                                    Node::Scalar(Scalar::Null),
+                                    Origin::file("default", PathBuf::new(), String::new()),
+                                    None,
+                                );
+                                let mut field_ok = true;
+                                if !f.constraints.is_empty()
+                                    && !ctx.with_secret(f.secret, |c| {
                                         check_json_constraints(
                                             &v,
                                             &f.ty,
@@ -114,11 +161,22 @@ pub fn materialize_scope(
                                             f.constraints,
                                             c,
                                         )
-                                    }) {
-                                        ctx.pop();
-                                        ok = false;
-                                        continue;
-                                    }
+                                    })
+                                {
+                                    field_ok = false;
+                                }
+                                if let Some(vid) = f.validator_id
+                                    && let Err(msg) = validator(vid, &v)
+                                {
+                                    ctx.with_secret(f.secret, |c| {
+                                        c.error(&def_entry, ErrorKind::Validation, msg);
+                                    });
+                                    field_ok = false;
+                                }
+                                if !field_ok {
+                                    ctx.pop();
+                                    ok = false;
+                                    continue;
                                 }
                                 Some(v)
                             }
@@ -155,7 +213,7 @@ pub fn materialize_scope(
                     None => Some(&empty),
                 };
                 if let Some(t) = sub_table {
-                    match materialize_scope(&sub.scope, t, tail, sub_entry, ctx) {
+                    match materialize_scope(&sub.scope, t, tail, sub_entry, ctx, validator) {
                         Some(v) => out.push((sub.config_key.to_owned(), v)),
                         None => ok = false,
                     }
@@ -193,7 +251,12 @@ pub fn materialize_scope(
     ok.then_some(JsonVal::Object(out))
 }
 
-fn read_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) -> Option<JsonVal> {
+fn read_type(
+    ty: &TypePlan,
+    entry: &Entry,
+    ctx: &mut ReadCtx,
+    validator: &mut ValidatorFn<'_>,
+) -> Option<JsonVal> {
     match ty {
         TypePlan::Bool => bool::read(entry, ctx).map(JsonVal::Bool),
         TypePlan::Int(kind) => read_int(*kind, entry, ctx),
@@ -226,7 +289,7 @@ fn read_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) -> Option<JsonVal>
             if matches!(entry.node, Node::Scalar(Scalar::Null)) {
                 Some(JsonVal::Null)
             } else {
-                read_type(inner, entry, ctx)
+                read_type(inner, entry, ctx, validator)
             }
         }
         TypePlan::Secret(inner) => ctx.with_secret(true, |c| {
@@ -239,7 +302,7 @@ fn read_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) -> Option<JsonVal>
                 );
                 return None;
             }
-            read_type(inner, entry, c)
+            read_type(inner, entry, c, validator)
         }),
         TypePlan::List(inner) => match &entry.node {
             Node::List(items) => {
@@ -250,7 +313,7 @@ fn read_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) -> Option<JsonVal>
                         ok = false;
                         continue;
                     }
-                    match read_type(inner, item, ctx) {
+                    match read_type(inner, item, ctx, validator) {
                         Some(v) => out.push(v),
                         None => ok = false,
                     }
@@ -284,7 +347,7 @@ fn read_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) -> Option<JsonVal>
                         ctx.pop();
                         continue;
                     }
-                    match read_type(inner, item, ctx) {
+                    match read_type(inner, item, ctx, validator) {
                         Some(v) => out.push((key.clone(), v)),
                         None => ok = false,
                     }
@@ -317,7 +380,7 @@ fn read_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) -> Option<JsonVal>
                         ok = false;
                         continue;
                     }
-                    match read_type(elem_ty, item, ctx) {
+                    match read_type(elem_ty, item, ctx, validator) {
                         Some(v) => out.push(v),
                         None => ok = false,
                     }
@@ -372,7 +435,7 @@ fn read_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) -> Option<JsonVal>
                         return None;
                     };
                     ctx.push(variant_name);
-                    let val = read_type(payload_ty, p, ctx);
+                    let val = read_type(payload_ty, p, ctx, validator);
                     ctx.pop();
                     val.map(|v| {
                         JsonVal::Object(vec![
@@ -388,7 +451,7 @@ fn read_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) -> Option<JsonVal>
         }
         TypePlan::Struct(scope) => {
             let table = expect_table(entry, ctx)?;
-            materialize_scope(scope, table, &[], Some(entry), ctx)
+            materialize_scope(scope, table, &[], Some(entry), ctx, validator)
         }
     }
 }
@@ -420,7 +483,7 @@ fn implicit_default(ty: &TypePlan) -> Option<JsonVal> {
         TypePlan::Struct(scope) if scope.all_defaulted() => {
             let empty = Table::new();
             let mut ctx = ReadCtx::new();
-            let out = materialize_scope(scope, &empty, &[], None, &mut ctx);
+            let out = materialize_scope(scope, &empty, &[], None, &mut ctx, &mut |_, _| Ok(()));
             if ctx.finish().is_ok() { out } else { None }
         }
         _ => None,
@@ -476,6 +539,7 @@ pub fn validate_scope(
     values: &Table,
     active_subcommands: &[String],
     ctx: &mut ReadCtx,
+    validator: &mut ValidatorFn<'_>,
 ) {
     let untracked = Entry::new(
         Node::Scalar(Scalar::Null),
@@ -537,7 +601,12 @@ pub fn validate_scope(
         ctx.with_secret(f.secret, |c| {
             let jv = node_to_json(&entry.node);
             let _ = check_json_constraints(&jv, &f.ty, &untracked, f.constraints, c);
-            validate_type(&f.ty, entry, c);
+            if let Some(vid) = f.validator_id
+                && let Err(msg) = validator(vid, &jv)
+            {
+                c.error(&untracked, ErrorKind::Validation, msg);
+            }
+            validate_type(&f.ty, entry, c, validator);
         });
         ctx.pop();
     }
@@ -548,26 +617,26 @@ pub fn validate_scope(
         && let Node::Table(sub_table) = &sub_entry.node
     {
         ctx.push(sub.config_key);
-        validate_scope(&sub.scope, sub_table, tail, ctx);
+        validate_scope(&sub.scope, sub_table, tail, ctx, validator);
         ctx.pop();
     }
 }
 
-fn validate_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) {
+fn validate_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx, validator: &mut ValidatorFn<'_>) {
     match ty {
         TypePlan::Optional(inner) => {
             if !matches!(entry.node, Node::Scalar(Scalar::Null)) {
-                validate_type(inner, entry, ctx);
+                validate_type(inner, entry, ctx, validator);
             }
         }
         TypePlan::Secret(inner) => {
-            ctx.with_secret(true, |c| validate_type(inner, entry, c));
+            ctx.with_secret(true, |c| validate_type(inner, entry, c, validator));
         }
         TypePlan::List(inner) => {
             if let Node::List(items) = &entry.node {
                 for (i, item) in items.iter().enumerate() {
                     ctx.push(i.to_string());
-                    validate_type(inner, item, ctx);
+                    validate_type(inner, item, ctx, validator);
                     ctx.pop();
                 }
             }
@@ -576,7 +645,7 @@ fn validate_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) {
             if let Node::Table(map) = &entry.node {
                 for (k, v) in map {
                     ctx.push(k.clone());
-                    validate_type(inner, v, ctx);
+                    validate_type(inner, v, ctx, validator);
                     ctx.pop();
                 }
             }
@@ -585,31 +654,51 @@ fn validate_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx) {
             if let Node::List(items) = &entry.node {
                 for (i, (elem_ty, item)) in elems.iter().zip(items.iter()).enumerate() {
                     ctx.push(i.to_string());
-                    validate_type(elem_ty, item, ctx);
+                    validate_type(elem_ty, item, ctx, validator);
                     ctx.pop();
                 }
             }
         }
         TypePlan::Struct(scope) => {
             if let Node::Table(table) = &entry.node {
-                validate_scope(scope, table, &[], ctx);
+                validate_scope(scope, table, &[], ctx, validator);
             }
         }
-        TypePlan::Enum { variants, .. } => {
-            if let Node::Table(table) = &entry.node
-                && let Some(Entry {
+        TypePlan::Enum { variants, spec } => match &entry.node {
+            Node::Scalar(Scalar::String(_)) => {
+                if let Some((vname, payload)) = extract_enum_variant(entry, "enum", spec, ctx) {
+                    let _ = check_unit_variant_payload(entry, payload, vname, ctx);
+                }
+            }
+            Node::Table(table) => {
+                if let Some(Entry {
                     node: Node::Scalar(Scalar::String(vname)),
                     ..
                 }) = table.get("variant")
-                && let Some(val_entry) = table.get("value")
-                && let Some(plan) = variants.iter().find(|v| v.name == vname)
-                && let Some(payload_ty) = &plan.payload
-            {
-                ctx.push(vname.clone());
-                validate_type(payload_ty, val_entry, ctx);
-                ctx.pop();
+                {
+                    if let Some(plan) = variants.iter().find(|v| v.name == vname) {
+                        if let Some(payload_ty) = &plan.payload
+                            && let Some(val_entry) = table.get("value")
+                        {
+                            ctx.push(vname.clone());
+                            validate_type(payload_ty, val_entry, ctx, validator);
+                            ctx.pop();
+                        }
+                    } else {
+                        let names: Vec<&str> = spec.iter().map(|v| v.name).collect();
+                        let mut msg = format!(
+                            "unknown enum `{vname}` (expected one of: {})",
+                            names.join(", ")
+                        );
+                        if let Some(hint) = clic::suggest(vname, names) {
+                            msg.push_str(&format!("; did you mean `{hint}`?"));
+                        }
+                        ctx.error(entry, ErrorKind::Validation, msg);
+                    }
+                }
             }
-        }
+            _ => {}
+        },
         _ => {}
     }
 }
