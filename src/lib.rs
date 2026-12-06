@@ -1,7 +1,7 @@
 #![cfg_attr(feature = "chain", doc = include_str!("../README.md"))]
 #![cfg_attr(
     not(feature = "chain"),
-    doc = "What commands share: reading the description that a command is given, from files and from its own arguments, and the status that a command ends with."
+    doc = "Reading the description that a command is given, from TOML files and from its own arguments."
 )]
 
 mod chain;
@@ -116,24 +116,4 @@ pub fn ordered<T>(
         }
     }
     Ok(things)
-}
-
-/// The status of a command that could not do what it was asked, which is
-/// the one `timeout` and `env` have for that.
-pub const FAILED: u8 = 125;
-
-/// The status of a command whose program ended by itself with this code.
-pub fn exited(code: i32) -> u8 {
-    u8::try_from(code).unwrap_or(u8::MAX)
-}
-
-/// The status of a command whose program was ended by this signal, as a
-/// shell says it. A signal that is not positive gives 255.
-pub fn signaled(signal: i32) -> u8 {
-    /// What a shell adds to the number of the signal.
-    const SIGNALED: i32 = 128;
-    if signal <= 0 {
-        return u8::MAX;
-    }
-    exited(SIGNALED.saturating_add(signal))
 }

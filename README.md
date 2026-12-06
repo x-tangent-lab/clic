@@ -1,6 +1,6 @@
 # clic
 
-What commands share: reading the description that a command is given, from files and from its own arguments, and the status that a command ends with.
+Reading the description that a command is given, from TOML files and from its own arguments.
 
 ## Scope
 
@@ -9,7 +9,6 @@ What commands share: reading the description that a command is given, from files
 - Find the verb of a command and the chain that follows it among its arguments, and say how the command is used when they are anything else. Say which arguments of a chain are files.
 - Put the things of a table in the order that a list of their names gives, for a description whose order matters.
 - Say what is wrong after the file or the argument that wrote it, with the keys that lead to it and the line of a file.
-- Give the status that a command ends with when it runs a program: the code of the program, 128 plus the number of the signal that ended it, as in a shell, and 125 when the command could not do what it was asked, as `timeout` and `env` do.
 
 ## A chain of arguments
 
@@ -135,11 +134,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let steps = [("wave", 1), ("bow", 2)].map(|(name, step)| (name.to_owned(), step));
     let order = Some(vec!["wave".to_owned(), "bow".to_owned()]);
     assert_eq!(clic::ordered(steps.into(), order)?, [1, 2]);
-
-    // A command that runs a program ends as a shell would.
-    assert_eq!(clic::exited(3), 3);
-    assert_eq!(clic::signaled(9), 137);
-    assert_eq!(clic::FAILED, 125);
     Ok(())
 }
 ```

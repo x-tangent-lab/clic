@@ -1,6 +1,5 @@
 //! Tests for the crate surface that works without the `chain` feature:
-//! `path` and `written` read outside a chain, `chain`, `files`, `ordered`, and
-//! exit statuses.
+//! `path` and `written` read outside a chain, `chain`, `files`, and `ordered`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -153,24 +152,5 @@ fn chain_finds_verb_and_files_skips_operations() {
         assert_eq!(verb, "say");
         assert_eq!(clic::files(&rest), [PathBuf::from(&raw)]);
         assert_eq!(rest, [raw]);
-    }
-}
-
-/// Exit status helpers stay within shell bounds and never map invalid codes or
-/// signals to success.
-#[test]
-fn exit_statuses_clamp_out_of_range_values() {
-    assert_eq!(clic::FAILED, 125);
-    for code in 0..=255 {
-        assert_eq!(clic::exited(code), code as u8);
-    }
-    for out_of_range in [i32::MIN, -128, -1, 256, 1000, i32::MAX] {
-        assert_eq!(clic::exited(out_of_range), u8::MAX);
-    }
-    for signal in 1..=127 {
-        assert_eq!(clic::signaled(signal), 128 + signal as u8);
-    }
-    for out_of_range in [i32::MIN, -128, -1, 0, 128, 1000, i32::MAX] {
-        assert_eq!(clic::signaled(out_of_range), u8::MAX);
     }
 }
