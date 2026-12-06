@@ -6,13 +6,17 @@ publish = false
 description = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework driven by a single typed Rust structure."
 
 [workspace]
+members = [".", "derive"]
 
 [workspace.dependencies]
+clic-derive = { path = "derive", version = "1.0.0-dev" }
 saphyr = { version = "0.4.1", default-features = false }
 toml = { version = "1.2.3", default-features = false }
 
 [features]
-default = ["toml", "json"]
+default = ["derive", "toml", "json"]
+# Provide the `#[derive(Clic)]` proc-macro.
+derive = ["dep:clic-derive"]
 # Parse `.toml` config files and inline TOML values.
 toml = ["dep:toml"]
 # Parse `.json` config files via the built-in zero-dependency parser.
@@ -21,5 +25,6 @@ json = []
 yaml = ["dep:saphyr"]
 
 [dependencies]
+clic-derive = { workspace = true, optional = true }
 saphyr = { workspace = true, optional = true }
 toml = { workspace = true, features = ["parse", "std"], optional = true }

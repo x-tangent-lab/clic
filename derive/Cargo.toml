@@ -1,0 +1,9 @@
+[package]
+name = "clic-derive"
+version = "1.0.0-dev"
+edition = "2024"
+publish = false
+description = "Zero-dependency derive macro for clic."
+
+[lib]
+proc-macro = true

@@ -149,6 +149,16 @@ impl Error {
     pub fn issues(&self) -> &[Issue] {
         &self.issues
     }
+
+    /// Standardized process exit code for this error (`USAGE` = `2`,
+    /// `Cancelled` = `130`, all other errors = `1`).
+    pub fn exit_code(&self) -> u8 {
+        match self.kind() {
+            ErrorKind::Usage => exit::USAGE,
+            ErrorKind::Cancelled => exit::signaled(2),
+            _ => exit::ERROR,
+        }
+    }
 }
 
 impl fmt::Display for Error {

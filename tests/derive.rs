@@ -1,0 +1,604 @@
+//! Integration tests for `#[derive(Clic)]`, the `Clic` orchestration
+//! pipeline, nested subcommands, value enums, validation, and `meta_prefix`.
+
+#![cfg(feature = "derive")]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clic::{Clic, Color, ErrorKind, LogLevel, Outcome, ParseOptions, Secret, Verbosity};
+
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "clic-derive-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct Forward {
+    to: String,
+    tls: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct CommonOpts {
+    /// Request timeout in seconds
+    #[clic(default = 30, min = 1, max = 3600)]
+    timeout: u16,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum Mode {
+    /// Fast mode
+    Fast,
+    /// Safe mode
+    Safe,
+    /// Custom numeric level
+    Custom(u16),
+    /// Explicitly tuned worker pool
+    Tuned {
+        #[clic(min = 1, max = 64)]
+        threads: u8,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct ServeArgs {
+    /// Port to listen on
+    #[clic(short = 'p', default = 8080, min = 1, max = 65535)]
+    port: u16,
+    /// Reject unknown clients
+    strict: bool,
+    /// Allowed origins
+    #[clic(default)]
+    allow: Vec<String>,
+    /// Named port forwards
+    #[clic(default)]
+    forwards: BTreeMap<String, Forward>,
+    /// Storage directory
+    #[clic(default = "data/store")]
+    store: clic::Path,
+    /// Execution mode
+    #[clic(default = Mode::Fast)]
+    mode: Mode,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum DbAction {
+    /// Run pending migrations
+    Migrate { dry_run: bool },
+    /// Print schema status
+    Status,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct DbCmd {
+    /// Database URL
+    #[clic(default = "sqlite://local.db")]
+    url: String,
+    #[clic(subcommand)]
+    action: DbAction,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum Command {
+    /// Run HTTP server
+    Serve(ServeArgs),
+    /// Validate files
+    Check {
+        #[clic(positional)]
+        target: clic::Path,
+        #[clic(positional, default)]
+        extras: Vec<String>,
+    },
+    /// Database operations
+    Db(DbCmd),
+    /// Print daemon status
+    Status,
+}
+
+/// Example multi-command application.
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "app", version = "2.1.0", discover(local), config_name = "app")]
+struct AppCli {
+    #[clic(flatten)]
+    verbosity: Verbosity,
+    #[clic(flatten)]
+    color: Color,
+    #[clic(flatten)]
+    common: CommonOpts,
+    /// API authentication token
+    #[clic(env = "API_KEY")]
+    token: Secret<String>,
+    #[clic(subcommand)]
+    cmd: Command,
+}
+
+#[test]
+fn derive_full_pipeline_merges_discovered_explicit_env_and_cli_with_subcommands() {
+    let dir = temp_dir("pipeline");
+    let sub_dir = dir.join("overrides");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    // Discovered local TOML config with shared sibling `[check]` section.
+    #[cfg(feature = "toml")]
+    fs::write(
+        dir.join("app.toml"),
+        r#"
+timeout = 45
+
+[serve]
+port = 7000
+strict = true
+store = "local-store"
+
+[serve.forwards.old]
+to = "127.0.0.1:1"
+
+[serve.forwards.web]
+to = "127.0.0.1:80"
+tls = false
+
+[check]
+target = "ignored-while-serving.txt"
+"#,
+    )
+    .unwrap();
+
+    // Explicit JSON override unsetting `forwards.old` via `null` and setting `mode`.
+    #[cfg(feature = "json")]
+    fs::write(
+        sub_dir.join("prod.json"),
+        r#"{
+  "serve": {
+    "store": "json-store",
+    "mode": { "tuned": { "threads": 8 } },
+    "forwards": {
+      "old": null
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    // Version meta-action returns Exit(0) before requiring secrets or subcommands.
+    let ver = AppCli::parse_with(
+        ["-V"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_cwd(&dir),
+    )
+    .unwrap();
+    assert_eq!(
+        ver,
+        Outcome::Exit {
+            stdout: "app 2.1.0\n".into(),
+            code: 0,
+        }
+    );
+
+    // Full merge across local TOML + explicit JSON + env + CLI.
+    #[cfg(all(feature = "toml", feature = "json"))]
+    {
+        let outcome = AppCli::parse_with(
+            [
+                "-c",
+                "overrides/prod.json",
+                "-vv",
+                "--color",
+                "always",
+                "serve",
+                "--no-strict",
+                "--allow",
+                "https://a.example",
+                "--allow",
+                "https://b.example",
+                "--forwards.web.to=127.0.0.1:9000",
+                "--forwards.web.tls=true",
+            ],
+            [
+                ("API_KEY", "super-secret"),
+                ("APP_SERVE__FORWARDS__API__TO", "127.0.0.1:9001"),
+                // Sibling subcommand var ignored without warning.
+                ("APP_CHECK__TARGET", "other.txt"),
+                // Typo env var emits a non-fatal warning with suggestion.
+                ("APP_SERVE__PROT", "9999"),
+            ],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap();
+
+        let Outcome::Run(parsed) = outcome else {
+            panic!("expected Run");
+        };
+        assert_eq!(parsed.files.len(), 2);
+        assert_eq!(parsed.warnings.len(), 1, "{:?}", parsed.warnings);
+        assert!(
+            parsed.warnings[0]
+                .to_string()
+                .contains("did you mean `APP_SERVE__PORT`")
+        );
+
+        let cli = parsed.value;
+        assert_eq!(cli.verbosity.level(), LogLevel::Debug);
+        assert_eq!(cli.color, Color::Always);
+        assert_eq!(cli.common.timeout, 45);
+        assert_eq!(cli.token.expose(), "super-secret");
+
+        let Command::Serve(serve) = cli.cmd else {
+            panic!("expected Serve");
+        };
+        assert_eq!(serve.port, 7000);
+        assert!(!serve.strict);
+        assert_eq!(serve.allow, ["https://a.example", "https://b.example"]);
+        // Relative path from `overrides/prod.json` resolved against `overrides/`.
+        assert_eq!(serve.store.as_os_str(), sub_dir.join("json-store"));
+        assert_eq!(serve.mode, Mode::Tuned { threads: 8 });
+        // `old` was removed by JSON `null`; `web` updated by CLI; `api` added by env.
+        assert!(!serve.forwards.contains_key("old"));
+        assert_eq!(
+            serve.forwards["web"],
+            Forward {
+                to: "127.0.0.1:9000".into(),
+                tls: true,
+            }
+        );
+        assert_eq!(
+            serve.forwards["api"],
+            Forward {
+                to: "127.0.0.1:9001".into(),
+                tls: false,
+            }
+        );
+
+        // `--no-config` skips discovered `app.toml` so `timeout` falls back to default 30.
+        let no_cfg = AppCli::parse_with(
+            ["--no-config", "status"],
+            [("API_KEY", "s")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap();
+        let Outcome::Run(parsed) = no_cfg else {
+            panic!("expected Run");
+        };
+        assert!(parsed.files.is_empty());
+        assert_eq!(parsed.value.common.timeout, 30);
+        assert_eq!(parsed.value.cmd, Command::Status);
+
+        // Nested subcommand `db migrate --dry-run`.
+        let nested = AppCli::parse_with(
+            [
+                "--no-config",
+                "db",
+                "--url",
+                "postgres://db",
+                "migrate",
+                "--dry-run",
+            ],
+            [("API_KEY", "s")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap();
+        let Outcome::Run(parsed) = nested else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            parsed.value.cmd,
+            Command::Db(DbCmd {
+                url: "postgres://db".into(),
+                action: DbAction::Migrate { dry_run: true },
+            })
+        );
+
+        // Struct subcommand with single + variadic positionals.
+        let check = AppCli::parse_with(
+            ["--no-config", "check", "main.rs", "a.rs", "b.rs"],
+            [("API_KEY", "s")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap();
+        let Outcome::Run(parsed) = check else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            parsed.value.cmd,
+            Command::Check {
+                target: clic::Path::from(dir.join("main.rs")),
+                extras: vec!["a.rs".into(), "b.rs".into()],
+            }
+        );
+
+        // Typo section in config file errors with suggestion (not silently ignored).
+        fs::write(dir.join("typo.toml"), "[serv]\nport = 80\n").unwrap();
+        let typo_err = AppCli::parse_with(
+            ["--no-config", "-c", "typo.toml", "status"],
+            [("API_KEY", "s")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(typo_err.kind(), ErrorKind::Deserialize);
+        assert!(
+            typo_err.to_string().contains("did you mean `serve`"),
+            "{typo_err}"
+        );
+    }
+
+    // Secret refused via CLI by default.
+    let secret_err = AppCli::parse_with(
+        ["--no-config", "--token", "leaked", "status"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_cwd(&dir),
+    )
+    .unwrap_err();
+    assert_eq!(secret_err.kind(), ErrorKind::Operation);
+    assert!(secret_err.to_string().contains("secret"), "{secret_err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn check_even(value: &u16) -> Result<(), String> {
+    if value.is_multiple_of(2) {
+        Ok(())
+    } else {
+        Err(format!("{value} must be even"))
+    }
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum OptSub {
+    Ping,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "strictapp", strict_env)]
+struct ValidatedCli {
+    #[clic(min = 2, max = 100, validate = check_even)]
+    workers: u16,
+    #[clic(non_empty)]
+    label: String,
+    #[clic(allow_cli)]
+    cli_secret: Secret<String>,
+    #[clic(cli_only)]
+    once: bool,
+    #[clic(conflicts_with = "beta")]
+    alpha: Option<String>,
+    #[clic(requires = "label")]
+    beta: Option<String>,
+    #[clic(subcommand)]
+    sub: Option<OptSub>,
+}
+
+#[test]
+fn derive_constraints_validation_source_rules_and_multi_error_collection() {
+    // Valid run with optional subcommand omitted and `allow_cli` secret permitted.
+    let ok = ValidatedCli::parse_from(
+        [
+            "--workers",
+            "4",
+            "--label",
+            "prod",
+            "--cli-secret",
+            "tok",
+            "--once",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap();
+    let Outcome::Run(parsed) = ok else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.workers, 4);
+    assert_eq!(parsed.value.cli_secret.expose(), "tok");
+    assert!(parsed.value.once);
+    assert_eq!(parsed.value.sub, None);
+
+    // Multiple independent errors collected in one pass:
+    // - workers out of range AND not even
+    // - label empty (`non_empty`)
+    // - cli_secret missing
+    // - once supplied via env (violates `cli_only`)
+    // - alpha conflicts_with beta
+    let err = ValidatedCli::parse_from(
+        [
+            "--workers",
+            "101",
+            "--label",
+            "",
+            "--alpha",
+            "a",
+            "--beta",
+            "b",
+        ],
+        [("STRICTAPP_ONCE", "true")],
+    )
+    .unwrap_err();
+    let text = err.to_string();
+    assert!(
+        err.issues().len() >= 5,
+        "expected >=5 collected issues:\n{text}"
+    );
+    assert!(text.contains("must be at most 100"), "{text}");
+    assert!(text.contains("101 must be even"), "{text}");
+    assert!(text.contains("must not be empty"), "{text}");
+    assert!(text.contains("missing field `cli_secret`"), "{text}");
+    assert!(text.contains("CLI argument only"), "{text}");
+    assert!(
+        text.contains("cannot be used together with `beta`"),
+        "{text}"
+    );
+
+    // `strict_env` turns unknown prefixed env var into a hard error.
+    let strict = ValidatedCli::parse_from(
+        ["--workers", "4", "--label", "ok", "--cli-secret", "tok"],
+        [("STRICTAPP_WORKRS", "4")],
+    )
+    .unwrap_err();
+    assert_eq!(strict.kind(), ErrorKind::Deserialize);
+    assert!(
+        strict
+            .to_string()
+            .contains("did you mean `STRICTAPP_WORKERS`"),
+        "{strict}"
+    );
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct NestedSession {
+    /// Nested field named `interactive` does NOT collide with root `--interactive`.
+    interactive: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "outer")]
+struct OuterWithNestedInteractive {
+    session: NestedSession,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "prefixed", meta_prefix)]
+struct PrefixedInteractiveCli {
+    /// User's own `--interactive` flag enabled via `meta_prefix` (`--clic-interactive`).
+    interactive: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "custom", meta_prefix = "my")]
+struct CustomPrefixCli {
+    interactive: bool,
+    #[clic(default = "a")]
+    label: String,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "cfgonly")]
+struct ConfigOnlyInteractiveCli {
+    #[clic(config_only)]
+    interactive: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "nointer", no_interactive)]
+struct OptOutInteractiveCli {
+    interactive: bool,
+}
+
+#[test]
+fn derive_meta_prefix_and_collision_resolutions() {
+    // 1. Nested struct field named `interactive` works under default root.
+    let nested = OuterWithNestedInteractive::parse_from(
+        ["--session.interactive=true"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap();
+    let Outcome::Run(parsed) = nested else {
+        panic!("expected Run");
+    };
+    assert!(parsed.value.session.interactive);
+
+    // 2. Default `#[clic(meta_prefix)]` frees `--interactive` and moves built-in to `--clic-interactive`.
+    let prefixed = PrefixedInteractiveCli::parse_from(
+        ["--interactive", "--clic-no-interactive"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap();
+    let Outcome::Run(parsed) = prefixed else {
+        panic!("expected Run");
+    };
+    assert!(parsed.value.interactive);
+
+    // 3. Custom `#[clic(meta_prefix = "my")]` moves `--unset` to `--my-unset`.
+    let custom = CustomPrefixCli::parse_from(
+        [
+            "--interactive",
+            "--label",
+            "override",
+            "--my-unset",
+            "label",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap();
+    let Outcome::Run(parsed) = custom else {
+        panic!("expected Run");
+    };
+    assert!(parsed.value.interactive);
+    assert_eq!(parsed.value.label, "a");
+
+    // 4. `config_only` field named `interactive` works without `meta_prefix`.
+    #[cfg(feature = "toml")]
+    {
+        let dir = temp_dir("cfgonly");
+        fs::write(dir.join("c.toml"), "interactive = true\n").unwrap();
+        let res = ConfigOnlyInteractiveCli::parse_with(
+            ["-c", "c.toml", "--no-interactive"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap();
+        let Outcome::Run(parsed) = res else {
+            panic!("expected Run");
+        };
+        assert!(parsed.value.interactive);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 5. `#[clic(no_interactive)]` opts out of built-in and lets user claim `--interactive`.
+    let optout =
+        OptOutInteractiveCli::parse_from(["--interactive"], Vec::<(&str, &str)>::new()).unwrap();
+    let Outcome::Run(parsed) = optout else {
+        panic!("expected Run");
+    };
+    assert!(parsed.value.interactive);
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "enumapp")]
+struct EnumApp {
+    mode: Mode,
+}
+
+#[test]
+fn derive_value_enums_cover_unit_newtype_struct_and_suggestions() {
+    // Unit variant from string.
+    let fast = EnumApp::parse_from(["--mode", "fast"], Vec::<(&str, &str)>::new()).unwrap();
+    let Outcome::Run(p) = fast else {
+        panic!("expected Run");
+    };
+    assert_eq!(p.value.mode, Mode::Fast);
+
+    // Newtype primitive variant from inline TOML table.
+    #[cfg(feature = "toml")]
+    {
+        let custom =
+            EnumApp::parse_from(["--mode={ custom = 42 }"], Vec::<(&str, &str)>::new()).unwrap();
+        let Outcome::Run(p) = custom else {
+            panic!("expected Run");
+        };
+        assert_eq!(p.value.mode, Mode::Custom(42));
+
+        // Unit variant with empty table succeeds; non-empty table fails.
+        let safe =
+            EnumApp::parse_from(["--mode={ safe = {} }"], Vec::<(&str, &str)>::new()).unwrap();
+        let Outcome::Run(p) = safe else {
+            panic!("expected Run");
+        };
+        assert_eq!(p.value.mode, Mode::Safe);
+
+        let bad_unit =
+            EnumApp::parse_from(["--mode={ safe = 1 }"], Vec::<(&str, &str)>::new()).unwrap_err();
+        assert_eq!(bad_unit.kind(), ErrorKind::Deserialize);
+    }
+
+    // Unknown variant suggests nearest match.
+    let bad = EnumApp::parse_from(["--mode", "fsat"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(bad.kind(), ErrorKind::Deserialize);
+    assert!(bad.to_string().contains("did you mean `fast`"), "{bad}");
+}

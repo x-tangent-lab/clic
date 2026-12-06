@@ -15,7 +15,7 @@ use std::path::{self, PathBuf};
 use std::str::FromStr;
 
 use crate::error::{Error, ErrorKind, Issue, suggest};
-use crate::schema::{Constraint, SourceRule, TypeSpec};
+use crate::schema::{Constraint, FieldSpec, SourceRule, SubcommandSpec, TypeSpec, VariantSpec};
 use crate::tree::{Entry, Node, Scalar, SourceKind, Table};
 
 /// Multi-error context threaded through tree-to-struct materialization.
@@ -384,12 +384,322 @@ impl<T> From<T> for Secret<T> {
 /// A type that can be materialized directly from an entry in `clic`'s merged
 /// tree while recording diagnostics in [`ReadCtx`].
 pub trait Value: Sized {
+    /// Static schema shape describing this type.
+    const TYPE_SPEC: TypeSpec;
+
+    /// Whether omitting this field from all sources yields a valid default
+    /// value without an explicit `#[clic(default)]` (`Option<T>` -> `None`,
+    /// `bool` -> `false`, option packs -> their default).
+    const HAS_IMPLICIT_DEFAULT: bool = false;
+
+    /// Optional display string for [`Self::implicit_default`] shown in `--help`
+    /// and config templates.
+    const IMPLICIT_DEFAULT_DISPLAY: Option<&'static str> = None;
+
+    /// Whether values of this type are sensitive secrets (`Secret<T>`).
+    const IS_SECRET: bool = false;
+
+    /// Whether this type is a `#[derive(Clic)]` command/table scope usable as a
+    /// subcommand newtype variant payload.
+    const IS_SCOPE: bool = false;
+
+    /// Static field descriptors when [`Self::IS_SCOPE`] is true.
+    const SCOPE_FIELDS: &'static [FieldSpec] = &[];
+
+    /// Static nested subcommand descriptors when [`Self::IS_SCOPE`] is true.
+    const SCOPE_SUBCOMMANDS: &'static [SubcommandSpec] = &[];
+
+    /// Whether a nested subcommand is required when [`Self::IS_SCOPE`] is true.
+    const SCOPE_SUBCOMMAND_REQUIRED: bool = false;
+
+    /// Returns the implicit absent value when [`Self::HAS_IMPLICIT_DEFAULT`] is
+    /// true.
+    fn implicit_default() -> Option<Self> {
+        None
+    }
+
     /// Reads a value from `entry`, pushing any diagnostics into `ctx` and
     /// returning `None` on failure.
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self>;
 
-    /// Static schema shape describing this type.
-    fn type_spec() -> TypeSpec;
+    /// Reads a command or subcommand scope directly from a merged `table`.
+    fn read_scope(
+        table: &Table,
+        active_subcommands: &[String],
+        container: Option<&Entry>,
+        ctx: &mut ReadCtx,
+    ) -> Option<Self> {
+        let _ = (table, active_subcommands, container, ctx);
+        None
+    }
+}
+
+/// A struct or option pack whose fields can be flattened into an enclosing
+/// `#[derive(Clic)]` struct via `#[clic(flatten)]`.
+pub trait Flatten: Sized {
+    /// Static field descriptors contributed to the enclosing scope.
+    const FIELDS: &'static [FieldSpec];
+
+    /// Reads this type's fields directly from `table` without checking unknown
+    /// keys (the enclosing struct runs the unified unknown-key check).
+    fn read_flattened(table: &Table, container: Option<&Entry>, ctx: &mut ReadCtx) -> Option<Self>;
+}
+
+/// An enum whose variants act as CLI subcommands (`#[clic(subcommand)]`).
+pub trait Subcommand: Sized {
+    /// Static subcommand descriptors for CLI parsing, env mapping, help, and
+    /// completions.
+    const SUBCOMMANDS: &'static [SubcommandSpec];
+
+    /// Compile-time invariant confirming every newtype variant wraps a
+    /// `#[derive(Clic)]` struct rather than a primitive leaf.
+    const ALL_VALID_SCOPES: bool = true;
+
+    /// Materializes the selected subcommand variant from `active_subcommands`
+    /// and the parent scope's merged `table`.
+    fn read_subcommand(
+        active_subcommands: &[String],
+        table: &Table,
+        ctx: &mut ReadCtx,
+    ) -> Option<Self>;
+}
+
+/// Wrapper trait allowing a `#[clic(subcommand)]` field to have type either `T`
+/// (required) or `Option<T>` (optional).
+pub trait SubcommandField: Sized {
+    /// Static subcommand descriptors exposed by this field.
+    const SUBCOMMANDS: &'static [SubcommandSpec];
+
+    /// Whether a subcommand must be selected on the CLI.
+    const REQUIRED: bool;
+
+    /// Compile-time invariant forwarded from [`Subcommand::ALL_VALID_SCOPES`].
+    const ALL_VALID_SCOPES: bool;
+
+    /// Reads the active subcommand (or `None` when optional and absent).
+    fn read_subcommand_field(
+        active_subcommands: &[String],
+        table: &Table,
+        container: Option<&Entry>,
+        ctx: &mut ReadCtx,
+    ) -> Option<Self>;
+}
+
+impl<T: Subcommand> SubcommandField for T {
+    const SUBCOMMANDS: &'static [SubcommandSpec] = T::SUBCOMMANDS;
+    const REQUIRED: bool = true;
+    const ALL_VALID_SCOPES: bool = T::ALL_VALID_SCOPES;
+
+    fn read_subcommand_field(
+        active_subcommands: &[String],
+        table: &Table,
+        container: Option<&Entry>,
+        ctx: &mut ReadCtx,
+    ) -> Option<Self> {
+        if active_subcommands.is_empty() {
+            let names: Vec<&str> = T::SUBCOMMANDS.iter().map(|s| s.name).collect();
+            let message = if names.is_empty() {
+                "missing required subcommand".to_owned()
+            } else {
+                format!(
+                    "missing required subcommand (expected one of: {})",
+                    names.join(", ")
+                )
+            };
+            match container {
+                Some(entry) => ctx.error(entry, ErrorKind::Usage, message),
+                None => ctx.push_issue(
+                    Issue::new(ErrorKind::Usage, message).with_path(ctx.path().to_vec()),
+                ),
+            }
+            return None;
+        }
+        T::read_subcommand(active_subcommands, table, ctx)
+    }
+}
+
+impl<T: Subcommand> SubcommandField for Option<T> {
+    const SUBCOMMANDS: &'static [SubcommandSpec] = T::SUBCOMMANDS;
+    const REQUIRED: bool = false;
+    const ALL_VALID_SCOPES: bool = T::ALL_VALID_SCOPES;
+
+    fn read_subcommand_field(
+        active_subcommands: &[String],
+        table: &Table,
+        _container: Option<&Entry>,
+        ctx: &mut ReadCtx,
+    ) -> Option<Self> {
+        if active_subcommands.is_empty() {
+            Some(None)
+        } else {
+            T::read_subcommand(active_subcommands, table, ctx).map(Some)
+        }
+    }
+}
+
+/// Validates declarative `#[clic(min = ..., max = ..., non_empty)]` constraints
+/// against typed field values.
+pub trait CheckConstraints {
+    /// Checks `constraints` against `self`, recording any violations into `ctx`.
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool;
+}
+
+/// Extracts a [`Table`] from `entry`, reporting `Syntax` for malformed inline
+/// `{...}` values and `Deserialize` for other non-table nodes.
+pub fn expect_table<'a>(entry: &'a Entry, ctx: &mut ReadCtx) -> Option<&'a Table> {
+    match &entry.node {
+        Node::Table(table) => Some(table),
+        Node::Typed {
+            value,
+            parse_error: Some(err),
+        } if value.starts_with('{') => {
+            ctx.error(entry, ErrorKind::Syntax, err.clone());
+            None
+        }
+        other => {
+            ctx.error(
+                entry,
+                ErrorKind::Deserialize,
+                format!("invalid type: {}, expected table", other.type_name()),
+            );
+            None
+        }
+    }
+}
+
+/// Verifies every key in `table` belongs to `fields` or `subcommands`,
+/// silently ignoring sibling subcommand sections and recording unknown keys
+/// with nearest-match suggestions.
+pub fn check_unknown_keys(
+    table: &Table,
+    fields: &[FieldSpec],
+    subcommands: &[SubcommandSpec],
+    ctx: &mut ReadCtx,
+) {
+    let mut allowed: Vec<&str> = Vec::with_capacity(fields.len() + subcommands.len());
+    for field in fields {
+        allowed.push(field.name);
+    }
+    for sub in subcommands {
+        allowed.push(sub.config_key);
+    }
+    for (key, entry) in table {
+        let is_known =
+            fields.iter().any(|f| f.name == key) || subcommands.iter().any(|s| s.config_key == key);
+        if !is_known {
+            ctx.push(key.clone());
+            ctx.unknown_key(entry, key, &allowed);
+            ctx.pop();
+        }
+    }
+}
+
+/// Extracts the variant name and optional payload entry for a `#[derive(Clic)]`
+/// value enum (accepting either `"variant"` or `{ variant = payload }`).
+pub fn extract_enum_variant<'a>(
+    entry: &'a Entry,
+    expected: &str,
+    variants: &[VariantSpec],
+    ctx: &mut ReadCtx,
+) -> Option<(&'a str, Option<&'a Entry>)> {
+    match &entry.node {
+        Node::Scalar(Scalar::String(name)) | Node::Typed { value: name, .. } => {
+            if let Node::Typed {
+                value,
+                parse_error: Some(err),
+            } = &entry.node
+                && value.starts_with('{')
+            {
+                ctx.error(entry, ErrorKind::Syntax, err.clone());
+                return None;
+            }
+            if variants.iter().any(|v| v.name == name) {
+                Some((name.as_str(), None))
+            } else {
+                unknown_variant_error(entry, name, expected, variants, ctx);
+                None
+            }
+        }
+        Node::Table(table) => {
+            if table.len() != 1 {
+                ctx.error(
+                    entry,
+                    ErrorKind::Deserialize,
+                    format!(
+                        "expected a single variant key for {expected}, found {} keys",
+                        table.len()
+                    ),
+                );
+                return None;
+            }
+            let (name, payload) = table.iter().next()?;
+            if variants.iter().any(|v| v.name == name) {
+                Some((name.as_str(), Some(payload)))
+            } else {
+                unknown_variant_error(payload, name, expected, variants, ctx);
+                None
+            }
+        }
+        other => {
+            ctx.error(
+                entry,
+                ErrorKind::Deserialize,
+                format!(
+                    "invalid type: {}, expected {expected} (string or single-key table)",
+                    other.type_name()
+                ),
+            );
+            None
+        }
+    }
+}
+
+fn unknown_variant_error(
+    entry: &Entry,
+    raw: &str,
+    expected: &str,
+    variants: &[VariantSpec],
+    ctx: &mut ReadCtx,
+) {
+    let names: Vec<&str> = variants.iter().map(|v| v.name).collect();
+    let mut message = format!(
+        "unknown {expected} `{raw}` (expected one of: {})",
+        names.join(", ")
+    );
+    if let Some(hint) = suggest(raw, names.iter().copied()) {
+        message.push_str(&format!("; did you mean `{hint}`?"));
+    }
+    ctx.error(entry, ErrorKind::Deserialize, message);
+}
+
+/// Validates that a unit enum variant carries either no payload or an empty
+/// table (`{ variant = {} }`).
+pub fn check_unit_variant_payload(
+    entry: &Entry,
+    payload: Option<&Entry>,
+    variant: &str,
+    ctx: &mut ReadCtx,
+) -> bool {
+    let Some(payload) = payload else {
+        return true;
+    };
+    match &payload.node {
+        Node::Table(table) if table.is_empty() => true,
+        _ => {
+            ctx.error(
+                payload,
+                ErrorKind::Deserialize,
+                format!("unit variant `{variant}` does not take a value"),
+            );
+            let _ = entry;
+            false
+        }
+    }
 }
 
 /// Helper for implementing [`Value`] on any `FromStr` leaf type.
@@ -417,12 +727,10 @@ where
 macro_rules! impl_value_from_str {
     ($ty:ty, $label:expr) => {
         impl $crate::value::Value for $ty {
+            const TYPE_SPEC: $crate::schema::TypeSpec = $crate::schema::TypeSpec::Custom($label);
+
             fn read(entry: &$crate::tree::Entry, ctx: &mut $crate::value::ReadCtx) -> Option<Self> {
                 $crate::value::from_str_value(entry, $label, ctx)
-            }
-
-            fn type_spec() -> $crate::schema::TypeSpec {
-                $crate::schema::TypeSpec::Custom($label)
             }
         }
     };
@@ -443,6 +751,14 @@ fn read_string_ref<'a>(entry: &'a Entry, expected: &str, ctx: &mut ReadCtx) -> O
 }
 
 impl Value for bool {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Bool;
+    const HAS_IMPLICIT_DEFAULT: bool = true;
+    const IMPLICIT_DEFAULT_DISPLAY: Option<&'static str> = Some("false");
+
+    fn implicit_default() -> Option<Self> {
+        Some(false)
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
             Node::Scalar(Scalar::Bool(value)) => Some(*value),
@@ -467,15 +783,13 @@ impl Value for bool {
             }
         }
     }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Bool
-    }
 }
 
 macro_rules! impl_int_value {
     ($($ty:ty => $label:expr,)*) => {$(
         impl Value for $ty {
+            const TYPE_SPEC: TypeSpec = TypeSpec::Integer($label);
+
             fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
                 match &entry.node {
                     Node::Scalar(Scalar::Int(v)) => match <$ty>::try_from(*v) {
@@ -521,10 +835,6 @@ macro_rules! impl_int_value {
                     }
                 }
             }
-
-            fn type_spec() -> TypeSpec {
-                TypeSpec::Integer($label)
-            }
         }
     )*};
 }
@@ -547,6 +857,8 @@ impl_int_value! {
 macro_rules! impl_nonzero_value {
     ($($nz:ty => $base:ty => $label:expr,)*) => {$(
         impl Value for $nz {
+            const TYPE_SPEC: TypeSpec = TypeSpec::Integer($label);
+
             fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
                 let raw = <$base>::read(entry, ctx)?;
                 match <$nz>::new(raw) {
@@ -560,10 +872,6 @@ macro_rules! impl_nonzero_value {
                         None
                     }
                 }
-            }
-
-            fn type_spec() -> TypeSpec {
-                TypeSpec::Integer($label)
             }
         }
     )*};
@@ -587,6 +895,8 @@ impl_nonzero_value! {
 macro_rules! impl_float_value {
     ($($ty:ty => $label:expr,)*) => {$(
         impl Value for $ty {
+            const TYPE_SPEC: TypeSpec = TypeSpec::Float($label);
+
             fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
                 match &entry.node {
                     Node::Scalar(Scalar::Float(v)) => Some(*v as $ty),
@@ -613,10 +923,6 @@ macro_rules! impl_float_value {
                     }
                 }
             }
-
-            fn type_spec() -> TypeSpec {
-                TypeSpec::Float($label)
-            }
         }
     )*};
 }
@@ -627,6 +933,8 @@ impl_float_value! {
 }
 
 impl Value for char {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Char;
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let raw = read_string_ref(entry, "a character", ctx)?;
         match raw.parse::<char>() {
@@ -641,36 +949,30 @@ impl Value for char {
             }
         }
     }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Char
-    }
 }
 
 impl Value for String {
+    const TYPE_SPEC: TypeSpec = TypeSpec::String;
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         read_string_ref(entry, "a string", ctx).map(str::to_owned)
-    }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::String
     }
 }
 
 impl Value for PathBuf {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Path;
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
             Node::Scalar(Scalar::OsString(raw)) => Some(PathBuf::from(raw)),
             _ => read_string_ref(entry, "a path", ctx).map(PathBuf::from),
         }
     }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Path
-    }
 }
 
 impl Value for Path {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Path;
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let resolved = match &entry.node {
             Node::Scalar(Scalar::OsString(raw)) => match &entry.from.folder {
@@ -687,13 +989,11 @@ impl Value for Path {
         };
         Some(Path(resolved))
     }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Path
-    }
 }
 
 impl Value for Written {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Written;
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let raw = read_string_ref(entry, "a string", ctx)?;
         Some(Written {
@@ -701,13 +1001,12 @@ impl Value for Written {
             folder: entry.from.folder.clone(),
         })
     }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Written
-    }
 }
 
 impl<T: Value> Value for Secret<T> {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Secret(&T::TYPE_SPEC);
+    const IS_SECRET: bool = true;
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         if entry.from.kind == SourceKind::Cli && !ctx.allow_cli_secret() {
             ctx.error(
@@ -720,66 +1019,88 @@ impl<T: Value> Value for Secret<T> {
         }
         T::read(entry, ctx).map(Secret)
     }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Custom("secret")
-    }
 }
 
 impl Value for IpAddr {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Custom("ip");
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         from_str_value(entry, "IP address", ctx)
-    }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Custom("ip")
     }
 }
 
 impl Value for Ipv4Addr {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Custom("ipv4");
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         from_str_value(entry, "IPv4 address", ctx)
-    }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Custom("ipv4")
     }
 }
 
 impl Value for Ipv6Addr {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Custom("ipv6");
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         from_str_value(entry, "IPv6 address", ctx)
-    }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Custom("ipv6")
     }
 }
 
 impl Value for SocketAddr {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Custom("socket-addr");
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         from_str_value(entry, "socket address", ctx)
-    }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Custom("socket-addr")
     }
 }
 
 impl<T: Value> Value for Option<T> {
+    const TYPE_SPEC: TypeSpec = T::TYPE_SPEC;
+    const HAS_IMPLICIT_DEFAULT: bool = true;
+    const IS_SECRET: bool = T::IS_SECRET;
+
+    fn implicit_default() -> Option<Self> {
+        Some(None)
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         if matches!(entry.node, Node::Scalar(Scalar::Null)) {
             return Some(None);
         }
         T::read(entry, ctx).map(Some)
     }
+}
 
-    fn type_spec() -> TypeSpec {
-        T::type_spec()
+impl<T: Value> Value for Box<T> {
+    const TYPE_SPEC: TypeSpec = T::TYPE_SPEC;
+    const HAS_IMPLICIT_DEFAULT: bool = T::HAS_IMPLICIT_DEFAULT;
+    const IMPLICIT_DEFAULT_DISPLAY: Option<&'static str> = T::IMPLICIT_DEFAULT_DISPLAY;
+    const IS_SECRET: bool = T::IS_SECRET;
+    const IS_SCOPE: bool = T::IS_SCOPE;
+    const SCOPE_FIELDS: &'static [FieldSpec] = T::SCOPE_FIELDS;
+    const SCOPE_SUBCOMMANDS: &'static [SubcommandSpec] = T::SCOPE_SUBCOMMANDS;
+    const SCOPE_SUBCOMMAND_REQUIRED: bool = T::SCOPE_SUBCOMMAND_REQUIRED;
+
+    fn implicit_default() -> Option<Self> {
+        T::implicit_default().map(Box::new)
+    }
+
+    fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
+        T::read(entry, ctx).map(Box::new)
+    }
+
+    fn read_scope(
+        table: &Table,
+        active_subcommands: &[String],
+        container: Option<&Entry>,
+        ctx: &mut ReadCtx,
+    ) -> Option<Self> {
+        T::read_scope(table, active_subcommands, container, ctx).map(Box::new)
     }
 }
 
 impl<T: Value> Value for Vec<T> {
+    const TYPE_SPEC: TypeSpec = TypeSpec::List(&T::TYPE_SPEC);
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
             Node::List(items) => {
@@ -810,13 +1131,11 @@ impl<T: Value> Value for Vec<T> {
             }
         }
     }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Custom("list")
-    }
 }
 
 impl<T: Value> Value for BTreeMap<String, T> {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Map(&T::TYPE_SPEC);
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
             Node::Table(table) => {
@@ -851,26 +1170,22 @@ impl<T: Value> Value for BTreeMap<String, T> {
             }
         }
     }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Custom("map")
-    }
 }
 
 impl<A: Value, B: Value> Value for (A, B) {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Tuple(&[A::TYPE_SPEC, B::TYPE_SPEC]);
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let items = read_tuple_items(entry, 2, ctx)?;
         let a = A::read(&items[0], ctx);
         let b = B::read(&items[1], ctx);
         Some((a?, b?))
     }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Custom("tuple")
-    }
 }
 
 impl<A: Value, B: Value, C: Value> Value for (A, B, C) {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Tuple(&[A::TYPE_SPEC, B::TYPE_SPEC, C::TYPE_SPEC]);
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let items = read_tuple_items(entry, 3, ctx)?;
         let a = A::read(&items[0], ctx);
@@ -878,9 +1193,231 @@ impl<A: Value, B: Value, C: Value> Value for (A, B, C) {
         let c = C::read(&items[2], ctx);
         Some((a?, b?, c?))
     }
+}
 
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Custom("tuple")
+macro_rules! impl_int_constraints {
+    ($($ty:ty),* $(,)?) => {$(
+        impl CheckConstraints for $ty {
+            fn check_constraints(
+                &self,
+                entry: &Entry,
+                constraints: &[Constraint],
+                ctx: &mut ReadCtx,
+            ) -> bool {
+                ctx.check_int_constraints(entry, i128::from(*self), constraints)
+            }
+        }
+    )*};
+}
+
+impl_int_constraints!(i8, i16, i32, i64, i128, u8, u16, u32, u64);
+
+impl CheckConstraints for isize {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_int_constraints(entry, *self as i128, constraints)
+    }
+}
+
+impl CheckConstraints for usize {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_int_constraints(entry, *self as i128, constraints)
+    }
+}
+
+impl CheckConstraints for u128 {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        let mut ok = true;
+        for constraint in constraints {
+            match *constraint {
+                Constraint::MinI128(min) if min > 0 && *self < min as u128 => {
+                    ctx.error(
+                        entry,
+                        ErrorKind::Validation,
+                        format!("value {self} must be at least {min}"),
+                    );
+                    ok = false;
+                }
+                Constraint::MaxI128(max) if max < 0 || *self > max as u128 => {
+                    ctx.error(
+                        entry,
+                        ErrorKind::Validation,
+                        format!("value {self} must be at most {max}"),
+                    );
+                    ok = false;
+                }
+                _ => {}
+            }
+        }
+        ok
+    }
+}
+
+macro_rules! impl_nonzero_constraints {
+    ($($nz:ty),* $(,)?) => {$(
+        impl CheckConstraints for $nz {
+            fn check_constraints(
+                &self,
+                entry: &Entry,
+                constraints: &[Constraint],
+                ctx: &mut ReadCtx,
+            ) -> bool {
+                self.get().check_constraints(entry, constraints, ctx)
+            }
+        }
+    )*};
+}
+
+impl_nonzero_constraints!(
+    NonZeroI8,
+    NonZeroI16,
+    NonZeroI32,
+    NonZeroI64,
+    NonZeroI128,
+    NonZeroIsize,
+    NonZeroU8,
+    NonZeroU16,
+    NonZeroU32,
+    NonZeroU64,
+    NonZeroU128,
+    NonZeroUsize,
+);
+
+impl CheckConstraints for f32 {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_float_constraints(entry, f64::from(*self), constraints)
+    }
+}
+
+impl CheckConstraints for f64 {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_float_constraints(entry, *self, constraints)
+    }
+}
+
+impl CheckConstraints for String {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.is_empty(), constraints)
+    }
+}
+
+impl CheckConstraints for PathBuf {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.as_os_str().is_empty(), constraints)
+    }
+}
+
+impl CheckConstraints for Path {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.0.as_os_str().is_empty(), constraints)
+    }
+}
+
+impl CheckConstraints for Written {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.text.is_empty(), constraints)
+    }
+}
+
+impl<T> CheckConstraints for Vec<T> {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.is_empty(), constraints)
+    }
+}
+
+impl<T> CheckConstraints for BTreeMap<String, T> {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.is_empty(), constraints)
+    }
+}
+
+impl<T: CheckConstraints> CheckConstraints for Option<T> {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        match self {
+            Some(inner) => inner.check_constraints(entry, constraints, ctx),
+            None => true,
+        }
+    }
+}
+
+impl<T: CheckConstraints> CheckConstraints for Secret<T> {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        self.expose().check_constraints(entry, constraints, ctx)
+    }
+}
+
+impl<T: CheckConstraints> CheckConstraints for Box<T> {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        (**self).check_constraints(entry, constraints, ctx)
     }
 }
 
