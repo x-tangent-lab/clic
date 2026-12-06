@@ -41,6 +41,7 @@ use std::fmt;
 use crate::tree::format_path;
 
 /// The category of a [`clic::Error`](Error) or [`Issue`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
     /// Missing or unknown command verb, subcommand, or CLI usage error.

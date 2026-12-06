@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use clic::cli::{MetaAction, apply_cli_ops, parse_args};
-use clic::env::parse_env;
-use clic::schema::{
+use clic::__private::cli::{MetaAction, apply_cli_ops, parse_args};
+use clic::__private::env::parse_env;
+use clic::__private::schema::{
     CommandSpec, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig, OverrideSyntax,
     PromptMode, SourceRule, SubcommandSpec, TypeSpec,
 };

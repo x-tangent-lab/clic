@@ -88,17 +88,10 @@ use crate::{Outcome, Parsed};
 /// Options controlling parsing via [`Clic::parse_with`],
 /// [`Clic::parse_with_options`], and [`Clic::parse_details_with`].
 pub struct ParseOptions {
-    /// Registered configuration file formats (defaults to enabled built-ins).
-    pub formats: FormatRegistry,
-    /// Working directory used to resolve relative paths and local discovery.
-    /// When `None`, falls back to [`std::env::current_dir`].
-    pub cwd: Option<PathBuf>,
-    /// System configuration directory root (defaults to `/etc`).
-    pub system_config_dir: Option<PathBuf>,
-    /// Interactive prompter (`None` uses [`NoPrompt`] in pure entrypoints and
-    /// `TerminalPrompter` when the `interactive` feature is enabled in process
-    /// entrypoints).
-    pub prompter: Option<Box<dyn Prompter>>,
+    formats: FormatRegistry,
+    cwd: Option<PathBuf>,
+    system_config_dir: Option<PathBuf>,
+    prompter: Option<Box<dyn Prompter>>,
 }
 
 impl Default for ParseOptions {
@@ -147,6 +140,21 @@ impl ParseOptions {
         self.prompter = Some(Box::new(prompter));
         self
     }
+
+    /// Registered configuration file formats.
+    pub fn formats(&self) -> &FormatRegistry {
+        &self.formats
+    }
+
+    /// Explicit working directory override, if set.
+    pub fn cwd(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
+
+    /// Explicit system config directory override, if set.
+    pub fn system_config_dir(&self) -> Option<&Path> {
+        self.system_config_dir.as_deref()
+    }
 }
 
 /// Root command interface implemented by `#[derive(Clic)]` structs.
@@ -157,9 +165,11 @@ impl ParseOptions {
 /// ([`Clic::parse_from`], [`Clic::parse_with`]).
 pub trait Clic: Value {
     /// Complete validated static command specification.
+    #[doc(hidden)]
     const SPEC: CommandSpec;
 
     /// Materializes `Self` from the final merged `table` and `active_subcommands`.
+    #[doc(hidden)]
     fn from_merged(table: &Table, active_subcommands: &[String], ctx: &mut ReadCtx)
     -> Option<Self>;
 

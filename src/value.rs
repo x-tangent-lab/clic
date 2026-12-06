@@ -53,7 +53,8 @@ use std::path::{self, PathBuf};
 use std::str::FromStr;
 
 use crate::error::{Error, ErrorKind, Issue, suggest};
-use crate::schema::{Constraint, FieldSpec, SourceRule, SubcommandSpec, TypeSpec, VariantSpec};
+pub use crate::schema::TypeSpec;
+use crate::schema::{Constraint, FieldSpec, SourceRule, SubcommandSpec, VariantSpec};
 use crate::tree::{Entry, Node, Scalar, SourceKind, Table};
 
 /// Multi-error context threaded through tree-to-struct materialization.
@@ -643,15 +644,19 @@ pub trait Value: Sized {
 
     /// Whether this type is a `#[derive(Clic)]` command/table scope usable as a
     /// subcommand newtype variant payload.
+    #[doc(hidden)]
     const IS_SCOPE: bool = false;
 
     /// Static field descriptors when [`Self::IS_SCOPE`] is true.
+    #[doc(hidden)]
     const SCOPE_FIELDS: &'static [FieldSpec] = &[];
 
     /// Static nested subcommand descriptors when [`Self::IS_SCOPE`] is true.
+    #[doc(hidden)]
     const SCOPE_SUBCOMMANDS: &'static [SubcommandSpec] = &[];
 
     /// Whether a nested subcommand is required when [`Self::IS_SCOPE`] is true.
+    #[doc(hidden)]
     const SCOPE_SUBCOMMAND_REQUIRED: bool = false;
 
     /// Returns the implicit absent value when [`Self::HAS_IMPLICIT_DEFAULT`] is
@@ -665,6 +670,7 @@ pub trait Value: Sized {
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self>;
 
     /// Reads a command or subcommand scope directly from a merged `table`.
+    #[doc(hidden)]
     fn read_scope(
         table: &Table,
         active_subcommands: &[String],
@@ -677,6 +683,7 @@ pub trait Value: Sized {
 
     /// Recursively validates `self`'s internal fields, constraints, custom
     /// validators, and cross-field relations, pushing diagnostics into `ctx`.
+    #[doc(hidden)]
     fn validate_into(&self, ctx: &mut ReadCtx) {
         let _ = ctx;
     }
@@ -684,6 +691,7 @@ pub trait Value: Sized {
     /// Whether `self` counts as active when checking `conflicts_with` and
     /// `requires` on a directly constructed Rust struct (`Option::None` and
     /// `bool == false` are inactive).
+    #[doc(hidden)]
     fn is_active(&self) -> bool {
         true
     }
@@ -693,20 +701,24 @@ pub trait Value: Sized {
 /// `#[derive(Clic)]` struct via `#[clic(flatten)]`.
 pub trait Flatten: Sized {
     /// Static field descriptors contributed to the enclosing scope.
+    #[doc(hidden)]
     const FIELDS: &'static [FieldSpec];
 
     /// Reads this type's fields directly from `table` without checking unknown
     /// keys (the enclosing struct runs the unified unknown-key check).
+    #[doc(hidden)]
     fn read_flattened(table: &Table, container: Option<&Entry>, ctx: &mut ReadCtx) -> Option<Self>;
 
     /// Validates this flattened struct's fields directly in the enclosing
     /// scope's path context.
+    #[doc(hidden)]
     fn validate_flattened(&self, ctx: &mut ReadCtx) {
         let _ = ctx;
     }
 
     /// Looks up whether a flattened field named `name` is active for
     /// cross-field `conflicts_with` / `requires` checks.
+    #[doc(hidden)]
     fn flattened_field_active(&self, name: &str) -> Option<bool> {
         let _ = name;
         None
@@ -717,14 +729,17 @@ pub trait Flatten: Sized {
 pub trait Subcommand: Sized {
     /// Static subcommand descriptors for CLI parsing, env mapping, help, and
     /// completions.
+    #[doc(hidden)]
     const SUBCOMMANDS: &'static [SubcommandSpec];
 
     /// Compile-time invariant confirming every newtype variant wraps a
     /// `#[derive(Clic)]` struct rather than a primitive leaf.
+    #[doc(hidden)]
     const ALL_VALID_SCOPES: bool = true;
 
     /// Materializes the selected subcommand variant from `active_subcommands`
     /// and the parent scope's merged `table`.
+    #[doc(hidden)]
     fn read_subcommand(
         active_subcommands: &[String],
         table: &Table,
@@ -733,6 +748,7 @@ pub trait Subcommand: Sized {
 
     /// Recursively validates the selected subcommand variant, pushing
     /// diagnostics into `ctx`.
+    #[doc(hidden)]
     fn validate_subcommand(&self, ctx: &mut ReadCtx) {
         let _ = ctx;
     }
@@ -740,6 +756,7 @@ pub trait Subcommand: Sized {
 
 /// Wrapper trait allowing a `#[clic(subcommand)]` field to have type either `T`
 /// (required) or `Option<T>` (optional).
+#[doc(hidden)]
 pub trait SubcommandField: Sized {
     /// Static subcommand descriptors exposed by this field.
     const SUBCOMMANDS: &'static [SubcommandSpec];
@@ -828,6 +845,7 @@ impl<T: Subcommand> SubcommandField for Option<T> {
 
 /// Validates declarative `#[clic(min = ..., max = ..., non_empty)]` constraints
 /// against typed field values.
+#[doc(hidden)]
 pub trait CheckConstraints {
     /// Checks `constraints` against `self`, recording any violations into `ctx`.
     fn check_constraints(
@@ -848,6 +866,7 @@ fn entry_is_active(entry: &Entry) -> bool {
 
 /// Extracts a [`Table`] from `entry`, reporting `Syntax` for malformed inline
 /// `{...}` values and `Deserialize` for other non-table nodes.
+#[doc(hidden)]
 #[doc(hidden)]
 pub fn expect_table<'a>(entry: &'a Entry, ctx: &mut ReadCtx) -> Option<&'a Table> {
     match &entry.node {
@@ -873,6 +892,7 @@ pub fn expect_table<'a>(entry: &'a Entry, ctx: &mut ReadCtx) -> Option<&'a Table
 /// Verifies every key in `table` belongs to `fields` or `subcommands`,
 /// silently ignoring sibling subcommand sections and recording unknown keys
 /// with nearest-match suggestions.
+#[doc(hidden)]
 #[doc(hidden)]
 pub fn check_unknown_keys(
     table: &Table,
@@ -904,6 +924,7 @@ pub fn check_unknown_keys(
 
 /// Extracts the variant name and optional payload entry for a `#[derive(Clic)]`
 /// value enum (accepting either `"variant"` or `{ variant = payload }`).
+#[doc(hidden)]
 #[doc(hidden)]
 pub fn extract_enum_variant<'a>(
     entry: &'a Entry,
@@ -1051,6 +1072,7 @@ fn unknown_variant_error(
 /// Validates that a unit enum variant carries either no payload or an empty
 /// table (`{ variant = {} }`).
 #[doc(hidden)]
+#[doc(hidden)]
 pub fn check_unit_variant_payload(
     entry: &Entry,
     payload: Option<&Entry>,
@@ -1075,6 +1097,7 @@ pub fn check_unit_variant_payload(
 }
 
 /// Helper for implementing [`Value`] on any `FromStr` leaf type.
+#[doc(hidden)]
 pub fn from_str_value<T>(entry: &Entry, expected: &str, ctx: &mut ReadCtx) -> Option<T>
 where
     T: FromStr,
@@ -1100,7 +1123,7 @@ where
 macro_rules! impl_value_from_str {
     ($ty:ty, $label:expr) => {
         impl $crate::value::Value for $ty {
-            const TYPE_SPEC: $crate::schema::TypeSpec = $crate::schema::TypeSpec::Custom($label);
+            const TYPE_SPEC: $crate::value::TypeSpec = $crate::value::TypeSpec::Custom($label);
 
             fn read(entry: &$crate::tree::Entry, ctx: &mut $crate::value::ReadCtx) -> Option<Self> {
                 $crate::value::from_str_value(entry, $label, ctx)

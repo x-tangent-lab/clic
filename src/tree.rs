@@ -14,6 +14,7 @@ use crate::error::{Error, ErrorKind, Issue};
 pub type Table = BTreeMap<String, Entry>;
 
 /// Which input layer wrote a tree entry.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceKind {
     /// Schema default value.
@@ -235,6 +236,7 @@ impl Entry {
 }
 
 /// Format-agnostic scalar parsed from a config file (TOML, JSON, YAML, or custom).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Scalar {
     String(String),
@@ -262,6 +264,7 @@ impl Scalar {
 }
 
 /// A node in the merged configuration tree.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
     /// Key-value table (merged recursively across layers).
@@ -301,12 +304,14 @@ impl Node {
 }
 
 /// Whether `one` is allowed in an unquoted dotted key segment.
+#[doc(hidden)]
 pub fn is_bare(one: char) -> bool {
     one.is_ascii_alphanumeric() || one == '_' || one == '-'
 }
 
 /// Formats keys as a dotted path, quoting any segment that is empty or
 /// contains non-bare characters using valid TOML/JSON basic-string escaping.
+#[doc(hidden)]
 pub fn format_path<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
     let mut out = String::new();
     for (index, key) in keys.into_iter().enumerate() {
@@ -346,6 +351,7 @@ pub(crate) fn push_quoted_key(out: &mut String, text: &str) {
 /// Parses a non-empty dotted key path from the start of `input`, returning the
 /// segments and whatever text follows them. Double-quoted segments unescape
 /// `\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, and `\uXXXX`.
+#[doc(hidden)]
 pub fn parse_key_path(input: &str) -> Option<(Vec<String>, &str)> {
     let mut keys = Vec::new();
     let mut rest = input;
@@ -430,6 +436,7 @@ fn strip_nulls(table: Table) -> Table {
 /// Merges `over` onto `under`: tables merge recursively key-by-key,
 /// `Scalar::Null` removes the key from `under`, and all other nodes replace
 /// what was there whole.
+#[doc(hidden)]
 pub fn lay(under: &mut Table, over: Table) {
     for (key, mut entry) in over {
         if matches!(entry.node, Node::Scalar(Scalar::Null)) {
@@ -459,6 +466,7 @@ pub fn lay(under: &mut Table, over: Table) {
 /// Sets `entry` at `path` inside `root`, creating intermediate tables as needed.
 /// If `entry.node` is `Scalar::Null`, removes the leaf if present without
 /// creating missing intermediate tables.
+#[doc(hidden)]
 pub fn set_at(root: &mut Table, path: &[String], mut entry: Entry) -> Result<(), Issue> {
     let Some((last, around)) = path.split_last() else {
         return Ok(());
@@ -502,6 +510,7 @@ pub fn set_at(root: &mut Table, path: &[String], mut entry: Entry) -> Result<(),
 /// Removes whatever is at `path` inside `root`, failing with
 /// [`ErrorKind::Operation`] if nothing exists there or an intermediate key is
 /// not a table.
+#[doc(hidden)]
 pub fn unset_at(root: &mut Table, path: &[String], origin: &Rc<Origin>) -> Result<(), Issue> {
     let Some((last, around)) = path.split_last() else {
         return Ok(());
@@ -536,6 +545,7 @@ pub fn unset_at(root: &mut Table, path: &[String], origin: &Rc<Origin>) -> Resul
 
 /// Verifies that no list in `table` holds a table (directly or inside nested
 /// lists), collecting every violation into a single [`Error`].
+#[doc(hidden)]
 pub fn validate_no_table_in_list(table: &Table) -> Result<(), Error> {
     let mut issues = Vec::new();
     let mut prefix = Vec::new();

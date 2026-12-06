@@ -11,19 +11,37 @@
     doc = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework."
 )]
 
-pub mod cli;
-pub mod env;
+mod cli;
+mod env;
 pub mod error;
 pub mod format;
 pub mod packs;
 pub mod prompt;
-pub mod render;
+mod render;
 pub mod run;
-pub mod schema;
+mod schema;
 #[cfg(feature = "serde")]
 pub mod serde_bridge;
 pub mod tree;
 pub mod value;
+
+/// Internal plumbing shared with `clic-derive` and `clic-ffi`. Not part of the
+/// stable `1.0` public API.
+#[doc(hidden)]
+pub mod __private {
+    pub mod cli {
+        pub use crate::cli::*;
+    }
+    pub mod env {
+        pub use crate::env::*;
+    }
+    pub mod render {
+        pub use crate::render::*;
+    }
+    pub mod schema {
+        pub use crate::schema::*;
+    }
+}
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -269,12 +287,13 @@ pub use crate::prompt::{NoPrompt, Prompter};
 pub use crate::run::{Clic, ParseOptions};
 #[cfg(feature = "serde")]
 pub use crate::serde_bridge::Serde;
-pub use crate::value::{
-    CheckConstraints, Flatten, Path, Secret, Subcommand, SubcommandField, Value, Written,
-};
+#[doc(hidden)]
+pub use crate::value::{CheckConstraints, SubcommandField};
+pub use crate::value::{Flatten, Path, Secret, Subcommand, Value, Written};
 
 /// Result of parsing a command's configuration: the typed value, loaded config
 /// files (in load order), and any non-fatal warnings.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parsed<T> {
     pub value: T,

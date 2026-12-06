@@ -231,6 +231,7 @@ impl EchoGuard {
 /// subcommands) when prompting is active and permitted by TTY / `CI` /
 /// `--no-interactive` rules.
 #[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
 pub fn prompt_missing(
     spec: &CommandSpec,
     active_subcommands: &mut Vec<String>,

@@ -7,7 +7,7 @@ use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use clic::schema::{
+use clic::__private::schema::{
     CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig,
     OverrideSyntax, PromptMode, SourceRule, SubcommandSpec, TypeSpec, validate_command_spec,
 };

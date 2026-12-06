@@ -178,6 +178,7 @@ impl FormatRegistry {
 /// Parses an inline CLI or environment value that may be written as structured
 /// syntax (`{...}`, `[...]`, `"..."`, `'...'`). Falls back to [`Node::Typed`]
 /// (retaining any syntax error for table/list/enum targets) when parsing fails.
+#[doc(hidden)]
 pub fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Error> {
     let node = {
         #[cfg(feature = "toml")]
@@ -202,6 +203,7 @@ pub fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Erro
 ///
 /// Missing files are skipped; if multiple registered extensions exist for the
 /// same stem in one directory, returns an error rather than guessing.
+#[doc(hidden)]
 pub fn discover_files_in(
     spec: &CommandSpec,
     registry: &FormatRegistry,

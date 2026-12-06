@@ -238,8 +238,8 @@ fn inline_value_parser_handles_toml_fallback_and_rejects_table_lists() {
 fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
     use std::ffi::OsString;
 
+    use clic::__private::schema::{CommandSpec, Discover, EnvPrefix, MetaConfig, OverrideSyntax};
     use clic::format::discover_files_in;
-    use clic::schema::{CommandSpec, Discover, EnvPrefix, MetaConfig, OverrideSyntax};
 
     let dir = TempDir::new("discover");
     let sys = dir.0.join("etc");

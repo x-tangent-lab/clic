@@ -46,6 +46,7 @@ pub enum LogLevel {
 
 impl LogLevel {
     /// Static variant descriptors for schema rendering and completions.
+    #[doc(hidden)]
     pub const VARIANTS: &'static [VariantSpec] = &[
         VariantSpec {
             name: "quiet",
@@ -124,6 +125,7 @@ pub struct Verbosity {
 
 impl Verbosity {
     /// Flattened schema fields contributed when embedded via `#[clic(flatten)]`.
+    #[doc(hidden)]
     pub const FIELDS: &'static [FieldSpec] = &[
         FieldSpec {
             name: "verbose",
@@ -363,6 +365,7 @@ pub enum Color {
 
 impl Color {
     /// Static variant descriptors for schema rendering and completions.
+    #[doc(hidden)]
     pub const VARIANTS: &'static [VariantSpec] = &[
         VariantSpec {
             name: "auto",
@@ -510,6 +513,7 @@ pub enum Format {
 
 impl Format {
     /// Static variant descriptors for schema rendering and completions.
+    #[doc(hidden)]
     pub const VARIANTS: &'static [VariantSpec] = &[
         VariantSpec {
             name: "text",

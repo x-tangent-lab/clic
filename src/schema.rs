@@ -8,6 +8,7 @@ use crate::error::{Error, ErrorKind, Issue};
 use crate::tree::SourceKind;
 
 /// Environment variable prefix configuration for a root command.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvPrefix {
     /// Derive the prefix from the command name in `SCREAMING_SNAKE_CASE`.
@@ -71,6 +72,7 @@ impl Discover {
 }
 
 /// Syntax used to pass user field assignments on the CLI.
+#[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum OverrideSyntax {
     /// Standard POSIX flags (`--port 8080`, `-p 8080`, `--routes.web.tls=true`).
@@ -364,6 +366,7 @@ pub struct SubcommandSpec {
 }
 
 /// How a field binds to environment variables.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvBinding {
     /// Derived automatically from `<PREFIX>_<PATH>`.
@@ -375,6 +378,7 @@ pub enum EnvBinding {
 }
 
 /// Restricts which input layers may supply a field.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceRule {
     Any,
@@ -421,6 +425,7 @@ impl SourceRule {
 }
 
 /// Per-field interactive prompting policy.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptMode {
     /// Follow the command's interactive policy.
@@ -433,6 +438,7 @@ pub enum PromptMode {
 }
 
 /// Declarative validation constraint attached to a field.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Constraint {
     MinI128(i128),
@@ -452,6 +458,7 @@ pub struct VariantSpec {
 
 /// Structural shape of a field's type for help, template, completion, and
 /// prompt generation.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TypeSpec {
     Bool,
