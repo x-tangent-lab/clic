@@ -128,9 +128,12 @@ pub fn exited(code: i32) -> u8 {
 }
 
 /// The status of a command whose program was ended by this signal, as a
-/// shell says it.
+/// shell says it. A signal that is not positive gives 255.
 pub fn signaled(signal: i32) -> u8 {
     /// What a shell adds to the number of the signal.
     const SIGNALED: i32 = 128;
+    if signal <= 0 {
+        return u8::MAX;
+    }
     exited(SIGNALED.saturating_add(signal))
 }

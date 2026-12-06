@@ -34,3 +34,22 @@ fn placed_outside_a_chain_refuses_non_strings() {
         assert!(toml::from_str::<Outside>(bad).is_err(), "accepted: {bad}");
     }
 }
+
+/// Exit status helpers stay within shell bounds and never map invalid codes or
+/// signals to success.
+#[test]
+fn exit_statuses_clamp_out_of_range_values() {
+    assert_eq!(clic::FAILED, 125);
+    for code in 0..=255 {
+        assert_eq!(clic::exited(code), code as u8);
+    }
+    for out_of_range in [i32::MIN, -128, -1, 256, 1000, i32::MAX] {
+        assert_eq!(clic::exited(out_of_range), u8::MAX);
+    }
+    for signal in 1..=127 {
+        assert_eq!(clic::signaled(signal), 128 + signal as u8);
+    }
+    for out_of_range in [i32::MIN, -128, -1, 0, 128, 1000, i32::MAX] {
+        assert_eq!(clic::signaled(out_of_range), u8::MAX);
+    }
+}
