@@ -72,6 +72,12 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
         .unwrap();
         emit_read_fields_body(&mut out, "Self", &item.fields, false);
         writeln!(out, "        }}").unwrap();
+        writeln!(
+            out,
+            "        fn validate_flattened(&self, __ctx: &mut ::clic::value::ReadCtx) {{\n            <Self as ::clic::Value>::validate_into(self, __ctx);\n        }}"
+        )
+        .unwrap();
+        emit_flattened_field_active(&mut out, &item.fields);
         writeln!(out, "    }}").unwrap();
     }
 
@@ -150,6 +156,13 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     )
     .unwrap();
     emit_read_fields_body(&mut out, "Self", &item.fields, subcommand.is_some());
+    writeln!(out, "        }}").unwrap();
+    writeln!(
+        out,
+        "        fn validate_into(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
+    )
+    .unwrap();
+    emit_validate_fields_body(&mut out, &item.fields, true, "            ");
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
@@ -434,6 +447,13 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
     writeln!(out, "                _ => ::core::option::Option::None,").unwrap();
     writeln!(out, "            }}").unwrap();
     writeln!(out, "        }}").unwrap();
+    writeln!(
+        out,
+        "        fn validate_into(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
+    )
+    .unwrap();
+    emit_enum_validate_body(&mut out, &item.variants, false);
+    writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
     // `impl Subcommand` for the enum.
@@ -482,6 +502,13 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
     writeln!(out, "            }};").unwrap();
     writeln!(out, "            __ctx.pop();").unwrap();
     writeln!(out, "            __res").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(
+        out,
+        "        fn validate_subcommand(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
+    )
+    .unwrap();
+    emit_enum_validate_body(&mut out, &item.variants, true);
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
@@ -1066,6 +1093,234 @@ fn emit_default_validate(
         "                    if __def_ok {{ ::core::option::Option::Some(__v) }} else {{ ::core::option::Option::None }}"
     )
     .unwrap();
+}
+
+fn emit_flattened_field_active(out: &mut String, fields: &[FieldDef]) {
+    let regular: Vec<&FieldDef> = fields
+        .iter()
+        .filter(|f| !f.attrs.flatten && !f.attrs.subcommand)
+        .collect();
+    let flattened: Vec<&FieldDef> = fields.iter().filter(|f| f.attrs.flatten).collect();
+
+    writeln!(
+        out,
+        "        fn flattened_field_active(&self, __name: &str) -> ::core::option::Option<bool> {{"
+    )
+    .unwrap();
+    if regular.is_empty() && flattened.is_empty() {
+        writeln!(out, "            let _ = __name;").unwrap();
+        writeln!(out, "            ::core::option::Option::None").unwrap();
+        writeln!(out, "        }}").unwrap();
+        return;
+    }
+    if !regular.is_empty() {
+        writeln!(out, "            match __name {{").unwrap();
+        for f in &regular {
+            let ty_s = tokens_to_string(&f.ty);
+            writeln!(
+                out,
+                "                {} => return ::core::option::Option::Some(<{ty_s} as ::clic::Value>::is_active(&self.{})),",
+                rust_str(&f.key),
+                f.ident
+            )
+            .unwrap();
+        }
+        writeln!(out, "                _ => {{}}").unwrap();
+        writeln!(out, "            }}").unwrap();
+    }
+    for f in &flattened {
+        let ty_s = tokens_to_string(&f.ty);
+        writeln!(
+            out,
+            "            if let ::core::option::Option::Some(__active) = <{ty_s} as ::clic::Flatten>::flattened_field_active(&self.{}, __name) {{\n                return ::core::option::Option::Some(__active);\n            }}",
+            f.ident
+        )
+        .unwrap();
+    }
+    writeln!(out, "            ::core::option::Option::None").unwrap();
+    writeln!(out, "        }}").unwrap();
+}
+
+fn emit_validate_fields_body(out: &mut String, fields: &[FieldDef], use_self: bool, indent: &str) {
+    if fields.is_empty() {
+        writeln!(out, "{indent}let _ = __ctx;").unwrap();
+        return;
+    }
+
+    let ref_expr = |i: usize, f: &FieldDef| -> String {
+        if use_self {
+            format!("&self.{}", f.ident)
+        } else {
+            format!("__f{i}")
+        }
+    };
+
+    let has_relations = fields
+        .iter()
+        .any(|f| !f.attrs.conflicts_with.is_empty() || !f.attrs.requires.is_empty());
+    if has_relations {
+        let regular: Vec<(usize, &FieldDef)> = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.attrs.flatten && !f.attrs.subcommand)
+            .collect();
+        let flattened: Vec<(usize, &FieldDef)> = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.attrs.flatten)
+            .collect();
+
+        writeln!(out, "{indent}let __is_active = |__name: &str| -> bool {{").unwrap();
+        if !regular.is_empty() {
+            writeln!(out, "{indent}    match __name {{").unwrap();
+            for &(i, f) in &regular {
+                let ty_s = tokens_to_string(&f.ty);
+                let r = ref_expr(i, f);
+                writeln!(
+                    out,
+                    "{indent}        {} => return <{ty_s} as ::clic::Value>::is_active({r}),",
+                    rust_str(&f.key)
+                )
+                .unwrap();
+            }
+            writeln!(out, "{indent}        _ => {{}}").unwrap();
+            writeln!(out, "{indent}    }}").unwrap();
+        }
+        for &(i, f) in &flattened {
+            let ty_s = tokens_to_string(&f.ty);
+            let r = ref_expr(i, f);
+            writeln!(
+                out,
+                "{indent}    if let ::core::option::Option::Some(__active) = <{ty_s} as ::clic::Flatten>::flattened_field_active({r}, __name) {{\n{indent}        return __active;\n{indent}    }}"
+            )
+            .unwrap();
+        }
+        writeln!(out, "{indent}    false").unwrap();
+        writeln!(out, "{indent}}};").unwrap();
+
+        for f in fields {
+            if !f.attrs.conflicts_with.is_empty() || !f.attrs.requires.is_empty() {
+                writeln!(
+                    out,
+                    "{indent}__ctx.check_value_relations({}, {}, {}, __is_active);",
+                    rust_str(&f.key),
+                    str_slice_expr(&f.attrs.conflicts_with),
+                    str_slice_expr(&f.attrs.requires),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    for (i, f) in fields.iter().enumerate() {
+        let ty_s = tokens_to_string(&f.ty);
+        let r = ref_expr(i, f);
+        if f.attrs.flatten {
+            writeln!(
+                out,
+                "{indent}<{ty_s} as ::clic::Flatten>::validate_flattened({r}, __ctx);"
+            )
+            .unwrap();
+            continue;
+        }
+        if f.attrs.subcommand {
+            writeln!(
+                out,
+                "{indent}<{ty_s} as ::clic::SubcommandField>::validate_subcommand_field({r}, __ctx);"
+            )
+            .unwrap();
+            continue;
+        }
+
+        let key_lit = rust_str(&f.key);
+        let has_constraints = f.attrs.min.is_some() || f.attrs.max.is_some() || f.attrs.non_empty;
+        let constraints_expr = constraints_slice_expr(f);
+
+        writeln!(out, "{indent}__ctx.push({key_lit});").unwrap();
+        writeln!(
+            out,
+            "{indent}__ctx.with_secret(<{ty_s} as ::clic::Value>::IS_SECRET, |__c| {{"
+        )
+        .unwrap();
+        if has_constraints {
+            writeln!(
+                out,
+                "{indent}    let _ = __c.check_value_constraints({r}, {constraints_expr});"
+            )
+            .unwrap();
+        }
+        if let Some(validate_path) = &f.attrs.validate {
+            let vpath = tokens_to_string(validate_path);
+            writeln!(
+                out,
+                "{indent}    if let ::core::result::Result::Err(__msg) = ({vpath})({r}) {{\n{indent}        __c.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__c.path().to_vec()));\n{indent}    }}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            out,
+            "{indent}    <{ty_s} as ::clic::Value>::validate_into({r}, __c);"
+        )
+        .unwrap();
+        writeln!(out, "{indent}}});").unwrap();
+        writeln!(out, "{indent}__ctx.pop();").unwrap();
+    }
+}
+
+fn emit_enum_validate_body(out: &mut String, variants: &[VariantDef], use_config_key: bool) {
+    let has_payload = variants
+        .iter()
+        .any(|v| !matches!(v.kind, VariantKind::Unit));
+    if !has_payload {
+        writeln!(out, "            let _ = __ctx;").unwrap();
+        return;
+    }
+    let has_unit = variants.iter().any(|v| matches!(v.kind, VariantKind::Unit));
+    writeln!(out, "            match self {{").unwrap();
+    for v in variants {
+        let v_ident = &v.ident;
+        let seg = rust_str(if use_config_key {
+            &v.config_key
+        } else {
+            &v.cli_name
+        });
+        match &v.kind {
+            VariantKind::Unit => {}
+            VariantKind::Newtype(ty) => {
+                let ty_s = tokens_to_string(ty);
+                writeln!(
+                    out,
+                    "                Self::{v_ident}(__p) => {{\n                    __ctx.push({seg});\n                    <{ty_s} as ::clic::Value>::validate_into(__p, __ctx);\n                    __ctx.pop();\n                }}"
+                )
+                .unwrap();
+            }
+            VariantKind::Struct(fields) => {
+                if fields.is_empty() {
+                    writeln!(out, "                Self::{v_ident} {{}} => {{}}").unwrap();
+                } else {
+                    let bindings: Vec<String> = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| format!("{}: __f{i}", f.ident))
+                        .collect();
+                    writeln!(
+                        out,
+                        "                Self::{v_ident} {{ {} }} => {{",
+                        bindings.join(", ")
+                    )
+                    .unwrap();
+                    writeln!(out, "                    __ctx.push({seg});").unwrap();
+                    emit_validate_fields_body(out, fields, false, "                    ");
+                    writeln!(out, "                    __ctx.pop();").unwrap();
+                    writeln!(out, "                }}").unwrap();
+                }
+            }
+        }
+    }
+    if has_unit {
+        writeln!(out, "                _ => {{}}").unwrap();
+    }
+    writeln!(out, "            }}").unwrap();
 }
 
 fn emit_meta_config_expr(meta: &MetaAttrs, root_interactive: bool) -> String {

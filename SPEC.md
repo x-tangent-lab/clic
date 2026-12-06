@@ -214,7 +214,7 @@ A subcommand `enum` derives `Clic`:
 ### 4.4 Standardized exit codes & entrypoints
 
 - `clic::exit`: `OK` (`0`), `ERROR` (`1`), `USAGE` (`2`), `FAILED` (`125`), `exited(code)`, `signaled(sig)`.
-- Entrypoints on every root `#[derive(Clic)]` struct: `parse()`, `parse_details()`, `parse_with_options(options)`, `parse_details_with(options)`, `parse_from(args, env)`, `parse_with(args, env, options)`.
+- Entrypoints on every root `#[derive(Clic)]` struct: `parse()`, `parse_details()`, `parse_with_options(options)`, `parse_details_with(options)`, `parse_from(args, env)`, `parse_with(args, env, options)`, and `validate(&self)` (for checking directly instantiated Rust structs).
 
 ### 4.5 Errors, warnings & provenance (`clic::Error`, `clic::ErrorKind`, `clic::Issue`, `clic::Warning`)
 

@@ -340,6 +340,15 @@ impl Flatten for Verbosity {
     ) -> Option<Self> {
         Self::read_flattened(table, ctx)
     }
+
+    fn flattened_field_active(&self, name: &str) -> Option<bool> {
+        match name {
+            "quiet" => Some(self.level == LogLevel::Quiet),
+            "verbose" => Some(self.level > LogLevel::Warn),
+            "verbosity" => Some(true),
+            _ => None,
+        }
+    }
 }
 
 /// Standard terminal color preference (`auto`, `always`, `never`) honoring
@@ -485,6 +494,10 @@ impl Flatten for Color {
             None => Some(Self::Auto),
         }
     }
+
+    fn flattened_field_active(&self, name: &str) -> Option<bool> {
+        (name == "color").then_some(true)
+    }
 }
 
 /// Standard output format preference (`text`, `json`).
@@ -592,5 +605,9 @@ impl Flatten for Format {
             }
             None => Some(Self::Text),
         }
+    }
+
+    fn flattened_field_active(&self, name: &str) -> Option<bool> {
+        (name == "format").then_some(true)
     }
 }

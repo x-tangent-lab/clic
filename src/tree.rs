@@ -107,6 +107,18 @@ impl Origin {
         })
     }
 
+    /// Untracked origin used when validating directly constructed Rust values
+    /// without an external config, env, or CLI source.
+    pub(crate) fn untracked() -> Rc<Self> {
+        Rc::new(Self {
+            kind: SourceKind::Default,
+            name: String::new(),
+            folder: None,
+            text: None,
+            line_starts: Vec::new(),
+        })
+    }
+
     /// Byte offset of the start of a 1-based line number inside [`Self::text`].
     pub fn line_start(&self, line_1based: usize) -> Option<usize> {
         let idx = line_1based.checked_sub(1)?;
@@ -206,9 +218,10 @@ impl Entry {
         } else {
             self.from.name.clone()
         };
-        let mut issue = Issue::new(kind, message)
-            .with_origin(origin_label)
-            .with_path(path);
+        let mut issue = Issue::new(kind, message).with_path(path);
+        if !origin_label.is_empty() {
+            issue = issue.with_origin(origin_label);
+        }
         if !is_secret && let Some(line) = self.at.and_then(|at| self.from.line(at)) {
             issue = issue.with_line(line);
         } else if is_secret

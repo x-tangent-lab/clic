@@ -1138,3 +1138,211 @@ fn derive_overrides_bare_and_both_syntaxes() {
     assert_eq!(err.kind(), ErrorKind::Usage);
     assert!(err.to_string().contains("did you mean `port`"), "{err}");
 }
+
+fn check_even_u16(n: &u16) -> Result<(), String> {
+    if n.is_multiple_of(2) {
+        Ok(())
+    } else {
+        Err(format!("{n} must be even"))
+    }
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct ValidatedTarget {
+    #[clic(non_empty)]
+    host: String,
+    #[clic(min = 1, max = 65535)]
+    port: u16,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct FlattenedAuth {
+    token: Option<String>,
+    #[clic(requires = "token")]
+    refresh: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum ValidatedMode {
+    Fast,
+    Custom(ValidatedTarget),
+    Detail {
+        #[clic(min = 2, max = 16, validate = check_even_u16)]
+        workers: u16,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum ValidatedCmd {
+    Status,
+    Serve {
+        #[clic(min = 1, max = 65535)]
+        port: u16,
+        #[clic(non_empty)]
+        routes: BTreeMap<String, ValidatedTarget>,
+    },
+    Inspect(ValidatedTarget),
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "direct")]
+struct DirectCli {
+    #[clic(min = 100)]
+    pin: Secret<u32>,
+    #[clic(conflicts_with = "beta")]
+    alpha: Option<String>,
+    beta: Option<String>,
+    #[clic(conflicts_with = "token")]
+    anonymous: bool,
+    #[clic(flatten)]
+    auth: FlattenedAuth,
+    mode: ValidatedMode,
+    extra: Vec<ValidatedTarget>,
+    pair: (ValidatedTarget, u8),
+    #[clic(subcommand)]
+    cmd: Option<ValidatedCmd>,
+}
+
+#[test]
+fn direct_rust_instantiation_validate_checks_constraints_validators_relations_and_nesting() {
+    // 1. Valid directly instantiated struct passes cleanly.
+    let valid = DirectCli {
+        pin: Secret::new(4242),
+        alpha: Some("a".into()),
+        beta: None,
+        anonymous: false,
+        auth: FlattenedAuth {
+            token: Some("tok".into()),
+            refresh: true,
+        },
+        mode: ValidatedMode::Detail { workers: 4 },
+        extra: vec![ValidatedTarget {
+            host: "127.0.0.1".into(),
+            port: 8080,
+        }],
+        pair: (
+            ValidatedTarget {
+                host: "localhost".into(),
+                port: 80,
+            },
+            1,
+        ),
+        cmd: Some(ValidatedCmd::Serve {
+            port: 443,
+            routes: [(
+                "web".into(),
+                ValidatedTarget {
+                    host: "10.0.0.1".into(),
+                    port: 8443,
+                },
+            )]
+            .into(),
+        }),
+    };
+    assert!(valid.validate().is_ok());
+
+    // 2. Invalid directly instantiated struct collects ALL violations across root,
+    //    secrets (redacted!), cross-field relations (including flattened fields),
+    //    value enum variants, Vec, Tuple, BTreeMap, and Subcommand scopes.
+    let invalid = DirectCli {
+        pin: Secret::new(42), // fails min = 100, must NOT leak "42"
+        alpha: Some("a".into()),
+        beta: Some("b".into()), // conflicts with alpha
+        anonymous: true,        // conflicts with flattened auth.token
+        auth: FlattenedAuth {
+            token: Some("tok".into()),
+            refresh: false,
+        },
+        mode: ValidatedMode::Detail { workers: 17 }, // fails max = 16 AND must be even
+        extra: vec![ValidatedTarget {
+            host: String::new(), // fails non_empty at extra.0.host
+            port: 80,
+        }],
+        pair: (
+            ValidatedTarget {
+                host: "ok".into(),
+                port: 0, // fails min = 1 at pair.0.port
+            },
+            0,
+        ),
+        cmd: Some(ValidatedCmd::Serve {
+            port: 0, // fails min = 1 at serve.port
+            routes: [(
+                "web".into(),
+                ValidatedTarget {
+                    host: String::new(), // fails non_empty at serve.routes.web.host
+                    port: 0,             // fails min = 1 at serve.routes.web.port
+                },
+            )]
+            .into(),
+        }),
+    };
+    let err = invalid.validate().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
+    let rendered = err.to_string();
+    assert!(
+        !rendered.contains("42"),
+        "secret value leaked in validate(): {rendered}"
+    );
+    assert!(
+        !rendered.contains("default:"),
+        "direct validate() must not claim `default:` origin: {rendered}"
+    );
+    for expected in [
+        "`pin`: value must be at least 100",
+        "`alpha`: `alpha` cannot be used together with `beta`",
+        "`anonymous`: `anonymous` cannot be used together with `token`",
+        "`mode.detail.workers`: value 17 must be at most 16",
+        "`mode.detail.workers`: 17 must be even",
+        "`extra.0.host`: value must not be empty",
+        "`pair.0.port`: value 0 must be at least 1",
+        "`serve.port`: value 0 must be at least 1",
+        "`serve.routes.web.host`: value must not be empty",
+        "`serve.routes.web.port`: value 0 must be at least 1",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+
+    // 3. Flattened `requires` check and newtype subcommand + value-enum validation.
+    let req_fail = DirectCli {
+        pin: Secret::new(100),
+        alpha: None,
+        beta: None,
+        anonymous: false,
+        auth: FlattenedAuth {
+            token: None,
+            refresh: true, // requires `token`
+        },
+        mode: ValidatedMode::Custom(ValidatedTarget {
+            host: String::new(),
+            port: 80,
+        }),
+        extra: Vec::new(),
+        pair: (
+            ValidatedTarget {
+                host: "ok".into(),
+                port: 80,
+            },
+            0,
+        ),
+        cmd: Some(ValidatedCmd::Inspect(ValidatedTarget {
+            host: "ok".into(),
+            port: 0,
+        })),
+    };
+    let err = req_fail.validate().unwrap_err();
+    let rendered = err.to_string();
+    for expected in [
+        "`refresh`: `refresh` requires `token` to be set",
+        "`mode.custom.host`: value must not be empty",
+        "`inspect.port`: value 0 must be at least 1",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+}

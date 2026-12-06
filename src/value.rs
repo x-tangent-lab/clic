@@ -366,6 +366,63 @@ impl ReadCtx {
         value.check_constraints(&entry, constraints, self)
     }
 
+    /// Validates declarative constraints against a directly constructed Rust
+    /// value without attributing the error to an external source or default.
+    #[doc(hidden)]
+    pub fn check_value_constraints<T: CheckConstraints>(
+        &mut self,
+        value: &T,
+        constraints: &[Constraint],
+    ) -> bool {
+        let entry = Entry::new(
+            Node::Scalar(Scalar::Null),
+            crate::tree::Origin::untracked(),
+            None,
+        );
+        value.check_constraints(&entry, constraints, self)
+    }
+
+    /// Checks `conflicts_with` and `requires` against an active-field predicate
+    /// when validating a directly constructed Rust value.
+    #[doc(hidden)]
+    pub fn check_value_relations(
+        &mut self,
+        field: &str,
+        conflicts_with: &[&str],
+        requires: &[&str],
+        is_active: impl Fn(&str) -> bool,
+    ) {
+        if !is_active(field) {
+            return;
+        }
+        for other in conflicts_with {
+            if is_active(other) {
+                self.push(field);
+                self.push_issue(
+                    Issue::new(
+                        ErrorKind::Validation,
+                        format!("`{field}` cannot be used together with `{other}`"),
+                    )
+                    .with_path(self.path.clone()),
+                );
+                self.pop();
+            }
+        }
+        for needed in requires {
+            if !is_active(needed) {
+                self.push(field);
+                self.push_issue(
+                    Issue::new(
+                        ErrorKind::Validation,
+                        format!("`{field}` requires `{needed}` to be set"),
+                    )
+                    .with_path(self.path.clone()),
+                );
+                self.pop();
+            }
+        }
+    }
+
     /// Checks `conflicts_with` and `requires` cross-field constraints on a merged
     /// table, returning `false` if any violation was recorded.
     ///
@@ -617,6 +674,19 @@ pub trait Value: Sized {
         let _ = (table, active_subcommands, container, ctx);
         None
     }
+
+    /// Recursively validates `self`'s internal fields, constraints, custom
+    /// validators, and cross-field relations, pushing diagnostics into `ctx`.
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        let _ = ctx;
+    }
+
+    /// Whether `self` counts as active when checking `conflicts_with` and
+    /// `requires` on a directly constructed Rust struct (`Option::None` and
+    /// `bool == false` are inactive).
+    fn is_active(&self) -> bool {
+        true
+    }
 }
 
 /// A struct or option pack whose fields can be flattened into an enclosing
@@ -628,6 +698,19 @@ pub trait Flatten: Sized {
     /// Reads this type's fields directly from `table` without checking unknown
     /// keys (the enclosing struct runs the unified unknown-key check).
     fn read_flattened(table: &Table, container: Option<&Entry>, ctx: &mut ReadCtx) -> Option<Self>;
+
+    /// Validates this flattened struct's fields directly in the enclosing
+    /// scope's path context.
+    fn validate_flattened(&self, ctx: &mut ReadCtx) {
+        let _ = ctx;
+    }
+
+    /// Looks up whether a flattened field named `name` is active for
+    /// cross-field `conflicts_with` / `requires` checks.
+    fn flattened_field_active(&self, name: &str) -> Option<bool> {
+        let _ = name;
+        None
+    }
 }
 
 /// An enum whose variants act as CLI subcommands (`#[clic(subcommand)]`).
@@ -647,6 +730,12 @@ pub trait Subcommand: Sized {
         table: &Table,
         ctx: &mut ReadCtx,
     ) -> Option<Self>;
+
+    /// Recursively validates the selected subcommand variant, pushing
+    /// diagnostics into `ctx`.
+    fn validate_subcommand(&self, ctx: &mut ReadCtx) {
+        let _ = ctx;
+    }
 }
 
 /// Wrapper trait allowing a `#[clic(subcommand)]` field to have type either `T`
@@ -668,6 +757,11 @@ pub trait SubcommandField: Sized {
         container: Option<&Entry>,
         ctx: &mut ReadCtx,
     ) -> Option<Self>;
+
+    /// Recursively validates the selected subcommand (no-op when `None`).
+    fn validate_subcommand_field(&self, ctx: &mut ReadCtx) {
+        let _ = ctx;
+    }
 }
 
 impl<T: Subcommand> SubcommandField for T {
@@ -701,6 +795,10 @@ impl<T: Subcommand> SubcommandField for T {
         }
         T::read_subcommand(active_subcommands, table, ctx)
     }
+
+    fn validate_subcommand_field(&self, ctx: &mut ReadCtx) {
+        self.validate_subcommand(ctx);
+    }
 }
 
 impl<T: Subcommand> SubcommandField for Option<T> {
@@ -718,6 +816,12 @@ impl<T: Subcommand> SubcommandField for Option<T> {
             Some(None)
         } else {
             T::read_subcommand(active_subcommands, table, ctx).map(Some)
+        }
+    }
+
+    fn validate_subcommand_field(&self, ctx: &mut ReadCtx) {
+        if let Some(sub) = self {
+            sub.validate_subcommand(ctx);
         }
     }
 }
@@ -1026,6 +1130,10 @@ impl Value for bool {
 
     fn implicit_default() -> Option<Self> {
         Some(false)
+    }
+
+    fn is_active(&self) -> bool {
+        *self
     }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
@@ -1372,6 +1480,14 @@ impl<T: Value> Value for Secret<T> {
             T::read(entry, ctx).map(Secret)
         })
     }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        ctx.with_secret(true, |ctx| self.expose().validate_into(ctx));
+    }
+
+    fn is_active(&self) -> bool {
+        self.expose().is_active()
+    }
 }
 
 impl Value for IpAddr {
@@ -1421,6 +1537,16 @@ impl<T: Value> Value for Option<T> {
         }
         T::read(entry, ctx).map(Some)
     }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        if let Some(inner) = self {
+            inner.validate_into(ctx);
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.as_ref().is_some_and(Value::is_active)
+    }
 }
 
 impl<T: Value> Value for Box<T> {
@@ -1448,6 +1574,14 @@ impl<T: Value> Value for Box<T> {
         ctx: &mut ReadCtx,
     ) -> Option<Self> {
         T::read_scope(table, active_subcommands, container, ctx).map(Box::new)
+    }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        (**self).validate_into(ctx);
+    }
+
+    fn is_active(&self) -> bool {
+        (**self).is_active()
     }
 }
 
@@ -1486,6 +1620,14 @@ impl<T: Value> Value for Vec<T> {
                 );
                 None
             }
+        }
+    }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        for (i, item) in self.iter().enumerate() {
+            ctx.push(i.to_string());
+            item.validate_into(ctx);
+            ctx.pop();
         }
     }
 }
@@ -1532,6 +1674,14 @@ impl<T: Value> Value for BTreeMap<String, T> {
             }
         }
     }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        for (key, value) in self {
+            ctx.push(key.clone());
+            value.validate_into(ctx);
+            ctx.pop();
+        }
+    }
 }
 
 impl<A: Value, B: Value> Value for (A, B) {
@@ -1550,6 +1700,15 @@ impl<A: Value, B: Value> Value for (A, B) {
             B::read(&items[1], ctx)
         };
         Some((a?, b?))
+    }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        ctx.push("0");
+        self.0.validate_into(ctx);
+        ctx.pop();
+        ctx.push("1");
+        self.1.validate_into(ctx);
+        ctx.pop();
     }
 }
 
@@ -1574,6 +1733,18 @@ impl<A: Value, B: Value, C: Value> Value for (A, B, C) {
             C::read(&items[2], ctx)
         };
         Some((a?, b?, c?))
+    }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        ctx.push("0");
+        self.0.validate_into(ctx);
+        ctx.pop();
+        ctx.push("1");
+        self.1.validate_into(ctx);
+        ctx.pop();
+        ctx.push("2");
+        self.2.validate_into(ctx);
+        ctx.pop();
     }
 }
 

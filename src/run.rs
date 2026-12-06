@@ -24,6 +24,10 @@
 //!   standardized [`crate::exit`] codes.
 //! - [`Clic::parse_from`] / [`Clic::parse_with`] are pure and non-exiting for
 //!   libraries and tests, returning `Result<`[`Outcome`]`<Self>, `[`Error`]`>`.
+//! - [`Clic::validate`] runs all declarative constraints (`min`, `max`,
+//!   `non_empty`), custom `validate` callbacks, and cross-field relations
+//!   (`conflicts_with`, `requires`) recursively on a directly instantiated
+//!   Rust struct.
 //!
 //! ```rust
 //! # #[cfg(feature = "derive")]
@@ -33,7 +37,7 @@
 //! #[derive(Debug, PartialEq, Clic)]
 //! #[clic(name = "app", version = "1.0.0")]
 //! struct App {
-//!     #[clic(short = 'p', default = 8080)]
+//!     #[clic(short = 'p', default = 8080, min = 1, max = 65535)]
 //!     port: u16,
 //! }
 //!
@@ -43,6 +47,10 @@
 //!     panic!("expected Run");
 //! };
 //! assert_eq!(parsed.value.port, 9090);
+//!
+//! // Direct Rust instantiation can run the same field checkers via `.validate()`.
+//! assert!(App { port: 8080 }.validate().is_ok());
+//! assert!(App { port: 0 }.validate().is_err());
 //!
 //! // Meta-actions return `Outcome::Exit` instead of terminating the process.
 //! let Outcome::Exit { stdout, code } =
@@ -74,7 +82,7 @@ use crate::render::{
 };
 use crate::schema::CommandSpec;
 use crate::tree::{Entry, Node, SourceKind, Table, lay, validate_no_table_in_list};
-use crate::value::ReadCtx;
+use crate::value::{ReadCtx, Value};
 use crate::{Outcome, Parsed};
 
 /// Options controlling parsing via [`Clic::parse_with`],
@@ -147,13 +155,28 @@ impl ParseOptions {
 /// [`Clic::parse_details`], [`Clic::parse_with_options`],
 /// [`Clic::parse_details_with`]) alongside pure, testable library entrypoints
 /// ([`Clic::parse_from`], [`Clic::parse_with`]).
-pub trait Clic: Sized {
+pub trait Clic: Value {
     /// Complete validated static command specification.
     const SPEC: CommandSpec;
 
     /// Materializes `Self` from the final merged `table` and `active_subcommands`.
     fn from_merged(table: &Table, active_subcommands: &[String], ctx: &mut ReadCtx)
     -> Option<Self>;
+
+    /// Validates declarative field constraints (`min`, `max`, `non_empty`),
+    /// custom `validate` callbacks, and cross-field relations
+    /// (`conflicts_with`, `requires`) recursively on an already-constructed
+    /// value, collecting all errors together.
+    ///
+    /// Useful when instantiating a `#[derive(Clic)]` struct directly in Rust
+    /// rather than going through CLI/config/env parsing. Source-layer rules
+    /// (`cli_only`, `config_only`, `env_only`, `allow_cli`) do not apply to
+    /// direct Rust instances.
+    fn validate(&self) -> Result<(), Error> {
+        let mut ctx = ReadCtx::new();
+        self.validate_into(&mut ctx);
+        ctx.finish()
+    }
 
     /// Parses process arguments, environment variables, and config files.
     ///
