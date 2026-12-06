@@ -1,16 +1,12 @@
 #![doc = include_str!("../README.md")]
 
-#[cfg(feature = "chain")]
 mod chain;
 mod placed;
 #[cfg(feature = "chain")]
 mod reader;
 
 use std::collections::BTreeMap;
-#[cfg(feature = "chain")]
-use std::ffi::OsStr;
-use std::ffi::OsString;
-#[cfg(feature = "chain")]
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 #[cfg(feature = "chain")]
@@ -73,7 +69,6 @@ pub fn chain<'a>(
 /// The files of a chain, in its order: the arguments that are not
 /// operations. A command that goes on after it has read its description
 /// finds there what to watch for a change.
-#[cfg(feature = "chain")]
 pub fn files(arguments: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Vec<PathBuf> {
     let files = arguments
         .into_iter()

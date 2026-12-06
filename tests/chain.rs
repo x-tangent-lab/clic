@@ -640,3 +640,27 @@ fn typed_values_visit_bytes_for_byte_deserializers() {
     let read: Raw = described(["data=hello"]).unwrap();
     assert_eq!(read.data, BytesOnly(b"hello".to_vec()));
 }
+
+/// Quoted keys may contain `=`, `.`, spaces, or be empty in all four
+/// operations.
+#[test]
+fn quoted_keys_work_in_operations() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Map {
+        env: BTreeMap<String, String>,
+    }
+
+    let read: Map = described([
+        r#"env."a=b"=first"#,
+        r#"+env.'c=d'=second"#,
+        r#"~env."a=b"=updated"#,
+        r#"env.""=empty"#,
+        r#"env."x.y"=dot"#,
+        r#"-env.'c=d'"#,
+    ])
+    .unwrap();
+    let expected: BTreeMap<String, String> = [("a=b", "updated"), ("", "empty"), ("x.y", "dot")]
+        .map(|(k, v)| (k.into(), v.into()))
+        .into();
+    assert_eq!(read.env, expected);
+}
