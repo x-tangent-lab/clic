@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use crate::error::{ErrorKind, suggest};
 use crate::schema::{EnvBinding, FieldSpec, PromptMode, SourceRule, TypeSpec, VariantSpec};
 use crate::tree::{Entry, Node, Scalar, Table};
-use crate::value::{ReadCtx, Value};
+use crate::value::{Flatten, ReadCtx, Value};
 
 /// Standard verbosity / log level ordered from silent (`Quiet`) to most
 /// detailed (`Trace`).
@@ -83,12 +83,10 @@ impl LogLevel {
 }
 
 impl Value for LogLevel {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Enum(Self::VARIANTS);
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         read_unit_enum(entry, "log level", Self::VARIANTS, Self::parse_name, ctx)
-    }
-
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Enum(Self::VARIANTS)
     }
 }
 
@@ -233,15 +231,31 @@ impl Verbosity {
 }
 
 impl Value for Verbosity {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Enum(LogLevel::VARIANTS);
+    const HAS_IMPLICIT_DEFAULT: bool = true;
+    const IMPLICIT_DEFAULT_DISPLAY: Option<&'static str> = Some("warn");
+
+    fn implicit_default() -> Option<Self> {
+        Some(Self::default())
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
             Node::Table(table) => Self::read_flattened(table, ctx),
             _ => LogLevel::read(entry, ctx).map(|level| Self { level }),
         }
     }
+}
 
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Enum(LogLevel::VARIANTS)
+impl Flatten for Verbosity {
+    const FIELDS: &'static [FieldSpec] = Self::FIELDS;
+
+    fn read_flattened(
+        table: &Table,
+        _container: Option<&Entry>,
+        ctx: &mut ReadCtx,
+    ) -> Option<Self> {
+        Self::read_flattened(table, ctx)
     }
 }
 
@@ -345,12 +359,36 @@ impl Color {
 }
 
 impl Value for Color {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Enum(Self::VARIANTS);
+    const HAS_IMPLICIT_DEFAULT: bool = true;
+    const IMPLICIT_DEFAULT_DISPLAY: Option<&'static str> = Some("auto");
+
+    fn implicit_default() -> Option<Self> {
+        Some(Self::Auto)
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         read_unit_enum(entry, "color choice", Self::VARIANTS, Self::parse_name, ctx)
     }
+}
 
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Enum(Self::VARIANTS)
+impl Flatten for Color {
+    const FIELDS: &'static [FieldSpec] = Self::FIELDS;
+
+    fn read_flattened(
+        table: &Table,
+        _container: Option<&Entry>,
+        ctx: &mut ReadCtx,
+    ) -> Option<Self> {
+        match table.get("color") {
+            Some(entry) => {
+                ctx.push("color");
+                let out = Self::read(entry, ctx);
+                ctx.pop();
+                out
+            }
+            None => Some(Self::Auto),
+        }
     }
 }
 
@@ -418,6 +456,14 @@ impl Format {
 }
 
 impl Value for Format {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Enum(Self::VARIANTS);
+    const HAS_IMPLICIT_DEFAULT: bool = true;
+    const IMPLICIT_DEFAULT_DISPLAY: Option<&'static str> = Some("text");
+
+    fn implicit_default() -> Option<Self> {
+        Some(Self::Text)
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         read_unit_enum(
             entry,
@@ -427,9 +473,25 @@ impl Value for Format {
             ctx,
         )
     }
+}
 
-    fn type_spec() -> TypeSpec {
-        TypeSpec::Enum(Self::VARIANTS)
+impl Flatten for Format {
+    const FIELDS: &'static [FieldSpec] = Self::FIELDS;
+
+    fn read_flattened(
+        table: &Table,
+        _container: Option<&Entry>,
+        ctx: &mut ReadCtx,
+    ) -> Option<Self> {
+        match table.get("format") {
+            Some(entry) => {
+                ctx.push("format");
+                let out = Self::read(entry, ctx);
+                ctx.pop();
+                out
+            }
+            None => Some(Self::Text),
+        }
     }
 }
 
