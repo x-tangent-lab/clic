@@ -8,6 +8,39 @@
 - **Format-agnostic merge with provenance:** every source writes into one origin-tracked tree (`file:line`, `env VAR`, `cli ...`, `prompt`, `default`). Type checks, defaults, and cross-field constraints run once on the merged result and collect all errors together.
 - **Built-in standard CLI features:** `--help`, `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` (with provenance and secret redaction), `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, optional `#[clic(meta_prefix)]` namespacing, and standardized `clic::exit` codes.
 
+**Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts.
+
+| Rust field | Config key | CLI flag | Env var (prefix `APP`) |
+|---|---|---|---|
+| `read_timeout` | `read_timeout` | `--read-timeout` | `APP_READ_TIMEOUT` |
+| `server.port` | `server.port` | `--server.port` | `APP_SERVER__PORT` |
+| `routes["api"].target` | `routes.api.target` | `--routes.api.target` | `APP_ROUTES__API__TARGET` |
+
+## Quick start
+
+```rust,no_run
+use clic::Clic;
+
+/// Minimal HTTP echo service.
+#[derive(Debug, Clic)]
+#[clic(name = "echo", version)]
+struct Args {
+    /// Listening port
+    #[clic(short = 'p', default = 8080, min = 1, max = 65535)]
+    port: u16,
+    /// Greeting message
+    #[clic(default = "hello")]
+    message: String,
+}
+
+fn main() {
+    // Reads config files, `ECHO_*` env vars, and CLI flags; handles `--help`,
+    // `--version`, `--print-config`, `--print-default-config`, and `--completions`.
+    let args = Args::parse();
+    println!("listening on :{} ({})", args.port, args.message);
+}
+```
+
 ## Examples
 
 ### Unified config files, environment variables, CLI overrides, subcommands, and option packs
@@ -122,17 +155,16 @@ Commands:
   status      Check status (unit subcommand)
 
 Options:
-      --token <string>          [required; env: API_TOKEN]
-  -v, --verbose                 Increase output verbosity (repeatable: -v, -vv, -vvv) [default: 0]
-  -q, --quiet                   Suppress normal output [default: false; env: SVC_QUIET]
+  -v, --verbose                 Increase output verbosity (repeatable: -v info, -vv debug, -vvv trace) [default: 0]
+  -q, --quiet                   Suppress normal output [default: false; env: SVC_QUIET; --no-quiet]
       --verbosity <enum>        Explicit log level (quiet, error, warn, info, debug, trace) [default: warn; env: SVC_VERBOSITY; possible values: quiet, error, warn, info, debug, trace]
       --color <enum>            When to colorize output (auto, always, never) [default: auto; env: SVC_COLOR; possible values: auto, always, never]
+      token <secret>            [required; env: API_TOKEN; config/env/prompt only]
 
 Built-in options:
   -h, --help                    Print help
   -V, --version                 Print version
   -c, --config <file>           Load an explicit configuration file (repeatable)
-      --no-config               Disable auto-discovered configuration files
       --unset <path>            Remove an inherited configuration key
       --interactive             Prompt interactively for missing values on a terminal
       --no-interactive          Disable interactive prompting
@@ -144,13 +176,13 @@ Built-in options:
 ```text
 $ svc --print-default-config
 # Default configuration template for svc
-# token = <secret>  # required, env: API_TOKEN
 # Suppress normal output
 quiet = false  # env: SVC_QUIET
 # Explicit log level (quiet, error, warn, info, debug, trace)
 verbosity = "warn"  # env: SVC_VERBOSITY
 # When to colorize output (auto, always, never)
 color = "auto"  # env: SVC_COLOR
+# token = <secret>  # required, env: API_TOKEN
 
 # Run the server
 [serve]
@@ -172,11 +204,11 @@ $ API_TOKEN=top-secret SVC_SERVE__ROUTES__API__TARGET=127.0.0.1:9000 \
 # Config files loaded (lowest -> highest precedence):
 #   - base.toml
 # Active subcommand: serve
-token = "<redacted>"  # from env API_TOKEN
 verbose = 2  # from cli -v
 quiet = false  # default
 verbosity = "warn"  # default
 color = "always"  # from cli --color always
+token = "<redacted>"  # from env API_TOKEN
 
 [serve]
 port = 7000  # from base.toml:2
@@ -317,10 +349,10 @@ key = "<redacted>"  # from env TOOL_KEY
 
 ## Documentation & Runnable Examples
 
-- Build and open the full API and attribute reference with `rustdoc`:
+- Build and open the full API and attribute reference (see the `#[derive(Clic)]` derive macro page for the complete container/field/variant attribute reference):
   `cargo doc --all-features --no-deps --open`
 - Run the interactive CLI demos from a terminal:
   `cargo run --example demo -- --help`
   `cargo run --example custom_format -- --help`
 - Run all integration tests, doc examples, and example tests:
-  `cargo test --workspace --all-features && cargo test --examples`
+  `cargo test --workspace --all-features && cargo test --examples --all-features`

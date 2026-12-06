@@ -23,9 +23,9 @@
 //!     --print-config -vv serve --routes.web.target=127.0.0.1:80 --routes.web.tls=true
 //! # Config files loaded: (none)
 //! # Active subcommand: serve
-//! token = "<redacted>"  # from env DEMO_TOKEN
 //! verbose = 2  # from cli -v
 //! ...
+//! token = "<redacted>"  # from env DEMO_TOKEN
 //! [serve]
 //! port = 9000  # from env DEMO_SERVE__PORT
 //! ...

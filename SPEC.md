@@ -17,7 +17,7 @@
 - Multi-format config files: **TOML** and **JSON** built-in (both with exact `file:line` spans), optional **YAML** behind a feature flag, and a small `ConfigFormat` trait for plugging in any other format.
 - Type checking, custom validation, cross-field constraints, and relative filesystem path resolution (`clic::Path`, `clic::Written`).
 - Automated standard CLI behaviors enabled by default (with opt-out and optional `meta_prefix` namespacing): `--help`, `--version`, `--config`, `--no-config`, `--unset`, `--interactive`, `--no-interactive`, `--print-config`, `--print-default-config`, `--completions`, `clic::Secret<T>`, standardized exit codes, and opt-in standard option packs (`Verbosity`, `Color`, `Format`).
-- Pure, testable library entrypoints (`parse_from`, `parse_with`) alongside zero-boilerplate `main()` entrypoints (`parse`, `parse_details`).
+- Pure, testable library entrypoints (`parse_from`, `parse_with`) alongside zero-boilerplate `main()` entrypoints (`parse`, `parse_details`, `parse_with_options`, `parse_details_with`).
 
 ### Out of scope
 
@@ -38,18 +38,18 @@ The root `struct` declares command-level metadata via `#[clic(...)]`:
 
 | Attribute | Purpose | Default |
 |---|---|---|
-| `name = "..."` | Command name shown in usage, help, completions, and default config paths | `CARGO_PKG_NAME` (or struct name in kebab-case) |
+| `name = "..."` | Command name shown in usage, help, completions, and default config paths | `CARGO_BIN_NAME`, then `CARGO_PKG_NAME` (or struct name in kebab-case) |
 | `version = "..."` / `version` | Enables `-V` / `--version`; bare `version` reads `CARGO_PKG_VERSION` | Disabled unless set |
-| `about = "..."` | One-line summary (falls back to first paragraph of struct `///` doc) | Struct doc comment |
+| `about = "..."` | Command summary (falls back to struct `///` doc) | Struct doc comment |
 | `env_prefix = "APP"` / `no_env` | Environment variable prefix (`APP_*`) | Uppercase snake_case of `name` |
 | `strict_env` | Turns unknown `<PREFIX>_*` env var warnings into hard errors | Off (warnings by default) |
 | `discover(...)` | Opt-in config file auto-discovery layers (`system`, `user`, `local`, `walk_up`) | None (explicit `--config` only) |
 | `config_name = "app"` | Filename stem used by `local` / `walk_up` discovery (checks enabled extensions) | `<name>` |
 | `interactive` | Prompts on a TTY for any missing required fields (still respects `CI` and `--no-interactive`) | Off (enabled on demand via `--interactive` or per-field `prompt`) |
 | `meta_prefix` / `meta_prefix = "..."` | Namespaces `clic` meta-flags under `--<prefix>-*` (bare `meta_prefix` defaults to `"clic"`: `--clic-interactive`, `--clic-unset`, `--clic-print-config`, etc.) | Unprefixed (`--interactive`, `--unset`, etc.) |
-| `config_flag = "..."` / `no_config_flag` / `no_short_config` | Renames or disables `--config`, or frees `-c` for a user field | `--config` / `-c` enabled |
-| `no_short_version` | Frees `-V` for a user field (keeps `--version`) | `-V` enabled if `version` set |
-| `no_print_config` / `no_completions` / `no_interactive` | Opts out of individual built-in meta-flags | All enabled by default |
+| `config_flag = "..."` / `no_config_flag` / `no_short_config` | Renames or disables `--config` (and `<PREFIX>_CONFIG`), or frees `-c` for a user field | `--config` / `-c` enabled |
+| `no_short_version` / `no_short_help` | Frees `-V` or `-h` for a user field (keeps `--version` / `--help`) | `-V` (if `version` set) and `-h` enabled |
+| `no_unset` / `no_print_config` / `no_completions` / `no_interactive` | Opts out of individual built-in meta-flags | Enabled when their feature is enabled |
 
 ### 2.2 Fields & naming conventions
 
@@ -69,11 +69,12 @@ Field-level `#[clic(...)]` attributes:
 | `long = "name"` | Override CLI long flag name. |
 | `positional` | Accepts value positionally on the CLI (still readable from config files, env, and prompts unless restricted). A trailing `Vec<T>` positional collects remaining positionals. |
 | `subcommand` | Marks a field whose type is a subcommand `enum` (may be `Option<Cmd>` if running without a subcommand is allowed). |
-| `flatten` | Lifts a nested `#[derive(Clic)]` struct's fields (such as a standard option pack) into the parent's CLI, config, and env scope. |
-| `default` / `default = <expr>` | Default value used if no layer sets the field. Shown in `--help`, prompts, and `--print-default-config`. |
+| `flatten` | Lifts a nested `#[derive(Clic)]` struct's fields (such as a standard option pack) into the parent's CLI, config, and env scope, preserving declaration order. |
+| `count` | Countable flag (`-v`, `-vvv` -> `1`, `3`), implicitly defaulting to `0`. |
+| `default` / `default = <expr>` | Default value used if no layer sets the field (`bool`, `Option<T>`, all-defaulted nested structs, and option packs have implicit defaults). Shown in `--help`, prompts, and `--print-default-config`. |
 | `env = "CUSTOM_VAR"` / `no_env` | Override env var name or disable env binding for this field. |
 | `prompt` / `prompt = "Label"` / `no_prompt` | Opt a specific field into interactive prompting when missing (with optional custom label), or exclude a field from `--interactive`. |
-| `cli_only` / `config_only` / `env_only` | Restrict which sources may supply this field (disallowed sources return an error pointing to the source). |
+| `cli_only` / `config_only` / `env_only` / `no_cli` / `no_config` | Restrict which sources may supply this field (enforced recursively into nested structs and maps). |
 | `allow_cli` | Permits a `clic::Secret<T>` field to be passed on the CLI (disallowed by default). |
 | `min = ...` / `max = ...` / `non_empty` | Built-in declarative constraints, shown in `--help` and checked during prompting too. |
 | `validate = path::to::fn` | Custom validator `fn(&T) -> Result<(), String>` run after merging (and per-field during prompting). |
@@ -95,7 +96,7 @@ A subcommand `enum` derives `Clic`:
 | Category | Types |
 |---|---|
 | Primitives | `bool`, `i8`..`i128`, `isize`, `u8`..`u128`, `usize`, `f32`, `f64`, `char`, `String` |
-| Standard library | `Option<T>`, `Vec<T>`, `BTreeMap<String, T>`, tuples `(A, B)`, `(A, B, C)`, `PathBuf`, `IpAddr`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `NonZero*` |
+| Standard library | `Option<T>`, `Box<T>`, `Vec<T>`, `BTreeMap<String, T>`, tuples `(A, B)`, `(A, B, C)`, `PathBuf`, `OsString`, `IpAddr`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `NonZero*` |
 | `clic` core types | `clic::Path`, `clic::Written`, `clic::Secret<T>` |
 | Standard option packs | `clic::Verbosity`, `clic::Color`, `clic::Format` |
 | User-defined | Any nested `#[derive(Clic)]` struct or enum; any custom leaf implementing `clic::Value` (with `impl_value_from_str!` / `from_str_value`); optional `serde` bridge behind feature `serde`. |
@@ -133,7 +134,7 @@ A subcommand `enum` derives `Clic`:
 - **Discovered files** are silently skipped if absent, error (`Io` / `Syntax`) if unreadable or malformed, and error explicitly if multiple enabled formats exist for the same stem in the same directory.
 - **Explicit files** (`--config` and `<PREFIX>_CONFIG`) always error (`Io`) if missing.
 - **Merging:** Tables merge recursively key-by-key across formats; scalars and lists replace lower layers whole; JSON/YAML `null` clears an inherited key.
-- **Relative paths:** `clic::Path` and `clic::Written` resolve relative paths against the directory of the specific config file that wrote that entry, or against the current working directory when written by an env var, CLI arg, or interactive prompt (preserving non-UTF-8 paths losslessly on Unix).
+- **Relative paths:** `clic::Path` and `clic::Written` resolve relative paths against the directory of the specific config file that wrote that entry, or against the current working directory when written by an env var, CLI arg, or interactive prompt. `clic::Path`, `PathBuf`, and `OsString` preserve non-UTF-8 paths losslessly on Unix (`clic::Written` stores UTF-8 `text: String`).
 
 ### 3.2 Config file formats
 
@@ -152,7 +153,8 @@ A subcommand `enum` derives `Clic`:
 - **Dotted nested overrides:** `--section.key=value`, `--section.key value`, `--map.name.field=value`, or full inline TOML `--map.name='{a=1, b=2}'`. Schema-known segments accept kebab-case; dynamic `BTreeMap` keys keep exact spelling (quoted if containing `.` or `=`).
 - **Lists on CLI:** Repeat the flag (`--allow a --allow b`) or pass an inline array (`--allow='["a", "b"]'`, `--allow=[]`). Any CLI occurrence replaces lower-layer lists whole.
 - **Removing inherited keys:** `--unset <path>` removes a key set by a lower layer or earlier CLI arg (`ErrorKind::Operation` if nothing is at `<path>`).
-- **Malformed inline TOML:** Values starting with `{`, `[`, `"`, or `'` parse as inline TOML if valid. If invalid, they fall back to typed strings when strings/scalars are expected, while surfacing `ErrorKind::Syntax` when a table, struct, list, or table-form enum is expected.
+- **Schema-guided inline values:** Scalar fields (`String`, `Path`, numbers, `bool`, `FromStr` types, unit enums) preserve raw CLI/env text verbatim (so `--filter '[]'` and `API_TOKEN="'secret'"` stay literal strings). Structured targets (structs, maps, tuples, payload enums, `Serde<T>`, and `[...]` list overrides) parse inline TOML/JSON values; invalid structured syntax surfaces `ErrorKind::Syntax`.
+- **Negative numeric positionals:** Tokens like `-5` or `-3.14` flow to an open positional slot unless a matching short flag is declared.
 - **End-of-flags `--`:** Everything after `--` is parsed strictly as positional arguments.
 
 ### 3.4 Environment variable mapping
@@ -169,7 +171,7 @@ A subcommand `enum` derives `Clic`:
 
 - Runs only when prompting is active (`#[clic(interactive)]`, `#[clic(prompt)]`, or `--interactive`) **and** the session is interactive (`stdin` and `stderr` are TTYs via `std::io::IsTerminal`, `CI` is unset/empty, and `--no-interactive` was not passed).
 - Prompts print to `stderr`; answers read from `stdin` (keeping `stdout` clean for piping such as `mytool --interactive --print-config > mytool.toml`).
-- Supports scalars, `bool`, enums/subcommands (numbered or by name), `clic::Secret<T>` (no-echo terminal input), and simple `Vec<T>`. Re-prompts on parse/validation errors; EOF/Ctrl-C returns `ErrorKind::Cancelled`. Complex `BTreeMap<String, Struct>` tables stay config/CLI-only.
+- Supports scalars, `bool`, enums/subcommands (numbered or by name, reloading subcommand env vars before prompting), `clic::Secret<T>` (no-echo terminal input via `stty -echo` on Unix; returns an explicit `Unsupported` I/O error rather than echoing plaintext if echo cannot be disabled), and simple `Vec<T>`. Re-prompts on parse, constraint, and custom `validate` errors; EOF/Ctrl-C returns `ErrorKind::Cancelled`. Complex `BTreeMap<String, Struct>` tables stay config/CLI-only.
 - Injectable `clic::Prompter` trait (`TerminalPrompter` for `parse()`, `NoPrompt` for `parse_from()`, custom prompter for tests or third-party TUIs via `parse_with()`).
 
 ---
@@ -203,14 +205,14 @@ A subcommand `enum` derives `Clic`:
 
 ### 4.3 Standard option packs (opt-in via `#[clic(flatten)]` or as a field)
 
-- **`clic::Verbosity`**: `-v`/`--verbose` (repeatable) and `-q`/`--quiet` on CLI, or `verbosity = "quiet"|"error"|"warn"|"info"|"debug"|"trace"` in config/env; resolves to `clic::LogLevel`.
-- **`clic::Color`**: `--color auto|always|never` (default `auto`), respects `NO_COLOR` and `CLICOLOR_FORCE`, exposes `use_color(is_terminal: bool) -> bool`.
+- **`clic::Verbosity`**: `-v`/`--verbose` (repeatable: `-v` = `Info`, `-vv` = `Debug`, `-vvv` = `Trace`) and `-q`/`--quiet` (`Quiet`) on CLI, or `verbosity = "quiet"|"error"|"warn"|"info"|"debug"|"trace"` (default `Warn`) in config/env; resolves to `clic::LogLevel` respecting source precedence across layers.
+- **`clic::Color`**: `--color auto|always|never` (default `auto`), respects `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR=0`, and `TERM=dumb`, exposes `use_color(is_terminal: bool) -> bool`.
 - **`clic::Format`**: `--format text|json` (default `text`).
 
 ### 4.4 Standardized exit codes & entrypoints
 
 - `clic::exit`: `OK` (`0`), `ERROR` (`1`), `USAGE` (`2`), `FAILED` (`125`), `exited(code)`, `signaled(sig)`.
-- Entrypoints on every root `#[derive(Clic)]` struct: `parse()`, `parse_details()`, `parse_from(args, env)`, `parse_with(args, env, options)`.
+- Entrypoints on every root `#[derive(Clic)]` struct: `parse()`, `parse_details()`, `parse_with_options(options)`, `parse_details_with(options)`, `parse_from(args, env)`, `parse_with(args, env, options)`.
 
 ### 4.5 Errors, warnings & provenance (`clic::Error`, `clic::ErrorKind`, `clic::Issue`, `clic::Warning`)
 

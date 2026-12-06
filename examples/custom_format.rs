@@ -7,13 +7,10 @@
 //! - `cargo run --example custom_format -- --interactive --clic-print-config`
 //! - `cargo test --example custom_format`
 
-use std::env;
-use std::io::{self, Write};
-use std::process;
 use std::rc::Rc;
 
 use clic::tree::{Entry, Node, Origin, Scalar, Table};
-use clic::{Clic, ConfigFormat, Error, ErrorKind, Issue, Outcome, ParseOptions};
+use clic::{Clic, ConfigFormat, Error, ErrorKind, Issue, ParseOptions};
 
 /// Minimal `key = value` config file format with exact line numbers on errors.
 struct KvFormat;
@@ -68,24 +65,9 @@ struct KvTool {
 }
 
 fn main() {
-    let args = env::args_os().skip(1);
-    let vars = env::vars_os();
-    let options = ParseOptions::new().with_format(KvFormat);
-
-    match KvTool::parse_with(args, vars, options) {
-        Ok(Outcome::Run(parsed)) => {
-            println!("kvtool: {:?}", parsed.value);
-            println!("files: {:?}", parsed.files);
-        }
-        Ok(Outcome::Exit { stdout, code }) => {
-            let _ = io::stdout().write_all(stdout.as_bytes());
-            process::exit(i32::from(code));
-        }
-        Err(err) => {
-            eprintln!("error: {err}");
-            process::exit(i32::from(err.exit_code()));
-        }
-    }
+    let parsed = KvTool::parse_details_with(ParseOptions::new().with_format(KvFormat));
+    println!("kvtool: {:?}", parsed.value);
+    println!("files: {:?}", parsed.files);
 }
 
 #[cfg(test)]
@@ -93,7 +75,7 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use clic::exit;
+    use clic::{Outcome, exit};
 
     use super::*;
 
