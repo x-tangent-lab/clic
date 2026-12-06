@@ -1,6 +1,6 @@
 # clic
 
-What the commands of the libraries share: reading the description that a command is given, from files and from its own arguments, and the status that a command ends with.
+What commands share: reading the description that a command is given, from files and from its own arguments, and the status that a command ends with.
 
 ## Scope
 
@@ -44,7 +44,7 @@ greet say base.toml friends.toml word=hello
 
 ## What it must not know
 
-Lane, or any command that uses it. It is given a name, verbs, arguments and a type.
+Any command or project that uses it. It is given a name, verbs, arguments and a type.
 
 ## Requirements
 

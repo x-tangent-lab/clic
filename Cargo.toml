@@ -3,7 +3,7 @@ name = "clic"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "What the commands of the libraries share: reading the description that a command is given, from files and from its arguments, and the status a command ends with."
+description = "What commands share: reading the description that a command is given, from files and from its arguments, and the status a command ends with."
 
 # The crate is alone in its repository.
 [workspace]
