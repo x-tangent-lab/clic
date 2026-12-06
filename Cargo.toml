@@ -11,10 +11,11 @@ members = [".", "derive"]
 [workspace.dependencies]
 clic-derive = { path = "derive", version = "1.0.0-dev" }
 saphyr = { version = "0.4.1", default-features = false }
+serde = { version = "1.0.229", default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false }
 
 [features]
-default = ["derive", "toml", "json"]
+default = ["derive", "toml", "json", "interactive", "completions"]
 # Provide the `#[derive(Clic)]` proc-macro.
 derive = ["dep:clic-derive"]
 # Parse `.toml` config files and inline TOML values.
@@ -23,8 +24,15 @@ toml = ["dep:toml"]
 json = []
 # Parse `.yaml` / `.yml` config files via `saphyr`.
 yaml = ["dep:saphyr"]
+# Enable TTY interactive prompting via `TerminalPrompter`.
+interactive = []
+# Enable built-in shell completion generation (`--completions`).
+completions = []
+# Enable the `clic::Serde<T>` adapter for `serde::Deserialize` types.
+serde = ["dep:serde"]
 
 [dependencies]
 clic-derive = { workspace = true, optional = true }
 saphyr = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 toml = { workspace = true, features = ["parse", "std"], optional = true }
