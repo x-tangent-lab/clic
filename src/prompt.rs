@@ -16,6 +16,17 @@
 //! pipelines such as `tool --interactive --print-config > config.toml`. Invalid
 //! answers re-prompt immediately; EOF returns [`ErrorKind::Cancelled`].
 //!
+//! # Example terminal session
+//!
+//! ```text
+//! $ login --interactive --print-config > login.toml
+//! username: alice
+//! password:
+//! # `stdout` (redirected to `login.toml`) receives only clean TOML:
+//! #   username = "alice"  # from prompt
+//! #   password = "<redacted>"  # from prompt
+//! ```
+//!
 //! ```rust
 //! # #[cfg(feature = "derive")]
 //! # fn main() {

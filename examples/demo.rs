@@ -5,13 +5,37 @@
 //! `--completions`).
 //!
 //! Try running from a terminal:
-//! - `cargo run --example demo -- --help`
-//! - `cargo run --example demo -- --print-default-config`
-//! - `cargo run --example demo -- serve --help`
-//! - `DEMO_TOKEN=secret cargo run --example demo -- -vv serve --routes.web.target=127.0.0.1:80`
-//! - `DEMO_TOKEN=secret cargo run --example demo -- --print-config serve`
-//! - `cargo run --example demo -- --interactive --print-config`
-//! - `cargo test --example demo`
+//!
+//! ```text
+//! $ cargo run --example demo -- --help
+//! $ cargo run --example demo -- --print-default-config
+//! $ cargo run --example demo -- serve --help
+//!
+//! $ DEMO_TOKEN=secret cargo run --quiet --example demo -- \
+//!     -vv serve --routes.web.target=127.0.0.1:80 --routes.web.tls=true
+//! verbosity: Debug
+//! color: Auto (format: Text)
+//! token: "<redacted>" (6 chars)
+//! loaded files: []
+//! serve: port=8080 strict=false mode=Fast data_dir=data allow=[] routes=[Route { target: "127.0.0.1:80", tls: true }]
+//!
+//! $ DEMO_TOKEN=secret DEMO_SERVE__PORT=9000 cargo run --quiet --example demo -- \
+//!     --print-config -vv serve --routes.web.target=127.0.0.1:80 --routes.web.tls=true
+//! # Config files loaded: (none)
+//! # Active subcommand: serve
+//! token = "<redacted>"  # from env DEMO_TOKEN
+//! verbose = 2  # from cli -v
+//! ...
+//! [serve]
+//! port = 9000  # from env DEMO_SERVE__PORT
+//! ...
+//! [serve.routes.web]
+//! target = "127.0.0.1:80"  # from cli --routes.web.target=127.0.0.1:80
+//! tls = true  # from cli --routes.web.tls=true
+//!
+//! $ cargo run --example demo -- --interactive --print-config
+//! $ cargo test --example demo
+//! ```
 
 use std::collections::BTreeMap;
 

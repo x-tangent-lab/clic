@@ -108,6 +108,94 @@ assert!(ordered[1].tls);
 let _ = std::fs::remove_dir_all(&dir);
 ```
 
+In a real binary, `fn main()` just calls `let cli = Cli::parse();` (or `Cli::parse_details()`). Calling the compiled `svc` binary from a shell produces:
+
+```text
+$ svc --help
+svc 1.0.0
+Example service CLI.
+
+Usage: svc [OPTIONS] <COMMAND>
+
+Commands:
+  serve       Run the server
+  status      Check status (unit subcommand)
+
+Options:
+      --token <string>          [required; env: API_TOKEN]
+  -v, --verbose                 Increase output verbosity (repeatable: -v, -vv, -vvv) [default: 0]
+  -q, --quiet                   Suppress normal output [default: false; env: SVC_QUIET]
+      --verbosity <enum>        Explicit log level (quiet, error, warn, info, debug, trace) [default: warn; env: SVC_VERBOSITY; possible values: quiet, error, warn, info, debug, trace]
+      --color <enum>            When to colorize output (auto, always, never) [default: auto; env: SVC_COLOR; possible values: auto, always, never]
+
+Built-in options:
+  -h, --help                    Print help
+  -V, --version                 Print version
+  -c, --config <file>           Load an explicit configuration file (repeatable)
+      --no-config               Disable auto-discovered configuration files
+      --unset <path>            Remove an inherited configuration key
+      --interactive             Prompt interactively for missing values on a terminal
+      --no-interactive          Disable interactive prompting
+      --print-config [toml|json]  Print effective configuration with provenance
+      --print-default-config [toml|json]  Print generated default configuration template
+      --completions <bash|zsh|fish>  Emit shell completion script
+```
+
+```text
+$ svc --print-default-config
+# Default configuration template for svc
+# token = <secret>  # required, env: API_TOKEN
+# Suppress normal output
+quiet = false  # env: SVC_QUIET
+# Explicit log level (quiet, error, warn, info, debug, trace)
+verbosity = "warn"  # env: SVC_VERBOSITY
+# When to colorize output (auto, always, never)
+color = "auto"  # env: SVC_COLOR
+
+# Run the server
+[serve]
+# Port to bind (`min`/`max` declarative bounds + short flag + default)
+port = 8080  # env: SVC_SERVE__PORT
+# Named routes merged recursively across config, env, and dotted CLI flags
+routes = {}  # env: SVC_SERVE__ROUTES
+# Explicit route order for `clic::ordered`
+# order = <list>  # optional, env: SVC_SERVE__ORDER
+
+# Check status (unit subcommand)
+[status]
+```
+
+```text
+$ API_TOKEN=top-secret SVC_SERVE__ROUTES__API__TARGET=127.0.0.1:9000 \
+  svc -c base.toml -vv --color always --print-config serve \
+      --routes.web.tls=true --unset routes.old
+# Config files loaded (lowest -> highest precedence):
+#   - base.toml
+# Active subcommand: serve
+token = "<redacted>"  # from env API_TOKEN
+verbose = 2  # from cli -v
+quiet = false  # default
+verbosity = "warn"  # default
+color = "always"  # from cli --color always
+
+[serve]
+port = 7000  # from base.toml:2
+order = ["api", "web"]  # from base.toml:3
+
+[serve.routes.api]
+target = "127.0.0.1:9000"  # from env SVC_SERVE__ROUTES__API__TARGET
+
+[serve.routes.web]
+target = "127.0.0.1:80"  # from base.toml:5
+tls = true  # from cli --routes.web.tls=true
+```
+
+```text
+$ svc serve --prot 80
+error: `--prot`: unknown option `--prot`; did you mean `--port`?
+# exit code: 2 (`clic::exit::USAGE`)
+```
+
 ### Interactive prompting, custom validation, and multi-error collection
 
 ```rust
@@ -161,6 +249,23 @@ let err = Wizard::parse_from(["--workers", "17", "--alpha", "a", "--beta", "b"],
 assert!(err.issues().len() >= 3);
 ```
 
+On an interactive terminal, prompts go to `stderr` (with echo disabled for secrets), invalid entries re-prompt immediately, and under `CI=true` all errors are collected together:
+
+```text
+$ wiz
+Worker count (`min`/`max` + custom validator): 99
+  ! value 99 must be at most 16
+Worker count (`min`/`max` + custom validator): 4
+Access secret (prompted with echo disabled on a terminal):
+
+$ CI=true wiz --workers 17 --alpha a --beta b
+error: `--workers 17`: `workers`: value 17 must be at most 16
+`--workers 17`: `workers`: 17 must be even
+`secret`: missing field `secret`
+`--alpha a`: `alpha`: `alpha` cannot be used together with `beta`
+# exit code: 1 (`clic::exit::ERROR`)
+```
+
 ### Collision-free `meta_prefix` namespacing and built-in `--print-config`
 
 ```rust
@@ -187,6 +292,15 @@ assert_eq!(code, exit::OK);
 assert!(stdout.contains("interactive = true  # from cli --interactive"));
 assert!(stdout.contains("key = \"<redacted>\"  # from env TOOL_KEY"));
 assert!(!stdout.contains("raw-secret"));
+```
+
+From the shell, `--interactive` binds to the user's field while `clic`'s own flags live under `--clic-*`:
+
+```text
+$ TOOL_KEY=raw-secret tool --interactive --clic-print-config
+# Config files loaded: (none)
+interactive = true  # from cli --interactive
+key = "<redacted>"  # from env TOOL_KEY
 ```
 
 ## Features

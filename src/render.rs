@@ -18,6 +18,21 @@
 //! - `--completions <bash|zsh|fish>` — self-contained shell completion scripts
 //!   (enabled by the default `completions` feature).
 //!
+//! # Example shell invocations
+//!
+//! ```text
+//! $ toy --version
+//! toy 1.0.0
+//!
+//! $ toy --print-default-config > toy.toml
+//! $ toy --print-config=json --port 9000
+//! {
+//!   "port": 9000
+//! }
+//!
+//! $ eval "$(toy --completions bash)"
+//! ```
+//!
 //! ```rust
 //! # #[cfg(feature = "derive")]
 //! # fn main() {

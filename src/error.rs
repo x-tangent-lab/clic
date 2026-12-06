@@ -6,6 +6,23 @@
 //! run. Non-fatal diagnostics (such as unknown `<PREFIX>_*` environment
 //! variables) are reported as [`Warning`]s.
 //!
+//! # Example CLI diagnostics and exit codes
+//!
+//! ```text
+//! # Usage typo -> exit 2 (`exit::USAGE`)
+//! $ demo serve --prot 80
+//! error: `--prot`: unknown option `--prot`; did you mean `--port`?
+//!
+//! # Multi-error collection -> exit 1 (`exit::ERROR`)
+//! $ CI=true demo --no-config serve --port 0
+//! error: `token`: missing field `token`
+//! `--port 0`: `serve.port`: value 0 must be at least 1
+//!
+//! # Interactive EOF / Ctrl-D -> exit 130 (`exit::signaled(2)`)
+//! $ demo < /dev/null
+//! error: interactive prompt cancelled
+//! ```
+//!
 //! ```rust
 //! use clic::{Error, ErrorKind, exit, suggest};
 //!
