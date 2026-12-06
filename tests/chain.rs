@@ -354,6 +354,19 @@ fn a_list_of_things_that_have_keys_is_refused() {
         wrong.starts_with(&format!("`{inline}`: a list holds plain values")),
         "{wrong}"
     );
+
+    // A struct cannot be read from a positional list either.
+    let positional = case.file("positional.toml", "listen = 'x'\nforwards = [['a', 'b']]\n");
+    let wrong = described::<Served>([&positional]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!("{positional}: `forwards`: invalid type: sequence")),
+        "{wrong}"
+    );
+    let wrong = described::<Described>(["inner=[-3, []]"]).unwrap_err();
+    assert!(
+        wrong.starts_with("`inner=[-3, []]`: `inner`: invalid type: sequence"),
+        "{wrong}"
+    );
 }
 
 /// A path that has no root starts where it is written: at the folder of

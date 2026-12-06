@@ -132,7 +132,7 @@ macro_rules! number {
                 },
                 Node::Toml(text) => self.toml(text)?.$method(visitor).map_err(from_toml),
                 Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &visitor)),
-                Node::List(_) => self.deserialize_any(visitor),
+                Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &visitor)),
             }
         }
     )*};
@@ -146,7 +146,7 @@ macro_rules! text {
                 Node::Typed(typed) => visitor.visit_str(typed),
                 Node::Toml(text) => self.toml(text)?.$method(visitor).map_err(from_toml),
                 Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &visitor)),
-                Node::List(_) => self.deserialize_any(visitor),
+                Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &visitor)),
             }
         }
     )*};
@@ -192,7 +192,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
         match &self.0.node {
             Node::Table(table) => visitor.visit_map(Keys::new(table)),
-            Node::List(_) => self.deserialize_any(visitor),
+            Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &visitor)),
             Node::Toml(text) => self.toml(text)?.deserialize_map(visitor).map_err(from_toml),
             Node::Typed(typed) => Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor)),
         }
@@ -200,11 +200,17 @@ impl<'de> Deserializer<'de> for Reader<'de> {
 
     fn deserialize_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
-        _fields: &'static [&'static str],
+        name: &'static str,
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Wrong> {
-        self.deserialize_map(visitor)
+        match &self.0.node {
+            Node::Toml(text) => self
+                .toml(text)?
+                .deserialize_struct(name, fields, visitor)
+                .map_err(from_toml),
+            _ => self.deserialize_map(visitor),
+        }
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
@@ -279,7 +285,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
                 }
                 _ => Err(Wrong::custom("a table that holds one key was expected")),
             },
-            Node::List(_) => self.deserialize_any(visitor),
+            Node::List(_) => Err(Wrong::invalid_type(Unexpected::Seq, &visitor)),
             Node::Toml(text) => {
                 let read = self.toml(text)?.deserialize_enum(name, variants, visitor);
                 read.map_err(from_toml)
