@@ -4,6 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use clic::schema::{
+    CommandSpec, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig, PromptMode, SourceRule,
+    SubcommandSpec, TypeSpec, validate_command_spec,
+};
 use clic::tree::{
     Entry, Node, Origin, Scalar, Table, format_path, lay, parse_key_path, set_at, unset_at,
     validate_no_table_in_list,
@@ -248,4 +252,124 @@ fn tree_merges_unsets_with_null_and_rejects_lists_of_tables() {
         Some((vec!["env".into(), "a.b".into(), "c=d".into()], "=val"))
     );
     assert_eq!(format_path(["env", "a.b", ""]), "env.\"a.b\".\"\"");
+}
+
+#[test]
+fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config_only() {
+    const INTERACTIVE_FIELD: FieldSpec = FieldSpec {
+        name: "interactive",
+        long: "interactive",
+        short: None,
+        doc: "Attach interactive TTY.",
+        type_spec: TypeSpec::Bool,
+        required: false,
+        default_display: Some("false"),
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    };
+    const CONFIG_ONLY_INTERACTIVE: FieldSpec = FieldSpec {
+        source: SourceRule::ConfigOnly,
+        ..INTERACTIVE_FIELD
+    };
+    const SUB_SHADOW: SubcommandSpec = SubcommandSpec {
+        name: "run",
+        config_key: "run",
+        about: "Run a task.",
+        fields: &[FieldSpec {
+            name: "port",
+            long: "port",
+            short: Some('p'),
+            doc: "",
+            type_spec: TypeSpec::Integer("u16"),
+            required: false,
+            default_display: None,
+            positional: false,
+            variadic: false,
+            countable: false,
+            env: EnvBinding::Default,
+            source: SourceRule::Any,
+            prompt: PromptMode::Inherit,
+            secret: false,
+            allow_cli: false,
+            hidden: false,
+            constraints: &[],
+            conflicts_with: &[],
+            requires: &[],
+        }],
+        subcommands: &[],
+        subcommand_required: false,
+    };
+
+    let base = CommandSpec {
+        name: "sandbox",
+        version: Some("1.0.0"),
+        about: "Test tool",
+        env_prefix: EnvPrefix::Auto,
+        strict_env: false,
+        discover: Discover::NONE,
+        config_name: None,
+        interactive: false,
+        meta: MetaConfig::DEFAULT,
+        fields: &[INTERACTIVE_FIELD],
+        subcommands: &[],
+        subcommand_required: false,
+    };
+
+    // Plain default meta-flags collide with user's `interactive` field.
+    let err = validate_command_spec(&base).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage);
+    assert!(err.to_string().contains("meta_prefix"), "{err}");
+
+    // Resolution 1: namespace clic's meta-flags (`meta_prefix = Some("clic")`).
+    let prefixed = CommandSpec {
+        meta: MetaConfig {
+            prefix: Some("clic"),
+            ..MetaConfig::DEFAULT
+        },
+        ..base
+    };
+    assert!(validate_command_spec(&prefixed).is_ok());
+    assert_eq!(prefixed.meta.meta_flag("interactive"), "clic-interactive");
+
+    // Resolution 2: config-only field never collides on CLI.
+    let cfg_only = CommandSpec {
+        fields: &[CONFIG_ONLY_INTERACTIVE],
+        ..base
+    };
+    assert!(validate_command_spec(&cfg_only).is_ok());
+
+    // Resolution 3: disable built-in interactive flag.
+    let no_builtin = CommandSpec {
+        meta: MetaConfig {
+            interactive: false,
+            ..MetaConfig::DEFAULT
+        },
+        ..base
+    };
+    assert!(validate_command_spec(&no_builtin).is_ok());
+
+    // Subcommand shadowing a global flag is rejected.
+    let shadowed = CommandSpec {
+        fields: SUB_SHADOW.fields,
+        subcommands: &[SUB_SHADOW],
+        ..base
+    };
+    let err = validate_command_spec(&shadowed).unwrap_err();
+    assert!(err.issues().len() >= 2, "{err}");
+    assert!(err.to_string().contains("shadows a global"), "{err}");
+    assert_eq!(
+        EnvPrefix::Auto.resolve("my-tool").as_deref(),
+        Some("MY_TOOL")
+    );
+    assert_eq!(EnvPrefix::Disabled.resolve("my-tool"), None);
 }

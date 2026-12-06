@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod error;
+pub mod schema;
 pub mod tree;
 
 use std::collections::BTreeMap;
