@@ -1,31 +1,10 @@
 [package]
 name = "clic"
-version = "0.2.0"
+version = "1.0.0-dev"
 edition = "2024"
 publish = false
-description = "Reading the description that a command is given, from TOML files and from its own arguments."
+description = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework driven by a single typed Rust structure."
 
-# The crate is alone in its repository.
 [workspace]
 
-# The one place for the version of each dependency.
 [workspace.dependencies]
-serde = "1.0.229"
-toml = { version = "1.2.3", default-features = false }
-
-[features]
-default = ["chain"]
-# Reading a description from files and arguments.
-chain = ["dep:toml"]
-
-[dependencies]
-serde = { workspace = true }
-toml = { workspace = true, features = ["parse", "serde", "std"], optional = true }
-
-[[test]]
-name = "chain"
-required-features = ["chain"]
-
-[dev-dependencies]
-serde = { workspace = true, features = ["derive"] }
-toml = { workspace = true, features = ["parse", "serde", "std"] }
