@@ -354,6 +354,38 @@ fn a_list_of_things_that_have_keys_is_refused() {
         wrong.starts_with(&format!("`{inline}`: a list holds plain values")),
         "{wrong}"
     );
+
+    // Nested tables keep their full parent key path in the refusal.
+    let nested = case.file("nested.toml", "[outer.inner]\nitems = [{ a = 1 }]\n");
+    let wrong = described::<Served>([&nested]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!(
+            "{nested}: `outer.inner.items`: a list holds plain values"
+        )),
+        "{wrong}"
+    );
+    assert!(wrong.ends_with("\n2 | items = [{ a = 1 }]"), "{wrong}");
+    let nested_op = "outer={inner={items=[{a=1}]}}";
+    let wrong = described::<Served>([nested_op]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!(
+            "`{nested_op}`: `outer.inner.items`: a list holds plain values"
+        )),
+        "{wrong}"
+    );
+
+    // A struct cannot be read from a positional list either.
+    let positional = case.file("positional.toml", "listen = 'x'\nforwards = [['a', 'b']]\n");
+    let wrong = described::<Served>([&positional]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!("{positional}: `forwards`: invalid type: sequence")),
+        "{wrong}"
+    );
+    let wrong = described::<Described>(["inner=[-3, []]"]).unwrap_err();
+    assert!(
+        wrong.starts_with("`inner=[-3, []]`: `inner`: invalid type: sequence"),
+        "{wrong}"
+    );
 }
 
 /// A path that has no root starts where it is written: at the folder of
@@ -393,6 +425,54 @@ fn a_path_starts_where_it_is_written() {
     let read: Paths = described([&first, &second, "typed=x", "listed=[['out']]"]).unwrap();
     let out = Listed(env::current_dir().unwrap().join("out"));
     assert_eq!(read.listed, [[out]]);
+
+    // `clic::written` exposes the raw string and base folder apart, and rejects non-strings.
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Written {
+        #[serde(deserialize_with = "clic::written")]
+        from_file: (String, Option<PathBuf>),
+        #[serde(deserialize_with = "clic::written")]
+        from_op: (String, Option<PathBuf>),
+    }
+    let notes = case.file("sub/notes.toml", "from_file = 'rel/item'\n");
+    let read: Written = described([&notes, "from_op=arg/item"]).unwrap();
+    assert_eq!(
+        read.from_file,
+        ("rel/item".into(), Some(case.0.join("sub")))
+    );
+    assert_eq!(
+        read.from_op,
+        ("arg/item".into(), Some(env::current_dir().unwrap()))
+    );
+    let bad = case.file(
+        "bad_written.toml",
+        "from_file = ['a', '/etc']\nfrom_op = 'x'\n",
+    );
+    assert!(described::<Written>([&bad]).is_err());
+
+    // Non-UTF-8 directory paths pass through losslessly on Unix.
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = case.0.join(OsStr::from_bytes(b"dir-\xff-raw"));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cfg.toml");
+        fs::write(&file, "from_file = 'leaf'\nfrom_op = 'x'\n").unwrap();
+        let read: Written = described([&file]).unwrap();
+        assert_eq!(read.from_file, ("leaf".into(), Some(dir.clone())));
+
+        #[derive(Debug, Deserialize)]
+        struct OnePath {
+            #[serde(deserialize_with = "clic::path")]
+            from_file: PathBuf,
+            #[serde(rename = "from_op")]
+            _ignored: String,
+        }
+        let read: OnePath = described([&file]).unwrap();
+        assert_eq!(read.from_file, dir.join("leaf"));
+    }
 }
 
 /// What is wrong is said after the file or the argument that wrote it,
@@ -432,10 +512,155 @@ fn what_is_wrong_is_said_with_its_place() {
     assert!(typed.starts_with(&format!("{in_file}: `listen`: invalid type: integer `5`")));
     assert!(typed.ends_with("\n1 | listen = 5"), "{typed}");
 
+    // Keys containing dots are quoted in error paths so nesting stays unambiguous.
+    let dotted = case.file("dotted.toml", "[env]\n\"A.B\" = 1\n");
+    let wrong = described::<Described>([&dotted]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!(
+            "{dotted}: `env.\"A.B\"`: invalid type: integer `1`"
+        )),
+        "{wrong}"
+    );
+
     // A file that is not there, and one whose name has a `=`.
     let nowhere = read(&["./listen=x"]);
     assert!(nowhere.starts_with("./listen=x: "), "{nowhere}");
     let broken = case.file("broken.toml", "listen = \n");
     let syntax = read(&[&broken]);
     assert!(syntax.starts_with(&format!("{broken}: ")) && syntax.contains("1 | listen ="));
+}
+
+/// Enum variants given as a table validate unit payloads and keep the variant
+/// key and origin in errors.
+#[test]
+fn enum_variants_validate_payloads_and_report_their_place() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct WithInput {
+        input: Input,
+    }
+    let case = Case::new("enum");
+
+    // Unit variant accepts a string or an empty table.
+    let empty = case.file("empty.toml", "[input.nothing]\n");
+    assert_eq!(
+        described::<WithInput>([&empty]).unwrap().input,
+        Input::Nothing
+    );
+    assert_eq!(
+        described::<WithInput>(["input=nothing"]).unwrap().input,
+        Input::Nothing
+    );
+
+    // Unit variant refuses non-empty tables, lists, and scalars.
+    let populated = case.file("populated.toml", "[input.nothing]\nbogus = 1\n");
+    let wrong = described::<WithInput>([&populated]).unwrap_err();
+    assert_eq!(
+        wrong,
+        format!("{populated}: `input.nothing`: expected empty table\n1 | [input.nothing]")
+    );
+    let scalar = case.file("scalar.toml", "input = { nothing = 42 }\n");
+    let wrong = described::<WithInput>([&scalar]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!(
+            "{scalar}: `input.nothing`: invalid type: integer `42`"
+        )),
+        "{wrong}"
+    );
+    let wrong = described::<WithInput>(["input.nothing=extra"]).unwrap_err();
+    assert!(
+        wrong.starts_with("`input.nothing=extra`: `input.nothing`: invalid type: string"),
+        "{wrong}"
+    );
+    let wrong = described::<WithInput>(["input={nothing=[1]}"]).unwrap_err();
+    assert!(
+        wrong.starts_with("`input={nothing=[1]}`: `input.nothing`: invalid type: sequence"),
+        "{wrong}"
+    );
+
+    // Variant errors keep the variant key and blame the file that wrote the variant.
+    let bad_field = case.file(
+        "bad_field.toml",
+        "[input.terminal]\nrows = 'bad'\ncolumns = 80\n",
+    );
+    let wrong = described::<WithInput>([&bad_field]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!(
+            "{bad_field}: `input.terminal.rows`: invalid type: string \"bad\""
+        )),
+        "{wrong}"
+    );
+    assert!(wrong.ends_with("\n2 | rows = 'bad'"), "{wrong}");
+
+    let base = case.file("base.toml", "[input]\n");
+    let missing = case.file("missing.toml", "[input.terminal]\nrows = 24\n");
+    let wrong = described::<WithInput>([&base, &missing]).unwrap_err();
+    assert_eq!(
+        wrong,
+        format!("{missing}: `input.terminal`: missing field `columns`\n1 | [input.terminal]")
+    );
+
+    let unknown = case.file("unknown.toml", "[input.bogus]\n");
+    let wrong = described::<WithInput>([&base, &unknown]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!("{unknown}: `input`: unknown variant `bogus`")),
+        "{wrong}"
+    );
+    assert!(wrong.ends_with("\n1 | [input.bogus]"), "{wrong}");
+}
+
+/// A visitor that requests raw bytes receives `visit_bytes` for typed values.
+#[test]
+fn typed_values_visit_bytes_for_byte_deserializers() {
+    #[derive(Debug, PartialEq)]
+    struct BytesOnly(Vec<u8>);
+
+    impl<'de> Deserialize<'de> for BytesOnly {
+        fn deserialize<D: serde::Deserializer<'de>>(data: D) -> Result<Self, D::Error> {
+            struct BytesVisitor;
+            impl serde::de::Visitor<'_> for BytesVisitor {
+                type Value = BytesOnly;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("raw bytes")
+                }
+
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(BytesOnly(v.to_vec()))
+                }
+            }
+            data.deserialize_bytes(BytesVisitor)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Raw {
+        data: BytesOnly,
+    }
+
+    let read: Raw = described(["data=hello"]).unwrap();
+    assert_eq!(read.data, BytesOnly(b"hello".to_vec()));
+}
+
+/// Quoted keys may contain `=`, `.`, spaces, or be empty in all four
+/// operations.
+#[test]
+fn quoted_keys_work_in_operations() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Map {
+        env: BTreeMap<String, String>,
+    }
+
+    let read: Map = described([
+        r#"env."a=b"=first"#,
+        r#"+env.'c=d'=second"#,
+        r#"~env."a=b"=updated"#,
+        r#"env.""=empty"#,
+        r#"env."x.y"=dot"#,
+        r#"-env.'c=d'"#,
+    ])
+    .unwrap();
+    let expected: BTreeMap<String, String> = [("a=b", "updated"), ("", "empty"), ("x.y", "dot")]
+        .map(|(k, v)| (k.into(), v.into()))
+        .into();
+    assert_eq!(read.env, expected);
 }

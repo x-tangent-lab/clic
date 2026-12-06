@@ -30,7 +30,7 @@ greet say base.toml friends.toml word=hello
 | `~path=value` | Puts it there as a change | nothing is at the path |
 | `-path` | Removes what is at the path | nothing is at the path |
 
-- **File or operation.** An argument is an operation when what stands before its first `=`, or after its `-`, is a path. Anything else is a file. A file whose name looks like an operation is given as `./name`.
+- **File or operation.** An argument is an operation when it starts with a path (after an optional `+` or `~`) followed by `=`, or starts with `-` followed by a path. Anything else is a file. A file whose name looks like an operation is given as `./name`.
 - **The value of an operation** is read as what its key takes: a text as it is typed, a number, `true` or `false`. A value that is written in TOML is read as TOML: a text between quotes, a list between brackets, a table between braces.
 - **A list holds plain values**, and a later one replaces it whole. Things that have keys of their own are not written as a list, which a chain could not merge: each is a table under a name, such as `[people.ann]`. A later file or operation then changes one of them, adds one or removes one. A description that takes them as a list gets them in the order of their names, which says nothing: a description for which their order matters has a key that gives it.
 - **A path of the file system** that has no root starts where it is written: at the folder of the file that gives it, whichever file of the chain that is, or at the folder that the command works in when an operation gives it. That holds for a path in a list too. A description marks such a key, or the type of what the list holds, with `clic::path`.
@@ -41,6 +41,7 @@ greet say base.toml friends.toml word=hello
 - Decide what a description means, or which keys it has. The type of the caller does.
 - Read another format than TOML.
 - Take options: every argument of a chain is a file or an operation.
+- Preserve typed CLI scalars or `clic::path`/`clic::written` base folders across `serde` attributes that buffer via `deserialize_any` (`#[serde(flatten)]`, internally tagged, and untagged enums).
 
 ## What it must not know
 
@@ -48,7 +49,8 @@ Any command or project that uses it. It is given a name, verbs, arguments and a 
 
 ## Requirements
 
-None beyond the standard library.
+- **Dependencies:** `serde`, and `toml` when the default `chain` feature is enabled.
+- **Host:** None beyond the Rust standard library.
 
 ## Examples
 

@@ -1,16 +1,16 @@
-#![doc = include_str!("../README.md")]
+#![cfg_attr(feature = "chain", doc = include_str!("../README.md"))]
+#![cfg_attr(
+    not(feature = "chain"),
+    doc = "What commands share: reading the description that a command is given, from files and from its own arguments, and the status that a command ends with."
+)]
 
-#[cfg(feature = "chain")]
 mod chain;
 mod placed;
 #[cfg(feature = "chain")]
 mod reader;
 
 use std::collections::BTreeMap;
-#[cfg(feature = "chain")]
-use std::ffi::OsStr;
-use std::ffi::OsString;
-#[cfg(feature = "chain")]
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 #[cfg(feature = "chain")]
@@ -31,9 +31,10 @@ pub use crate::placed::{path, written};
 ///   `~path=value` where something must be already;
 /// - `-path` removes what is at a path, where something must be.
 ///
-/// An argument is an operation when what stands before its first `=`, or
-/// after its `-`, is a path of keys, and it is a file otherwise: a file
-/// whose name looks like an operation is given as `./name`.
+/// An argument is an operation when it starts with a path of keys (after an
+/// optional `+` or `~`) followed by `=`, or starts with `-` followed by a
+/// path of keys, and it is a file otherwise: a file whose name looks like an
+/// operation is given as `./name`.
 ///
 /// The description is read once, from what the whole chain leaves. An
 /// error says what is wrong after the file or the argument that wrote it,
@@ -73,7 +74,6 @@ pub fn chain<'a>(
 /// The files of a chain, in its order: the arguments that are not
 /// operations. A command that goes on after it has read its description
 /// finds there what to watch for a change.
-#[cfg(feature = "chain")]
 pub fn files(arguments: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Vec<PathBuf> {
     let files = arguments
         .into_iter()
@@ -128,9 +128,12 @@ pub fn exited(code: i32) -> u8 {
 }
 
 /// The status of a command whose program was ended by this signal, as a
-/// shell says it.
+/// shell says it. A signal that is not positive gives 255.
 pub fn signaled(signal: i32) -> u8 {
     /// What a shell adds to the number of the signal.
     const SIGNALED: i32 = 128;
+    if signal <= 0 {
+        return u8::MAX;
+    }
     exited(SIGNALED.saturating_add(signal))
 }
