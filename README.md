@@ -1,4 +1,4 @@
-# cli-support
+# clic
 
 What the commands of the libraries share: reading the description that a command is given, from files and from its own arguments, and the status that a command ends with.
 
@@ -33,7 +33,7 @@ greet say base.toml friends.toml word=hello
 - **File or operation.** An argument is an operation when what stands before its first `=`, or after its `-`, is a path. Anything else is a file. A file whose name looks like an operation is given as `./name`.
 - **The value of an operation** is read as what its key takes: a text as it is typed, a number, `true` or `false`. A value that is written in TOML is read as TOML: a text between quotes, a list between brackets, a table between braces.
 - **A list holds plain values**, and a later one replaces it whole. Things that have keys of their own are not written as a list, which a chain could not merge: each is a table under a name, such as `[people.ann]`. A later file or operation then changes one of them, adds one or removes one. A description that takes them as a list gets them in the order of their names, which says nothing: a description for which their order matters has a key that gives it.
-- **A path of the file system** that has no root starts where it is written: at the folder of the file that gives it, whichever file of the chain that is, or at the folder that the command works in when an operation gives it. That holds for a path in a list too. A description marks such a key, or the type of what the list holds, with `cli_support::path`.
+- **A path of the file system** that has no root starts where it is written: at the folder of the file that gives it, whichever file of the chain that is, or at the folder that the command works in when an operation gives it. That holds for a path in a list too. A description marks such a key, or the type of what the list holds, with `clic::path`.
 - **Read once.** The description is read from what the whole chain leaves, so a file may leave out what another argument gives. A key that the description does not have is an error.
 
 ## What it does not do
@@ -70,7 +70,7 @@ struct Greeting {
     /// The people to greet, each under a name in a file.
     people: Vec<Person>,
     /// Where it writes what it said.
-    #[serde(deserialize_with = "cli_support::path")]
+    #[serde(deserialize_with = "clic::path")]
     log: PathBuf,
 }
 
@@ -82,7 +82,7 @@ struct Person {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let folder = std::env::temp_dir().join(format!("cli-support-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("clic-{}", std::process::id()));
     fs::create_dir_all(&folder)?;
     let base = folder.join("base.toml");
     let file = "word = \"hello\"\ntimes = 1\nlog = \"said.log\"\n\n\
@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "-people.bob",
         "+people.cy={ name = \"Cy\" }",
     ];
-    let greeting: Greeting = cli_support::described(chain)?;
+    let greeting: Greeting = clic::described(chain)?;
     assert_eq!((greeting.word.as_str(), greeting.times), ("hello", 2));
     let people = greeting.people.iter();
     let greeted: Vec<_> = people.map(|one| (one.name.as_str(), one.title.as_deref())).collect();
@@ -110,12 +110,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(greeting.log, folder.join("said.log"));
 
     // What is wrong is said after the argument or the file that wrote it.
-    let wrong = cli_support::described::<Greeting>([base, "time=2"]).err();
+    let wrong = clic::described::<Greeting>([base, "time=2"]).err();
     let said = "`time=2`: unknown field `time`, expected one of `word`, `times`, `people`, `log`";
     assert_eq!(wrong.as_deref(), Some(said));
-    let wrong = cli_support::described::<Greeting>([base, "+times=3"]).err();
+    let wrong = clic::described::<Greeting>([base, "+times=3"]).err();
     assert_eq!(wrong.as_deref(), Some("`+times=3`: something is at `times` already"));
-    let wrong = cli_support::described::<Greeting>([base, "-people.ann.name"]).err();
+    let wrong = clic::described::<Greeting>([base, "-people.ann.name"]).err();
     let said = format!("{base}: `people.ann`: missing field `name`\n5 | [people.ann]");
     assert_eq!(wrong, Some(said));
     fs::remove_dir_all(&folder)?;
@@ -123,21 +123,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     // A command finds which of its verbs it is given and the chain after
     // it, and the files that it may watch for a change.
     let typed = ["say", base, "times=2"].map(Into::into);
-    let (verb, chain) = cli_support::chain("greet", &["say", "wave"], typed)?;
+    let (verb, chain) = clic::chain("greet", &["say", "wave"], typed)?;
     assert_eq!(verb, "say");
-    assert_eq!(cli_support::files(&chain), [PathBuf::from(base)]);
-    let usage = cli_support::chain("greet", &["say", "wave"], ["shout".into()]).unwrap_err();
+    assert_eq!(clic::files(&chain), [PathBuf::from(base)]);
+    let usage = clic::chain("greet", &["say", "wave"], ["shout".into()]).unwrap_err();
     assert_eq!(usage, "usage: greet say|wave [<file> | <operation>]...");
 
     // Things whose order matters come as a table and a list of their names.
     let steps = [("wave", 1), ("bow", 2)].map(|(name, step)| (name.to_owned(), step));
     let order = Some(vec!["wave".to_owned(), "bow".to_owned()]);
-    assert_eq!(cli_support::ordered(steps.into(), order)?, [1, 2]);
+    assert_eq!(clic::ordered(steps.into(), order)?, [1, 2]);
 
     // A command that runs a program ends as a shell would.
-    assert_eq!(cli_support::exited(3), 3);
-    assert_eq!(cli_support::signaled(9), 137);
-    assert_eq!(cli_support::FAILED, 125);
+    assert_eq!(clic::exited(3), 3);
+    assert_eq!(clic::signaled(9), 137);
+    assert_eq!(clic::FAILED, 125);
     Ok(())
 }
 ```
