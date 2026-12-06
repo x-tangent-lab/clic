@@ -1,0 +1,440 @@
+"""Core data types, option packs, errors, and exit codes for Python `clic`."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+import os
+import pathlib
+from typing import Any, Callable, Generic, Mapping, Sequence, TypeVar
+
+T = TypeVar("T")
+
+
+class exit:
+    """Standardized exit codes matching Rust `clic::exit`."""
+
+    OK: int = 0
+    ERROR: int = 1
+    USAGE: int = 2
+    FAILED: int = 125
+
+    @staticmethod
+    def exited(code: int) -> int:
+        return max(0, min(255, code))
+
+    @staticmethod
+    def signaled(signal: int) -> int:
+        return max(0, min(255, 128 + signal))
+
+
+class Secret(Generic[T]):
+    """Sensitive value wrapper that redacts itself in `repr`, `str`, and `--print-config`."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: T) -> None:
+        self._value = value
+
+    def expose(self) -> T:
+        return self._value
+
+    def into_inner(self) -> T:
+        return self._value
+
+    def __repr__(self) -> str:
+        return '"<redacted>"'
+
+    def __str__(self) -> str:
+        return "<redacted>"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Secret):
+            return bool(self._value == other._value)
+        return False
+
+    def __hash__(self) -> int:
+        return hash(self._value)
+
+
+class Path(os.PathLike[str]):
+    """Filesystem path resolved relative to the config file or cwd where it was written."""
+
+    __slots__ = ("_path",)
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self._path = pathlib.Path(path)
+
+    def as_path(self) -> pathlib.Path:
+        return self._path
+
+    def __fspath__(self) -> str:
+        return os.fspath(self._path)
+
+    def __str__(self) -> str:
+        return str(self._path)
+
+    def __repr__(self) -> str:
+        return f"Path({str(self._path)!r})"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Path):
+            return self._path == other._path
+        if isinstance(other, (pathlib.Path, str)):
+            return self._path == pathlib.Path(other)
+        return False
+
+    def __hash__(self) -> int:
+        return hash(self._path)
+
+
+@dataclass(frozen=True)
+class Written:
+    """Raw string paired with the base folder where it was written."""
+
+    text: str
+    folder: pathlib.Path | None = None
+
+    def resolve(self) -> pathlib.Path:
+        if self.folder is not None:
+            return self.folder / self.text
+        return pathlib.Path(self.text)
+
+
+class LogLevel(Enum):
+    """Standard verbosity / log level ordered from silent to trace."""
+
+    QUIET = "quiet"
+    ERROR = "error"
+    WARN = "warn"
+    INFO = "info"
+    DEBUG = "debug"
+    TRACE = "trace"
+
+    def _rank(self) -> int:
+        return _LOG_ORDER[self]
+
+    def __lt__(self, other: LogLevel) -> bool:
+        return self._rank() < other._rank()
+
+    def __le__(self, other: LogLevel) -> bool:
+        return self._rank() <= other._rank()
+
+    def __gt__(self, other: LogLevel) -> bool:
+        return self._rank() > other._rank()
+
+    def __ge__(self, other: LogLevel) -> bool:
+        return self._rank() >= other._rank()
+
+
+_LOG_ORDER = {
+    LogLevel.QUIET: 0,
+    LogLevel.ERROR: 1,
+    LogLevel.WARN: 2,
+    LogLevel.INFO: 3,
+    LogLevel.DEBUG: 4,
+    LogLevel.TRACE: 5,
+}
+
+
+@dataclass(frozen=True)
+class Verbosity:
+    """Standard verbosity option pack (`-v`/`--verbose`, `-q`/`--quiet`, `--verbosity`)."""
+
+    level: LogLevel = LogLevel.WARN
+
+
+class Color(Enum):
+    """Standard terminal color preference (`auto`, `always`, `never`)."""
+
+    AUTO = "auto"
+    ALWAYS = "always"
+    NEVER = "never"
+
+    def use_color(
+        self,
+        is_terminal: bool,
+        env: Mapping[str, str] | None = None,
+    ) -> bool:
+        if self is Color.ALWAYS:
+            return True
+        if self is Color.NEVER:
+            return False
+        lookup = os.environ if env is None else env
+        if lookup.get("NO_COLOR"):
+            return False
+        if lookup.get("CLICOLOR_FORCE") not in (None, "", "0"):
+            return True
+        if lookup.get("CLICOLOR") == "0":
+            return False
+        if lookup.get("TERM") == "dumb":
+            return False
+        return is_terminal
+
+
+class Format(Enum):
+    """Standard output format preference (`text`, `json`)."""
+
+    TEXT = "text"
+    JSON = "json"
+
+
+@dataclass(frozen=True)
+class Discover:
+    """Opt-in configuration file auto-discovery layers."""
+
+    system: bool = False
+    user: bool = False
+    walk_up: bool = False
+    local: bool = False
+
+    def to_schema(self) -> dict[str, bool]:
+        return {
+            "system": self.system,
+            "user": self.user,
+            "walk_up": self.walk_up,
+            "local": self.local,
+        }
+
+
+@dataclass(frozen=True)
+class Meta:
+    """Built-in CLI meta-flag customization (prefix, renames, disables)."""
+
+    prefix: str | bool | None = None
+    help: str | None = None
+    short_help: bool = True
+    version: str | None = None
+    short_version: bool = True
+    config: str | bool | None = None
+    short_config: bool = True
+    no_config: str | bool | None = None
+    unset: str | bool | None = None
+    interactive: str | bool | None = None
+    no_interactive: str | bool | None = None
+    print_config: str | bool | None = None
+    print_default_config: str | bool | None = None
+    completions: str | bool | None = None
+
+    def to_schema(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "short_help": self.short_help,
+            "short_version": self.short_version,
+            "short_config": self.short_config,
+        }
+        for key in (
+            "prefix",
+            "help",
+            "version",
+            "config",
+            "no_config",
+            "unset",
+            "interactive",
+            "no_interactive",
+            "print_config",
+            "print_default_config",
+            "completions",
+        ):
+            val = getattr(self, key)
+            if val is not None:
+                out[key] = val
+        return out
+
+
+@dataclass(frozen=True)
+class Opt:
+    """Field-level `clic` metadata attached via `Annotated[T, clic.opt(...)]`."""
+
+    short: str | None = None
+    long: str | None = None
+    doc: str = ""
+    positional: bool = False
+    subcommand: bool = False
+    flatten: bool = False
+    count: bool = False
+    env: str | None = None
+    no_env: bool = False
+    prompt: bool | str = False
+    no_prompt: bool = False
+    cli_only: bool = False
+    config_only: bool = False
+    env_only: bool = False
+    no_cli: bool = False
+    no_config: bool = False
+    allow_cli: bool = False
+    min: int | float | None = None
+    max: int | float | None = None
+    non_empty: bool = False
+    validate: Callable[[Any], Any] | None = None
+    conflicts_with: tuple[str, ...] = ()
+    requires: tuple[str, ...] = ()
+    hidden: bool = False
+    bits: str | None = None
+
+
+def opt(
+    *,
+    short: str | None = None,
+    long: str | None = None,
+    doc: str = "",
+    positional: bool = False,
+    subcommand: bool = False,
+    flatten: bool = False,
+    count: bool = False,
+    env: str | None = None,
+    no_env: bool = False,
+    prompt: bool | str = False,
+    no_prompt: bool = False,
+    cli_only: bool = False,
+    config_only: bool = False,
+    env_only: bool = False,
+    no_cli: bool = False,
+    no_config: bool = False,
+    allow_cli: bool = False,
+    min: int | float | None = None,
+    max: int | float | None = None,
+    non_empty: bool = False,
+    validate: Callable[[Any], Any] | None = None,
+    conflicts_with: str | Sequence[str] = (),
+    requires: str | Sequence[str] = (),
+    hidden: bool = False,
+    bits: str | None = None,
+) -> Opt:
+    """Constructs field metadata for `Annotated[T, clic.opt(...)]`."""
+
+    def _norm(items: str | Sequence[str]) -> tuple[str, ...]:
+        if isinstance(items, str):
+            return (items,)
+        return tuple(items)
+
+    return Opt(
+        short=short,
+        long=long,
+        doc=doc,
+        positional=positional,
+        subcommand=subcommand,
+        flatten=flatten,
+        count=count,
+        env=env,
+        no_env=no_env,
+        prompt=prompt,
+        no_prompt=no_prompt,
+        cli_only=cli_only,
+        config_only=config_only,
+        env_only=env_only,
+        no_cli=no_cli,
+        no_config=no_config,
+        allow_cli=allow_cli,
+        min=min,
+        max=max,
+        non_empty=non_empty,
+        validate=validate,
+        conflicts_with=_norm(conflicts_with),
+        requires=_norm(requires),
+        hidden=hidden,
+        bits=bits,
+    )
+
+
+@dataclass(frozen=True)
+class Issue:
+    """One diagnostic collected during parsing or validation."""
+
+    kind: str
+    message: str
+    origin: str | None = None
+    path: tuple[str, ...] = ()
+    line: str | None = None
+
+    def format_display(self) -> str:
+        parts: list[str] = []
+        if self.origin:
+            parts.append(f"{self.origin}:")
+        if self.path:
+            parts.append(f"`{'.'.join(self.path)}`:")
+        parts.append(self.message)
+        out = " ".join(parts)
+        if self.line:
+            out += f"\n  {self.line}"
+        return out
+
+
+class ClicError(Exception):
+    """Structured error raised by `clic` parsing and validation."""
+
+    def __init__(
+        self,
+        kind: str,
+        exit_code: int,
+        message: str,
+        issues: Sequence[Issue] = (),
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.exit_code = exit_code
+        self.message = message
+        self.issues = tuple(issues)
+
+
+@dataclass(frozen=True)
+class Parsed(Generic[T]):
+    """Successful parse result containing the typed value, loaded files, and warnings."""
+
+    value: T
+    files: tuple[pathlib.Path, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Run(Generic[T]):
+    """Pure outcome indicating parsing succeeded and the application should run."""
+
+    parsed: Parsed[T]
+
+    @property
+    def value(self) -> T:
+        return self.parsed.value
+
+    @property
+    def files(self) -> tuple[pathlib.Path, ...]:
+        return self.parsed.files
+
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        return self.parsed.warnings
+
+
+@dataclass(frozen=True)
+class Exit:
+    """Pure outcome for built-in meta-actions (`--help`, `--version`, `--print-config`, etc.)."""
+
+    stdout: str
+    code: int = exit.OK
+
+
+Outcome = Run[T] | Exit
+
+
+def ordered(named: Mapping[str, T], order: Sequence[str] | None) -> list[T]:
+    """Orders entries from `named` according to `order`, omitting unlisted entries."""
+    if order is None:
+        if len(named) > 1:
+            names = "`, `".join(sorted(named.keys()))
+            msg = f"`{names}` are several, and nothing says their order"
+            raise ClicError("order", exit.ERROR, msg, [Issue("order", msg)])
+        return list(named.values())
+
+    remaining = dict(named)
+    seen: set[str] = set()
+    out: list[T] = []
+    for name in order:
+        if name in remaining:
+            out.append(remaining.pop(name))
+            seen.add(name)
+        elif name in seen:
+            msg = f"`{name}` is in the order twice"
+            raise ClicError("order", exit.ERROR, msg, [Issue("order", msg)])
+        else:
+            msg = f"`{name}` is in the order, and nothing has that name"
+            raise ClicError("order", exit.ERROR, msg, [Issue("order", msg)])
+    return out
