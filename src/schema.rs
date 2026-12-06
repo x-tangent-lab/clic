@@ -33,7 +33,10 @@ impl EnvPrefix {
                     .collect();
                 (!prefix.is_empty()).then_some(prefix)
             }
-            Self::Custom(prefix) => (!prefix.is_empty()).then(|| prefix.to_owned()),
+            Self::Custom(prefix) => {
+                let trimmed = prefix.trim_end_matches('_');
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
             Self::Disabled => None,
         }
     }
@@ -46,7 +49,7 @@ pub struct Discover {
     pub system: bool,
     /// `$XDG_CONFIG_HOME/<name>/config.<ext>` (fallback `~/.config/<name>/config.<ext>`)
     pub user: bool,
-    /// Ancestor directories from filesystem/repo root down to cwd.
+    /// Ancestor directories from filesystem root down to cwd.
     pub walk_up: bool,
     /// `./<config_name>.<ext>` in the working directory.
     pub local: bool,
@@ -80,6 +83,10 @@ pub struct MetaConfig {
     pub short_config: bool,
     /// Whether `-V` is bound alongside `--version`.
     pub short_version: bool,
+    /// Whether `-h` is bound alongside `--help`.
+    pub short_help: bool,
+    /// Whether `--unset` is enabled.
+    pub unset: bool,
     /// Whether `--print-config` and `--print-default-config` are enabled.
     pub print_config: bool,
     /// Whether `--completions` is enabled.
@@ -89,15 +96,18 @@ pub struct MetaConfig {
 }
 
 impl MetaConfig {
-    /// Standard default built-in flags (all enabled, unprefixed).
+    /// Standard default built-in flags (unprefixed; `completions` and
+    /// `interactive` track their Cargo features).
     pub const DEFAULT: Self = Self {
         prefix: None,
         config_flag: Some("config"),
         short_config: true,
         short_version: true,
+        short_help: true,
+        unset: true,
         print_config: true,
-        completions: true,
-        interactive: true,
+        completions: cfg!(feature = "completions"),
+        interactive: cfg!(feature = "interactive"),
     };
 
     /// Returns the effective CLI long flag name (without leading `--`) for a
@@ -112,7 +122,12 @@ impl MetaConfig {
 
     /// `const`-compatible check for whether `flag` (without leading `--`)
     /// matches any active built-in long flag.
-    pub const fn has_builtin_long(&self, has_version: bool, flag: &str) -> bool {
+    pub const fn has_builtin_long(
+        &self,
+        has_version: bool,
+        has_discover: bool,
+        flag: &str,
+    ) -> bool {
         if str_eq(flag, "help") {
             return true;
         }
@@ -124,7 +139,10 @@ impl MetaConfig {
         {
             return true;
         }
-        if str_eq_meta(flag, self.prefix, "no-config") || str_eq_meta(flag, self.prefix, "unset") {
+        if has_discover && str_eq_meta(flag, self.prefix, "no-config") {
+            return true;
+        }
+        if self.unset && str_eq_meta(flag, self.prefix, "unset") {
             return true;
         }
         if self.interactive
@@ -148,7 +166,7 @@ impl MetaConfig {
     /// `const`-compatible check for whether `short` matches any active built-in
     /// short flag.
     pub const fn has_builtin_short(&self, has_version: bool, short: char) -> bool {
-        if short == 'h' {
+        if self.short_help && short == 'h' {
             return true;
         }
         if has_version && self.short_version && short == 'V' {
@@ -161,7 +179,7 @@ impl MetaConfig {
     }
 
     /// All active built-in long flag names (without leading `--`).
-    pub fn active_long_flags(&self, has_version: bool) -> Vec<String> {
+    pub fn active_long_flags(&self, has_version: bool, has_discover: bool) -> Vec<String> {
         let mut flags = vec!["help".to_owned()];
         if has_version {
             flags.push("version".to_owned());
@@ -169,8 +187,12 @@ impl MetaConfig {
         if let Some(config) = self.config_flag {
             flags.push(config.to_owned());
         }
-        flags.push(self.meta_flag("no-config"));
-        flags.push(self.meta_flag("unset"));
+        if has_discover {
+            flags.push(self.meta_flag("no-config"));
+        }
+        if self.unset {
+            flags.push(self.meta_flag("unset"));
+        }
         if self.interactive {
             flags.push(self.meta_flag("interactive"));
             flags.push(self.meta_flag("no-interactive"));
@@ -187,7 +209,10 @@ impl MetaConfig {
 
     /// All active built-in short flag characters.
     pub fn active_short_flags(&self, has_version: bool) -> Vec<char> {
-        let mut shorts = vec!['h'];
+        let mut shorts = Vec::new();
+        if self.short_help {
+            shorts.push('h');
+        }
         if has_version && self.short_version {
             shorts.push('V');
         }
@@ -342,6 +367,7 @@ pub enum TypeSpec {
     String,
     Path,
     Written,
+    Optional(&'static TypeSpec),
     Secret(&'static TypeSpec),
     List(&'static TypeSpec),
     Map(&'static TypeSpec),
@@ -360,6 +386,7 @@ impl TypeSpec {
             Self::Char => "char",
             Self::String => "string",
             Self::Path | Self::Written => "path",
+            Self::Optional(inner) => inner.label(),
             Self::Secret(_) => "secret",
             Self::List(_) => "list",
             Self::Map(_) => "map",
@@ -369,19 +396,119 @@ impl TypeSpec {
         }
     }
 
-    /// Whether this type is a boolean flag (accepts `--flag` / `--no-flag`).
-    pub const fn is_bool(&self) -> bool {
-        matches!(self, Self::Bool)
+    /// Strips any outer [`TypeSpec::Secret`] wrappers.
+    pub const fn unwrap_secret(&self) -> &Self {
+        let mut cur = self;
+        while let Self::Secret(inner) = cur {
+            cur = inner;
+        }
+        cur
     }
 
-    /// Whether this type is a secret wrapper.
+    /// Strips any outer [`TypeSpec::Optional`] and [`TypeSpec::Secret`] wrappers.
+    pub const fn unwrap_wrappers(&self) -> &Self {
+        let mut cur = self;
+        loop {
+            match cur {
+                Self::Optional(inner) | Self::Secret(inner) => cur = inner,
+                _ => return cur,
+            }
+        }
+    }
+
+    /// Whether the outermost type is [`TypeSpec::Optional`].
+    pub const fn is_optional(&self) -> bool {
+        matches!(self, Self::Optional(_))
+    }
+
+    /// Whether this type is a boolean flag (accepts `--flag` / `--no-flag`).
+    pub const fn is_bool(&self) -> bool {
+        matches!(self.unwrap_wrappers(), Self::Bool)
+    }
+
+    /// Whether this type is a list (`Vec<T>` or `Option<Vec<T>>`).
+    pub const fn is_list(&self) -> bool {
+        matches!(self.unwrap_wrappers(), Self::List(_))
+    }
+
+    /// Whether this type is directly wrapped in [`TypeSpec::Secret`] (or
+    /// `Option<Secret<T>>`).
     pub const fn is_secret(&self) -> bool {
-        matches!(self, Self::Secret(_))
+        match self {
+            Self::Secret(_) => true,
+            Self::Optional(inner) => inner.is_secret(),
+            _ => false,
+        }
+    }
+
+    /// Whether this type contains a [`TypeSpec::Secret`] anywhere inside it
+    /// (including `Vec<Secret<T>>`, tuples, structs, maps, and enum payloads).
+    pub const fn contains_secret(&self) -> bool {
+        match self {
+            Self::Secret(_) => true,
+            Self::Optional(inner) | Self::List(inner) | Self::Map(inner) => inner.contains_secret(),
+            Self::Tuple(elems) => {
+                let mut i = 0;
+                while i < elems.len() {
+                    if elems[i].contains_secret() {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+            Self::Struct(fields) => {
+                let mut i = 0;
+                while i < fields.len() {
+                    if fields[i].secret || fields[i].type_spec.contains_secret() {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+            Self::Enum(variants) => {
+                let mut i = 0;
+                while i < variants.len() {
+                    if let Some(payload) = variants[i].payload
+                        && payload.contains_secret()
+                    {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether inline structured syntax (`{...}` / `[...]`) should be parsed
+    /// for CLI and environment values targeting this type.
+    pub const fn expects_structured_inline(&self) -> bool {
+        match self.unwrap_wrappers() {
+            Self::List(_) | Self::Map(_) | Self::Tuple(_) | Self::Struct(_) => true,
+            Self::Enum(variants) => {
+                let mut i = 0;
+                while i < variants.len() {
+                    if variants[i].payload.is_some() {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+            Self::Custom(name) => str_eq(name, "value"),
+            _ => false,
+        }
     }
 }
 
+/// Full typed parser and validator callback stored on [`FieldSpec::validator`].
+pub type FieldValidator = fn(&crate::tree::Entry) -> Result<(), String>;
+
 /// Complete specification of one field on a struct or subcommand.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct FieldSpec {
     /// Canonical `snake_case` config key name.
     pub name: &'static str,
@@ -405,11 +532,39 @@ pub struct FieldSpec {
     pub constraints: &'static [Constraint],
     pub conflicts_with: &'static [&'static str],
     pub requires: &'static [&'static str],
+    /// Optional full typed parser + validator callback invoked during
+    /// interactive prompting for parity with final materialization.
+    pub validator: Option<FieldValidator>,
+}
+
+impl PartialEq for FieldSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.long == other.long
+            && self.short == other.short
+            && self.doc == other.doc
+            && self.type_spec == other.type_spec
+            && self.required == other.required
+            && self.default_display == other.default_display
+            && self.positional == other.positional
+            && self.variadic == other.variadic
+            && self.countable == other.countable
+            && self.env == other.env
+            && self.source == other.source
+            && self.prompt == other.prompt
+            && self.secret == other.secret
+            && self.allow_cli == other.allow_cli
+            && self.hidden == other.hidden
+            && self.constraints == other.constraints
+            && self.conflicts_with == other.conflicts_with
+            && self.requires == other.requires
+    }
 }
 
 impl FieldSpec {
     /// Blank placeholder used by `#[derive(Clic)]` when concatenating flattened
     /// field slices in a `const` array.
+    #[doc(hidden)]
     pub const PLACEHOLDER: Self = Self {
         name: "",
         long: "",
@@ -430,18 +585,63 @@ impl FieldSpec {
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     };
+
+    /// Whether this field should be advertised as a CLI flag in `--help`,
+    /// completions, and typo suggestions (secrets without `allow_cli` are
+    /// hidden from CLI advertising).
+    pub const fn advertises_on_cli(&self) -> bool {
+        !self.hidden
+            && self.source.exposes_on_cli()
+            && (!(self.secret || self.type_spec.is_secret()) || self.allow_cli)
+    }
+}
+
+/// Compile-time check that no positional field follows a variadic positional
+/// field within a single struct or enum variant scope.
+#[doc(hidden)]
+pub const fn assert_valid_positionals(fields: &[FieldSpec]) {
+    let mut variadic_seen = false;
+    let mut i = 0;
+    while i < fields.len() {
+        let field = &fields[i];
+        if field.positional {
+            if variadic_seen {
+                panic!("clic: a positional argument cannot follow a variadic positional");
+            }
+            if field.variadic {
+                variadic_seen = true;
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Compile-time validation invoked by `#[derive(Clic)]` when constructing
 /// `<T as Clic>::SPEC`. Panics at compile time on built-in flag collisions,
-/// duplicate flags, global/subcommand shadowing, duplicate subcommands, or
-/// invalid positional order.
+/// duplicate flags or keys, global/subcommand shadowing, duplicate subcommands,
+/// unknown `conflicts_with`/`requires` targets, or invalid positional order.
+#[doc(hidden)]
 pub const fn assert_valid_spec(spec: &CommandSpec) {
     let has_version = spec.version.is_some();
-    const_check_scope(spec.fields, &spec.meta, has_version, &ScopeChain::Empty);
+    let has_discover = spec.discover.any();
+    const_check_scope(
+        spec.fields,
+        spec.subcommands,
+        &spec.meta,
+        has_version,
+        has_discover,
+        &ScopeChain::Empty,
+    );
     let root_chain = ScopeChain::Cons(spec.fields, &ScopeChain::Empty);
-    const_check_subcommands(spec.subcommands, &spec.meta, has_version, &root_chain);
+    const_check_subcommands(
+        spec.subcommands,
+        &spec.meta,
+        has_version,
+        has_discover,
+        &root_chain,
+    );
 }
 
 enum ScopeChain<'a> {
@@ -489,32 +689,60 @@ impl<'a> ScopeChain<'a> {
 
 const fn const_check_scope(
     fields: &[FieldSpec],
+    subcommands: &[SubcommandSpec],
     meta: &MetaConfig,
     has_version: bool,
+    has_discover: bool,
     parents: &ScopeChain<'_>,
 ) {
-    let mut variadic_seen = false;
+    assert_valid_positionals(fields);
     let mut i = 0;
     while i < fields.len() {
         let field = &fields[i];
-        if field.positional {
-            if variadic_seen {
-                panic!("clic: a positional argument cannot follow a variadic positional");
+
+        // Config key uniqueness (across own + flattened fields and subcommand sections).
+        let mut k = 0;
+        while k < i {
+            if str_eq(fields[k].name, field.name) {
+                panic!("clic: duplicate field/config key name in command scope");
             }
-            if field.variadic {
-                variadic_seen = true;
-            }
+            k += 1;
         }
+        let mut s = 0;
+        while s < subcommands.len() {
+            if str_eq(subcommands[s].config_key, field.name) {
+                panic!("clic: field name collides with a subcommand config section name");
+            }
+            s += 1;
+        }
+
+        // Validate `conflicts_with` and `requires` target existing fields in this scope.
+        let mut c = 0;
+        while c < field.conflicts_with.len() {
+            if !scope_has_field_name(fields, field.conflicts_with[c]) {
+                panic!("clic: `conflicts_with` references an unknown field in this scope");
+            }
+            c += 1;
+        }
+        let mut r = 0;
+        while r < field.requires.len() {
+            if !scope_has_field_name(fields, field.requires[r]) {
+                panic!("clic: `requires` references an unknown field in this scope");
+            }
+            r += 1;
+        }
+
         if field.source.exposes_on_cli() {
             if !field.positional && !field.long.is_empty() {
-                if meta.has_builtin_long(has_version, field.long) {
+                if meta.has_builtin_long(has_version, has_discover, field.long) {
                     panic!(
                         "clic: CLI flag collides with a built-in flag; enable #[clic(meta_prefix)], \
                          rename the flag with #[clic(long = \"...\")], mark #[clic(config_only)], \
                          or disable that built-in"
                     );
                 }
-                if field.type_spec.is_bool() && has_builtin_negated(meta, field.long) {
+                if field.type_spec.is_bool() && has_builtin_negated(meta, has_discover, field.long)
+                {
                     panic!(
                         "clic: boolean flag's `--no-<flag>` negation collides with a built-in flag; \
                          enable #[clic(meta_prefix)], rename with #[clic(long = \"...\")], \
@@ -525,13 +753,20 @@ const fn const_check_scope(
                     panic!("clic: subcommand option shadows a global option");
                 }
                 let mut j = 0;
-                while j < i {
-                    let prev = &fields[j];
-                    if !prev.positional
-                        && prev.source.exposes_on_cli()
-                        && str_eq(prev.long, field.long)
-                    {
-                        panic!("clic: duplicate CLI long flag in command scope");
+                while j < fields.len() {
+                    if j != i {
+                        let other = &fields[j];
+                        if !other.positional && other.source.exposes_on_cli() {
+                            if j < i && str_eq(other.long, field.long) {
+                                panic!("clic: duplicate CLI long flag in command scope");
+                            }
+                            if field.type_spec.is_bool() && str_eq_no_prefix(other.long, field.long)
+                            {
+                                panic!(
+                                    "clic: boolean flag's `--no-<flag>` negation collides with another CLI flag"
+                                );
+                            }
+                        }
                     }
                     j += 1;
                 }
@@ -564,10 +799,22 @@ const fn const_check_scope(
     }
 }
 
+const fn scope_has_field_name(fields: &[FieldSpec], name: &str) -> bool {
+    let mut i = 0;
+    while i < fields.len() {
+        if str_eq(fields[i].name, name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 const fn const_check_subcommands(
     subcommands: &[SubcommandSpec],
     meta: &MetaConfig,
     has_version: bool,
+    has_discover: bool,
     parents: &ScopeChain<'_>,
 ) {
     let mut i = 0;
@@ -582,21 +829,60 @@ const fn const_check_subcommands(
             }
             j += 1;
         }
-        const_check_scope(sub.fields, meta, has_version, parents);
+        const_check_scope(
+            sub.fields,
+            sub.subcommands,
+            meta,
+            has_version,
+            has_discover,
+            parents,
+        );
         let next_chain = ScopeChain::Cons(sub.fields, parents);
-        const_check_subcommands(sub.subcommands, meta, has_version, &next_chain);
+        const_check_subcommands(
+            sub.subcommands,
+            meta,
+            has_version,
+            has_discover,
+            &next_chain,
+        );
         i += 1;
     }
 }
 
-const fn has_builtin_negated(meta: &MetaConfig, base: &str) -> bool {
-    if meta.prefix.is_some() {
+const fn has_builtin_negated(meta: &MetaConfig, has_discover: bool, base: &str) -> bool {
+    if let Some(cfg) = meta.config_flag
+        && str_eq_no_prefix(cfg, base)
+    {
+        return true;
+    }
+    if let Some(prefix) = meta.prefix
+        && !prefix.is_empty()
+    {
         return false;
     }
-    if str_eq(base, "config") {
+    if has_discover && str_eq(base, "config") {
         return true;
     }
     meta.interactive && str_eq(base, "interactive")
+}
+
+const fn str_eq_no_prefix(flag: &str, base: &str) -> bool {
+    let f = flag.as_bytes();
+    let b = base.as_bytes();
+    if f.len() != 3 + b.len() {
+        return false;
+    }
+    if f[0] != b'n' || f[1] != b'o' || f[2] != b'-' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if f[3 + i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 const fn str_eq(a: &str, b: &str) -> bool {
@@ -652,9 +938,10 @@ const fn str_eq_meta(flag: &str, prefix: Option<&str>, base: &str) -> bool {
 pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
     let mut issues = Vec::new();
     let has_version = spec.version.is_some();
+    let has_discover = spec.discover.any();
     let builtin_longs: BTreeSet<String> = spec
         .meta
-        .active_long_flags(has_version)
+        .active_long_flags(has_version, has_discover)
         .into_iter()
         .collect();
     let builtin_shorts: BTreeSet<char> = spec
@@ -668,6 +955,7 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
     check_scope(
         spec.name,
         spec.fields,
+        spec.subcommands,
         &builtin_longs,
         &builtin_shorts,
         &BTreeSet::new(),
@@ -697,6 +985,7 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
 fn check_scope(
     scope: &str,
     fields: &[FieldSpec],
+    subcommands: &[SubcommandSpec],
     builtin_longs: &BTreeSet<String>,
     builtin_shorts: &BTreeSet<char>,
     parent_longs: &BTreeSet<String>,
@@ -705,8 +994,54 @@ fn check_scope(
     seen_shorts: &mut BTreeSet<char>,
     issues: &mut Vec<Issue>,
 ) {
+    let mut seen_names = BTreeSet::new();
+    let sub_keys: BTreeSet<&str> = subcommands.iter().map(|s| s.config_key).collect();
+    let all_field_names: BTreeSet<&str> = fields.iter().map(|f| f.name).collect();
+    let all_cli_longs: BTreeSet<&str> = fields
+        .iter()
+        .filter(|f| !f.positional && f.source.exposes_on_cli() && !f.long.is_empty())
+        .map(|f| f.long)
+        .collect();
+
     let mut variadic_seen = false;
     for field in fields {
+        if !seen_names.insert(field.name) {
+            issues.push(Issue::new(
+                ErrorKind::Usage,
+                format!("`{scope}`: duplicate field/config key `{}`", field.name),
+            ));
+        }
+        if sub_keys.contains(field.name) {
+            issues.push(Issue::new(
+                ErrorKind::Usage,
+                format!(
+                    "`{scope}`: field `{}` collides with subcommand config section `{}`",
+                    field.name, field.name
+                ),
+            ));
+        }
+        for other in field.conflicts_with {
+            if !all_field_names.contains(other) {
+                issues.push(Issue::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "`{scope}`: field `{}` `conflicts_with` references unknown field `{other}`",
+                        field.name
+                    ),
+                ));
+            }
+        }
+        for needed in field.requires {
+            if !all_field_names.contains(needed) {
+                issues.push(Issue::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "`{scope}`: field `{}` `requires` references unknown field `{needed}`",
+                        field.name
+                    ),
+                ));
+            }
+        }
         if field.positional {
             if variadic_seen {
                 issues.push(Issue::new(
@@ -759,6 +1094,14 @@ fn check_scope(
                             field.name
                         ),
                     ));
+                } else if all_cli_longs.contains(negated.as_str()) {
+                    issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{scope}`: boolean field `{}` (`--{negated}`) collides with option `--{negated}`",
+                            field.name
+                        ),
+                    ));
                 }
             }
         }
@@ -796,8 +1139,9 @@ fn check_subcommands(
     issues: &mut Vec<Issue>,
 ) {
     let mut names = BTreeSet::new();
+    let mut keys = BTreeSet::new();
     for sub in subcommands {
-        if !names.insert(sub.name) {
+        if !names.insert(sub.name) || !keys.insert(sub.config_key) {
             issues.push(Issue::new(
                 ErrorKind::Usage,
                 format!("`{parent_scope}`: duplicate subcommand `{}`", sub.name),
@@ -809,6 +1153,7 @@ fn check_subcommands(
         check_scope(
             &scope,
             sub.fields,
+            sub.subcommands,
             builtin_longs,
             builtin_shorts,
             parent_longs,

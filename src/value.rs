@@ -6,7 +6,7 @@
 //! - **Primitives:** `bool`, `i8`..`i128`, `isize`, `u8`..`u128`, `usize`,
 //!   `f32`, `f64`, `char`, `String`.
 //! - **Standard library:** `Option<T>`, `Box<T>`, `Vec<T>`, `BTreeMap<String, T>`,
-//!   tuples `(A, B)` and `(A, B, C)`, `PathBuf`, `IpAddr`, `Ipv4Addr`,
+//!   tuples `(A, B)` and `(A, B, C)`, `PathBuf`, `OsString`, `IpAddr`, `Ipv4Addr`,
 //!   `Ipv6Addr`, `SocketAddr`, and all `NonZero*` integers.
 //! - **`clic` wrappers:** [`Path`] (resolves relative paths against the file or
 //!   working directory where the value was written), [`Written`] (retains the
@@ -41,7 +41,7 @@
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::{
@@ -62,6 +62,8 @@ pub struct ReadCtx {
     path: Vec<String>,
     issues: Vec<Issue>,
     allow_cli_secret: bool,
+    in_secret: bool,
+    source_rules: Vec<SourceRule>,
 }
 
 impl ReadCtx {
@@ -90,6 +92,11 @@ impl ReadCtx {
         self.allow_cli_secret
     }
 
+    /// Whether the current read path is inside a secret field or [`Secret<T>`].
+    pub fn in_secret(&self) -> bool {
+        self.in_secret
+    }
+
     /// Runs `read` with `allow_cli_secret` temporarily set, restoring the
     /// previous setting afterwards.
     pub fn with_allow_cli_secret<T>(
@@ -104,10 +111,79 @@ impl ReadCtx {
         out
     }
 
-    /// Records an issue anchored at `entry` under the current path.
+    /// Runs `read` with secret redaction enabled for any diagnostics emitted
+    /// inside `read`, restoring the previous setting afterwards.
+    pub fn with_secret<T>(&mut self, secret: bool, read: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.in_secret;
+        self.in_secret = prev || secret;
+        let out = read(self);
+        self.in_secret = prev;
+        out
+    }
+
+    /// Runs `read` with `rule` pushed onto the active source-rule stack so
+    /// nested structs, maps, lists, and tuples inherit enclosing source
+    /// restrictions (`config_only`, `no_cli`, etc.).
+    pub fn with_source_rule<T>(
+        &mut self,
+        rule: SourceRule,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if rule == SourceRule::Any {
+            return read(self);
+        }
+        self.source_rules.push(rule);
+        let out = read(self);
+        self.source_rules.pop();
+        out
+    }
+
+    /// Whether any enclosing field has pushed a non-default [`SourceRule`].
+    pub(crate) fn has_active_source_rules(&self) -> bool {
+        !self.source_rules.is_empty()
+    }
+
+    /// Recursively verifies every entry inside `entry` satisfies active
+    /// enclosing source rules (used by opaque readers such as `Serde<T>`).
+    #[cfg(feature = "serde")]
+    pub(crate) fn check_tree_sources(&mut self, entry: &Entry) -> bool {
+        if self.source_rules.is_empty() {
+            return true;
+        }
+        match &entry.node {
+            Node::Table(table) => {
+                let mut ok = true;
+                for (key, child) in table {
+                    self.push(key.clone());
+                    if !self.check_tree_sources(child) {
+                        ok = false;
+                    }
+                    self.pop();
+                }
+                ok
+            }
+            Node::List(items) => {
+                let mut ok = true;
+                for item in items {
+                    if !self.check_tree_sources(item) {
+                        ok = false;
+                    }
+                }
+                ok
+            }
+            _ => self.check_source(entry, SourceRule::Any),
+        }
+    }
+
+    /// Records an issue anchored at `entry` under the current path,
+    /// suppressing source snippets and CLI values when inside a secret context.
     pub fn error(&mut self, entry: &Entry, kind: ErrorKind, message: impl Into<String>) {
-        self.issues
-            .push(entry.issue(kind, self.path.clone(), message));
+        self.issues.push(entry.issue_maybe_secret(
+            kind,
+            self.path.clone(),
+            message,
+            self.in_secret,
+        ));
     }
 
     /// Records a raw [`Issue`].
@@ -120,7 +196,12 @@ impl ReadCtx {
     pub fn missing(&mut self, container: Option<&Entry>, field: &str) {
         let message = format!("missing field `{field}`");
         let issue = match container {
-            Some(entry) => entry.issue(ErrorKind::Deserialize, self.path.clone(), message),
+            Some(entry) => entry.issue_maybe_secret(
+                ErrorKind::Deserialize,
+                self.path.clone(),
+                message,
+                self.in_secret,
+            ),
             None => Issue::new(ErrorKind::Deserialize, message).with_path(self.path.clone()),
         };
         self.issues.push(issue);
@@ -133,12 +214,29 @@ impl ReadCtx {
         if let Some(hint) = suggest(key, allowed.iter().copied()) {
             message.push_str(&format!("; did you mean `{hint}`?"));
         }
-        self.issues
-            .push(entry.issue(ErrorKind::Deserialize, self.path.clone(), message));
+        self.issues.push(entry.issue_maybe_secret(
+            ErrorKind::Deserialize,
+            self.path.clone(),
+            message,
+            self.in_secret,
+        ));
     }
 
-    /// Checks whether `entry`'s source layer is permitted by `rule`.
+    /// Checks whether `entry`'s source layer is permitted by `rule` and any
+    /// active enclosing source rules.
     pub fn check_source(&mut self, entry: &Entry, rule: SourceRule) -> bool {
+        if let Some(&violated) = self
+            .source_rules
+            .iter()
+            .find(|active| !active.allows(entry.from.kind))
+        {
+            self.error(
+                entry,
+                ErrorKind::Operation,
+                format!("must come from {}", violated.requirement()),
+            );
+            return false;
+        }
         if rule.allows(entry.from.kind) {
             true
         } else {
@@ -162,19 +260,21 @@ impl ReadCtx {
         for constraint in constraints {
             match *constraint {
                 Constraint::MinI128(min) if value < min => {
-                    self.error(
-                        entry,
-                        ErrorKind::Validation,
-                        format!("value {value} must be at least {min}"),
-                    );
+                    let msg = if self.in_secret {
+                        format!("value must be at least {min}")
+                    } else {
+                        format!("value {value} must be at least {min}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
                     ok = false;
                 }
                 Constraint::MaxI128(max) if value > max => {
-                    self.error(
-                        entry,
-                        ErrorKind::Validation,
-                        format!("value {value} must be at most {max}"),
-                    );
+                    let msg = if self.in_secret {
+                        format!("value must be at most {max}")
+                    } else {
+                        format!("value {value} must be at most {max}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
                     ok = false;
                 }
                 _ => {}
@@ -183,7 +283,8 @@ impl ReadCtx {
         ok
     }
 
-    /// Validates floating-point constraints (`MinF64`, `MaxF64`).
+    /// Validates floating-point constraints (`MinF64`, `MaxF64`, `MinI128`,
+    /// `MaxI128`). Rejects `NaN` whenever any bound is present.
     pub fn check_float_constraints(
         &mut self,
         entry: &Entry,
@@ -193,20 +294,40 @@ impl ReadCtx {
         let mut ok = true;
         for constraint in constraints {
             match *constraint {
-                Constraint::MinF64(min) if value < min => {
-                    self.error(
-                        entry,
-                        ErrorKind::Validation,
-                        format!("value {value} must be at least {min}"),
-                    );
+                Constraint::MinF64(min) if value.is_nan() || value < min => {
+                    let msg = if self.in_secret {
+                        format!("value must be at least {min}")
+                    } else {
+                        format!("value {value} must be at least {min}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
                     ok = false;
                 }
-                Constraint::MaxF64(max) if value > max => {
-                    self.error(
-                        entry,
-                        ErrorKind::Validation,
-                        format!("value {value} must be at most {max}"),
-                    );
+                Constraint::MaxF64(max) if value.is_nan() || value > max => {
+                    let msg = if self.in_secret {
+                        format!("value must be at most {max}")
+                    } else {
+                        format!("value {value} must be at most {max}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::MinI128(min) if value.is_nan() || value < min as f64 => {
+                    let msg = if self.in_secret {
+                        format!("value must be at least {min}")
+                    } else {
+                        format!("value {value} must be at least {min}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::MaxI128(max) if value.is_nan() || value > max as f64 => {
+                    let msg = if self.in_secret {
+                        format!("value must be at most {max}")
+                    } else {
+                        format!("value {value} must be at most {max}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
                     ok = false;
                 }
                 _ => {}
@@ -230,20 +351,43 @@ impl ReadCtx {
         }
     }
 
+    /// Validates declarative constraints against a fallback default value.
+    #[doc(hidden)]
+    pub fn check_default_constraints<T: CheckConstraints>(
+        &mut self,
+        value: &T,
+        constraints: &[Constraint],
+    ) -> bool {
+        let entry = Entry::new(
+            Node::Scalar(Scalar::Null),
+            crate::tree::Origin::default_origin(),
+            None,
+        );
+        value.check_constraints(&entry, constraints, self)
+    }
+
     /// Checks `conflicts_with` and `requires` cross-field constraints on a merged
-    /// table.
+    /// table, returning `false` if any violation was recorded.
+    ///
+    /// Explicit `false` booleans (e.g. `quiet = false` or `--no-tls`) and
+    /// `null` entries are treated as inactive so template defaults and negated
+    /// flags do not trigger spurious conflicts or requirements.
     pub fn check_relations(
         &mut self,
         table: &Table,
         field: &str,
         conflicts_with: &[&str],
         requires: &[&str],
-    ) {
+    ) -> bool {
         let Some(entry) = table.get(field) else {
-            return;
+            return true;
         };
+        if !entry_is_active(entry) {
+            return true;
+        }
+        let mut ok = true;
         for other in conflicts_with {
-            if table.contains_key(*other) {
+            if table.get(*other).is_some_and(entry_is_active) {
                 self.push(field);
                 self.error(
                     entry,
@@ -251,10 +395,11 @@ impl ReadCtx {
                     format!("`{field}` cannot be used together with `{other}`"),
                 );
                 self.pop();
+                ok = false;
             }
         }
         for needed in requires {
-            if !table.contains_key(*needed) {
+            if !table.get(*needed).is_some_and(entry_is_active) {
                 self.push(field);
                 self.error(
                     entry,
@@ -262,8 +407,10 @@ impl ReadCtx {
                     format!("`{field}` requires `{needed}` to be set"),
                 );
                 self.pop();
+                ok = false;
             }
         }
+        ok
     }
 
     /// Whether any issues have been collected so far.
@@ -587,8 +734,17 @@ pub trait CheckConstraints {
     ) -> bool;
 }
 
+fn entry_is_active(entry: &Entry) -> bool {
+    match &entry.node {
+        Node::Scalar(Scalar::Bool(false)) | Node::Scalar(Scalar::Null) => false,
+        Node::Typed { value, .. } if value == "false" => false,
+        _ => true,
+    }
+}
+
 /// Extracts a [`Table`] from `entry`, reporting `Syntax` for malformed inline
 /// `{...}` values and `Deserialize` for other non-table nodes.
+#[doc(hidden)]
 pub fn expect_table<'a>(entry: &'a Entry, ctx: &mut ReadCtx) -> Option<&'a Table> {
     match &entry.node {
         Node::Table(table) => Some(table),
@@ -613,25 +769,30 @@ pub fn expect_table<'a>(entry: &'a Entry, ctx: &mut ReadCtx) -> Option<&'a Table
 /// Verifies every key in `table` belongs to `fields` or `subcommands`,
 /// silently ignoring sibling subcommand sections and recording unknown keys
 /// with nearest-match suggestions.
+#[doc(hidden)]
 pub fn check_unknown_keys(
     table: &Table,
     fields: &[FieldSpec],
     subcommands: &[SubcommandSpec],
     ctx: &mut ReadCtx,
 ) {
-    let mut allowed: Vec<&str> = Vec::with_capacity(fields.len() + subcommands.len());
-    for field in fields {
-        allowed.push(field.name);
-    }
-    for sub in subcommands {
-        allowed.push(sub.config_key);
-    }
+    let mut allowed: Option<Vec<&str>> = None;
     for (key, entry) in table {
         let is_known =
             fields.iter().any(|f| f.name == key) || subcommands.iter().any(|s| s.config_key == key);
         if !is_known {
+            let allowed_slice = allowed.get_or_insert_with(|| {
+                let mut list = Vec::with_capacity(fields.len() + subcommands.len());
+                for field in fields {
+                    list.push(field.name);
+                }
+                for sub in subcommands {
+                    list.push(sub.config_key);
+                }
+                list
+            });
             ctx.push(key.clone());
-            ctx.unknown_key(entry, key, &allowed);
+            ctx.unknown_key(entry, key, allowed_slice);
             ctx.pop();
         }
     }
@@ -639,6 +800,7 @@ pub fn check_unknown_keys(
 
 /// Extracts the variant name and optional payload entry for a `#[derive(Clic)]`
 /// value enum (accepting either `"variant"` or `{ variant = payload }`).
+#[doc(hidden)]
 pub fn extract_enum_variant<'a>(
     entry: &'a Entry,
     expected: &str,
@@ -697,6 +859,68 @@ pub fn extract_enum_variant<'a>(
     }
 }
 
+/// Shared unit-enum reader accepting a string or a single-key empty table,
+/// propagating inline `{...}` syntax errors and attaching nearest-match
+/// suggestions on unknown variants.
+pub(crate) fn read_unit_enum<T>(
+    entry: &Entry,
+    expected: &str,
+    variants: &[VariantSpec],
+    parse: impl Fn(&str) -> Option<T>,
+    ctx: &mut ReadCtx,
+) -> Option<T> {
+    match &entry.node {
+        Node::Scalar(Scalar::String(raw)) | Node::Typed { value: raw, .. } => {
+            if let Node::Typed {
+                value,
+                parse_error: Some(err),
+            } = &entry.node
+                && value.starts_with('{')
+            {
+                ctx.error(entry, ErrorKind::Syntax, err.clone());
+                return None;
+            }
+            match parse(raw) {
+                Some(v) => Some(v),
+                None => {
+                    unknown_variant_error(entry, raw, expected, variants, ctx);
+                    None
+                }
+            }
+        }
+        Node::Table(table) => {
+            if table.len() != 1 {
+                ctx.error(
+                    entry,
+                    ErrorKind::Deserialize,
+                    format!(
+                        "expected a single variant key for {expected}, found {} keys",
+                        table.len()
+                    ),
+                );
+                return None;
+            }
+            let (variant, payload) = table.iter().next()?;
+            let Some(val) = parse(variant) else {
+                unknown_variant_error(payload, variant, expected, variants, ctx);
+                return None;
+            };
+            check_unit_variant_payload(entry, Some(payload), variant, ctx).then_some(val)
+        }
+        other => {
+            ctx.error(
+                entry,
+                ErrorKind::Deserialize,
+                format!(
+                    "invalid type: {}, expected {expected} (string or single-key table)",
+                    other.type_name()
+                ),
+            );
+            None
+        }
+    }
+}
+
 fn unknown_variant_error(
     entry: &Entry,
     raw: &str,
@@ -705,18 +929,24 @@ fn unknown_variant_error(
     ctx: &mut ReadCtx,
 ) {
     let names: Vec<&str> = variants.iter().map(|v| v.name).collect();
-    let mut message = format!(
-        "unknown {expected} `{raw}` (expected one of: {})",
-        names.join(", ")
-    );
-    if let Some(hint) = suggest(raw, names.iter().copied()) {
-        message.push_str(&format!("; did you mean `{hint}`?"));
-    }
+    let message = if ctx.in_secret() {
+        format!("unknown {expected} (expected one of: {})", names.join(", "))
+    } else {
+        let mut msg = format!(
+            "unknown {expected} `{raw}` (expected one of: {})",
+            names.join(", ")
+        );
+        if let Some(hint) = suggest(raw, names.iter().copied()) {
+            msg.push_str(&format!("; did you mean `{hint}`?"));
+        }
+        msg
+    };
     ctx.error(entry, ErrorKind::Deserialize, message);
 }
 
 /// Validates that a unit enum variant carries either no payload or an empty
 /// table (`{ variant = {} }`).
+#[doc(hidden)]
 pub fn check_unit_variant_payload(
     entry: &Entry,
     payload: Option<&Entry>,
@@ -750,11 +980,12 @@ where
     match raw.parse::<T>() {
         Ok(value) => Some(value),
         Err(error) => {
-            ctx.error(
-                entry,
-                ErrorKind::Deserialize,
-                format!("invalid {expected} {raw:?}: {error}"),
-            );
+            let msg = if ctx.in_secret() {
+                format!("invalid {expected}: {error}")
+            } else {
+                format!("invalid {expected} {raw:?}: {error}")
+            };
+            ctx.error(entry, ErrorKind::Deserialize, msg);
             None
         }
     }
@@ -803,11 +1034,12 @@ impl Value for bool {
             Node::Typed { value, .. } => match value.parse::<bool>() {
                 Ok(parsed) => Some(parsed),
                 Err(_) => {
-                    ctx.error(
-                        entry,
-                        ErrorKind::Deserialize,
-                        format!("invalid value: string {value:?}, expected bool"),
-                    );
+                    let msg = if ctx.in_secret() {
+                        "invalid value, expected bool".to_owned()
+                    } else {
+                        format!("invalid value: string {value:?}, expected bool")
+                    };
+                    ctx.error(entry, ErrorKind::Deserialize, msg);
                     None
                 }
             },
@@ -833,33 +1065,36 @@ macro_rules! impl_int_value {
                     Node::Scalar(Scalar::Int(v)) => match <$ty>::try_from(*v) {
                         Ok(n) => Some(n),
                         Err(_) => {
-                            ctx.error(
-                                entry,
-                                ErrorKind::Deserialize,
-                                format!("integer {v} is out of range for {}", $label),
-                            );
+                            let msg = if ctx.in_secret() {
+                                format!("integer is out of range for {}", $label)
+                            } else {
+                                format!("integer {v} is out of range for {}", $label)
+                            };
+                            ctx.error(entry, ErrorKind::Deserialize, msg);
                             None
                         }
                     },
                     Node::Scalar(Scalar::Uint(v)) => match <$ty>::try_from(*v) {
                         Ok(n) => Some(n),
                         Err(_) => {
-                            ctx.error(
-                                entry,
-                                ErrorKind::Deserialize,
-                                format!("integer {v} is out of range for {}", $label),
-                            );
+                            let msg = if ctx.in_secret() {
+                                format!("integer is out of range for {}", $label)
+                            } else {
+                                format!("integer {v} is out of range for {}", $label)
+                            };
+                            ctx.error(entry, ErrorKind::Deserialize, msg);
                             None
                         }
                     },
                     Node::Typed { value, .. } => match value.parse::<$ty>() {
                         Ok(n) => Some(n),
                         Err(_) => {
-                            ctx.error(
-                                entry,
-                                ErrorKind::Deserialize,
-                                format!("invalid value: string {value:?}, expected {}", $label),
-                            );
+                            let msg = if ctx.in_secret() {
+                                format!("invalid value, expected {}", $label)
+                            } else {
+                                format!("invalid value: string {value:?}, expected {}", $label)
+                            };
+                            ctx.error(entry, ErrorKind::Deserialize, msg);
                             None
                         }
                     },
@@ -937,17 +1172,66 @@ macro_rules! impl_float_value {
 
             fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
                 match &entry.node {
-                    Node::Scalar(Scalar::Float(v)) => Some(*v as $ty),
-                    Node::Scalar(Scalar::Int(v)) => Some(*v as $ty),
-                    Node::Scalar(Scalar::Uint(v)) => Some(*v as $ty),
+                    Node::Scalar(Scalar::Float(v)) => {
+                        let n = *v as $ty;
+                        if v.is_finite() && !n.is_finite() {
+                            let msg = if ctx.in_secret() {
+                                format!("float is out of range for {}", $label)
+                            } else {
+                                format!("float {v} is out of range for {}", $label)
+                            };
+                            ctx.error(entry, ErrorKind::Deserialize, msg);
+                            None
+                        } else {
+                            Some(n)
+                        }
+                    }
+                    Node::Scalar(Scalar::Int(v)) => {
+                        let n = *v as $ty;
+                        if n.is_finite() {
+                            Some(n)
+                        } else {
+                            let msg = if ctx.in_secret() {
+                                format!("integer is out of range for {}", $label)
+                            } else {
+                                format!("integer {v} is out of range for {}", $label)
+                            };
+                            ctx.error(entry, ErrorKind::Deserialize, msg);
+                            None
+                        }
+                    }
+                    Node::Scalar(Scalar::Uint(v)) => {
+                        let n = *v as $ty;
+                        if n.is_finite() {
+                            Some(n)
+                        } else {
+                            let msg = if ctx.in_secret() {
+                                format!("integer is out of range for {}", $label)
+                            } else {
+                                format!("integer {v} is out of range for {}", $label)
+                            };
+                            ctx.error(entry, ErrorKind::Deserialize, msg);
+                            None
+                        }
+                    }
                     Node::Typed { value, .. } => match value.parse::<$ty>() {
-                        Ok(n) => Some(n),
+                        Ok(n) if n.is_finite() || is_explicit_non_finite(value) => Some(n),
+                        Ok(_) => {
+                            let msg = if ctx.in_secret() {
+                                format!("float is out of range for {}", $label)
+                            } else {
+                                format!("float {value:?} is out of range for {}", $label)
+                            };
+                            ctx.error(entry, ErrorKind::Deserialize, msg);
+                            None
+                        }
                         Err(_) => {
-                            ctx.error(
-                                entry,
-                                ErrorKind::Deserialize,
-                                format!("invalid value: string {value:?}, expected {}", $label),
-                            );
+                            let msg = if ctx.in_secret() {
+                                format!("invalid value, expected {}", $label)
+                            } else {
+                                format!("invalid value: string {value:?}, expected {}", $label)
+                            };
+                            ctx.error(entry, ErrorKind::Deserialize, msg);
                             None
                         }
                     },
@@ -965,6 +1249,13 @@ macro_rules! impl_float_value {
     )*};
 }
 
+pub(crate) fn is_explicit_non_finite(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches(['+', '-']);
+    trimmed.eq_ignore_ascii_case("inf")
+        || trimmed.eq_ignore_ascii_case("infinity")
+        || trimmed.eq_ignore_ascii_case("nan")
+}
+
 impl_float_value! {
     f32 => "f32",
     f64 => "f64",
@@ -978,11 +1269,12 @@ impl Value for char {
         match raw.parse::<char>() {
             Ok(ch) => Some(ch),
             Err(_) => {
-                ctx.error(
-                    entry,
-                    ErrorKind::Deserialize,
-                    format!("invalid value: string {raw:?}, expected a single character"),
-                );
+                let msg = if ctx.in_secret() {
+                    "invalid value, expected a single character".to_owned()
+                } else {
+                    format!("invalid value: string {raw:?}, expected a single character")
+                };
+                ctx.error(entry, ErrorKind::Deserialize, msg);
                 None
             }
         }
@@ -994,6 +1286,17 @@ impl Value for String {
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         read_string_ref(entry, "a string", ctx).map(str::to_owned)
+    }
+}
+
+impl Value for OsString {
+    const TYPE_SPEC: TypeSpec = TypeSpec::String;
+
+    fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
+        match &entry.node {
+            Node::Scalar(Scalar::OsString(raw)) => Some(raw.clone()),
+            _ => read_string_ref(entry, "a string", ctx).map(OsString::from),
+        }
     }
 }
 
@@ -1013,15 +1316,25 @@ impl Value for Path {
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let resolved = match &entry.node {
-            Node::Scalar(Scalar::OsString(raw)) => match &entry.from.folder {
-                Some(folder) => folder.join(raw),
-                None => PathBuf::from(raw),
-            },
+            Node::Scalar(Scalar::OsString(raw)) => {
+                if raw.is_empty() {
+                    PathBuf::new()
+                } else {
+                    match &entry.from.folder {
+                        Some(folder) => folder.join(raw),
+                        None => PathBuf::from(raw),
+                    }
+                }
+            }
             _ => {
                 let raw = read_string_ref(entry, "a path", ctx)?;
-                match &entry.from.folder {
-                    Some(folder) => folder.join(raw),
-                    None => PathBuf::from(raw),
+                if raw.is_empty() {
+                    PathBuf::new()
+                } else {
+                    match &entry.from.folder {
+                        Some(folder) => folder.join(raw),
+                        None => PathBuf::from(raw),
+                    }
                 }
             }
         };
@@ -1046,16 +1359,18 @@ impl<T: Value> Value for Secret<T> {
     const IS_SECRET: bool = true;
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
-        if entry.from.kind == SourceKind::Cli && !ctx.allow_cli_secret() {
-            ctx.error(
-                entry,
-                ErrorKind::Operation,
-                "secret value cannot be passed via CLI argument; set it via environment \
-                 variable, config file, or interactive prompt",
-            );
-            return None;
-        }
-        T::read(entry, ctx).map(Secret)
+        ctx.with_secret(true, |ctx| {
+            if entry.from.kind == SourceKind::Cli && !ctx.allow_cli_secret() {
+                ctx.error(
+                    entry,
+                    ErrorKind::Operation,
+                    "secret value cannot be passed via CLI argument; set it via environment \
+                     variable, config file, or interactive prompt",
+                );
+                return None;
+            }
+            T::read(entry, ctx).map(Secret)
+        })
     }
 }
 
@@ -1092,7 +1407,7 @@ impl Value for SocketAddr {
 }
 
 impl<T: Value> Value for Option<T> {
-    const TYPE_SPEC: TypeSpec = T::TYPE_SPEC;
+    const TYPE_SPEC: TypeSpec = TypeSpec::Optional(&T::TYPE_SPEC);
     const HAS_IMPLICIT_DEFAULT: bool = true;
     const IS_SECRET: bool = T::IS_SECRET;
 
@@ -1145,6 +1460,10 @@ impl<T: Value> Value for Vec<T> {
                 let mut out = Vec::with_capacity(items.len());
                 let mut ok = true;
                 for item in items {
+                    if ctx.has_active_source_rules() && !ctx.check_source(item, SourceRule::Any) {
+                        ok = false;
+                        continue;
+                    }
                     match T::read(item, ctx) {
                         Some(value) => out.push(value),
                         None => ok = false,
@@ -1181,6 +1500,11 @@ impl<T: Value> Value for BTreeMap<String, T> {
                 let mut ok = true;
                 for (key, item) in table {
                     ctx.push(key.clone());
+                    if ctx.has_active_source_rules() && !ctx.check_source(item, SourceRule::Any) {
+                        ok = false;
+                        ctx.pop();
+                        continue;
+                    }
                     match T::read(item, ctx) {
                         Some(value) => {
                             out.insert(key.clone(), value);
@@ -1215,8 +1539,16 @@ impl<A: Value, B: Value> Value for (A, B) {
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let items = read_tuple_items(entry, 2, ctx)?;
-        let a = A::read(&items[0], ctx);
-        let b = B::read(&items[1], ctx);
+        let a = if ctx.has_active_source_rules() && !ctx.check_source(&items[0], SourceRule::Any) {
+            None
+        } else {
+            A::read(&items[0], ctx)
+        };
+        let b = if ctx.has_active_source_rules() && !ctx.check_source(&items[1], SourceRule::Any) {
+            None
+        } else {
+            B::read(&items[1], ctx)
+        };
         Some((a?, b?))
     }
 }
@@ -1226,9 +1558,21 @@ impl<A: Value, B: Value, C: Value> Value for (A, B, C) {
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let items = read_tuple_items(entry, 3, ctx)?;
-        let a = A::read(&items[0], ctx);
-        let b = B::read(&items[1], ctx);
-        let c = C::read(&items[2], ctx);
+        let a = if ctx.has_active_source_rules() && !ctx.check_source(&items[0], SourceRule::Any) {
+            None
+        } else {
+            A::read(&items[0], ctx)
+        };
+        let b = if ctx.has_active_source_rules() && !ctx.check_source(&items[1], SourceRule::Any) {
+            None
+        } else {
+            B::read(&items[1], ctx)
+        };
+        let c = if ctx.has_active_source_rules() && !ctx.check_source(&items[2], SourceRule::Any) {
+            None
+        } else {
+            C::read(&items[2], ctx)
+        };
         Some((a?, b?, c?))
     }
 }
@@ -1283,19 +1627,21 @@ impl CheckConstraints for u128 {
         for constraint in constraints {
             match *constraint {
                 Constraint::MinI128(min) if min > 0 && *self < min as u128 => {
-                    ctx.error(
-                        entry,
-                        ErrorKind::Validation,
-                        format!("value {self} must be at least {min}"),
-                    );
+                    let msg = if ctx.in_secret() {
+                        format!("value must be at least {min}")
+                    } else {
+                        format!("value {self} must be at least {min}")
+                    };
+                    ctx.error(entry, ErrorKind::Validation, msg);
                     ok = false;
                 }
                 Constraint::MaxI128(max) if max < 0 || *self > max as u128 => {
-                    ctx.error(
-                        entry,
-                        ErrorKind::Validation,
-                        format!("value {self} must be at most {max}"),
-                    );
+                    let msg = if ctx.in_secret() {
+                        format!("value must be at most {max}")
+                    } else {
+                        format!("value {self} must be at most {max}")
+                    };
+                    ctx.error(entry, ErrorKind::Validation, msg);
                     ok = false;
                 }
                 _ => {}
@@ -1358,6 +1704,17 @@ impl CheckConstraints for f64 {
 }
 
 impl CheckConstraints for String {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.is_empty(), constraints)
+    }
+}
+
+impl CheckConstraints for OsString {
     fn check_constraints(
         &self,
         entry: &Entry,
