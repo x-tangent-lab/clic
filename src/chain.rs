@@ -9,6 +9,8 @@ use std::ffi::OsStr;
 #[cfg(feature = "chain")]
 use std::fmt::{Display, Write as _};
 #[cfg(feature = "chain")]
+use std::ops::Range;
+#[cfg(feature = "chain")]
 use std::path::{self, Path, PathBuf};
 #[cfg(feature = "chain")]
 use std::rc::Rc;
@@ -34,6 +36,25 @@ pub(crate) struct Entry {
 }
 
 #[cfg(feature = "chain")]
+impl Entry {
+    /// The raw TOML slice for a scalar node belonging to this entry.
+    pub(crate) fn raw<'a>(&'a self, raw: &'a Raw) -> &'a str {
+        match raw {
+            Raw::Slice(span) => &self.from.text.as_deref().unwrap_or_default()[span.clone()],
+            Raw::Owned(text) => text,
+        }
+    }
+}
+
+/// Raw TOML text for a scalar value: borrowed from `Origin::text` for file
+/// entries, or owned for values parsed from an operation argument.
+#[cfg(feature = "chain")]
+pub(crate) enum Raw {
+    Slice(Range<usize>),
+    Owned(String),
+}
+
+#[cfg(feature = "chain")]
 pub(crate) enum Node {
     Table(Table),
     /// The values of a list, each with where it was written, as a value
@@ -41,7 +62,7 @@ pub(crate) enum Node {
     List(Vec<Entry>),
     /// A value that is written in TOML, which is not a table or a list:
     /// one of a file, or one of an operation that is a quoted string.
-    Toml(String),
+    Toml(Raw),
     /// The value of an operation as it was typed, which is read as what
     /// its key takes.
     Typed(String),
@@ -73,17 +94,57 @@ impl Origin {
     }
 }
 
-/// What an operation does at its path.
+/// Non-empty dotted key path of an operation.
 #[cfg(feature = "chain")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Change {
+struct KeyPath {
+    around: Vec<String>,
+    last: String,
+}
+
+#[cfg(feature = "chain")]
+impl KeyPath {
+    fn display(&self) -> String {
+        format_path(
+            self.around
+                .iter()
+                .chain(std::iter::once(&self.last))
+                .map(String::as_str),
+        )
+    }
+
+    fn to_vec(&self) -> Vec<String> {
+        let mut keys = Vec::with_capacity(self.around.len() + 1);
+        keys.extend(self.around.iter().cloned());
+        keys.push(self.last.clone());
+        keys
+    }
+}
+
+/// Which kind of assignment an operation performs.
+#[cfg(feature = "chain")]
+#[derive(Clone, Copy)]
+enum Assign {
     /// Puts a value there, whether something is there or not.
     Set,
     /// Puts a value there, where nothing may be yet.
     Create,
     /// Puts a value there, where something must be already.
     Update,
-    /// Removes what is there.
+}
+
+/// Parsed operation before turning its value into a tree node.
+#[cfg(feature = "chain")]
+enum RawAction<'a> {
+    Assign(Assign, &'a str),
+    Delete,
+}
+
+/// Operation ready to be applied to the tree.
+#[cfg(feature = "chain")]
+enum Target<'a> {
+    Set(Node, &'a Rc<Origin>),
+    Create(Node, &'a Rc<Origin>),
+    Update(Node, &'a Rc<Origin>),
     Delete,
 }
 
@@ -94,20 +155,38 @@ pub(crate) fn tree(
     arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<Table, String> {
     let mut root = Table::new();
+    let mut cwd: Option<PathBuf> = None;
     for argument in arguments {
         let argument = argument.as_ref();
         match argument.to_str().and_then(operation) {
-            Some((change, keys, value)) => {
+            Some((keys, RawAction::Delete)) => {
+                let typed = argument.to_string_lossy();
+                apply(&mut root, &keys, Target::Delete)
+                    .map_err(|why| format!("`{typed}`: {why}"))?;
+            }
+            Some((keys, RawAction::Assign(kind, value))) => {
                 let typed = argument.to_string_lossy();
                 let wrong = |why: String| format!("`{typed}`: {why}");
-                let folder = env::current_dir().map_err(|error| wrong(error.to_string()))?;
+                let folder = match &cwd {
+                    Some(folder) => folder.clone(),
+                    None => {
+                        let dir = env::current_dir().map_err(|error| wrong(error.to_string()))?;
+                        cwd = Some(dir.clone());
+                        dir
+                    }
+                };
                 let from = Rc::new(Origin {
                     name: format!("`{typed}`"),
                     folder,
                     text: None,
                 });
-                let node = value.map(|value| given(value, &keys, &from)).transpose();
-                apply(&mut root, change, &keys, node.map_err(wrong)?, &from).map_err(wrong)?;
+                let node = given(value, &keys, &from).map_err(wrong)?;
+                let target = match kind {
+                    Assign::Set => Target::Set(node, &from),
+                    Assign::Create => Target::Create(node, &from),
+                    Assign::Update => Target::Update(node, &from),
+                };
+                apply(&mut root, &keys, target).map_err(wrong)?;
             }
             None => lay(&mut root, file(Path::new(argument))?),
         }
@@ -123,21 +202,22 @@ pub(crate) fn is_file(argument: &OsStr) -> bool {
         .is_none()
 }
 
-/// Reads an argument as an operation: what it does, the keys of its path,
-/// and its value if it has one. It is `None` for an argument that is not
-/// written as one, which is then the path of a file.
+/// Reads an argument as an operation: the keys of its path and what it does.
+/// It is `None` for an argument that is not written as one, which is then the
+/// path of a file.
 #[cfg(feature = "chain")]
-fn operation(argument: &str) -> Option<(Change, Vec<String>, Option<&str>)> {
+fn operation(argument: &str) -> Option<(KeyPath, RawAction<'_>)> {
     let mut keys = Vec::new();
-    let (change, value) = scan_operation(
+    let action = scan_operation(
         argument,
         |key| keys.push(key.to_owned()),
-        |value| (Change::Set, Some(value)),
-        |value| (Change::Create, Some(value)),
-        |value| (Change::Update, Some(value)),
-        || (Change::Delete, None),
+        |value| RawAction::Assign(Assign::Set, value),
+        |value| RawAction::Assign(Assign::Create, value),
+        |value| RawAction::Assign(Assign::Update, value),
+        || RawAction::Delete,
     )?;
-    Some((change, keys, value))
+    let last = keys.pop()?;
+    Some((KeyPath { around: keys, last }, action))
 }
 
 /// Parses an argument as an operation without allocating: returns `None` for a
@@ -221,7 +301,7 @@ fn path(keys: &[String]) -> String {
 /// TOML is that: a table between braces, a list between brackets, or a
 /// string between quotes. Anything else is kept as it was typed.
 #[cfg(feature = "chain")]
-fn given(value: &str, keys: &[String], from: &Rc<Origin>) -> Result<Node, String> {
+fn given(value: &str, keys: &KeyPath, from: &Rc<Origin>) -> Result<Node, String> {
     let as_toml = value.starts_with(['{', '[', '"', '\'']);
     let Some(parsed) = as_toml.then(|| DeValue::parse(value).ok()).flatten() else {
         return Ok(Node::Typed(value.to_owned()));
@@ -238,62 +318,66 @@ fn given(value: &str, keys: &[String], from: &Rc<Origin>) -> Result<Node, String
 
 /// Does what an operation does at the place that its keys lead to.
 #[cfg(feature = "chain")]
-fn apply(
-    root: &mut Table,
-    change: Change,
-    keys: &[String],
-    node: Option<Node>,
-    from: &Rc<Origin>,
-) -> Result<(), String> {
-    let Some((last, around)) = keys.split_last() else {
-        return Ok(());
+fn apply(root: &mut Table, keys: &KeyPath, target: Target<'_>) -> Result<(), String> {
+    let create_origin = match &target {
+        Target::Set(_, from) | Target::Create(_, from) => Some(*from),
+        Target::Update(..) | Target::Delete => None,
     };
-    let makes = matches!(change, Change::Set | Change::Create);
-    let nothing = || format!("nothing is at `{}`", path(keys));
+    let nothing = || format!("nothing is at `{}`", keys.display());
     let mut inside = root;
-    for (depth, key) in around.iter().enumerate() {
-        if !makes && !inside.contains_key(key) {
-            return Err(nothing());
+    for (depth, key) in keys.around.iter().enumerate() {
+        if !inside.contains_key(key) {
+            let Some(from) = create_origin else {
+                return Err(nothing());
+            };
+            inside.insert(
+                key.clone(),
+                Entry {
+                    node: Node::Table(Table::new()),
+                    from: Rc::clone(from),
+                    at: None,
+                },
+            );
         }
-        let made = Entry {
-            node: Node::Table(Table::new()),
-            from: Rc::clone(from),
-            at: None,
-        };
-        match &mut inside.entry(key.clone()).or_insert(made).node {
+        match &mut inside.get_mut(key).unwrap().node {
             Node::Table(next) => inside = next,
             _ => {
-                let value = path(&keys[..=depth]);
-                let within = path(keys);
+                let value = path(&keys.around[..=depth]);
+                let within = keys.display();
                 return Err(format!(
                     "`{value}` is a value, and `{within}` cannot be in it"
                 ));
             }
         }
     }
-    let entry = |node| Entry {
+    let entry = |node, from| Entry {
         node,
         from: Rc::clone(from),
         at: None,
     };
-    match (inside.entry(last.clone()), change, node) {
-        (Slot::Occupied(_), Change::Create, _) => {
-            Err(format!("something is at `{}` already", path(keys)))
-        }
-        (Slot::Vacant(_), Change::Update | Change::Delete, _) => Err(nothing()),
-        (Slot::Occupied(there), Change::Delete, _) => {
-            there.remove();
+    match target {
+        Target::Delete => match inside.remove(&keys.last) {
+            Some(_) => Ok(()),
+            None => Err(nothing()),
+        },
+        Target::Update(node, from) => match inside.get_mut(&keys.last) {
+            Some(slot) => {
+                *slot = entry(node, from);
+                Ok(())
+            }
+            None => Err(nothing()),
+        },
+        Target::Create(node, from) => match inside.entry(keys.last.clone()) {
+            Slot::Occupied(_) => Err(format!("something is at `{}` already", keys.display())),
+            Slot::Vacant(free) => {
+                free.insert(entry(node, from));
+                Ok(())
+            }
+        },
+        Target::Set(node, from) => {
+            inside.insert(keys.last.clone(), entry(node, from));
             Ok(())
         }
-        (Slot::Occupied(mut there), _, Some(node)) => {
-            there.insert(entry(node));
-            Ok(())
-        }
-        (Slot::Vacant(free), _, Some(node)) => {
-            free.insert(entry(node));
-            Ok(())
-        }
-        (_, _, None) => Ok(()),
     }
 }
 
@@ -303,14 +387,15 @@ fn file(path: &Path) -> Result<Table, String> {
     let wrong = |why: &dyn Display| format!("{}: {}", path.display(), why.to_string().trim_end());
     let text = fs::read_to_string(path).map_err(|error| wrong(&error))?;
     let whole = path::absolute(path).map_err(|error| wrong(&error))?;
-    let parsed = DeTable::parse(&text).map_err(|error| wrong(&error))?;
     let from = Rc::new(Origin {
         name: path.display().to_string(),
         folder: whole.parent().unwrap_or(&whole).into(),
-        text: Some(text.clone()),
+        text: Some(text),
     });
+    let text = from.text.as_deref().unwrap();
+    let parsed = DeTable::parse(text).map_err(|error| wrong(&error))?;
     let mut prefix = Vec::new();
-    table(parsed.get_ref(), &text, &from, true, &mut prefix).map_err(|why| wrong(&why))
+    table(parsed.get_ref(), text, &from, true, &mut prefix).map_err(|why| wrong(&why))
 }
 
 /// The tree of a table that was parsed from `text`. `placed` says whether
@@ -355,7 +440,12 @@ fn table(
 #[cfg(feature = "chain")]
 fn plain(value: &Spanned<DeValue<'_>>, text: &str, from: &Rc<Origin>, placed: bool) -> Node {
     let DeValue::Array(list) = value.get_ref() else {
-        return Node::Toml(text[value.span()].to_owned());
+        let raw = if placed {
+            Raw::Slice(value.span())
+        } else {
+            Raw::Owned(text[value.span()].to_owned())
+        };
+        return Node::Toml(raw);
     };
     let item = |item: &Spanned<DeValue<'_>>| Entry {
         node: plain(item, text, from, placed),

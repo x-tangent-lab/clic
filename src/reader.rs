@@ -19,7 +19,7 @@ use serde::de::{
 use serde::{Deserialize, Deserializer};
 use toml::de::ValueDeserializer;
 
-use crate::chain::{Entry, Node, Origin, Table, format_path};
+use crate::chain::{Entry, Node, Origin, Raw, Table, format_path};
 use crate::placed::{self, WRITTEN};
 
 /// What is wrong in a chain, for the description that was asked.
@@ -106,8 +106,8 @@ struct Reader<'a>(&'a Entry);
 
 impl<'a> Reader<'a> {
     /// Reads a value that is written in TOML as TOML reads it.
-    fn toml(&self, text: &'a str) -> Result<ValueDeserializer<'a>, Wrong> {
-        ValueDeserializer::parse(text).map_err(from_toml)
+    fn toml(&self, raw: &'a Raw) -> Result<ValueDeserializer<'a>, Wrong> {
+        ValueDeserializer::parse(self.0.raw(raw)).map_err(from_toml)
     }
 
     /// The text of a value, for a key that takes a text.
