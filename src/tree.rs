@@ -2,6 +2,7 @@
 //! variables, CLI arguments, and interactive prompts.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -158,6 +159,8 @@ impl Entry {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Scalar {
     String(String),
+    /// Lossless non-UTF-8 operating-system string (from CLI arguments or env vars).
+    OsString(OsString),
     Int(i128),
     Uint(u128),
     Float(f64),
@@ -170,6 +173,7 @@ impl Scalar {
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::String(_) => "string",
+            Self::OsString(_) => "non-UTF-8 string",
             Self::Int(_) | Self::Uint(_) => "integer",
             Self::Float(_) => "float",
             Self::Bool(_) => "boolean",

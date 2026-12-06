@@ -1,7 +1,10 @@
 #![doc = include_str!("../README.md")]
 
+pub mod cli;
+pub mod env;
 pub mod error;
 pub mod format;
+pub mod packs;
 pub mod schema;
 pub mod tree;
 pub mod value;
@@ -11,6 +14,7 @@ use std::path::PathBuf;
 
 pub use crate::error::{Error, ErrorKind, Issue, Warning, exit, suggest};
 pub use crate::format::{ConfigFormat, FormatRegistry};
+pub use crate::packs::{Color, Format, LogLevel, Verbosity};
 pub use crate::value::{Path, Secret, Value, Written};
 
 /// Result of parsing a command's configuration: the typed value, loaded config

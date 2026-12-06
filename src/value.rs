@@ -659,7 +659,10 @@ impl Value for String {
 
 impl Value for PathBuf {
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
-        read_string_ref(entry, "a path", ctx).map(PathBuf::from)
+        match &entry.node {
+            Node::Scalar(Scalar::OsString(raw)) => Some(PathBuf::from(raw)),
+            _ => read_string_ref(entry, "a path", ctx).map(PathBuf::from),
+        }
     }
 
     fn type_spec() -> TypeSpec {
@@ -669,10 +672,18 @@ impl Value for PathBuf {
 
 impl Value for Path {
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
-        let raw = read_string_ref(entry, "a path", ctx)?;
-        let resolved = match &entry.from.folder {
-            Some(folder) => folder.join(raw),
-            None => PathBuf::from(raw),
+        let resolved = match &entry.node {
+            Node::Scalar(Scalar::OsString(raw)) => match &entry.from.folder {
+                Some(folder) => folder.join(raw),
+                None => PathBuf::from(raw),
+            },
+            _ => {
+                let raw = read_string_ref(entry, "a path", ctx)?;
+                match &entry.from.folder {
+                    Some(folder) => folder.join(raw),
+                    None => PathBuf::from(raw),
+                }
+            }
         };
         Some(Path(resolved))
     }
