@@ -37,7 +37,12 @@ jobs:
       - name: Check the lints, and refuse every warning
         run: |
           cargo clippy --workspace --locked --all-targets -- --deny warnings
-          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+          cargo clippy --workspace --locked --all-features --all-targets -- --deny warnings
+          cargo clippy --workspace --locked --no-default-features --all-targets -- --deny warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
       - name: Run the tests
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked
+          cargo test --workspace --locked --all-features
+          cargo test --workspace --locked --no-default-features
