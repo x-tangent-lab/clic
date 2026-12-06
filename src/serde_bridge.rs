@@ -1,0 +1,396 @@
+//! Optional `serde` bridge (`serde` feature) allowing any `serde::Deserialize`
+//! type to be read from `clic`'s merged tree via [`Serde<T>`].
+
+use std::fmt::{self, Display};
+use std::ops::{Deref, DerefMut};
+
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess,
+    VariantAccess, Visitor,
+};
+
+use crate::error::ErrorKind;
+use crate::schema::TypeSpec;
+use crate::tree::{Entry, Node, Scalar};
+use crate::value::{ReadCtx, Value};
+
+/// Wrapper allowing any [`serde::de::DeserializeOwned`] type to be used as a
+/// field in a `#[derive(Clic)]` struct when the `serde` feature is enabled.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Serde<T>(pub T);
+
+impl<T> Serde<T> {
+    /// Extracts the inner deserialized value.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> Deref for Serde<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for Serde<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> From<T> for Serde<T> {
+    fn from(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T: DeserializeOwned> Value for Serde<T> {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Custom("value");
+
+    fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
+        match T::deserialize(EntryDeserializer { entry }) {
+            Ok(value) => Some(Self(value)),
+            Err(err) => {
+                ctx.error(entry, err.kind, err.message);
+                None
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DeError {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl DeError {
+    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl Display for DeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DeError {}
+
+impl de::Error for DeError {
+    fn custom<T: Display>(msg: T) -> Self {
+        Self::new(ErrorKind::Deserialize, msg.to_string())
+    }
+}
+
+struct EntryDeserializer<'a> {
+    entry: &'a Entry,
+}
+
+impl<'a> EntryDeserializer<'a> {
+    fn scalar_str(&self) -> Result<&'a str, DeError> {
+        match &self.entry.node {
+            Node::Scalar(Scalar::String(s)) | Node::Typed { value: s, .. } => Ok(s.as_str()),
+            other => Err(DeError::new(
+                ErrorKind::Deserialize,
+                format!("invalid type: {}, expected string", other.type_name()),
+            )),
+        }
+    }
+}
+
+impl<'de> de::Deserializer<'de> for EntryDeserializer<'de> {
+    type Error = DeError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match &self.entry.node {
+            Node::Table(table) => visitor.visit_map(TableAccess {
+                iter: table.iter(),
+                pending: None,
+            }),
+            Node::List(items) => visitor.visit_seq(ListAccess { iter: items.iter() }),
+            Node::Scalar(Scalar::String(s)) | Node::Typed { value: s, .. } => visitor.visit_str(s),
+            Node::Scalar(Scalar::OsString(_)) => Err(DeError::new(
+                ErrorKind::Deserialize,
+                "invalid type: non-UTF-8 string, expected UTF-8 value",
+            )),
+            Node::Scalar(Scalar::Bool(b)) => visitor.visit_bool(*b),
+            Node::Scalar(Scalar::Int(v)) => {
+                if let Ok(i) = i64::try_from(*v) {
+                    visitor.visit_i64(i)
+                } else {
+                    visitor.visit_i128(*v)
+                }
+            }
+            Node::Scalar(Scalar::Uint(v)) => {
+                if let Ok(u) = u64::try_from(*v) {
+                    visitor.visit_u64(u)
+                } else {
+                    visitor.visit_u128(*v)
+                }
+            }
+            Node::Scalar(Scalar::Float(f)) => visitor.visit_f64(*f),
+            Node::Scalar(Scalar::Null) => visitor.visit_unit(),
+        }
+    }
+
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match &self.entry.node {
+            Node::Scalar(Scalar::Bool(b)) => visitor.visit_bool(*b),
+            Node::Typed { value, .. } => value
+                .parse::<bool>()
+                .map_err(|_| {
+                    DeError::new(ErrorKind::Deserialize, format!("invalid bool {value:?}"))
+                })
+                .and_then(|b| visitor.visit_bool(b)),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_typed_int(visitor, i8::from_str_radix, Visitor::visit_i8)
+    }
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_typed_int(visitor, i16::from_str_radix, Visitor::visit_i16)
+    }
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_typed_int(visitor, i32::from_str_radix, Visitor::visit_i32)
+    }
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_typed_int(visitor, i64::from_str_radix, Visitor::visit_i64)
+    }
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_typed_int(visitor, i128::from_str_radix, Visitor::visit_i128)
+    }
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_typed_int(visitor, u8::from_str_radix, Visitor::visit_u8)
+    }
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_typed_int(visitor, u16::from_str_radix, Visitor::visit_u16)
+    }
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_typed_int(visitor, u32::from_str_radix, Visitor::visit_u32)
+    }
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_typed_int(visitor, u64::from_str_radix, Visitor::visit_u64)
+    }
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_typed_int(visitor, u128::from_str_radix, Visitor::visit_u128)
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if let Node::Typed { value, .. } = &self.entry.node {
+            let v = value.parse::<f32>().map_err(|_| {
+                DeError::new(ErrorKind::Deserialize, format!("invalid f32 {value:?}"))
+            })?;
+            return visitor.visit_f32(v);
+        }
+        de::Deserializer::deserialize_any(self, visitor)
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if let Node::Typed { value, .. } = &self.entry.node {
+            let v = value.parse::<f64>().map_err(|_| {
+                DeError::new(ErrorKind::Deserialize, format!("invalid f64 {value:?}"))
+            })?;
+            return visitor.visit_f64(v);
+        }
+        de::Deserializer::deserialize_any(self, visitor)
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let s = self.scalar_str()?;
+        let ch = s.parse::<char>().map_err(|_| {
+            DeError::new(
+                ErrorKind::Deserialize,
+                format!("invalid char {s:?}, expected single character"),
+            )
+        })?;
+        visitor.visit_char(ch)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if matches!(self.entry.node, Node::Scalar(Scalar::Null)) {
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match &self.entry.node {
+            Node::Scalar(Scalar::String(s)) | Node::Typed { value: s, .. } => {
+                visitor.visit_enum(s.as_str().into_deserializer())
+            }
+            Node::Table(table) if table.len() == 1 => {
+                let (key, val) = table.iter().next().unwrap();
+                visitor.visit_enum(TableEnumAccess {
+                    variant: key.as_str(),
+                    payload: val,
+                })
+            }
+            other => Err(DeError::new(
+                ErrorKind::Deserialize,
+                format!(
+                    "invalid type: {}, expected enum string or single-key table",
+                    other.type_name()
+                ),
+            )),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        str string bytes byte_buf unit unit_struct seq tuple tuple_struct
+        map struct identifier ignored_any
+    }
+}
+
+impl<'de> EntryDeserializer<'de> {
+    fn deserialize_typed_int<T, V: Visitor<'de>>(
+        self,
+        visitor: V,
+        parse: fn(&str, u32) -> Result<T, std::num::ParseIntError>,
+        visit: fn(V, T) -> Result<V::Value, DeError>,
+    ) -> Result<V::Value, DeError> {
+        if let Node::Typed { value, .. } = &self.entry.node {
+            let parsed = parse(value, 10).map_err(|_| {
+                DeError::new(ErrorKind::Deserialize, format!("invalid integer {value:?}"))
+            })?;
+            return visit(visitor, parsed);
+        }
+        de::Deserializer::deserialize_any(self, visitor)
+    }
+}
+
+struct TableAccess<'a> {
+    iter: std::collections::btree_map::Iter<'a, String, Entry>,
+    pending: Option<&'a Entry>,
+}
+
+impl<'de> MapAccess<'de> for TableAccess<'de> {
+    type Error = DeError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let Some((key, val)) = self.iter.next() else {
+            return Ok(None);
+        };
+        self.pending = Some(val);
+        seed.deserialize(key.as_str().into_deserializer()).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let entry = self
+            .pending
+            .take()
+            .expect("MapAccess::next_value_seed called without next_key_seed");
+        seed.deserialize(EntryDeserializer { entry })
+    }
+}
+
+struct ListAccess<'a> {
+    iter: std::slice::Iter<'a, Entry>,
+}
+
+impl<'de> SeqAccess<'de> for ListAccess<'de> {
+    type Error = DeError;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Self::Error> {
+        let Some(entry) = self.iter.next() else {
+            return Ok(None);
+        };
+        seed.deserialize(EntryDeserializer { entry }).map(Some)
+    }
+}
+
+struct TableEnumAccess<'a> {
+    variant: &'a str,
+    payload: &'a Entry,
+}
+
+impl<'de> EnumAccess<'de> for TableEnumAccess<'de> {
+    type Error = DeError;
+    type Variant = TableVariantAccess<'de>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let val = seed.deserialize(self.variant.into_deserializer())?;
+        Ok((
+            val,
+            TableVariantAccess {
+                entry: self.payload,
+            },
+        ))
+    }
+}
+
+struct TableVariantAccess<'a> {
+    entry: &'a Entry,
+}
+
+impl<'de> VariantAccess<'de> for TableVariantAccess<'de> {
+    type Error = DeError;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        match &self.entry.node {
+            Node::Table(t) if t.is_empty() => Ok(()),
+            Node::Scalar(Scalar::Null) => Ok(()),
+            other => Err(DeError::new(
+                ErrorKind::Deserialize,
+                format!("invalid type: {}, expected unit variant", other.type_name()),
+            )),
+        }
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        seed.deserialize(EntryDeserializer { entry: self.entry })
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        de::Deserializer::deserialize_seq(EntryDeserializer { entry: self.entry }, visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        de::Deserializer::deserialize_map(EntryDeserializer { entry: self.entry }, visitor)
+    }
+}
