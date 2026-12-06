@@ -355,6 +355,25 @@ fn a_list_of_things_that_have_keys_is_refused() {
         "{wrong}"
     );
 
+    // Nested tables keep their full parent key path in the refusal.
+    let nested = case.file("nested.toml", "[outer.inner]\nitems = [{ a = 1 }]\n");
+    let wrong = described::<Served>([&nested]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!(
+            "{nested}: `outer.inner.items`: a list holds plain values"
+        )),
+        "{wrong}"
+    );
+    assert!(wrong.ends_with("\n2 | items = [{ a = 1 }]"), "{wrong}");
+    let nested_op = "outer={inner={items=[{a=1}]}}";
+    let wrong = described::<Served>([nested_op]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!(
+            "`{nested_op}`: `outer.inner.items`: a list holds plain values"
+        )),
+        "{wrong}"
+    );
+
     // A struct cannot be read from a positional list either.
     let positional = case.file("positional.toml", "listen = 'x'\nforwards = [['a', 'b']]\n");
     let wrong = described::<Served>([&positional]).unwrap_err();
@@ -492,6 +511,16 @@ fn what_is_wrong_is_said_with_its_place() {
     let typed = read(&[&in_file]);
     assert!(typed.starts_with(&format!("{in_file}: `listen`: invalid type: integer `5`")));
     assert!(typed.ends_with("\n1 | listen = 5"), "{typed}");
+
+    // Keys containing dots are quoted in error paths so nesting stays unambiguous.
+    let dotted = case.file("dotted.toml", "[env]\n\"A.B\" = 1\n");
+    let wrong = described::<Described>([&dotted]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!(
+            "{dotted}: `env.\"A.B\"`: invalid type: integer `1`"
+        )),
+        "{wrong}"
+    );
 
     // A file that is not there, and one whose name has a `=`.
     let nowhere = read(&["./listen=x"]);

@@ -19,14 +19,14 @@ use serde::de::{
 use serde::{Deserialize, Deserializer};
 use toml::de::ValueDeserializer;
 
-use crate::chain::{Entry, Node, Origin, Table};
+use crate::chain::{Entry, Node, Origin, Table, format_path};
 use crate::placed::{self, WRITTEN};
 
 /// What is wrong in a chain, for the description that was asked.
 #[derive(Debug)]
 pub(crate) struct Wrong {
     message: String,
-    /// The keys that lead to what is wrong, the outermost first.
+    /// The keys that lead to what is wrong, the innermost first.
     keys: Vec<String>,
     /// How its origin is named, and the line of its file, once known.
     place: Option<(String, Option<String>)>,
@@ -38,7 +38,7 @@ impl Wrong {
     pub(crate) fn said(self) -> String {
         let keys = match self.keys.as_slice() {
             [] => String::new(),
-            keys => format!("`{}`: ", keys.join(".")),
+            keys => format!("`{}`: ", format_path(keys.iter().rev().map(String::as_str))),
         };
         match self.place {
             Some((name, Some(line))) => format!("{name}: {keys}{}\n{line}", self.message),
@@ -58,7 +58,7 @@ impl Wrong {
 
     /// Adds the key that leads to it.
     fn under(mut self, key: &str) -> Wrong {
-        self.keys.insert(0, key.to_owned());
+        self.keys.push(key.to_owned());
         self
     }
 }

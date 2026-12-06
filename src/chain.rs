@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as Slot;
 use std::ffi::OsStr;
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
 use std::{env, fs};
@@ -91,7 +91,7 @@ pub(crate) fn tree(
                     folder,
                     text: None,
                 });
-                let node = value.map(|value| given(value, &from)).transpose();
+                let node = value.map(|value| given(value, &keys, &from)).transpose();
                 apply(&mut root, change, &keys, node.map_err(wrong)?, &from).map_err(wrong)?;
             }
             None => lay(&mut root, file(Path::new(argument))?),
@@ -134,8 +134,7 @@ fn keys(path: &str) -> Option<Vec<String>> {
                 (&rest[1..end], &rest[end + 1..])
             }
             _ => {
-                let bare = |one: char| one.is_ascii_alphanumeric() || one == '_' || one == '-';
-                let end = rest.find(|one| !bare(one)).unwrap_or(rest.len());
+                let end = rest.find(|one| !is_bare(one)).unwrap_or(rest.len());
                 (&rest[..end], &rest[end..])
             }
         };
@@ -151,21 +150,45 @@ fn keys(path: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Whether a character is allowed in an unquoted TOML bare key.
+fn is_bare(one: char) -> bool {
+    one.is_ascii_alphanumeric() || one == '_' || one == '-'
+}
+
+/// Formats keys as a dotted TOML path for errors, quoting non-bare keys.
+pub(crate) fn format_path<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for (index, key) in keys.into_iter().enumerate() {
+        if index > 0 {
+            out.push('.');
+        }
+        if !key.is_empty() && key.chars().all(is_bare) {
+            out.push_str(key);
+        } else {
+            let _ = write!(out, "{key:?}");
+        }
+    }
+    out
+}
+
 /// The path that these keys make, as an error says it.
 fn path(keys: &[String]) -> String {
-    keys.join(".")
+    format_path(keys.iter().map(String::as_str))
 }
 
 /// What the value of an operation is in the tree. One that is written as
 /// TOML is that: a table between braces, a list between brackets, or a
 /// string between quotes. Anything else is kept as it was typed.
-fn given(value: &str, from: &Rc<Origin>) -> Result<Node, String> {
+fn given(value: &str, keys: &[String], from: &Rc<Origin>) -> Result<Node, String> {
     let as_toml = value.starts_with(['{', '[', '"', '\'']);
     let Some(parsed) = as_toml.then(|| DeValue::parse(value).ok()).flatten() else {
         return Ok(Node::Typed(value.to_owned()));
     };
     match parsed.get_ref() {
-        DeValue::Table(inside) => Ok(Node::Table(table(inside, value, from, false)?)),
+        DeValue::Table(inside) => {
+            let mut prefix = keys.to_vec();
+            Ok(Node::Table(table(inside, value, from, false, &mut prefix)?))
+        }
         DeValue::Array(list) if holds_table(list) => Err(named()),
         _ => Ok(plain(&parsed, value, from, false)),
     }
@@ -242,7 +265,8 @@ fn file(path: &Path) -> Result<Table, String> {
         folder: whole.parent().unwrap_or(&whole).into(),
         text: Some(text.clone()),
     });
-    table(parsed.get_ref(), &text, &from, true).map_err(|why| wrong(&why))
+    let mut prefix = Vec::new();
+    table(parsed.get_ref(), &text, &from, true, &mut prefix).map_err(|why| wrong(&why))
 }
 
 /// The tree of a table that was parsed from `text`. `placed` says whether
@@ -252,25 +276,31 @@ fn table(
     text: &str,
     from: &Rc<Origin>,
     placed: bool,
+    prefix: &mut Vec<String>,
 ) -> Result<Table, String> {
     let mut held = Table::new();
     for (key, value) in parsed {
         let at = key.span().start;
-        let shown = |why: String| match from.line(at).filter(|_| placed) {
-            Some(line) => format!("`{}`: {why}\n{line}", key.get_ref()),
-            None => format!("`{}`: {why}", key.get_ref()),
+        prefix.push(key.get_ref().to_string());
+        let shown = |why: String, prefix: &[String]| {
+            let full = path(prefix);
+            match from.line(at).filter(|_| placed) {
+                Some(line) => format!("`{full}`: {why}\n{line}"),
+                None => format!("`{full}`: {why}"),
+            }
         };
         let node = match value.get_ref() {
-            DeValue::Table(inside) => Node::Table(table(inside, text, from, placed)?),
-            DeValue::Array(list) if holds_table(list) => return Err(shown(named())),
+            DeValue::Table(inside) => Node::Table(table(inside, text, from, placed, prefix)?),
+            DeValue::Array(list) if holds_table(list) => return Err(shown(named(), prefix)),
             _ => plain(value, text, from, placed),
         };
+        let key = prefix.pop().unwrap();
         let entry = Entry {
             node,
             from: Rc::clone(from),
             at: placed.then_some(at),
         };
-        held.insert(key.get_ref().to_string(), entry);
+        held.insert(key, entry);
     }
     Ok(held)
 }
