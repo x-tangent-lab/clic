@@ -1,37 +1,57 @@
 //! Tests for the crate surface that works without the `chain` feature:
-//! `path` and `written` read outside a chain, `chain`, `files`, `ordered`, and
-//! exit statuses.
+//! `path` and `written` read outside a chain, `chain`, `files`, and `ordered`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use clic::ErrorKind;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Outside {
     #[serde(deserialize_with = "clic::path")]
     path: PathBuf,
+    wrapped: clic::Path,
+    optional: Option<clic::Path>,
     #[serde(deserialize_with = "clic::written")]
+    #[serde(skip_serializing)]
     written: (String, Option<PathBuf>),
 }
 
-/// Outside a chain, `clic::path` and `clic::written` read plain strings with no
-/// base folder and refuse non-string values such as arrays.
+/// Outside a chain, `clic::Path`, `clic::path`, and `clic::written` read plain
+/// strings with no base folder and refuse non-string values such as arrays.
 #[test]
 fn placed_outside_a_chain_refuses_non_strings() {
-    let read: Outside = toml::from_str("path = 'rel/file'\nwritten = 'name'\n").unwrap();
+    let read: Outside = toml::from_str(
+        "path = 'rel/file'\nwrapped = 'wrap/file'\noptional = 'opt'\nwritten = 'name'\n",
+    )
+    .unwrap();
     assert_eq!(read.path, PathBuf::from("rel/file"));
+    assert_eq!(read.wrapped, PathBuf::from("wrap/file"));
+    assert_eq!(read.wrapped.file_name().unwrap(), "file");
+    assert_eq!(read.optional, Some(clic::Path::from("opt")));
     assert_eq!(read.written, ("name".into(), None));
+    assert_eq!(
+        PathBuf::from(read.wrapped.clone()),
+        PathBuf::from("wrap/file")
+    );
+    assert_eq!(
+        read.wrapped.clone().into_inner(),
+        PathBuf::from("wrap/file")
+    );
+    let serialized = toml::Value::try_from(&read).unwrap();
+    assert_eq!(serialized["wrapped"].as_str(), Some("wrap/file"));
 
     // A sequence must not be mistaken for `(text, folder)`.
     for bad in [
-        "path = ['evil', '/etc']\nwritten = 'ok'\n",
-        "path = ['only']\nwritten = 'ok'\n",
-        "path = []\nwritten = 'ok'\n",
-        "path = 42\nwritten = 'ok'\n",
-        "path = 'ok'\nwritten = ['evil', '/etc']\n",
-        "path = 'ok'\nwritten = { a = 'b' }\n",
+        "path = ['evil', '/etc']\nwrapped = 'ok'\nwritten = 'ok'\n",
+        "path = ['only']\nwrapped = 'ok'\nwritten = 'ok'\n",
+        "path = []\nwrapped = 'ok'\nwritten = 'ok'\n",
+        "path = 42\nwrapped = 'ok'\nwritten = 'ok'\n",
+        "path = 'ok'\nwrapped = ['evil', '/etc']\nwritten = 'ok'\n",
+        "path = 'ok'\nwrapped = 'ok'\nwritten = ['evil', '/etc']\n",
+        "path = 'ok'\nwrapped = 'ok'\nwritten = { a = 'b' }\n",
     ] {
         assert!(toml::from_str::<Outside>(bad).is_err(), "accepted: {bad}");
     }
@@ -54,8 +74,11 @@ fn ordered_sorts_omits_and_refuses_invalid_orders() {
             .into()
     };
 
+    let err = clic::ordered(make(), None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Order);
+    let _: &dyn std::error::Error = &err;
     assert_eq!(
-        clic::ordered(make(), None).unwrap_err(),
+        err.message(),
         "`a`, `b`, `c` are several, and nothing says their order"
     );
     assert_eq!(
@@ -63,12 +86,13 @@ fn ordered_sorts_omits_and_refuses_invalid_orders() {
         [3, 1]
     );
     assert_eq!(clic::ordered(make(), Some(Vec::new())).unwrap(), []);
+    let dup = clic::ordered(make(), Some(vec!["a".into(), "b".into(), "a".into()])).unwrap_err();
+    assert_eq!(dup.kind(), ErrorKind::Order);
+    assert_eq!(dup.message(), "`a` is in the order twice");
+    let unknown = clic::ordered(make(), Some(vec!["a".into(), "missing".into()])).unwrap_err();
+    assert_eq!(unknown.kind(), ErrorKind::Order);
     assert_eq!(
-        clic::ordered(make(), Some(vec!["a".into(), "b".into(), "a".into()])).unwrap_err(),
-        "`a` is in the order twice"
-    );
-    assert_eq!(
-        clic::ordered(make(), Some(vec!["a".into(), "missing".into()])).unwrap_err(),
+        unknown.message(),
         "`missing` is in the order, and nothing has that name"
     );
 }
@@ -79,21 +103,15 @@ fn ordered_sorts_omits_and_refuses_invalid_orders() {
 #[test]
 fn chain_finds_verb_and_files_skips_operations() {
     let usage = "usage: greet say|wave [<file> | <operation>]...";
-    assert_eq!(
-        clic::chain("greet", &["say", "wave"], Vec::new()).unwrap_err(),
-        usage
-    );
-    assert_eq!(
-        clic::chain("greet", &["say", "wave"], [OsString::from("shout")]).unwrap_err(),
-        usage
-    );
+    let err = clic::chain("greet", &["say", "wave"], Vec::<OsString>::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage);
+    assert_eq!(err.message(), usage);
+    let err = clic::chain("greet", &["say", "wave"], ["shout"]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage);
+    assert_eq!(String::from(err), usage);
 
-    let (verb, rest) = clic::chain(
-        "greet",
-        &["say", "wave"],
-        ["wave", "base.toml", "word=hi"].map(OsString::from),
-    )
-    .unwrap();
+    let (verb, rest) =
+        clic::chain("greet", &["say", "wave"], ["wave", "base.toml", "word=hi"]).unwrap();
     assert_eq!(verb, "wave");
     assert_eq!(
         rest,
@@ -144,33 +162,13 @@ fn chain_finds_verb_and_files_skips_operations() {
         use std::os::unix::ffi::OsStrExt;
 
         let raw = OsStr::from_bytes(b"cfg-\xff.toml").to_os_string();
-        assert_eq!(
-            clic::chain("greet", &["say"], [raw.clone()]).unwrap_err(),
-            "usage: greet say [<file> | <operation>]..."
-        );
+        let err = clic::chain("greet", &["say"], [raw.clone()]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+        assert_eq!(err.message(), "usage: greet say [<file> | <operation>]...");
         let (verb, rest) =
             clic::chain("greet", &["say"], [OsString::from("say"), raw.clone()]).unwrap();
         assert_eq!(verb, "say");
         assert_eq!(clic::files(&rest), [PathBuf::from(&raw)]);
         assert_eq!(rest, [raw]);
-    }
-}
-
-/// Exit status helpers stay within shell bounds and never map invalid codes or
-/// signals to success.
-#[test]
-fn exit_statuses_clamp_out_of_range_values() {
-    assert_eq!(clic::FAILED, 125);
-    for code in 0..=255 {
-        assert_eq!(clic::exited(code), code as u8);
-    }
-    for out_of_range in [i32::MIN, -128, -1, 256, 1000, i32::MAX] {
-        assert_eq!(clic::exited(out_of_range), u8::MAX);
-    }
-    for signal in 1..=127 {
-        assert_eq!(clic::signaled(signal), 128 + signal as u8);
-    }
-    for out_of_range in [i32::MIN, -128, -1, 0, 128, 1000, i32::MAX] {
-        assert_eq!(clic::signaled(out_of_range), u8::MAX);
     }
 }

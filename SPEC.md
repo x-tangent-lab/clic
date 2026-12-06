@@ -1,8 +1,8 @@
 # clic
 
-What commands share: reading the description that a command is given, from files and from its own arguments, and the status that a command ends with.
+Reading the description that a command is given, from TOML files and from its own arguments.
 
-This describes the crate as it is on `main` on 5 December 2026.
+This describes `clic` `0.2.0` on `main`.
 
 ## Scope
 
@@ -11,8 +11,7 @@ This describes the crate as it is on `main` on 5 December 2026.
 - It finds the verb of a command and the chain that follows it among its arguments, and says how the command is used when they are anything else.
 - It says which arguments of a chain are files.
 - It puts the things of a table in the order that a list of their names gives, for a description whose order matters.
-- It says what is wrong after the file or the argument that wrote it, with the keys that lead to it and the line of a file.
-- It gives the status that a command ends with when it runs a program.
+- It reports errors as `clic::Error` with an `ErrorKind`, starting with the file or argument that wrote the bad value, the keys that lead to it, and the line of a file.
 - It does not decide what a description means, or which keys it has. The type of the caller does.
 - It does not read another format than TOML.
 - It does not take options: every argument of a chain is a file or an operation.
@@ -82,7 +81,7 @@ An operation changes what one path holds.
 
 - The value is all that follows the `=` after the path. It may be empty, and it may hold another `=`.
 - A value that starts with `"`, `'`, `[` or `{` and that is one whole TOML value is read as TOML: a text between quotes, a list between brackets, a table between braces.
-- A value that starts with one of these and is not TOML is kept as it was typed.
+- A value that starts with one of these and is not valid TOML is kept as it was typed so unquoted strings like `[::1]:80` still work when a string or scalar is expected, while its TOML syntax error is retained and surfaced (as `ErrorKind::Syntax`) if a table, struct, list, or table-form enum is expected.
 - Any other value is kept as it was typed, and is read as what its key takes:
   - a text, as it is typed;
   - a number, whole or not, of the kind that the key takes;
@@ -107,9 +106,7 @@ An operation changes what one path holds.
 ### Reading the description
 
 - What the chain leaves is read into the type of the caller, as `serde` reads any format.
-- A table gives a map or a struct. A list is refused where a map, struct, scalar, or enum is expected.
-- Where the description takes a list, a table gives what its keys hold, in the order of the keys. The keys are sorted as texts are, byte by byte.
-- That order says nothing. A description for which the order of its things matters has a key that gives it.
+- A table gives a map or a struct. Tables are refused where a sequence or tuple is expected, and lists are refused where a map, struct, scalar, or enum is expected.
 - A list gives its values, each read on its own.
 - A key that takes one of several forms is given as a string, which names a unit variant, or as a table that holds one key, which names the variant and holds its payload. A unit variant given as a table accepts only an empty table and refuses non-empty tables, lists, or scalars. A table that holds no key or several is refused: a table that holds one key was expected. Variant errors include the variant key and point to where the variant was written.
 - A key that the description does not have is an error when the type of the caller refuses unknown keys, as the `deny_unknown_fields` of `serde` does. A type that does not refuse them leaves such a key unread.
@@ -122,14 +119,14 @@ An operation changes what one path holds.
 - A path that has a root is left as it is.
 - The folder of a file has a root, even when the file was given without one. So has the path that comes out. Non-UTF-8 directory paths are preserved losslessly.
 - The path is joined to the folder and nothing more: a `..` stays in it, and links are not looked at.
-- A description marks such a key with `clic::path`. For a list of paths, it marks the type of what the list holds.
+- Use `clic::Path` directly as a field or container element (`Option<clic::Path>`, `Vec<clic::Path>`, `BTreeMap<String, clic::Path>`, nested lists) without needing `deserialize_with`, or mark a plain `PathBuf` field with `clic::path`.
 - `clic::written` gives the string and the folder apart, for a key that may hold a path or something else. The caller then decides.
 - A marked key holds a string. Anything else there (including lists) is refused both inside and outside a chain.
-- When the description is read from anything but a chain, the folder is not known. `clic::path` then gives the string as the path, and `clic::written` gives no folder.
+- When the description is read from anything but a chain, the folder is not known. `clic::Path` and `clic::path` then give the string as the path, and `clic::written` gives no folder.
 
 ### What is wrong
 
-- An error is one text.
+- `described`, `chain`, and `ordered` return `clic::Error`, which implements `std::error::Error` and `Display` and exposes `kind() -> ErrorKind` (`Usage`, `Io`, `Syntax`, `Operation`, `Deserialize`, `Order`) and `message() -> &str`.
 - It starts with where the wrong thing was written: the path of a file as it was given, or an argument between backticks.
 - Then come the keys that lead to it, joined by dots (quoting any non-bare key) and between backticks, then what is wrong.
 - For a file, a second line shows the number of the line and the line itself, as in `5 | [people.ann]`.
@@ -144,7 +141,7 @@ An operation changes what one path holds.
 
 ### The verb of a command
 
-- `chain` is given the name of a command, its verbs, and its arguments without its own name.
+- `chain` is given the name of a command, its verbs, and its arguments (any iterable of items convertible to `OsString`) without its own name.
 - The first argument is one of the verbs, written exactly. `chain` gives that verb and the arguments that follow it, which are the chain.
 - Anything else is an error that says how the command is used: no argument, or a first argument that is not a verb.
 - For a command `greet` with the verbs `say` and `wave`, the error is `usage: greet say|wave [<file> | <operation>]...`.
@@ -161,30 +158,20 @@ An operation changes what one path holds.
 - Without a list, a table of one thing gives it, and a table of none gives none.
 - Without a list, a table of several things is refused: the names, then `are several, and nothing says their order`.
 
-### The status of a command
-
-- A command that runs a program ends with the code of the program.
-- When a signal ended the program, the command ends with 128 plus the number of the signal, as a shell says it.
-- When the command could not do what it was asked, it ends with 125, as `timeout` and `env` do.
-- `exited` gives the status for a code. A code that is not between 0 and 255 gives 255.
-- `signaled` gives the status for a signal. A signal that is not positive or would exceed 255 gives 255.
-- `FAILED` is 125.
-
 ## The library
 
 A program that uses the crate can:
 
-- Read a description from a chain into a type of its own, with `described`. What is wrong comes back as a text.
-- Mark a key of its description as a path of the file system, with `path`, or ask for the text and the folder where it was written, with `written`. Both are named in the `deserialize_with` of `serde`.
-- Find its verb and its chain among its arguments, with `chain`, and get the text that says how it is used.
+- Read a description from a chain into a type of its own, with `described`. Failures return `clic::Error` with an `ErrorKind`.
+- Use `clic::Path` directly in fields and containers (`Option`, `Vec`, `BTreeMap`), mark a `PathBuf` field with `clic::path`, or ask for the string and origin folder apart with `clic::written`.
+- Find its verb and its chain among its arguments, with `chain`, and get the usage error (`ErrorKind::Usage`).
 - Get the files of a chain, with `files`.
 - Put named things in the order that a list of names gives, with `ordered`.
-- End as a shell would, with `exited`, `signaled` and `FAILED`.
 
 The crate has one feature in `Cargo.toml`:
 
 - `chain`, which is on by default: reading a description from files and arguments. It turns on `described` and the dependency on `toml`.
-- Without it, the crate depends on `serde` alone, and keeps `path`, `written`, `chain`, `files`, `ordered`, `exited`, `signaled` and `FAILED`.
+- Without it, the crate depends on `serde` alone, and keeps `Path`, `path`, `written`, `chain`, `files`, `ordered`, `Error`, and `ErrorKind`.
 
 ## The command
 
@@ -194,16 +181,16 @@ The crate has no command.
 
 - Crate dependencies: `serde`, and `toml` when the `chain` feature is enabled. The host needs nothing beyond the Rust standard library.
 - A number that is typed in an operation is not read as TOML. A form that only TOML has, such as `1_000`, is refused there and read in a file.
-- `serde` attributes that buffer via `deserialize_any` (`#[serde(flatten)]`, internally tagged, and untagged enums) receive typed operation values as strings and do not forward `clic::path`/`clic::written` base folders.
+- `serde` attributes that buffer via `deserialize_any` (`#[serde(flatten)]`, internally tagged, and untagged enums) receive typed operation values as strings and do not forward `clic::Path`/`clic::path`/`clic::written` base folders.
 
 ## Files
 
-- `src/lib.rs`: what a program calls. Its documentation is the README when `chain` is enabled. It holds `described`, `chain`, `files`, `ordered` and the statuses.
+- `src/lib.rs`: public API (`described`, `chain`, `files`, `ordered`, `Error`, `ErrorKind`) and re-exports from `placed`. Its documentation is the README when `chain` is enabled.
 - `src/chain.rs`: what a chain of arguments says. Each argument is a TOML file or an operation on one key, and they are applied in order to one tree.
 - `src/reader.rs`: reads the tree that a chain leaves into a description, and says where what is wrong was written.
-- `src/placed.rs`: a string with the folder where it was written, for a description that holds a path.
+- `src/placed.rs`: `clic::Path`, `clic::path`, and `clic::written` for paths resolved relative to where they were written.
 - `tests/chain.rs`: a description read from a chain of files and operations.
-- `tests/core.rs`: tests for `path`/`written` outside a chain, `chain`, `files`, `ordered`, and exit statuses (runs with and without default features).
+- `tests/core.rs`: tests for `Path`/`path`/`written` outside a chain, `chain`, `files`, `ordered`, and `Error`/`ErrorKind` (runs with and without default features).
 
 ## Tests
 
@@ -211,15 +198,15 @@ The README holds the example that `cargo test` runs with the default `chain` fea
 
 `tests/chain.rs` needs the feature `chain`. It checks these properties:
 
-- **Read the same whichever way it is written.** One description holds one of each thing that a description is made of: texts, numbers, one of two words, a choice of names, a key that may be absent, a list of plain values, a table of names and values, a table in a table, a list of pairs, things that have keys, a form that holds keys, and a path. Its texts could be taken for something else: a number, a word of TOML, a list, a table, a quoted text. It is read the same as one file, as operations alone, and at every place where it can be cut in two, the start in a file and the rest in operations.
-- **A chain is applied in order.** Two files are laid in one order, then in the other, and the last has the last word. A thing that has a name is changed where both files have it and added where one has it. A list of plain values is replaced whole. Things come in the order of their names. Each of the four operations does what it says, and each refusal has its exact text. An operation that comes before the file it needs finds nothing.
-- **A list of things that have keys is refused.** In a file (including nested tables, with full key path and line), in an operation, and as positional lists for structs.
-- **A path starts where it is written.** In the first file, in a second file of another folder, in an operation, and in a list that a list holds, from a file and from an operation. A path that has a root is left as it is. `clic::written` exposes string and folder apart, refuses non-strings, and preserves non-UTF-8 directories on Unix.
-- **What is wrong is said with its place.** An unknown key with its line. A missing key with the line of its table, and with no place at the top. An unknown choice in an operation. A typed value that is not what its key takes. A value of the wrong kind in a file, with its line. Quoted non-bare keys in error paths. A file that is not there, whose name holds a `=` and is given with `./`. A file that is not TOML, with its line.
+- **Read the same whichever way it is written.** One description holds one of each thing that a description is made of: texts, numbers, one of two words, a choice of names, a key that may be absent, a list of plain values, a table of names and values, a table in a table, a list of pairs, named structs in a `BTreeMap`, a form that holds keys, and a path. Its texts could be taken for something else: a number, a word of TOML, a list, a table, a quoted text. It is read the same as one file, as operations alone, and at every place where it can be cut in two, the start in a file and the rest in operations.
+- **A chain is applied in order.** Two files are laid in one order, then in the other, and the last has the last word. A thing that has a name is changed where both files have it and added where one has it. A list of plain values is replaced whole. Each of the four operations does what it says, and each refusal has its exact text and `ErrorKind::Operation`. An operation that comes before the file it needs finds nothing.
+- **A list of things that have keys is refused.** In a file (including nested tables, with full key path and line), in an operation, and as positional lists for structs; tables are also refused where sequences are expected.
+- **A path starts where it is written.** Across `clic::path` and `clic::Path` (direct fields, `Option`, nested `Vec`, and `BTreeMap`) from files and operations, leaving rooted paths untouched. `clic::written` exposes string and folder apart, refuses non-strings, and preserves non-UTF-8 directories on Unix.
+- **What is wrong is said with its place and `ErrorKind`.** Unknown keys, missing keys, unknown enum variants, bad typed values, wrong types in files, quoted non-bare keys in error paths, missing files (`ErrorKind::Io`), and invalid TOML files (`ErrorKind::Syntax`).
 - **Enum variants validate payloads and keep their place.** Unit variants accept strings or empty tables and reject non-empty payloads; variant errors retain the variant key and point to the file that defined the variant.
-- **Typed values visit raw bytes** for visitors requesting bytes, and **quoted keys** containing `=`, `.`, or empty strings work across all four operations.
+- **Typed values visit raw bytes** for visitors requesting bytes, **quoted keys** containing `=`, `.`, or empty strings work across all four operations, and **malformed inline TOML** in operations keeps string fallback for strings while surfacing `ErrorKind::Syntax` when a table, struct, list, or table-form enum is expected.
 
-`tests/core.rs` runs both with default features and with `--no-default-features`. It covers `clic::path`/`clic::written` outside a chain (including array rejection), `clic::ordered` (ordering, omission, duplicates, unknown names, missing order), `clic::chain` and `clic::files` (including quoted keys and non-UTF-8 arguments on Unix), and `clic::exited`/`clic::signaled`/`clic::FAILED` boundary clamping.
+`tests/core.rs` runs both with default features and with `--no-default-features`. It covers `clic::Path`/`clic::path`/`clic::written` outside a chain (including array rejection and serialization), `clic::ordered` (ordering, omission, duplicates, unknown names, missing order, `ErrorKind::Order`), and `clic::chain`/`clic::files` (including `&str` arguments, quoted keys, non-UTF-8 arguments on Unix, and `ErrorKind::Usage`).
 
 ## Decisions
 
@@ -235,11 +222,12 @@ The README holds the example that `cargo test` runs with the default `chain` fea
 - **Where a path starts.** The owner's words of 26 November 2026: "relative to the file it is in (or the working dir when passed as argument)".
 - **A path in a list starts there too.** Since 29 November 2026, at the owner's "fix the bugs": each value of a list keeps where it was written, so a path in a list, or in a list that a list holds, starts at the folder of its file.
 
+- **0.2.0 API cleanups.** On 5 December 2026 the owner approved narrowing the crate to CLI chains and layered TOML descriptions (removing `FAILED`, `exited`, `signaled`), requiring `BTreeMap` instead of table-to-`Vec` deserialization, adding `clic::Path` for relative paths in containers, widening `clic::chain` to `Into<OsString>`, returning `clic::Error` with `ErrorKind`, and surfacing real TOML syntax errors when malformed inline TOML targets a table, struct, list, or table-form enum.
+
 Not confirmed by the owner:
 
 - The sign of the operation that only changes is `~`. The owner asked for the operation, and has not objected to the sign.
 - The value of an operation is read as what its key takes, and as TOML when it is written as TOML.
-- Things under names reach a description that takes a list in the order of their names.
 - `~path=value` needs the exact path to be there, so it refuses a key that an earlier file left to its default.
 - Without a list of names, one thing alone needs no order.
 

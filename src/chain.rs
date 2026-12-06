@@ -22,6 +22,9 @@ use toml::Spanned;
 #[cfg(feature = "chain")]
 use toml::de::{DeArray, DeTable, DeValue};
 
+#[cfg(feature = "chain")]
+use crate::{Error, ErrorKind};
+
 /// The keys of a table, each with what it holds.
 #[cfg(feature = "chain")]
 pub(crate) type Table = BTreeMap<String, Entry>;
@@ -64,8 +67,13 @@ pub(crate) enum Node {
     /// one of a file, or one of an operation that is a quoted string.
     Toml(Raw),
     /// The value of an operation as it was typed, which is read as what
-    /// its key takes.
-    Typed(String),
+    /// its key takes. When it began like a TOML value (`{`, `[`, `"`, `'`)
+    /// and failed to parse, `toml_error` keeps the syntax error so maps,
+    /// structs, lists, and table-form enums can report why parsing failed.
+    Typed {
+        value: String,
+        toml_error: Option<String>,
+    },
 }
 
 /// Where a part of the tree was written: a file, or an argument.
@@ -151,9 +159,7 @@ enum Target<'a> {
 /// Applies each argument of a chain in order, and returns the tree that
 /// they leave.
 #[cfg(feature = "chain")]
-pub(crate) fn tree(
-    arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
-) -> Result<Table, String> {
+pub(crate) fn tree(arguments: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Table, Error> {
     let mut root = Table::new();
     let mut cwd: Option<PathBuf> = None;
     for argument in arguments {
@@ -162,15 +168,16 @@ pub(crate) fn tree(
             Some((keys, RawAction::Delete)) => {
                 let typed = argument.to_string_lossy();
                 apply(&mut root, &keys, Target::Delete)
-                    .map_err(|why| format!("`{typed}`: {why}"))?;
+                    .map_err(|why| Error::new(ErrorKind::Operation, format!("`{typed}`: {why}")))?;
             }
             Some((keys, RawAction::Assign(kind, value))) => {
                 let typed = argument.to_string_lossy();
-                let wrong = |why: String| format!("`{typed}`: {why}");
+                let wrong = |kind, why: String| Error::new(kind, format!("`{typed}`: {why}"));
                 let folder = match &cwd {
                     Some(folder) => folder.clone(),
                     None => {
-                        let dir = env::current_dir().map_err(|error| wrong(error.to_string()))?;
+                        let dir = env::current_dir()
+                            .map_err(|error| wrong(ErrorKind::Io, error.to_string()))?;
                         cwd = Some(dir.clone());
                         dir
                     }
@@ -180,13 +187,14 @@ pub(crate) fn tree(
                     folder,
                     text: None,
                 });
-                let node = given(value, &keys, &from).map_err(wrong)?;
+                let node =
+                    given(value, &keys, &from).map_err(|why| wrong(ErrorKind::Deserialize, why))?;
                 let target = match kind {
                     Assign::Set => Target::Set(node, &from),
                     Assign::Create => Target::Create(node, &from),
                     Assign::Update => Target::Update(node, &from),
                 };
-                apply(&mut root, &keys, target).map_err(wrong)?;
+                apply(&mut root, &keys, target).map_err(|why| wrong(ErrorKind::Operation, why))?;
             }
             None => lay(&mut root, file(Path::new(argument))?),
         }
@@ -302,9 +310,20 @@ fn path(keys: &[String]) -> String {
 /// string between quotes. Anything else is kept as it was typed.
 #[cfg(feature = "chain")]
 fn given(value: &str, keys: &KeyPath, from: &Rc<Origin>) -> Result<Node, String> {
-    let as_toml = value.starts_with(['{', '[', '"', '\'']);
-    let Some(parsed) = as_toml.then(|| DeValue::parse(value).ok()).flatten() else {
-        return Ok(Node::Typed(value.to_owned()));
+    if !value.starts_with(['{', '[', '"', '\'']) {
+        return Ok(Node::Typed {
+            value: value.to_owned(),
+            toml_error: None,
+        });
+    }
+    let parsed = match DeValue::parse(value) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return Ok(Node::Typed {
+                value: value.to_owned(),
+                toml_error: Some(error.message().to_owned()),
+            });
+        }
     };
     match parsed.get_ref() {
         DeValue::Table(inside) => {
@@ -383,19 +402,25 @@ fn apply(root: &mut Table, keys: &KeyPath, target: Target<'_>) -> Result<(), Str
 
 /// Reads a TOML file into a tree.
 #[cfg(feature = "chain")]
-fn file(path: &Path) -> Result<Table, String> {
-    let wrong = |why: &dyn Display| format!("{}: {}", path.display(), why.to_string().trim_end());
-    let text = fs::read_to_string(path).map_err(|error| wrong(&error))?;
-    let whole = path::absolute(path).map_err(|error| wrong(&error))?;
+fn file(path: &Path) -> Result<Table, Error> {
+    let wrong = |kind, why: &dyn Display| {
+        Error::new(
+            kind,
+            format!("{}: {}", path.display(), why.to_string().trim_end()),
+        )
+    };
+    let text = fs::read_to_string(path).map_err(|error| wrong(ErrorKind::Io, &error))?;
+    let whole = path::absolute(path).map_err(|error| wrong(ErrorKind::Io, &error))?;
     let from = Rc::new(Origin {
         name: path.display().to_string(),
         folder: whole.parent().unwrap_or(&whole).into(),
         text: Some(text),
     });
     let text = from.text.as_deref().unwrap();
-    let parsed = DeTable::parse(text).map_err(|error| wrong(&error))?;
+    let parsed = DeTable::parse(text).map_err(|error| wrong(ErrorKind::Syntax, &error))?;
     let mut prefix = Vec::new();
-    table(parsed.get_ref(), text, &from, true, &mut prefix).map_err(|why| wrong(&why))
+    table(parsed.get_ref(), text, &from, true, &mut prefix)
+        .map_err(|why| wrong(ErrorKind::Deserialize, &why))
 }
 
 /// The tree of a table that was parsed from `text`. `placed` says whether

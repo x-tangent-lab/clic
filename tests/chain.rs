@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::{env, fs, process};
 
-use clic::described;
+use clic::{ErrorKind, described};
 use serde::{Deserialize, Serialize};
 use toml::Value;
 
@@ -27,8 +27,8 @@ struct Described {
     #[serde(default)]
     env: BTreeMap<String, String>,
     inner: Inner,
-    /// Things that have keys, which a file names.
-    things: Vec<Thing>,
+    /// Things that have keys, each under a name.
+    things: BTreeMap<String, Thing>,
     input: Input,
     #[serde(deserialize_with = "clic::path")]
     folder: PathBuf,
@@ -92,10 +92,12 @@ fn tricky(folder: &Path) -> Described {
             depth: -3,
             pairs: vec![("10.0.0.2".into(), 24), ("::".into(), 0)],
         },
-        things: vec![
-            thing("127.0.0.1:8739", "[::1]:80", Kind::ReadOnly),
-            thing("{not a table}", "\"said\"", Kind::ReadWrite),
-        ],
+        things: [
+            ("one", thing("127.0.0.1:8739", "[::1]:80", Kind::ReadOnly)),
+            ("two", thing("{not a table}", "\"said\"", Kind::ReadWrite)),
+        ]
+        .map(|(name, one)| (name.into(), one))
+        .into(),
         input: Input::Terminal {
             rows: 24,
             columns: 80,
@@ -105,12 +107,11 @@ fn tricky(folder: &Path) -> Described {
 }
 
 /// The lines of a TOML file that say a value: one for each plain value,
-/// with the path of its key, where each thing of a list of things has the
-/// name of its place.
+/// with the path of its key.
 fn lines(value: &Value, path: &str, lines: &mut Vec<(String, String)>) {
     let key = |key: &str| {
         let bare = |one: char| one.is_ascii_alphanumeric() || one == '_' || one == '-';
-        let key = if key.chars().all(bare) {
+        let key = if !key.is_empty() && key.chars().all(bare) {
             key.to_owned()
         } else {
             format!("{key:?}")
@@ -124,11 +125,6 @@ fn lines(value: &Value, path: &str, lines: &mut Vec<(String, String)>) {
         Value::Table(table) => {
             for (name, value) in table {
                 self::lines(value, &key(name), lines);
-            }
-        }
-        Value::Array(things) if things.iter().any(Value::is_table) => {
-            for (place, thing) in things.iter().enumerate() {
-                self::lines(thing, &key(&format!("thing-{place:03}")), lines);
             }
         }
         plain => lines.push((path.to_owned(), written(plain))),
@@ -157,7 +153,7 @@ fn operation((path, value): &(String, String), described: &Value) -> String {
     let mut keys = path.clone();
     // The value that the line holds, to know whether it is a text.
     while let Some((key, rest)) = split(&keys) {
-        held = held.get(&key).or_else(|| held.get(place(&key)?)).unwrap();
+        held = held.get(&key).unwrap();
         keys = rest;
     }
     match held {
@@ -184,11 +180,6 @@ fn split(path: &str) -> Option<(String, String)> {
         }
     };
     Some((key, rest.to_owned()))
-}
-
-/// The place in its list of a thing that has this name.
-fn place(name: &str) -> Option<usize> {
-    name.strip_prefix("thing-")?.parse().ok()
 }
 
 /// The folder of one test, which is removed with it.
@@ -256,7 +247,7 @@ struct Served {
     #[serde(default)]
     allow: Vec<String>,
     #[serde(default)]
-    forwards: Vec<Thing>,
+    forwards: BTreeMap<String, Thing>,
 }
 
 /// A chain is applied in order. A file is laid over what came before: a
@@ -284,18 +275,21 @@ fn a_chain_is_applied_in_order() {
     };
     let read = |chain: &[&str]| described::<Served>(chain);
 
-    // The things come in the order of their names.
     let served = read(&[&base, &site, "listen=127.0.0.1:2"]).unwrap();
     let expected = Served {
         listen: "127.0.0.1:2".into(),
         allow: vec!["c:3".into()],
-        forwards: vec![thing("db:1", "db:2"), thing("web:1", "web:9")],
+        forwards: [
+            ("db".into(), thing("db:1", "db:2")),
+            ("web".into(), thing("web:1", "web:9")),
+        ]
+        .into(),
     };
     assert_eq!(served, expected);
     // The other way round, the first file has the last word.
     let served = read(&[&site, &base, "forwards.db.to=db:2"]).unwrap();
     assert_eq!(served.allow, ["a:1", "b:2"]);
-    assert_eq!(served.forwards[1], thing("web:1", "web:2"));
+    assert_eq!(served.forwards["web"], thing("web:1", "web:2"));
 
     let served = read(&[
         &base,
@@ -308,7 +302,7 @@ fn a_chain_is_applied_in_order() {
     let expected = Served {
         listen: "127.0.0.1:1".into(),
         allow: Vec::new(),
-        forwards: vec![thing("c:1", "c:3")],
+        forwards: [("cache".into(), thing("c:1", "c:3"))].into(),
     };
     assert_eq!(served.unwrap(), expected);
 
@@ -329,10 +323,15 @@ fn a_chain_is_applied_in_order() {
             "`listen.inside=x`: `listen` is a value, and `listen.inside` cannot be in it",
         ),
     ] {
-        assert_eq!(read(&[&base, wrong]).unwrap_err(), said);
+        let error = read(&[&base, wrong]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Operation);
+        assert_eq!(error.message(), said);
     }
     // An operation that comes too early finds nothing.
-    assert!(read(&["~listen=x", &base]).is_err());
+    assert_eq!(
+        read(&["~listen=x", &base]).unwrap_err().kind(),
+        ErrorKind::Operation
+    );
 }
 
 /// A list holds plain values. Things that have keys cannot be merged as a
@@ -346,44 +345,74 @@ fn a_list_of_things_that_have_keys_is_refused() {
         "listen = 'x'\n\n[[forwards]]\nlisten = 'a'\nto = 'b'\n",
     );
     let wrong = described::<Served>([&listed]).unwrap_err();
-    assert!(wrong.starts_with(&format!("{listed}: `forwards`: a list holds plain values")));
-    assert!(wrong.ends_with("\n3 | [[forwards]]"), "{wrong}");
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
+    assert!(
+        wrong
+            .message()
+            .starts_with(&format!("{listed}: `forwards`: a list holds plain values"))
+    );
+    assert!(wrong.message().ends_with("\n3 | [[forwards]]"), "{wrong}");
     let inline = "forwards=[{listen='a',to='b'}]";
     let wrong = described::<Served>(["listen=x", inline]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with(&format!("`{inline}`: a list holds plain values")),
+        wrong
+            .message()
+            .starts_with(&format!("`{inline}`: a list holds plain values")),
         "{wrong}"
     );
 
     // Nested tables keep their full parent key path in the refusal.
     let nested = case.file("nested.toml", "[outer.inner]\nitems = [{ a = 1 }]\n");
     let wrong = described::<Served>([&nested]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with(&format!(
+        wrong.message().starts_with(&format!(
             "{nested}: `outer.inner.items`: a list holds plain values"
         )),
         "{wrong}"
     );
-    assert!(wrong.ends_with("\n2 | items = [{ a = 1 }]"), "{wrong}");
+    assert!(
+        wrong.message().ends_with("\n2 | items = [{ a = 1 }]"),
+        "{wrong}"
+    );
     let nested_op = "outer={inner={items=[{a=1}]}}";
     let wrong = described::<Served>([nested_op]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with(&format!(
+        wrong.message().starts_with(&format!(
             "`{nested_op}`: `outer.inner.items`: a list holds plain values"
         )),
         "{wrong}"
     );
 
     // A struct cannot be read from a positional list either.
-    let positional = case.file("positional.toml", "listen = 'x'\nforwards = [['a', 'b']]\n");
+    let positional = case.file("positional.toml", "listen = 'x'\nforwards.a = ['a', 'b']\n");
     let wrong = described::<Served>([&positional]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with(&format!("{positional}: `forwards`: invalid type: sequence")),
+        wrong.message().starts_with(&format!(
+            "{positional}: `forwards.a`: invalid type: sequence"
+        )),
         "{wrong}"
     );
     let wrong = described::<Described>(["inner=[-3, []]"]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with("`inner=[-3, []]`: `inner`: invalid type: sequence"),
+        wrong
+            .message()
+            .starts_with("`inner=[-3, []]`: `inner`: invalid type: sequence"),
+        "{wrong}"
+    );
+
+    // Conversely, a table cannot be read as a list or tuple.
+    let table_as_list = case.file("table_as_list.toml", "listen = 'x'\n[allow]\na = 'y'\n");
+    let wrong = described::<Served>([&table_as_list]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
+    assert!(
+        wrong
+            .message()
+            .starts_with(&format!("{table_as_list}: `allow`: invalid type: map")),
         "{wrong}"
     );
 }
@@ -399,31 +428,45 @@ fn a_path_starts_where_it_is_written() {
     struct Paths {
         #[serde(deserialize_with = "clic::path")]
         first: PathBuf,
-        #[serde(deserialize_with = "clic::path")]
-        second: PathBuf,
-        #[serde(deserialize_with = "clic::path")]
-        typed: PathBuf,
-        #[serde(deserialize_with = "clic::path")]
-        rooted: PathBuf,
-        listed: Vec<Vec<Listed>>,
+        second: clic::Path,
+        typed: clic::Path,
+        rooted: clic::Path,
+        optional: Option<clic::Path>,
+        listed: Vec<Vec<clic::Path>>,
+        #[serde(default)]
+        mapped: BTreeMap<String, clic::Path>,
     }
-    #[derive(Debug, PartialEq, Deserialize)]
-    struct Listed(#[serde(deserialize_with = "clic::path")] PathBuf);
     let case = Case::new("paths");
-    let first = case.file("first.toml", "first = 'here'\nsecond = 'replaced'\n");
+    let first = case.file(
+        "first.toml",
+        "first = 'here'\nsecond = 'replaced'\nmapped.a = 'in-first'\n",
+    );
     let second = case.file(
         "sub/second.toml",
-        "second = '../up/there'\nrooted = '/etc/hosts'\nlisted = [['near', '/far'], []]\n",
+        "second = '../up/there'\nrooted = '/etc/hosts'\noptional = 'opt'\n\
+         listed = [['near', '/far'], []]\nmapped.b = 'in-second'\n",
     );
-    let read: Paths = described([&first, &second, "typed=work/out"]).unwrap();
+    let read: Paths = described([&first, &second, "typed=work/out", "mapped.c=in-op"]).unwrap();
     assert_eq!(read.first, case.0.join("here"));
     assert_eq!(read.second, case.0.join("sub/../up/there"));
     assert_eq!(read.typed, env::current_dir().unwrap().join("work/out"));
     assert_eq!(read.rooted, Path::new("/etc/hosts"));
-    let listed = [Listed(case.0.join("sub/near")), Listed("/far".into())];
+    assert_eq!(
+        read.optional,
+        Some(clic::Path::from(case.0.join("sub/opt")))
+    );
+    let listed = [
+        clic::Path::from(case.0.join("sub/near")),
+        clic::Path::from("/far"),
+    ];
     assert_eq!(read.listed, [listed.into(), Vec::new()]);
-    let read: Paths = described([&first, &second, "typed=x", "listed=[['out']]"]).unwrap();
-    let out = Listed(env::current_dir().unwrap().join("out"));
+    assert_eq!(read.mapped["a"], case.0.join("in-first"));
+    assert_eq!(read.mapped["b"], case.0.join("sub/in-second"));
+    assert_eq!(read.mapped["c"], env::current_dir().unwrap().join("in-op"));
+    let read: Paths =
+        described([&first, &second, "typed=x", "listed=[['out']]", "-optional"]).unwrap();
+    assert_eq!(read.optional, None);
+    let out = clic::Path::from(env::current_dir().unwrap().join("out"));
     assert_eq!(read.listed, [[out]]);
 
     // `clic::written` exposes the raw string and base folder apart, and rejects non-strings.
@@ -489,34 +532,50 @@ fn what_is_wrong_is_said_with_its_place() {
     let read = |chain: &[&str]| described::<Served>(chain).unwrap_err();
 
     let unknown = read(&[&file]);
-    assert!(unknown.starts_with(&format!("{file}: `forwards.web`: unknown field `too`")));
-    assert!(unknown.ends_with("\n5 | too = 'b'"), "{unknown}");
+    assert_eq!(unknown.kind(), ErrorKind::Deserialize);
+    let _: &dyn std::error::Error = &unknown;
+    assert!(
+        unknown
+            .message()
+            .starts_with(&format!("{file}: `forwards.web`: unknown field `too`"))
+    );
+    assert!(unknown.message().ends_with("\n5 | too = 'b'"), "{unknown}");
     let missing = read(&[&file, "-forwards.web.too"]);
+    assert_eq!(missing.kind(), ErrorKind::Deserialize);
     assert_eq!(
-        missing,
+        missing.to_string(),
         format!("{file}: `forwards.web`: missing field `to`\n3 | [forwards.web]")
     );
-    assert_eq!(read(&["allow=[]"]), "missing field `listen`");
+    let top_missing = read(&["allow=[]"]);
+    assert_eq!(top_missing.kind(), ErrorKind::Deserialize);
+    assert_eq!(top_missing.message(), "missing field `listen`");
     assert_eq!(
-        read(&["listen=x", "forwards.web.kind=rw"]),
+        read(&["listen=x", "forwards.web.kind=rw"]).message(),
         "`forwards.web.kind=rw`: `forwards.web.kind`: unknown variant `rw`, expected \
          `read-only` or `read-write`"
     );
     let typed = described::<Described>(["count=many"]).unwrap_err();
+    assert_eq!(typed.kind(), ErrorKind::Deserialize);
     assert_eq!(
-        typed,
+        typed.message(),
         "`count=many`: `count`: invalid value: string \"many\", expected u32"
     );
     let in_file = case.file("typed.toml", "listen = 5\n");
     let typed = read(&[&in_file]);
-    assert!(typed.starts_with(&format!("{in_file}: `listen`: invalid type: integer `5`")));
-    assert!(typed.ends_with("\n1 | listen = 5"), "{typed}");
+    assert_eq!(typed.kind(), ErrorKind::Deserialize);
+    assert!(
+        typed
+            .message()
+            .starts_with(&format!("{in_file}: `listen`: invalid type: integer `5`"))
+    );
+    assert!(typed.message().ends_with("\n1 | listen = 5"), "{typed}");
 
     // Keys containing dots are quoted in error paths so nesting stays unambiguous.
     let dotted = case.file("dotted.toml", "[env]\n\"A.B\" = 1\n");
     let wrong = described::<Described>([&dotted]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with(&format!(
+        wrong.message().starts_with(&format!(
             "{dotted}: `env.\"A.B\"`: invalid type: integer `1`"
         )),
         "{wrong}"
@@ -524,10 +583,15 @@ fn what_is_wrong_is_said_with_its_place() {
 
     // A file that is not there, and one whose name has a `=`.
     let nowhere = read(&["./listen=x"]);
-    assert!(nowhere.starts_with("./listen=x: "), "{nowhere}");
+    assert_eq!(nowhere.kind(), ErrorKind::Io);
+    assert!(nowhere.message().starts_with("./listen=x: "), "{nowhere}");
     let broken = case.file("broken.toml", "listen = \n");
     let syntax = read(&[&broken]);
-    assert!(syntax.starts_with(&format!("{broken}: ")) && syntax.contains("1 | listen ="));
+    assert_eq!(syntax.kind(), ErrorKind::Syntax);
+    assert!(
+        syntax.message().starts_with(&format!("{broken}: "))
+            && syntax.message().contains("1 | listen =")
+    );
 }
 
 /// Enum variants given as a table validate unit payloads and keep the variant
@@ -554,26 +618,34 @@ fn enum_variants_validate_payloads_and_report_their_place() {
     // Unit variant refuses non-empty tables, lists, and scalars.
     let populated = case.file("populated.toml", "[input.nothing]\nbogus = 1\n");
     let wrong = described::<WithInput>([&populated]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert_eq!(
-        wrong,
+        wrong.to_string(),
         format!("{populated}: `input.nothing`: expected empty table\n1 | [input.nothing]")
     );
     let scalar = case.file("scalar.toml", "input = { nothing = 42 }\n");
     let wrong = described::<WithInput>([&scalar]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with(&format!(
+        wrong.message().starts_with(&format!(
             "{scalar}: `input.nothing`: invalid type: integer `42`"
         )),
         "{wrong}"
     );
     let wrong = described::<WithInput>(["input.nothing=extra"]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with("`input.nothing=extra`: `input.nothing`: invalid type: string"),
+        wrong
+            .message()
+            .starts_with("`input.nothing=extra`: `input.nothing`: invalid type: string"),
         "{wrong}"
     );
     let wrong = described::<WithInput>(["input={nothing=[1]}"]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with("`input={nothing=[1]}`: `input.nothing`: invalid type: sequence"),
+        wrong
+            .message()
+            .starts_with("`input={nothing=[1]}`: `input.nothing`: invalid type: sequence"),
         "{wrong}"
     );
 
@@ -583,29 +655,34 @@ fn enum_variants_validate_payloads_and_report_their_place() {
         "[input.terminal]\nrows = 'bad'\ncolumns = 80\n",
     );
     let wrong = described::<WithInput>([&bad_field]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with(&format!(
+        wrong.message().starts_with(&format!(
             "{bad_field}: `input.terminal.rows`: invalid type: string \"bad\""
         )),
         "{wrong}"
     );
-    assert!(wrong.ends_with("\n2 | rows = 'bad'"), "{wrong}");
+    assert!(wrong.message().ends_with("\n2 | rows = 'bad'"), "{wrong}");
 
     let base = case.file("base.toml", "[input]\n");
     let missing = case.file("missing.toml", "[input.terminal]\nrows = 24\n");
     let wrong = described::<WithInput>([&base, &missing]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert_eq!(
-        wrong,
+        wrong.to_string(),
         format!("{missing}: `input.terminal`: missing field `columns`\n1 | [input.terminal]")
     );
 
     let unknown = case.file("unknown.toml", "[input.bogus]\n");
     let wrong = described::<WithInput>([&base, &unknown]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
     assert!(
-        wrong.starts_with(&format!("{unknown}: `input`: unknown variant `bogus`")),
+        wrong
+            .message()
+            .starts_with(&format!("{unknown}: `input`: unknown variant `bogus`")),
         "{wrong}"
     );
-    assert!(wrong.ends_with("\n1 | [input.bogus]"), "{wrong}");
+    assert!(wrong.message().ends_with("\n1 | [input.bogus]"), "{wrong}");
 }
 
 /// A visitor that requests raw bytes receives `visit_bytes` for typed values.
@@ -663,4 +740,67 @@ fn quoted_keys_work_in_operations() {
         .map(|(k, v)| (k.into(), v.into()))
         .into();
     assert_eq!(read.env, expected);
+}
+
+/// Malformed inline TOML in an operation still falls back to a string when a
+/// string is expected, but surfaces the actual TOML syntax error when a map,
+/// struct, list, or table-form enum is expected.
+#[test]
+fn malformed_toml_operations_report_syntax_errors_for_tables_and_lists() {
+    // Unquoted values starting with `[` or `{` keep working as strings.
+    let served: Served = described(["listen=[::1]:80"]).unwrap();
+    assert_eq!(served.listen, "[::1]:80");
+    let served: Served = described(["listen={not a table}"]).unwrap();
+    assert_eq!(served.listen, "{not a table}");
+
+    // A malformed inline table targeting a struct surfaces the TOML syntax error.
+    let bad_table = "forwards.web={listen='a' to='b'}";
+    let wrong = described::<Served>(["listen=x", bad_table]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Syntax);
+    assert!(
+        wrong
+            .message()
+            .starts_with(&format!("`{bad_table}`: `forwards.web`: ")),
+        "{wrong}"
+    );
+    assert!(!wrong.message().contains("invalid type: string"), "{wrong}");
+
+    // A malformed inline array targeting a list surfaces the TOML syntax error.
+    let bad_list = "allow=['a', 'b'";
+    let wrong = described::<Served>(["listen=x", bad_list]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Syntax);
+    assert!(
+        wrong
+            .message()
+            .starts_with(&format!("`{bad_list}`: `allow`: ")),
+        "{wrong}"
+    );
+    assert!(!wrong.message().contains("invalid type: string"), "{wrong}");
+
+    // A malformed inline table targeting an enum surfaces the TOML syntax error.
+    #[derive(Debug, Deserialize)]
+    struct WithInput {
+        #[allow(dead_code)]
+        input: Input,
+    }
+    let bad_enum = "input={terminal={rows=24 columns=80}}";
+    let wrong = described::<WithInput>([bad_enum]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Syntax);
+    assert!(
+        wrong
+            .message()
+            .starts_with(&format!("`{bad_enum}`: `input`: ")),
+        "{wrong}"
+    );
+    assert!(!wrong.message().contains("unknown variant"), "{wrong}");
+
+    // An IPv6-like value passed where a struct is expected still reports type mismatch.
+    let wrong = described::<Served>(["listen=x", "forwards.web=[::1]:80"]).unwrap_err();
+    assert_eq!(wrong.kind(), ErrorKind::Deserialize);
+    assert!(
+        wrong
+            .message()
+            .starts_with("`forwards.web=[::1]:80`: `forwards.web`: invalid type: string"),
+        "{wrong}"
+    );
 }
