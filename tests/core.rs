@@ -1,7 +1,9 @@
 //! Tests for the crate surface that works without the `chain` feature:
-//! `path` and `written` read outside a chain, `chain`, `ordered`, and exit
-//! statuses.
+//! `path` and `written` read outside a chain, `chain`, `files`, `ordered`, and
+//! exit statuses.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -32,6 +34,125 @@ fn placed_outside_a_chain_refuses_non_strings() {
         "path = 'ok'\nwritten = { a = 'b' }\n",
     ] {
         assert!(toml::from_str::<Outside>(bad).is_err(), "accepted: {bad}");
+    }
+}
+
+/// `ordered` returns values in the requested order, drops unmentioned entries,
+/// allows omitting the order for zero or one entry, and refuses duplicates,
+/// unknown names, and unordered multi-entry maps.
+#[test]
+fn ordered_sorts_omits_and_refuses_invalid_orders() {
+    let empty: BTreeMap<String, u8> = BTreeMap::new();
+    assert_eq!(clic::ordered(empty, None).unwrap(), Vec::<u8>::new());
+
+    let one: BTreeMap<String, u8> = [("only".into(), 1)].into();
+    assert_eq!(clic::ordered(one, None).unwrap(), [1]);
+
+    let make = || -> BTreeMap<String, u8> {
+        [("c", 3), ("a", 1), ("b", 2)]
+            .map(|(k, v)| (k.into(), v))
+            .into()
+    };
+
+    assert_eq!(
+        clic::ordered(make(), None).unwrap_err(),
+        "`a`, `b`, `c` are several, and nothing says their order"
+    );
+    assert_eq!(
+        clic::ordered(make(), Some(vec!["c".into(), "a".into()])).unwrap(),
+        [3, 1]
+    );
+    assert_eq!(clic::ordered(make(), Some(Vec::new())).unwrap(), []);
+    assert_eq!(
+        clic::ordered(make(), Some(vec!["a".into(), "b".into(), "a".into()])).unwrap_err(),
+        "`a` is in the order twice"
+    );
+    assert_eq!(
+        clic::ordered(make(), Some(vec!["a".into(), "missing".into()])).unwrap_err(),
+        "`missing` is in the order, and nothing has that name"
+    );
+}
+
+/// `chain` splits a verb from its chain arguments and `files` returns only file
+/// arguments in order across bare, quoted, malformed-operation, and non-UTF-8
+/// inputs.
+#[test]
+fn chain_finds_verb_and_files_skips_operations() {
+    let usage = "usage: greet say|wave [<file> | <operation>]...";
+    assert_eq!(
+        clic::chain("greet", &["say", "wave"], Vec::new()).unwrap_err(),
+        usage
+    );
+    assert_eq!(
+        clic::chain("greet", &["say", "wave"], [OsString::from("shout")]).unwrap_err(),
+        usage
+    );
+
+    let (verb, rest) = clic::chain(
+        "greet",
+        &["say", "wave"],
+        ["wave", "base.toml", "word=hi"].map(OsString::from),
+    )
+    .unwrap();
+    assert_eq!(verb, "wave");
+    assert_eq!(
+        rest,
+        [OsString::from("base.toml"), OsString::from("word=hi")]
+    );
+
+    let args = [
+        "base.toml",
+        "word=hi",
+        "+times=2",
+        "~word=bye",
+        "-times",
+        "--flag",
+        r#""a=b"=1"#,
+        r#"+'c=d'=2"#,
+        r#"-"a=b""#,
+        r#"""=empty"#,
+        "./a=b",
+        "-path=value",
+        "key = value",
+        "+base.toml",
+        "~base.toml",
+        "-",
+        "=1",
+        ".a=1",
+        "a.=1",
+        "\"unclosed=1",
+    ];
+    let expected = [
+        "base.toml",
+        "./a=b",
+        "-path=value",
+        "key = value",
+        "+base.toml",
+        "~base.toml",
+        "-",
+        "=1",
+        ".a=1",
+        "a.=1",
+        "\"unclosed=1",
+    ]
+    .map(PathBuf::from);
+    assert_eq!(clic::files(args), expected);
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw = OsStr::from_bytes(b"cfg-\xff.toml").to_os_string();
+        assert_eq!(
+            clic::chain("greet", &["say"], [raw.clone()]).unwrap_err(),
+            "usage: greet say [<file> | <operation>]..."
+        );
+        let (verb, rest) =
+            clic::chain("greet", &["say"], [OsString::from("say"), raw.clone()]).unwrap();
+        assert_eq!(verb, "say");
+        assert_eq!(clic::files(&rest), [PathBuf::from(&raw)]);
+        assert_eq!(rest, [raw]);
     }
 }
 

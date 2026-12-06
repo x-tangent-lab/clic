@@ -1,4 +1,8 @@
-#![doc = include_str!("../README.md")]
+#![cfg_attr(feature = "chain", doc = include_str!("../README.md"))]
+#![cfg_attr(
+    not(feature = "chain"),
+    doc = "What commands share: reading the description that a command is given, from files and from its own arguments, and the status that a command ends with."
+)]
 
 mod chain;
 mod placed;
