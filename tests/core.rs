@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use clic::ErrorKind;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -73,8 +74,11 @@ fn ordered_sorts_omits_and_refuses_invalid_orders() {
             .into()
     };
 
+    let err = clic::ordered(make(), None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Order);
+    let _: &dyn std::error::Error = &err;
     assert_eq!(
-        clic::ordered(make(), None).unwrap_err(),
+        err.message(),
         "`a`, `b`, `c` are several, and nothing says their order"
     );
     assert_eq!(
@@ -82,12 +86,13 @@ fn ordered_sorts_omits_and_refuses_invalid_orders() {
         [3, 1]
     );
     assert_eq!(clic::ordered(make(), Some(Vec::new())).unwrap(), []);
+    let dup = clic::ordered(make(), Some(vec!["a".into(), "b".into(), "a".into()])).unwrap_err();
+    assert_eq!(dup.kind(), ErrorKind::Order);
+    assert_eq!(dup.message(), "`a` is in the order twice");
+    let unknown = clic::ordered(make(), Some(vec!["a".into(), "missing".into()])).unwrap_err();
+    assert_eq!(unknown.kind(), ErrorKind::Order);
     assert_eq!(
-        clic::ordered(make(), Some(vec!["a".into(), "b".into(), "a".into()])).unwrap_err(),
-        "`a` is in the order twice"
-    );
-    assert_eq!(
-        clic::ordered(make(), Some(vec!["a".into(), "missing".into()])).unwrap_err(),
+        unknown.message(),
         "`missing` is in the order, and nothing has that name"
     );
 }
@@ -98,14 +103,12 @@ fn ordered_sorts_omits_and_refuses_invalid_orders() {
 #[test]
 fn chain_finds_verb_and_files_skips_operations() {
     let usage = "usage: greet say|wave [<file> | <operation>]...";
-    assert_eq!(
-        clic::chain("greet", &["say", "wave"], Vec::<OsString>::new()).unwrap_err(),
-        usage
-    );
-    assert_eq!(
-        clic::chain("greet", &["say", "wave"], ["shout"]).unwrap_err(),
-        usage
-    );
+    let err = clic::chain("greet", &["say", "wave"], Vec::<OsString>::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage);
+    assert_eq!(err.message(), usage);
+    let err = clic::chain("greet", &["say", "wave"], ["shout"]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage);
+    assert_eq!(String::from(err), usage);
 
     let (verb, rest) =
         clic::chain("greet", &["say", "wave"], ["wave", "base.toml", "word=hi"]).unwrap();
@@ -159,10 +162,9 @@ fn chain_finds_verb_and_files_skips_operations() {
         use std::os::unix::ffi::OsStrExt;
 
         let raw = OsStr::from_bytes(b"cfg-\xff.toml").to_os_string();
-        assert_eq!(
-            clic::chain("greet", &["say"], [raw.clone()]).unwrap_err(),
-            "usage: greet say [<file> | <operation>]..."
-        );
+        let err = clic::chain("greet", &["say"], [raw.clone()]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+        assert_eq!(err.message(), "usage: greet say [<file> | <operation>]...");
         let (verb, rest) =
             clic::chain("greet", &["say"], [OsString::from("say"), raw.clone()]).unwrap();
         assert_eq!(verb, "say");

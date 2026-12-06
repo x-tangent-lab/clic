@@ -64,7 +64,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 /// What a command named `greet` is given.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Greeting {
     word: String,
@@ -75,7 +75,7 @@ struct Greeting {
     log: clic::Path,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Person {
     name: String,
@@ -117,14 +117,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(greeting.log, folder.join("said.log"));
 
     // What is wrong is said after the argument or the file that wrote it.
-    let wrong = clic::described::<Greeting>([base, "time=2"]).err();
+    let wrong = clic::described::<Greeting>([base, "time=2"]).unwrap_err();
     let said = "`time=2`: unknown field `time`, expected one of `word`, `times`, `people`, `log`";
-    assert_eq!(wrong.as_deref(), Some(said));
-    let wrong = clic::described::<Greeting>([base, "+times=3"]).err();
-    assert_eq!(wrong.as_deref(), Some("`+times=3`: something is at `times` already"));
-    let wrong = clic::described::<Greeting>([base, "-people.ann.name"]).err();
+    assert_eq!(wrong.kind(), clic::ErrorKind::Deserialize);
+    assert_eq!(wrong.message(), said);
+    let wrong = clic::described::<Greeting>([base, "+times=3"]).unwrap_err();
+    assert_eq!(wrong.kind(), clic::ErrorKind::Operation);
+    assert_eq!(wrong.message(), "`+times=3`: something is at `times` already");
+    let wrong = clic::described::<Greeting>([base, "-people.ann.name"]).unwrap_err();
     let said = format!("{base}: `people.ann`: missing field `name`\n5 | [people.ann]");
-    assert_eq!(wrong, Some(said));
+    assert_eq!(wrong.kind(), clic::ErrorKind::Deserialize);
+    assert_eq!(wrong.to_string(), said);
     fs::remove_dir_all(&folder)?;
 
     // A command finds which of its verbs it is given and the chain after
@@ -133,7 +136,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(verb, "say");
     assert_eq!(clic::files(&chain), [PathBuf::from(base)]);
     let usage = clic::chain("greet", &["say", "wave"], ["shout"]).unwrap_err();
-    assert_eq!(usage, "usage: greet say|wave [<file> | <operation>]...");
+    assert_eq!(usage.kind(), clic::ErrorKind::Usage);
+    assert_eq!(usage.message(), "usage: greet say|wave [<file> | <operation>]...");
 
     // Things whose order matters come as a table and a list of their names.
     let steps = [("wave", 1), ("bow", 2)].map(|(name, step)| (name.to_owned(), step));

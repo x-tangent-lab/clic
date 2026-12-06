@@ -11,12 +11,72 @@ mod reader;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::PathBuf;
 
 #[cfg(feature = "chain")]
 use serde::de::DeserializeOwned;
 
 pub use crate::placed::{Path, path, written};
+
+/// What went wrong when reading a command's arguments or description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    kind: ErrorKind,
+    message: String,
+}
+
+/// The category of a [`Error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// Missing or unknown command verb.
+    Usage,
+    /// Could not read a file or inspect the filesystem.
+    Io,
+    /// Invalid TOML syntax in a file or operation value.
+    Syntax,
+    /// Invalid operation against the current tree (`+`, `~`, `-`, or descending
+    /// into a non-table value).
+    Operation,
+    /// Disallowed tree shape (such as a list of tables) or `serde`
+    /// deserialization failure.
+    Deserialize,
+    /// Invalid explicit ordering in [`ordered`].
+    Order,
+}
+
+impl Error {
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// The category of this error.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// The formatted message describing this error.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<Error> for String {
+    fn from(error: Error) -> Self {
+        error.message
+    }
+}
 
 /// Reads the description that a chain of arguments gives.
 ///
@@ -42,8 +102,8 @@ pub use crate::placed::{Path, path, written};
 #[cfg(feature = "chain")]
 pub fn described<T: DeserializeOwned>(
     arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
-) -> Result<T, String> {
-    reader::read(chain::tree(arguments)?).map_err(reader::Wrong::said)
+) -> Result<T, Error> {
+    reader::read(chain::tree(arguments)?).map_err(reader::Wrong::into_error)
 }
 
 /// The verb of a command and its chain: the first of `arguments`, which is
@@ -56,7 +116,7 @@ pub fn chain<'a>(
     name: &str,
     verbs: &[&'a str],
     arguments: impl IntoIterator<Item = impl Into<OsString>>,
-) -> Result<(&'a str, Vec<OsString>), String> {
+) -> Result<(&'a str, Vec<OsString>), Error> {
     let mut arguments = arguments.into_iter().map(Into::into);
     let asked = arguments.next();
     match verbs
@@ -66,7 +126,10 @@ pub fn chain<'a>(
         Some(verb) => Ok((verb, arguments.collect())),
         None => {
             let verbs = verbs.join("|");
-            Err(format!("usage: {name} {verbs} [<file> | <operation>]..."))
+            Err(Error::new(
+                ErrorKind::Usage,
+                format!("usage: {name} {verbs} [<file> | <operation>]..."),
+            ))
         }
     }
 }
@@ -90,13 +153,14 @@ pub fn files(arguments: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Vec<Path
 pub fn ordered<T>(
     mut named: BTreeMap<String, T>,
     order: Option<Vec<String>>,
-) -> Result<Vec<T>, String> {
+) -> Result<Vec<T>, Error> {
     let Some(order) = order else {
         if named.len() > 1 {
             let names: Vec<&str> = named.keys().map(String::as_str).collect();
             let names = names.join("`, `");
-            return Err(format!(
-                "`{names}` are several, and nothing says their order"
+            return Err(Error::new(
+                ErrorKind::Order,
+                format!("`{names}` are several, and nothing says their order"),
             ));
         }
         return Ok(named.into_values().collect());
@@ -106,11 +170,15 @@ pub fn ordered<T>(
         match named.remove(name) {
             Some(thing) => things.push(thing),
             None if order[..place].contains(name) => {
-                return Err(format!("`{name}` is in the order twice"));
+                return Err(Error::new(
+                    ErrorKind::Order,
+                    format!("`{name}` is in the order twice"),
+                ));
             }
             None => {
-                return Err(format!(
-                    "`{name}` is in the order, and nothing has that name"
+                return Err(Error::new(
+                    ErrorKind::Order,
+                    format!("`{name}` is in the order, and nothing has that name"),
                 ));
             }
         }

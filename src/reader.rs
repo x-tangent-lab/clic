@@ -19,10 +19,12 @@ use toml::de::ValueDeserializer;
 
 use crate::chain::{Entry, Node, Origin, Raw, Table, format_path};
 use crate::placed::{self, WRITTEN};
+use crate::{Error, ErrorKind};
 
 /// What is wrong in a chain, for the description that was asked.
 #[derive(Debug)]
 pub(crate) struct Wrong {
+    kind: ErrorKind,
     message: String,
     /// The keys that lead to what is wrong, the innermost first.
     keys: Vec<String>,
@@ -31,18 +33,29 @@ pub(crate) struct Wrong {
 }
 
 impl Wrong {
-    /// Says what is wrong after where it was written: the file or the
+    /// Builds a TOML syntax error without a place yet.
+    fn syntax(message: impl Display) -> Wrong {
+        Wrong {
+            kind: ErrorKind::Syntax,
+            message: message.to_string(),
+            keys: Vec::new(),
+            place: None,
+        }
+    }
+
+    /// Formats what is wrong after where it was written: the file or the
     /// argument, then the keys that lead to it, and the line of a file.
-    pub(crate) fn said(self) -> String {
+    pub(crate) fn into_error(self) -> Error {
         let keys = match self.keys.as_slice() {
             [] => String::new(),
             keys => format!("`{}`: ", format_path(keys.iter().rev().map(String::as_str))),
         };
-        match self.place {
+        let message = match self.place {
             Some((name, Some(line))) => format!("{name}: {keys}{}\n{line}", self.message),
             Some((name, None)) => format!("{name}: {keys}{}", self.message),
             None => format!("{keys}{}", self.message),
-        }
+        };
+        Error::new(self.kind, message)
     }
 
     /// Says where it was written, unless that is known more closely.
@@ -72,6 +85,7 @@ impl std::error::Error for Wrong {}
 impl de::Error for Wrong {
     fn custom<T: Display>(message: T) -> Wrong {
         Wrong {
+            kind: ErrorKind::Deserialize,
             message: message.to_string(),
             keys: Vec::new(),
             place: None,
@@ -209,7 +223,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
             Node::Typed {
                 value,
                 toml_error: Some(error),
-            } if value.starts_with('{') => Err(Wrong::custom(error)),
+            } if value.starts_with('{') => Err(Wrong::syntax(error)),
             Node::Typed { value: typed, .. } => {
                 Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor))
             }
@@ -239,7 +253,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
             Node::Typed {
                 value,
                 toml_error: Some(error),
-            } if value.starts_with('[') => Err(Wrong::custom(error)),
+            } if value.starts_with('[') => Err(Wrong::syntax(error)),
             Node::Typed { value: typed, .. } => {
                 Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor))
             }
@@ -314,7 +328,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
             Node::Typed {
                 value,
                 toml_error: Some(error),
-            } if value.starts_with('{') => Err(Wrong::custom(error)),
+            } if value.starts_with('{') => Err(Wrong::syntax(error)),
             Node::Typed { value: typed, .. } => {
                 let named: StrDeserializer<'_, Wrong> = typed.as_str().into_deserializer();
                 visitor.visit_enum(named)
