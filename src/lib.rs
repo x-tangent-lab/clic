@@ -5,6 +5,7 @@ pub mod env;
 pub mod error;
 pub mod format;
 pub mod packs;
+pub mod run;
 pub mod schema;
 pub mod tree;
 pub mod value;
@@ -12,10 +13,108 @@ pub mod value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// Derives [`Clic`], [`Value`], [`Flatten`] (on structs), and [`Subcommand`]
+/// (on enums), checking CLI flag collisions at compile time.
+///
+/// Built-in flag collisions fail at compile time unless resolved with
+/// `#[clic(meta_prefix)]`, `#[clic(long = "...")]`, `#[clic(config_only)]`, or
+/// opt-out attributes:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad")]
+/// struct Bad {
+///     interactive: bool,
+/// }
+/// ```
+///
+/// Flattened option packs participate in compile-time collision checking too:
+///
+/// ```compile_fail
+/// use clic::{Clic, Verbosity};
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad")]
+/// struct Bad {
+///     #[clic(flatten)]
+///     verbosity: Verbosity,
+///     #[clic(short = 'v')]
+///     other: String,
+/// }
+///
+/// let _ = <Bad as Clic>::SPEC;
+/// ```
+///
+/// Subcommands cannot shadow global flags:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// enum Cmd {
+///     Run {
+///         #[clic(short = 'p')]
+///         port: u16,
+///     },
+/// }
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad")]
+/// struct Bad {
+///     #[clic(short = 'p')]
+///     port: u16,
+///     #[clic(subcommand)]
+///     cmd: Cmd,
+/// }
+///
+/// let _ = <Bad as Clic>::SPEC;
+/// ```
+///
+/// Subcommand newtype variants must wrap a `#[derive(Clic)]` struct:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// enum NotSub {
+///     Custom(u16),
+/// }
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad")]
+/// struct Bad {
+///     #[clic(subcommand)]
+///     cmd: NotSub,
+/// }
+///
+/// let _ = <Bad as Clic>::SPEC;
+/// ```
+///
+/// Positionals cannot follow a variadic `Vec<T>` positional:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// struct Bad {
+///     #[clic(positional)]
+///     many: Vec<String>,
+///     #[clic(positional)]
+///     after: String,
+/// }
+/// ```
+#[cfg(feature = "derive")]
+pub use clic_derive::Clic;
+
 pub use crate::error::{Error, ErrorKind, Issue, Warning, exit, suggest};
 pub use crate::format::{ConfigFormat, FormatRegistry};
 pub use crate::packs::{Color, Format, LogLevel, Verbosity};
-pub use crate::value::{Path, Secret, Value, Written};
+pub use crate::run::{Clic, ParseOptions};
+pub use crate::value::{
+    CheckConstraints, Flatten, Path, Secret, Subcommand, SubcommandField, Value, Written,
+};
 
 /// Result of parsing a command's configuration: the typed value, loaded config
 /// files (in load order), and any non-fatal warnings.
