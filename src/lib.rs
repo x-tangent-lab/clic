@@ -5,8 +5,12 @@ pub mod env;
 pub mod error;
 pub mod format;
 pub mod packs;
+pub mod prompt;
+pub mod render;
 pub mod run;
 pub mod schema;
+#[cfg(feature = "serde")]
+pub mod serde_bridge;
 pub mod tree;
 pub mod value;
 
@@ -111,7 +115,12 @@ pub use clic_derive::Clic;
 pub use crate::error::{Error, ErrorKind, Issue, Warning, exit, suggest};
 pub use crate::format::{ConfigFormat, FormatRegistry};
 pub use crate::packs::{Color, Format, LogLevel, Verbosity};
+#[cfg(feature = "interactive")]
+pub use crate::prompt::TerminalPrompter;
+pub use crate::prompt::{NoPrompt, Prompter};
 pub use crate::run::{Clic, ParseOptions};
+#[cfg(feature = "serde")]
+pub use crate::serde_bridge::Serde;
 pub use crate::value::{
     CheckConstraints, Flatten, Path, Secret, Subcommand, SubcommandField, Value, Written,
 };

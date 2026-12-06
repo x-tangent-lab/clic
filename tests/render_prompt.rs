@@ -1,0 +1,588 @@
+//! Integration tests for `--help`, `--version`, `--print-config`,
+//! `--print-default-config`, `--completions`, interactive prompting (`Prompter`),
+//! and the optional `serde` bridge (`clic::Serde<T>`).
+
+#![cfg(feature = "derive")]
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clic::{Clic, ErrorKind, Outcome, ParseOptions, Prompter, Secret, exit};
+
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("clic-m5-{label}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum Level {
+    Low,
+    High,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct DbConfig {
+    /// Database host
+    #[clic(default = "localhost")]
+    host: String,
+    /// Database password
+    password: Secret<String>,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum SubCmd {
+    /// Start HTTP server
+    Serve {
+        /// Listening port
+        #[clic(short = 'p', default = 8080, min = 1, max = 65535)]
+        port: u16,
+        /// Security level
+        #[clic(default = Level::Low)]
+        level: Level,
+        /// Enable TLS
+        tls: bool,
+        /// Allowed hosts
+        #[clic(default)]
+        hosts: Vec<String>,
+        /// Target path
+        #[clic(positional)]
+        root: Option<clic::Path>,
+    },
+    /// Check status
+    Status,
+}
+
+/// Service runner tool.
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "svc", version = "1.2.3", meta_prefix)]
+struct ServiceCli {
+    /// API access token
+    #[clic(env = "SVC_TOKEN")]
+    token: Secret<String>,
+    /// Database settings
+    db: DbConfig,
+    /// CLI-only dry run flag
+    #[clic(cli_only)]
+    dry_run: bool,
+    /// Hidden debug knob
+    #[clic(hidden, default = "off")]
+    internal_debug: String,
+    #[clic(subcommand)]
+    cmd: SubCmd,
+}
+
+#[test]
+fn help_and_version_render_root_subcommand_hidden_and_meta_prefix() {
+    let ver = ServiceCli::parse_from(["--version"], Vec::<(&str, &str)>::new()).unwrap();
+    assert_eq!(
+        ver,
+        Outcome::Exit {
+            stdout: "svc 1.2.3\n".into(),
+            code: exit::OK,
+        }
+    );
+
+    let root_help = ServiceCli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap();
+    let Outcome::Exit { stdout, code } = root_help else {
+        panic!("expected Exit");
+    };
+    assert_eq!(code, exit::OK);
+    assert!(stdout.contains("svc 1.2.3"), "{stdout}");
+    assert!(stdout.contains("Service runner tool."), "{stdout}");
+    assert!(
+        stdout.contains("Usage: svc [OPTIONS] <COMMAND>"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("serve"), "{stdout}");
+    assert!(stdout.contains("status"), "{stdout}");
+    assert!(stdout.contains("env: SVC_TOKEN"), "{stdout}");
+    // Respects `meta_prefix` (`--clic-interactive`, `--clic-unset`, etc.).
+    assert!(stdout.contains("--clic-interactive"), "{stdout}");
+    assert!(stdout.contains("--clic-print-config"), "{stdout}");
+    // Hidden field must not appear in help output.
+    assert!(!stdout.contains("internal-debug"), "{stdout}");
+
+    // Subcommand help includes subcommand options, constraints, enum choices, and global options.
+    let sub_help = ServiceCli::parse_from(["serve", "-h"], Vec::<(&str, &str)>::new()).unwrap();
+    let Outcome::Exit { stdout, .. } = sub_help else {
+        panic!("expected Exit");
+    };
+    assert!(
+        stdout.contains("Usage: svc serve [OPTIONS] [ROOT]"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("-p, --port <u16>"), "{stdout}");
+    assert!(stdout.contains("min: 1; max: 65535"), "{stdout}");
+    assert!(stdout.contains("possible values: low, high"), "{stdout}");
+    assert!(stdout.contains("Global options:"), "{stdout}");
+}
+
+#[test]
+fn print_config_emits_provenance_redacts_secrets_and_roundtrips_json() {
+    #[cfg(all(feature = "toml", feature = "json"))]
+    {
+        let dir = temp_dir("print-config");
+        let cfg = dir.join("base.toml");
+        fs::write(
+            &cfg,
+            r#"
+[db]
+host = "db.internal"
+password = "db-secret-value"
+
+[serve]
+port = 9090
+"#,
+        )
+        .unwrap();
+
+        let toml_out = ServiceCli::parse_with(
+            ["-c", "base.toml", "--clic-print-config", "serve", "--tls"],
+            [("SVC_TOKEN", "top-secret-token")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap();
+        let Outcome::Exit { stdout, code } = toml_out else {
+            panic!("expected Exit");
+        };
+        assert_eq!(code, exit::OK);
+        assert!(stdout.contains("base.toml"), "{stdout}");
+        assert!(
+            stdout.contains("token = \"<redacted>\"  # from env SVC_TOKEN"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("password = \"<redacted>\"  # from"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("host = \"db.internal\"  # from"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("port = 9090  # from"), "{stdout}");
+        assert!(stdout.contains("tls = true  # from cli --tls"), "{stdout}");
+        assert!(stdout.contains("level = \"low\"  # default"), "{stdout}");
+        // Raw secret values must NEVER leak.
+        assert!(!stdout.contains("top-secret-token"), "{stdout}");
+        assert!(!stdout.contains("db-secret-value"), "{stdout}");
+
+        // JSON format is valid JSON and also redacts all secrets.
+        let json_out = ServiceCli::parse_with(
+            [
+                "-c",
+                "base.toml",
+                "--clic-print-config=json",
+                "serve",
+                "--tls",
+            ],
+            [("SVC_TOKEN", "top-secret-token")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap();
+        let Outcome::Exit { stdout: jstr, .. } = json_out else {
+            panic!("expected Exit");
+        };
+        assert!(!jstr.contains("top-secret-token"), "{jstr}");
+        assert!(!jstr.contains("db-secret-value"), "{jstr}");
+        let json_file = dir.join("out.json");
+        fs::write(&json_file, &jstr).unwrap();
+        let parsed = clic::FormatRegistry::defaults()
+            .parse_file(&json_file)
+            .unwrap();
+        assert_eq!(
+            parsed["token"].node,
+            clic::tree::Node::Scalar(clic::tree::Scalar::String("<redacted>".into()))
+        );
+
+        // Unknown format returns Usage error.
+        let bad_fmt = ServiceCli::parse_with(
+            ["-c", "base.toml", "--clic-print-config=xml", "status"],
+            [("SVC_TOKEN", "tok")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(bad_fmt.kind(), ErrorKind::Usage);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn print_default_config_generates_toml_template_and_valid_json() {
+    let toml_tpl =
+        ServiceCli::parse_from(["--clic-print-default-config"], Vec::<(&str, &str)>::new())
+            .unwrap();
+    let Outcome::Exit { stdout, code } = toml_tpl else {
+        panic!("expected Exit");
+    };
+    assert_eq!(code, exit::OK);
+    assert!(
+        stdout.contains("# Default configuration template for svc"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("# token = <secret>  # required, env: SVC_TOKEN"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("[db]"), "{stdout}");
+    assert!(stdout.contains("host = \"localhost\""), "{stdout}");
+    assert!(stdout.contains("[serve]"), "{stdout}");
+    assert!(stdout.contains("port = 8080"), "{stdout}");
+    // `cli_only` field must not be emitted into config templates.
+    assert!(!stdout.contains("dry_run"), "{stdout}");
+
+    #[cfg(feature = "json")]
+    {
+        let json_tpl = ServiceCli::parse_from(
+            ["--clic-print-default-config", "json"],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap();
+        let Outcome::Exit { stdout: jstr, .. } = json_tpl else {
+            panic!("expected Exit");
+        };
+        let dir = temp_dir("default-json");
+        let path = dir.join("default.json");
+        fs::write(&path, &jstr).unwrap();
+        let table = clic::FormatRegistry::defaults().parse_file(&path).unwrap();
+        assert!(table.contains_key("db"));
+        assert!(table.contains_key("serve"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn completions_generate_bash_zsh_and_fish_respecting_meta_prefix() {
+    #[cfg(feature = "completions")]
+    {
+        for (shell, marker) in [
+            ("bash", "complete -F _svc_completions svc"),
+            ("zsh", "#compdef svc"),
+            ("fish", "complete -c svc"),
+        ] {
+            let res =
+                ServiceCli::parse_from(["--clic-completions", shell], Vec::<(&str, &str)>::new())
+                    .unwrap();
+            let Outcome::Exit { stdout, code } = res else {
+                panic!("expected Exit for {shell}");
+            };
+            assert_eq!(code, exit::OK);
+            assert!(stdout.contains(marker), "{shell}:\n{stdout}");
+            assert!(stdout.contains("serve"), "{shell}:\n{stdout}");
+            assert!(stdout.contains("clic-interactive"), "{shell}:\n{stdout}");
+            assert!(stdout.contains("low"), "{shell}:\n{stdout}");
+            assert!(stdout.contains("no-tls"), "{shell}:\n{stdout}");
+            assert!(!stdout.contains("internal-debug"), "{shell}:\n{stdout}");
+        }
+
+        let bad =
+            ServiceCli::parse_from(["--clic-completions", "tcsh"], Vec::<(&str, &str)>::new())
+                .unwrap_err();
+        assert_eq!(bad.kind(), ErrorKind::Usage);
+    }
+}
+
+#[derive(Clone, Default)]
+struct MockLog {
+    prompts: Vec<(String, bool)>,
+    errors: Vec<String>,
+}
+
+struct MockPrompter {
+    interactive: bool,
+    answers: VecDeque<Option<String>>,
+    log: Arc<Mutex<MockLog>>,
+}
+
+impl MockPrompter {
+    fn new(answers: impl IntoIterator<Item = Option<&'static str>>) -> (Self, Arc<Mutex<MockLog>>) {
+        let log = Arc::new(Mutex::new(MockLog::default()));
+        (
+            Self {
+                interactive: true,
+                answers: answers.into_iter().map(|a| a.map(str::to_owned)).collect(),
+                log: Arc::clone(&log),
+            },
+            log,
+        )
+    }
+}
+
+impl Prompter for MockPrompter {
+    fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
+    fn prompt_line(&mut self, prompt: &str) -> io::Result<Option<String>> {
+        self.log
+            .lock()
+            .unwrap()
+            .prompts
+            .push((prompt.to_owned(), false));
+        Ok(self.answers.pop_front().flatten())
+    }
+
+    fn prompt_secret(&mut self, prompt: &str) -> io::Result<Option<String>> {
+        self.log
+            .lock()
+            .unwrap()
+            .prompts
+            .push((prompt.to_owned(), true));
+        Ok(self.answers.pop_front().flatten())
+    }
+
+    fn report_error(&mut self, message: &str) {
+        self.log.lock().unwrap().errors.push(message.to_owned());
+    }
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum WizardCmd {
+    Deploy {
+        /// Number of replicas
+        #[clic(min = 1, max = 10)]
+        replicas: u8,
+        /// Target region
+        region: Level,
+        /// Confirm rollout
+        #[clic(prompt = "Proceed with rollout?")]
+        confirm: bool,
+        /// Tags to apply
+        #[clic(default)]
+        tags: Vec<String>,
+    },
+    Dry,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "wiz", interactive)]
+struct WizardCli {
+    /// API key
+    api_key: Secret<String>,
+    /// Never prompted even under `--interactive`
+    #[clic(no_prompt, default = "fixed")]
+    skipped: String,
+    #[clic(subcommand)]
+    cmd: WizardCmd,
+}
+
+#[test]
+fn interactive_prompting_handles_missing_fields_reprompting_secrets_subcommands_and_gating() {
+    // 1. Full interactive wizard: secret prompt, subcommand pick by number,
+    // invalid int re-prompt, enum choice by number, bool [y/N], and skipped `no_prompt`.
+    let (prompter, log) = MockPrompter::new([
+        Some("secret-xyz"), // api_key (secret!)
+        Some("1"),          // command -> deploy
+        Some("99"),         // replicas > max 10 -> re-prompt!
+        Some("3"),          // replicas valid
+        Some("2"),          // region -> high
+        Some("yes"),        // confirm -> true
+    ]);
+    let res = WizardCli::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(prompter),
+    )
+    .unwrap();
+    let Outcome::Run(parsed) = res else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.api_key.expose(), "secret-xyz");
+    assert_eq!(parsed.value.skipped, "fixed");
+    assert_eq!(
+        parsed.value.cmd,
+        WizardCmd::Deploy {
+            replicas: 3,
+            region: Level::High,
+            confirm: true,
+            tags: Vec::new(),
+        }
+    );
+    let recorded = log.lock().unwrap();
+    // First prompt (`api_key`) used `prompt_secret` (`secret == true`).
+    assert!(
+        recorded.prompts[0].1,
+        "expected secret prompt: {:?}",
+        recorded.prompts
+    );
+    assert_eq!(recorded.errors.len(), 1, "{:?}", recorded.errors);
+    assert!(
+        recorded.errors[0].contains("at most 10"),
+        "{:?}",
+        recorded.errors
+    );
+
+    // 2. `--interactive --print-config` records `# from prompt` and redacts secrets.
+    let (prompter, _) = MockPrompter::new([
+        Some("secret-pipe"), // api_key
+        Some("deploy"),      // command by name
+        Some("2"),           // replicas
+        Some("low"),         // region by name
+        Some("n"),           // confirm
+        Some("a, b"),        // tags (comma-separated list under `--interactive`)
+    ]);
+    let piped = WizardCli::parse_with(
+        ["--interactive", "--print-config"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(prompter),
+    )
+    .unwrap();
+    let Outcome::Exit { stdout, code } = piped else {
+        panic!("expected Exit");
+    };
+    assert_eq!(code, exit::OK);
+    assert!(
+        stdout.contains("api_key = \"<redacted>\"  # from prompt"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("secret-pipe"), "{stdout}");
+    assert!(stdout.contains("replicas = 2  # from prompt"), "{stdout}");
+    assert!(
+        stdout.contains("tags = [\"a\", \"b\"]  # from prompt"),
+        "{stdout}"
+    );
+
+    // 3. EOF returns `ErrorKind::Cancelled` (exit code 130).
+    let (prompter, _) = MockPrompter::new([None]);
+    let cancelled = WizardCli::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(prompter),
+    )
+    .unwrap_err();
+    assert_eq!(cancelled.kind(), ErrorKind::Cancelled);
+    assert_eq!(cancelled.exit_code(), exit::signaled(2));
+
+    // 4. `CI=true` suppresses interactive prompting even with an interactive prompter.
+    let (prompter, log_ci) = MockPrompter::new([Some("should-not-be-read")]);
+    let ci_err = WizardCli::parse_with(
+        Vec::<&str>::new(),
+        [("CI", "true")],
+        ParseOptions::new().with_prompter(prompter),
+    )
+    .unwrap_err();
+    assert_eq!(ci_err.kind(), ErrorKind::Deserialize);
+    assert!(log_ci.lock().unwrap().prompts.is_empty());
+
+    // 5. `--no-interactive` suppresses prompting.
+    let (prompter, log_no) = MockPrompter::new([Some("should-not-be-read")]);
+    let no_int = WizardCli::parse_with(
+        ["--no-interactive"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(prompter),
+    )
+    .unwrap_err();
+    assert_eq!(no_int.kind(), ErrorKind::Deserialize);
+    assert!(log_no.lock().unwrap().prompts.is_empty());
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_bridge_deserializes_custom_serde_types_with_provenance() {
+    use clic::Serde;
+    use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
+
+    #[derive(Debug, PartialEq)]
+    struct CustomRule {
+        pattern: String,
+        limit: u32,
+        tags: Vec<String>,
+    }
+
+    impl<'de> Deserialize<'de> for CustomRule {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct RuleVisitor;
+            impl<'de> Visitor<'de> for RuleVisitor {
+                type Value = CustomRule;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a rule table with pattern, limit, and tags")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut pattern = None;
+                    let mut limit = None;
+                    let mut tags = Vec::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "pattern" => pattern = Some(map.next_value()?),
+                            "limit" => limit = Some(map.next_value()?),
+                            "tags" => tags = map.next_value()?,
+                            other => {
+                                return Err(de::Error::unknown_field(
+                                    other,
+                                    &["pattern", "limit", "tags"],
+                                ));
+                            }
+                        }
+                    }
+                    Ok(CustomRule {
+                        pattern: pattern.ok_or_else(|| de::Error::missing_field("pattern"))?,
+                        limit: limit.ok_or_else(|| de::Error::missing_field("limit"))?,
+                        tags,
+                    })
+                }
+            }
+            deserializer.deserialize_map(RuleVisitor)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "serdeapp")]
+    struct SerdeCli {
+        rule: Serde<CustomRule>,
+    }
+
+    #[cfg(feature = "toml")]
+    {
+        let dir = temp_dir("serde");
+        fs::write(
+            dir.join("cfg.toml"),
+            "[rule]\npattern = \"*.rs\"\nlimit = 42\ntags = [\"fast\", \"safe\"]\n",
+        )
+        .unwrap();
+        let res = SerdeCli::parse_with(
+            ["-c", "cfg.toml"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap();
+        let Outcome::Run(parsed) = res else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            parsed.value.rule.into_inner(),
+            CustomRule {
+                pattern: "*.rs".into(),
+                limit: 42,
+                tags: vec!["fast".into(), "safe".into()],
+            }
+        );
+
+        // Bad type inside `Serde<T>` surfaces with provenance (`cfg.toml:line`).
+        fs::write(
+            dir.join("bad.toml"),
+            "[rule]\npattern = \"x\"\nlimit = \"nope\"\n",
+        )
+        .unwrap();
+        let err = SerdeCli::parse_with(
+            ["-c", "bad.toml"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Deserialize);
+        assert!(err.to_string().contains("bad.toml"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
