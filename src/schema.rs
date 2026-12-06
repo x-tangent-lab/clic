@@ -110,6 +110,56 @@ impl MetaConfig {
         }
     }
 
+    /// `const`-compatible check for whether `flag` (without leading `--`)
+    /// matches any active built-in long flag.
+    pub const fn has_builtin_long(&self, has_version: bool, flag: &str) -> bool {
+        if str_eq(flag, "help") {
+            return true;
+        }
+        if has_version && str_eq(flag, "version") {
+            return true;
+        }
+        if let Some(cfg) = self.config_flag
+            && str_eq(flag, cfg)
+        {
+            return true;
+        }
+        if str_eq_meta(flag, self.prefix, "no-config") || str_eq_meta(flag, self.prefix, "unset") {
+            return true;
+        }
+        if self.interactive
+            && (str_eq_meta(flag, self.prefix, "interactive")
+                || str_eq_meta(flag, self.prefix, "no-interactive"))
+        {
+            return true;
+        }
+        if self.print_config
+            && (str_eq_meta(flag, self.prefix, "print-config")
+                || str_eq_meta(flag, self.prefix, "print-default-config"))
+        {
+            return true;
+        }
+        if self.completions && str_eq_meta(flag, self.prefix, "completions") {
+            return true;
+        }
+        false
+    }
+
+    /// `const`-compatible check for whether `short` matches any active built-in
+    /// short flag.
+    pub const fn has_builtin_short(&self, has_version: bool, short: char) -> bool {
+        if short == 'h' {
+            return true;
+        }
+        if has_version && self.short_version && short == 'V' {
+            return true;
+        }
+        if self.config_flag.is_some() && self.short_config && short == 'c' {
+            return true;
+        }
+        false
+    }
+
     /// All active built-in long flag names (without leading `--`).
     pub fn active_long_flags(&self, has_version: bool) -> Vec<String> {
         let mut flags = vec!["help".to_owned()];
@@ -355,6 +405,246 @@ pub struct FieldSpec {
     pub constraints: &'static [Constraint],
     pub conflicts_with: &'static [&'static str],
     pub requires: &'static [&'static str],
+}
+
+impl FieldSpec {
+    /// Blank placeholder used by `#[derive(Clic)]` when concatenating flattened
+    /// field slices in a `const` array.
+    pub const PLACEHOLDER: Self = Self {
+        name: "",
+        long: "",
+        short: None,
+        doc: "",
+        type_spec: TypeSpec::String,
+        required: false,
+        default_display: None,
+        positional: false,
+        variadic: false,
+        countable: false,
+        env: EnvBinding::Default,
+        source: SourceRule::Any,
+        prompt: PromptMode::Inherit,
+        secret: false,
+        allow_cli: false,
+        hidden: false,
+        constraints: &[],
+        conflicts_with: &[],
+        requires: &[],
+    };
+}
+
+/// Compile-time validation invoked by `#[derive(Clic)]` when constructing
+/// `<T as Clic>::SPEC`. Panics at compile time on built-in flag collisions,
+/// duplicate flags, global/subcommand shadowing, duplicate subcommands, or
+/// invalid positional order.
+pub const fn assert_valid_spec(spec: &CommandSpec) {
+    let has_version = spec.version.is_some();
+    const_check_scope(spec.fields, &spec.meta, has_version, &ScopeChain::Empty);
+    let root_chain = ScopeChain::Cons(spec.fields, &ScopeChain::Empty);
+    const_check_subcommands(spec.subcommands, &spec.meta, has_version, &root_chain);
+}
+
+enum ScopeChain<'a> {
+    Empty,
+    Cons(&'a [FieldSpec], &'a ScopeChain<'a>),
+}
+
+impl<'a> ScopeChain<'a> {
+    const fn contains_long(&self, long: &str) -> bool {
+        let mut cur = self;
+        while let ScopeChain::Cons(fields, next) = cur {
+            let mut i = 0;
+            while i < fields.len() {
+                let f = &fields[i];
+                if !f.positional && f.source.exposes_on_cli() && str_eq(f.long, long) {
+                    return true;
+                }
+                i += 1;
+            }
+            cur = next;
+        }
+        false
+    }
+
+    const fn contains_short(&self, short: char) -> bool {
+        let mut cur = self;
+        while let ScopeChain::Cons(fields, next) = cur {
+            let mut i = 0;
+            while i < fields.len() {
+                let f = &fields[i];
+                if !f.positional
+                    && f.source.exposes_on_cli()
+                    && let Some(ch) = f.short
+                    && ch == short
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            cur = next;
+        }
+        false
+    }
+}
+
+const fn const_check_scope(
+    fields: &[FieldSpec],
+    meta: &MetaConfig,
+    has_version: bool,
+    parents: &ScopeChain<'_>,
+) {
+    let mut variadic_seen = false;
+    let mut i = 0;
+    while i < fields.len() {
+        let field = &fields[i];
+        if field.positional {
+            if variadic_seen {
+                panic!("clic: a positional argument cannot follow a variadic positional");
+            }
+            if field.variadic {
+                variadic_seen = true;
+            }
+        }
+        if field.source.exposes_on_cli() {
+            if !field.positional && !field.long.is_empty() {
+                if meta.has_builtin_long(has_version, field.long) {
+                    panic!(
+                        "clic: CLI flag collides with a built-in flag; enable #[clic(meta_prefix)], \
+                         rename the flag with #[clic(long = \"...\")], mark #[clic(config_only)], \
+                         or disable that built-in"
+                    );
+                }
+                if field.type_spec.is_bool() && has_builtin_negated(meta, field.long) {
+                    panic!(
+                        "clic: boolean flag's `--no-<flag>` negation collides with a built-in flag; \
+                         enable #[clic(meta_prefix)], rename with #[clic(long = \"...\")], \
+                         mark #[clic(config_only)], or disable that built-in"
+                    );
+                }
+                if parents.contains_long(field.long) {
+                    panic!("clic: subcommand option shadows a global option");
+                }
+                let mut j = 0;
+                while j < i {
+                    let prev = &fields[j];
+                    if !prev.positional
+                        && prev.source.exposes_on_cli()
+                        && str_eq(prev.long, field.long)
+                    {
+                        panic!("clic: duplicate CLI long flag in command scope");
+                    }
+                    j += 1;
+                }
+            }
+            if let Some(short) = field.short {
+                if meta.has_builtin_short(has_version, short) {
+                    panic!(
+                        "clic: short flag collides with a built-in short flag (`-h`, `-V`, or `-c`); \
+                         choose another short flag or disable the built-in short flag"
+                    );
+                }
+                if parents.contains_short(short) {
+                    panic!("clic: subcommand short flag shadows a global short flag");
+                }
+                let mut j = 0;
+                while j < i {
+                    let prev = &fields[j];
+                    if !prev.positional
+                        && prev.source.exposes_on_cli()
+                        && let Some(prev_ch) = prev.short
+                        && prev_ch == short
+                    {
+                        panic!("clic: duplicate CLI short flag in command scope");
+                    }
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+const fn const_check_subcommands(
+    subcommands: &[SubcommandSpec],
+    meta: &MetaConfig,
+    has_version: bool,
+    parents: &ScopeChain<'_>,
+) {
+    let mut i = 0;
+    while i < subcommands.len() {
+        let sub = &subcommands[i];
+        let mut j = 0;
+        while j < i {
+            if str_eq(subcommands[j].name, sub.name)
+                || str_eq(subcommands[j].config_key, sub.config_key)
+            {
+                panic!("clic: duplicate subcommand name");
+            }
+            j += 1;
+        }
+        const_check_scope(sub.fields, meta, has_version, parents);
+        let next_chain = ScopeChain::Cons(sub.fields, parents);
+        const_check_subcommands(sub.subcommands, meta, has_version, &next_chain);
+        i += 1;
+    }
+}
+
+const fn has_builtin_negated(meta: &MetaConfig, base: &str) -> bool {
+    if meta.prefix.is_some() {
+        return false;
+    }
+    if str_eq(base, "config") {
+        return true;
+    }
+    meta.interactive && str_eq(base, "interactive")
+}
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn str_eq_meta(flag: &str, prefix: Option<&str>, base: &str) -> bool {
+    match prefix {
+        Some(p) if !p.is_empty() => {
+            let f = flag.as_bytes();
+            let pb = p.as_bytes();
+            let bb = base.as_bytes();
+            if f.len() != pb.len() + 1 + bb.len() {
+                return false;
+            }
+            let mut i = 0;
+            while i < pb.len() {
+                if f[i] != pb[i] {
+                    return false;
+                }
+                i += 1;
+            }
+            if f[pb.len()] != b'-' {
+                return false;
+            }
+            let mut j = 0;
+            while j < bb.len() {
+                if f[pb.len() + 1 + j] != bb[j] {
+                    return false;
+                }
+                j += 1;
+            }
+            true
+        }
+        _ => str_eq(flag, base),
+    }
 }
 
 /// Checks a [`CommandSpec`] for flag collisions, subcommand shadowing, and
