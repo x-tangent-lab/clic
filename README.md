@@ -31,7 +31,7 @@ greet say base.toml friends.toml word=hello
 
 - **File or operation.** An argument is an operation when it starts with a path (after an optional `+` or `~`) followed by `=`, or starts with `-` followed by a path. Anything else is a file. A file whose name looks like an operation is given as `./name`.
 - **The value of an operation** is read as what its key takes: a text as it is typed, a number, `true` or `false`. A value that is written in TOML is read as TOML: a text between quotes, a list between brackets, a table between braces.
-- **A list holds plain values**, and a later one replaces it whole. Things that have keys of their own are not written as a list, which a chain could not merge: each is a table under a name, such as `[people.ann]`. A later file or operation then changes one of them, adds one or removes one. A description that takes them as a list gets them in the order of their names, which says nothing: a description for which their order matters has a key that gives it.
+- **A list holds plain values**, and a later one replaces it whole. Things that have keys of their own are not written as a list, which a chain could not merge: each is a table under a name, such as `[people.ann]`, read into a `BTreeMap`. A later file or operation then changes one of them, adds one or removes one. A description for which their order matters also has a key that lists their names, passed to `clic::ordered`.
 - **A path of the file system** that has no root starts where it is written: at the folder of the file that gives it, whichever file of the chain that is, or at the folder that the command works in when an operation gives it. That holds for a path in a list too. A description marks such a key, or the type of what the list holds, with `clic::path`.
 - **Read once.** The description is read from what the whole chain leaves, so a file may leave out what another argument gives. A key that the description does not have is an error.
 
@@ -56,6 +56,7 @@ Any command or project that uses it. It is given a name, verbs, arguments and a 
 `cargo test` runs this example.
 
 ```rust
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
@@ -69,10 +70,9 @@ struct Greeting {
     word: String,
     times: u32,
     /// The people to greet, each under a name in a file.
-    people: Vec<Person>,
+    people: BTreeMap<String, Person>,
     /// Where it writes what it said.
-    #[serde(deserialize_with = "clic::path")]
-    log: PathBuf,
+    log: clic::Path,
 }
 
 #[derive(Deserialize)]
@@ -104,9 +104,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     ];
     let greeting: Greeting = clic::described(chain)?;
     assert_eq!((greeting.word.as_str(), greeting.times), ("hello", 2));
-    let people = greeting.people.iter();
-    let greeted: Vec<_> = people.map(|one| (one.name.as_str(), one.title.as_deref())).collect();
-    assert_eq!(greeted, [("Anna", Some("Dr")), ("Cy", None)]);
+    let greeted: Vec<_> = greeting
+        .people
+        .iter()
+        .map(|(id, one)| (id.as_str(), one.name.as_str(), one.title.as_deref()))
+        .collect();
+    assert_eq!(
+        greeted,
+        [("ann", "Anna", Some("Dr")), ("cy", "Cy", None)]
+    );
     // The file gave the path, which starts at the folder of that file.
     assert_eq!(greeting.log, folder.join("said.log"));
 

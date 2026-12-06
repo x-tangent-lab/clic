@@ -1,12 +1,10 @@
 //! Reads the tree that a chain leaves into a description, and says where
 //! what is wrong was written.
 //!
-//! A table gives a map, or a list of what its keys hold, in the order of
-//! the keys, where the description takes a list. A list gives its values,
-//! each read on its own with where it was written, whatever the
-//! description takes. A value that is written in TOML is read as TOML reads
-//! it. A value that was typed in an operation is read as what its key
-//! takes: text, a number, or one of two words.
+//! A table gives a map or a struct. A list gives its values, each read on its
+//! own with where it was written. A value that is written in TOML is read as
+//! TOML reads it. A value that was typed in an operation is read as what its
+//! key takes: text, a number, or one of two words.
 
 use std::fmt::{self, Display};
 use std::rc::Rc;
@@ -229,8 +227,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Wrong> {
         match &self.0.node {
-            // The things of a table, in the order of their names.
-            Node::Table(table) => visitor.visit_seq(Keys::new(table)),
+            Node::Table(_) => Err(Wrong::invalid_type(Unexpected::Map, &visitor)),
             Node::List(_) => self.deserialize_any(visitor),
             Node::Toml(text) => self.toml(text)?.deserialize_seq(visitor).map_err(from_toml),
             Node::Typed(typed) => Err(Wrong::invalid_type(Unexpected::Str(typed), &visitor)),
@@ -314,8 +311,7 @@ impl<'de> Deserializer<'de> for Reader<'de> {
     }
 }
 
-/// The keys of a table, read one after another in their order: as a map,
-/// or as the list of what they hold.
+/// The keys of a table, read one after another in their order as a map.
 struct Keys<'a> {
     entries: std::collections::btree_map::Iter<'a, String, Entry>,
     /// The one whose value is read next.
@@ -353,21 +349,6 @@ impl<'de> MapAccess<'de> for Keys<'de> {
             .ok_or_else(|| Wrong::custom("no key was read"))?;
         let read = seed.deserialize(Reader(entry));
         read.map_err(|wrong| wrong.at(entry).under(key))
-    }
-}
-
-impl<'de> SeqAccess<'de> for Keys<'de> {
-    type Error = Wrong;
-
-    fn next_element_seed<T: DeserializeSeed<'de>>(
-        &mut self,
-        seed: T,
-    ) -> Result<Option<T::Value>, Wrong> {
-        let Some((key, entry)) = self.entries.next() else {
-            return Ok(None);
-        };
-        let read = seed.deserialize(Reader(entry));
-        read.map(Some).map_err(|wrong| wrong.at(entry).under(key))
     }
 }
 

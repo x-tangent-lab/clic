@@ -27,8 +27,8 @@ struct Described {
     #[serde(default)]
     env: BTreeMap<String, String>,
     inner: Inner,
-    /// Things that have keys, which a file names.
-    things: Vec<Thing>,
+    /// Things that have keys, each under a name.
+    things: BTreeMap<String, Thing>,
     input: Input,
     #[serde(deserialize_with = "clic::path")]
     folder: PathBuf,
@@ -92,10 +92,12 @@ fn tricky(folder: &Path) -> Described {
             depth: -3,
             pairs: vec![("10.0.0.2".into(), 24), ("::".into(), 0)],
         },
-        things: vec![
-            thing("127.0.0.1:8739", "[::1]:80", Kind::ReadOnly),
-            thing("{not a table}", "\"said\"", Kind::ReadWrite),
-        ],
+        things: [
+            ("one", thing("127.0.0.1:8739", "[::1]:80", Kind::ReadOnly)),
+            ("two", thing("{not a table}", "\"said\"", Kind::ReadWrite)),
+        ]
+        .map(|(name, one)| (name.into(), one))
+        .into(),
         input: Input::Terminal {
             rows: 24,
             columns: 80,
@@ -105,12 +107,11 @@ fn tricky(folder: &Path) -> Described {
 }
 
 /// The lines of a TOML file that say a value: one for each plain value,
-/// with the path of its key, where each thing of a list of things has the
-/// name of its place.
+/// with the path of its key.
 fn lines(value: &Value, path: &str, lines: &mut Vec<(String, String)>) {
     let key = |key: &str| {
         let bare = |one: char| one.is_ascii_alphanumeric() || one == '_' || one == '-';
-        let key = if key.chars().all(bare) {
+        let key = if !key.is_empty() && key.chars().all(bare) {
             key.to_owned()
         } else {
             format!("{key:?}")
@@ -124,11 +125,6 @@ fn lines(value: &Value, path: &str, lines: &mut Vec<(String, String)>) {
         Value::Table(table) => {
             for (name, value) in table {
                 self::lines(value, &key(name), lines);
-            }
-        }
-        Value::Array(things) if things.iter().any(Value::is_table) => {
-            for (place, thing) in things.iter().enumerate() {
-                self::lines(thing, &key(&format!("thing-{place:03}")), lines);
             }
         }
         plain => lines.push((path.to_owned(), written(plain))),
@@ -157,7 +153,7 @@ fn operation((path, value): &(String, String), described: &Value) -> String {
     let mut keys = path.clone();
     // The value that the line holds, to know whether it is a text.
     while let Some((key, rest)) = split(&keys) {
-        held = held.get(&key).or_else(|| held.get(place(&key)?)).unwrap();
+        held = held.get(&key).unwrap();
         keys = rest;
     }
     match held {
@@ -184,11 +180,6 @@ fn split(path: &str) -> Option<(String, String)> {
         }
     };
     Some((key, rest.to_owned()))
-}
-
-/// The place in its list of a thing that has this name.
-fn place(name: &str) -> Option<usize> {
-    name.strip_prefix("thing-")?.parse().ok()
 }
 
 /// The folder of one test, which is removed with it.
@@ -256,7 +247,7 @@ struct Served {
     #[serde(default)]
     allow: Vec<String>,
     #[serde(default)]
-    forwards: Vec<Thing>,
+    forwards: BTreeMap<String, Thing>,
 }
 
 /// A chain is applied in order. A file is laid over what came before: a
@@ -284,18 +275,21 @@ fn a_chain_is_applied_in_order() {
     };
     let read = |chain: &[&str]| described::<Served>(chain);
 
-    // The things come in the order of their names.
     let served = read(&[&base, &site, "listen=127.0.0.1:2"]).unwrap();
     let expected = Served {
         listen: "127.0.0.1:2".into(),
         allow: vec!["c:3".into()],
-        forwards: vec![thing("db:1", "db:2"), thing("web:1", "web:9")],
+        forwards: [
+            ("db".into(), thing("db:1", "db:2")),
+            ("web".into(), thing("web:1", "web:9")),
+        ]
+        .into(),
     };
     assert_eq!(served, expected);
     // The other way round, the first file has the last word.
     let served = read(&[&site, &base, "forwards.db.to=db:2"]).unwrap();
     assert_eq!(served.allow, ["a:1", "b:2"]);
-    assert_eq!(served.forwards[1], thing("web:1", "web:2"));
+    assert_eq!(served.forwards["web"], thing("web:1", "web:2"));
 
     let served = read(&[
         &base,
@@ -308,7 +302,7 @@ fn a_chain_is_applied_in_order() {
     let expected = Served {
         listen: "127.0.0.1:1".into(),
         allow: Vec::new(),
-        forwards: vec![thing("c:1", "c:3")],
+        forwards: [("cache".into(), thing("c:1", "c:3"))].into(),
     };
     assert_eq!(served.unwrap(), expected);
 
@@ -375,15 +369,25 @@ fn a_list_of_things_that_have_keys_is_refused() {
     );
 
     // A struct cannot be read from a positional list either.
-    let positional = case.file("positional.toml", "listen = 'x'\nforwards = [['a', 'b']]\n");
+    let positional = case.file("positional.toml", "listen = 'x'\nforwards.a = ['a', 'b']\n");
     let wrong = described::<Served>([&positional]).unwrap_err();
     assert!(
-        wrong.starts_with(&format!("{positional}: `forwards`: invalid type: sequence")),
+        wrong.starts_with(&format!(
+            "{positional}: `forwards.a`: invalid type: sequence"
+        )),
         "{wrong}"
     );
     let wrong = described::<Described>(["inner=[-3, []]"]).unwrap_err();
     assert!(
         wrong.starts_with("`inner=[-3, []]`: `inner`: invalid type: sequence"),
+        "{wrong}"
+    );
+
+    // Conversely, a table cannot be read as a list or tuple.
+    let table_as_list = case.file("table_as_list.toml", "listen = 'x'\n[allow]\na = 'y'\n");
+    let wrong = described::<Served>([&table_as_list]).unwrap_err();
+    assert!(
+        wrong.starts_with(&format!("{table_as_list}: `allow`: invalid type: map")),
         "{wrong}"
     );
 }
