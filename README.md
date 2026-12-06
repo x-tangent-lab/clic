@@ -123,11 +123,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // A command finds which of its verbs it is given and the chain after
     // it, and the files that it may watch for a change.
-    let typed = ["say", base, "times=2"].map(Into::into);
-    let (verb, chain) = clic::chain("greet", &["say", "wave"], typed)?;
+    let (verb, chain) = clic::chain("greet", &["say", "wave"], ["say", base, "times=2"])?;
     assert_eq!(verb, "say");
     assert_eq!(clic::files(&chain), [PathBuf::from(base)]);
-    let usage = clic::chain("greet", &["say", "wave"], ["shout".into()]).unwrap_err();
+    let usage = clic::chain("greet", &["say", "wave"], ["shout"]).unwrap_err();
     assert_eq!(usage, "usage: greet say|wave [<file> | <operation>]...");
 
     // Things whose order matters come as a table and a list of their names.

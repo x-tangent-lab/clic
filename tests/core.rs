@@ -79,20 +79,16 @@ fn ordered_sorts_omits_and_refuses_invalid_orders() {
 fn chain_finds_verb_and_files_skips_operations() {
     let usage = "usage: greet say|wave [<file> | <operation>]...";
     assert_eq!(
-        clic::chain("greet", &["say", "wave"], Vec::new()).unwrap_err(),
+        clic::chain("greet", &["say", "wave"], Vec::<OsString>::new()).unwrap_err(),
         usage
     );
     assert_eq!(
-        clic::chain("greet", &["say", "wave"], [OsString::from("shout")]).unwrap_err(),
+        clic::chain("greet", &["say", "wave"], ["shout"]).unwrap_err(),
         usage
     );
 
-    let (verb, rest) = clic::chain(
-        "greet",
-        &["say", "wave"],
-        ["wave", "base.toml", "word=hi"].map(OsString::from),
-    )
-    .unwrap();
+    let (verb, rest) =
+        clic::chain("greet", &["say", "wave"], ["wave", "base.toml", "word=hi"]).unwrap();
     assert_eq!(verb, "wave");
     assert_eq!(
         rest,

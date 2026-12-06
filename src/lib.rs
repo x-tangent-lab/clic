@@ -55,9 +55,9 @@ pub fn described<T: DeserializeOwned>(
 pub fn chain<'a>(
     name: &str,
     verbs: &[&'a str],
-    arguments: impl IntoIterator<Item = OsString>,
+    arguments: impl IntoIterator<Item = impl Into<OsString>>,
 ) -> Result<(&'a str, Vec<OsString>), String> {
-    let mut arguments = arguments.into_iter();
+    let mut arguments = arguments.into_iter().map(Into::into);
     let asked = arguments.next();
     match verbs
         .iter()
