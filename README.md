@@ -382,3 +382,10 @@ $ kv --unset port port=9000 unset=foo
   `cargo run --example custom_format -- --help`
 - Run all integration tests, doc examples, and example tests:
   `cargo test --workspace --all-features && cargo test --examples --all-features`
+
+## Language Bindings
+
+The workspace includes a zero-dependency C-ABI bridge (`ffi/` → `clic-ffi`) and native single-struct bindings with full feature parity:
+
+- **Python** (`@clic.command` dataclasses): see [`python/README.md`](python/README.md)
+- **Mojo** (compile-time reflected structs): see [`mojo/README.md`](mojo/README.md)

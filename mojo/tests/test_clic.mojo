@@ -1,0 +1,881 @@
+"""End-to-end tests for Mojo `clic` bindings backed by `libclic_ffi`."""
+
+from std.collections import Dict, List, Optional
+from std.memory import Pointer
+from std.os import makedirs
+from std.pathlib import Path as OsPath
+from std.subprocess import run as sh_run
+from std.tempfile import gettempdir
+from std.testing import assert_equal, assert_false, assert_true
+
+import clic
+from clic import (
+    EXIT_OK,
+    EXIT_USAGE,
+    ClicCommand,
+    ClicSubcommand,
+    ClicVariant,
+    Color,
+    Command,
+    Discover,
+    Flatten,
+    Format,
+    FormatSpec,
+    LogLevel,
+    Map,
+    Maybe,
+    Meta,
+    MetaFlag,
+    Opt,
+    ParseOptions,
+    Path,
+    PrompterSpec,
+    Secret,
+    Seq,
+    Subcommand,
+    SubcommandInfo,
+    Tup,
+    ValueEnum,
+    VariantInfo,
+    Verbosity,
+    Written,
+    exit_exited,
+    exit_signaled,
+    ordered,
+)
+from clic.json import json_quote
+
+
+def _make_temp_dir(tag: String) raises -> OsPath:
+    var base = gettempdir()
+    var root = base.value() if base else String("/tmp")
+    var d = OsPath(root) / ("clic-mojo-test-" + tag)
+    makedirs(d, exist_ok=True)
+    return d
+
+
+def _cleanup(path: OsPath):
+    try:
+        _ = sh_run("rm -rf '" + String(path) + "'")
+    except:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 1. Full pipeline: layers, packs, secrets, paths, maps, subcommands, meta
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct Route(Copyable, Defaultable, Deinitable):
+    var target: Opt[String, non_empty=True]
+    var tls: Bool
+
+
+@fieldwise_init
+struct Serve(ClicSubcommand, Copyable, Defaultable, Deinitable):
+    var port: Opt[UInt16, short="p", min=1, max=65535, default=UInt16(8080)]
+    var mode: Opt[String, choices="fast,safe", default="fast"]
+    var routes: Opt[Map[Route], default_empty=True]
+    var order: Optional[List[String]]
+    var root: Optional[Path]
+
+    @staticmethod
+    def clic_subcommand() -> SubcommandInfo:
+        return SubcommandInfo(about="Run the server.")
+
+
+@fieldwise_init
+struct Status(ClicSubcommand, Copyable, Defaultable, Deinitable):
+    @staticmethod
+    def clic_subcommand() -> SubcommandInfo:
+        return SubcommandInfo(about="Check service status.")
+
+
+@fieldwise_init
+struct ServiceCli(ClicCommand, Copyable, Defaultable, Deinitable):
+    var verbosity: Verbosity
+    var color: Color
+    var fmt: Format
+    var token: Opt[Secret[String], env="API_TOKEN", doc="API access token"]
+    var unset: Optional[String]
+    var cmd: Subcommand[Serve, Status]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(
+            name="svc",
+            version="1.0.0",
+            about="Example service CLI.",
+            discover=Discover(local=True),
+            meta=Meta(
+                prefix="clic",
+                unset="clear",
+                no_interactive=MetaFlag.disabled(),
+            ),
+        )
+
+
+def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions() raises:
+    var tmp = _make_temp_dir("full")
+    try:
+        var sub_dir = tmp / "cfg"
+        makedirs(sub_dir, exist_ok=True)
+        (tmp / "svc.toml").write_text(
+            '[serve]\nport = 7000\norder = ["api", "web"]\n'
+            '[serve.routes.web]\ntarget = "127.0.0.1:80"\n'
+            '[serve.routes.old]\ntarget = "127.0.0.1:1"\n'
+        )
+        (sub_dir / "override.json").write_text(
+            '{"serve": {"root": "public", "mode": "safe"}}\n'
+        )
+
+        var args: List[String] = [
+            "-c",
+            "cfg/override.json",
+            "-vv",
+            "--color",
+            "always",
+            "--format",
+            "json",
+            "--unset",
+            "draft",
+            "serve",
+            "--routes.web.tls=true",
+            "--clear",
+            "routes.old",
+        ]
+        var env = Dict[String, String]()
+        env["API_TOKEN"] = "top-secret"
+        env["SVC_SERVE__ROUTES__API__TARGET"] = "127.0.0.1:9000"
+        env["SVC_SERVE__PROT"] = "9999"
+
+        var out = clic.parse_from[ServiceCli](args, env, cwd=String(tmp))
+        assert_true(out.is_run())
+        ref cli = out.value
+        assert_equal(cli.verbosity.level, LogLevel.DEBUG)
+        assert_true(cli.verbosity.level > LogLevel.INFO)
+        assert_equal(cli.color, Color.ALWAYS)
+        assert_true(cli.color.use_color(False))
+        var no_color_env = Dict[String, String]()
+        no_color_env["NO_COLOR"] = "1"
+        assert_false(
+            Color.AUTO.use_color(
+                True, Optional[Dict[String, String]](no_color_env^)
+            )
+        )
+        assert_equal(cli.fmt, Format.JSON)
+        assert_equal(cli.token.value.expose(), "top-secret")
+        assert_equal(String(cli.token.value), '"<redacted>"')
+        assert_true(Bool(cli.unset))
+        assert_equal(cli.unset.value(), "draft")
+        assert_equal(len(out.warnings), 1)
+        assert_true("SVC_SERVE__PORT" in out.warnings[0])
+
+        assert_true(cli.cmd.is_a[Serve]())
+        var serve = cli.cmd.get[Serve]()
+        assert_equal(serve.port.value, UInt16(7000))
+        assert_equal(serve.mode.value, "safe")
+        assert_true(Bool(serve.root))
+        assert_equal(serve.root.value().value, String(sub_dir / "public"))
+        var routes = ordered(serve.routes.value, serve.order)
+        assert_equal(len(routes), 2)
+        assert_equal(routes[0].target.value, "127.0.0.1:9000")
+        assert_equal(routes[1].target.value, "127.0.0.1:80")
+        assert_true(routes[1].tls)
+
+        # Built-in meta-actions honor `Meta(prefix="clic", unset="clear", no_interactive=disabled)`.
+        var help_args: List[String] = ["--help"]
+        var help_out = clic.parse_from[ServiceCli](help_args, cwd=String(tmp))
+        assert_true(help_out.is_exit())
+        assert_equal(help_out.code, EXIT_OK)
+        assert_true("--clear <path>" in help_out.stdout)
+        assert_true("--clic-print-config" in help_out.stdout)
+        assert_false("--clic-no-interactive" in help_out.stdout)
+
+        var print_args: List[String] = ["--clic-print-config", "serve"]
+        var print_env = Dict[String, String]()
+        print_env["API_TOKEN"] = "top-secret"
+        var print_out = clic.parse_from[ServiceCli](
+            print_args, print_env, cwd=String(tmp)
+        )
+        assert_true(print_out.is_exit())
+        assert_true('token = "<redacted>"' in print_out.stdout)
+        assert_false("top-secret" in print_out.stdout)
+
+        var tpl_args: List[String] = ["--clic-print-default-config"]
+        var tpl_out = clic.parse_from[ServiceCli](tpl_args, cwd=String(tmp))
+        assert_true(tpl_out.is_exit())
+        assert_true("[serve]" in tpl_out.stdout)
+
+        var comp_args: List[String] = ["--clic-completions", "bash"]
+        var comp_out = clic.parse_from[ServiceCli](comp_args, cwd=String(tmp))
+        assert_true(comp_out.is_exit())
+        assert_true("complete -F _svc_completions svc" in comp_out.stdout)
+
+        # Secret passed on CLI returns structured `ClicError` without leaking the value.
+        var bad_args: List[String] = ["--token=NEVER_LEAK_THIS", "status"]
+        var bad_out = clic.parse_from[ServiceCli](bad_args, cwd=String(tmp))
+        assert_true(bad_out.is_err())
+        assert_equal(bad_out.err.kind, "operation")
+        assert_false("NEVER_LEAK_THIS" in bad_out.err.message)
+    finally:
+        _cleanup(tmp)
+
+
+# ---------------------------------------------------------------------------
+# 2. Override syntaxes: `bare` and `both`
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct BareTool(ClicCommand, Copyable, Defaultable, Deinitable):
+    var port: Opt[UInt16, short="p", default=UInt16(8080)]
+    var unset: Optional[String]
+    var help: Bool
+    var tags: Opt[List[String], default_empty=True]
+    var routes: Opt[Map[Route], default_empty=True]
+    var target: Opt[Optional[String], positional=True]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="kv", overrides="bare")
+
+
+@fieldwise_init
+struct BothTool(ClicCommand, Copyable, Defaultable, Deinitable):
+    var port: Opt[Int, default=8080]
+    var routes: Opt[Map[Route], default_empty=True]
+    var extra: Opt[List[String], positional=True, default_empty=True]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="both", overrides="both")
+
+
+def test_overrides_bare_and_both_syntaxes() raises:
+    var bare_args: List[String] = [
+        "port=9000",
+        "unset=user-val",
+        "help=true",
+        "tags=a",
+        "tags=b",
+        'routes."api.v1".target=10.0.0.1:443',
+        "https://example.com/?a=1",
+    ]
+    var out = clic.parse_from[BareTool](bare_args)
+    assert_true(out.is_run())
+    assert_equal(out.value.port.value, UInt16(9000))
+    assert_equal(out.value.unset.value(), "user-val")
+    assert_true(out.value.help)
+    assert_equal(len(out.value.tags.value), 2)
+    assert_equal(out.value.tags.value[0], "a")
+    assert_equal(out.value.tags.value[1], "b")
+    assert_equal(
+        out.value.routes.value.get("api.v1").target.value, "10.0.0.1:443"
+    )
+    assert_equal(out.value.target.value.value(), "https://example.com/?a=1")
+
+    # `--port` is rejected with structured `ClicError` (`usage`, exit 2) and hint.
+    var flag_args: List[String] = ["--port", "80"]
+    var flag_out = clic.parse_from[BareTool](flag_args)
+    assert_true(flag_out.is_err())
+    assert_equal(flag_out.err.kind, "usage")
+    assert_equal(flag_out.err.exit_code, EXIT_USAGE)
+    assert_true("port=<value>" in flag_out.err.message)
+
+    # `overrides="both"` mixes flags, bare overrides, and unknown `k=v` positionals.
+    var both_args: List[String] = [
+        "--port",
+        "3000",
+        "routes.web.target=127.0.0.1:80",
+        "foo=bar",
+    ]
+    var both_out = clic.parse_from[BothTool](both_args)
+    assert_true(both_out.is_run())
+    assert_equal(both_out.value.port.value, 3000)
+    assert_equal(
+        both_out.value.routes.value.get("web").target.value, "127.0.0.1:80"
+    )
+    assert_equal(len(both_out.value.extra.value), 1)
+    assert_equal(both_out.value.extra.value[0], "foo=bar")
+
+
+# ---------------------------------------------------------------------------
+# 3. Custom ConfigFormat, custom Prompter, live Mojo validator, tuples, validate()
+# ---------------------------------------------------------------------------
+
+
+def must_be_even(n: Int) raises:
+    if n % 2 != 0:
+        raise Error(String(n) + " must be even")
+
+
+def parse_kv_format(text: String, name: String) raises -> String:
+    var parts = List[String]()
+    var lines = text.split("\n")
+    for i in range(len(lines)):
+        var line = String(lines[i].strip())
+        if line.byte_length() == 0:
+            continue
+        var eq = line.find("=")
+        if eq >= 0:
+            var k = String(line[byte=0:eq].strip())
+            var v = String(line[byte = eq + 1 :].strip())
+            parts.append(json_quote(k) + ":" + json_quote(v))
+    var out = String("{")
+    for i in range(len(parts)):
+        if i > 0:
+            out += ","
+        out += parts[i]
+    out += "}"
+    return out
+
+
+struct _PromptState(Copyable, Deinitable):
+    var answers: List[String]
+    var cursor: Int
+    var errors: List[String]
+    var secret_count: Int
+
+    def __init__(out self, var answers: List[String]):
+        self.answers = answers^
+        self.cursor = 0
+        self.errors = List[String]()
+        self.secret_count = 0
+
+
+def _rec_prompt_line(user_data: Int, prompt: String) raises -> Optional[String]:
+    var st = Pointer[Int, MutAnyOrigin](
+        unsafe_from_address=user_data
+    ).unsafe_bitcast[_PromptState]()
+    if st[].cursor >= len(st[].answers):
+        return None
+    var ans = st[].answers[st[].cursor]
+    st[].cursor += 1
+    return Optional[String](ans)
+
+
+def _rec_prompt_secret(
+    user_data: Int, prompt: String
+) raises -> Optional[String]:
+    var st = Pointer[Int, MutAnyOrigin](
+        unsafe_from_address=user_data
+    ).unsafe_bitcast[_PromptState]()
+    st[].secret_count += 1
+    return _rec_prompt_line(user_data, prompt)
+
+
+def _rec_report_error(user_data: Int, msg: String):
+    var st = Pointer[Int, MutAnyOrigin](
+        unsafe_from_address=user_data
+    ).unsafe_bitcast[_PromptState]()
+    st[].errors.append(msg)
+
+
+@fieldwise_init
+struct Auth(Copyable, Defaultable, Deinitable):
+    var token: Optional[String]
+    var refresh: Opt[Bool, requires="token"]
+
+
+@fieldwise_init
+struct Wizard(ClicCommand, Copyable, Defaultable, Deinitable):
+    var workers: Opt[Int, min=2, max=16, validate=must_be_even]
+    var pin: Opt[Secret[Int], min=100, prompt=True]
+    var mode: Opt[String, choices="fast,safe", default="fast"]
+    var alpha: Opt[Optional[String], conflicts_with="beta"]
+    var beta: Optional[String]
+    var auth: Flatten[Auth]
+    var note: Optional[Written]
+    var root: Optional[Path]
+    var pair: Opt[Tup[String, Int], default=Tup[String, Int]((String("a"), 1))]
+    var routes: Opt[Map[Route], default_empty=True]
+    var backups: Opt[Seq[Route], default_empty=True]
+    var fallback: Maybe[Route]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="wiz", interactive=True)
+
+
+def test_custom_format_prompter_live_validator_tuples_and_direct_validate() raises:
+    var tmp = _make_temp_dir("wiz")
+    try:
+        var cfg_dir = tmp / "cfg"
+        makedirs(cfg_dir, exist_ok=True)
+        (cfg_dir / "base.kv").write_text("root = data\n")
+
+        # 1. Custom Prompter + custom FormatSpec + live re-prompting on BOTH
+        #    declarative bounds (`99`) AND Mojo `validate=must_be_even` (`5` -> `4`)!
+        var ans: List[String] = ["99", "5", "4", "4242"]
+        var state = _PromptState(ans^)
+        var prompter = PrompterSpec(
+            user_data=Int(Pointer(to=state)),
+            prompt_line=_rec_prompt_line,
+            prompt_secret=_rec_prompt_secret,
+            report_error=_rec_report_error,
+        )
+        var kv_exts: List[String] = ["kv"]
+        var opts = (
+            ParseOptions()
+            .with_cwd(String(tmp))
+            .with_format(FormatSpec(kv_exts^, parse_kv_format))
+            .with_prompter(prompter^)
+        )
+        var p_args: List[String] = [
+            "-c",
+            "cfg/base.kv",
+            "--note",
+            "hello.txt",
+            "--pair",
+            '["x", 2]',
+            "--fallback.target=127.0.0.1:8081",
+        ]
+        var prompted = clic.parse_from[Wizard](p_args, options=opts)
+        assert_true(prompted.is_run())
+        assert_equal(prompted.value.workers.value, 4)
+        assert_equal(prompted.value.pin.value.expose(), 4242)
+        assert_equal(
+            prompted.value.root.value().value, String(cfg_dir / "data")
+        )
+        assert_equal(prompted.value.note.value().text, "hello.txt")
+        assert_equal(
+            prompted.value.note.value().resolve(), String(tmp / "hello.txt")
+        )
+        assert_equal(prompted.value.pair.value.values[0], "x")
+        assert_equal(prompted.value.pair.value.values[1], 2)
+        assert_equal(
+            prompted.value.fallback.value().target.value, "127.0.0.1:8081"
+        )
+        assert_equal(len(state.errors), 2)
+        assert_true("at most 16" in state.errors[0])
+        assert_true("5 must be even" in state.errors[1])
+        assert_equal(state.secret_count, 1)
+
+        # 2. Direct Mojo instantiation + `clic.validate()` passes when valid.
+        var good_routes = Map[Route]()
+        good_routes.set("web", Route(target=String("127.0.0.1:80"), tls=False))
+        var good_backups = Seq[Route]()
+        good_backups.append(Route(target=String("127.0.0.1:81"), tls=True))
+        var valid = Wizard(
+            workers=4,
+            pin=Secret[Int](4242),
+            mode=String("fast"),
+            alpha=Optional[String]("a"),
+            beta=None,
+            auth=Auth(token=Optional[String]("tok"), refresh=True),
+            note=None,
+            root=None,
+            pair=Tup[String, Int]((String("ok"), 1)),
+            routes=good_routes^,
+            backups=good_backups^,
+            fallback=Maybe[Route](
+                Route(target=String("127.0.0.1:82"), tls=False)
+            ),
+        )
+        clic.validate(valid)
+
+        # 3. Direct instantiation with multiple violations runs declarative + custom Mojo validator & redacts secret.
+        var bad_routes = Map[Route]()
+        bad_routes.set("web", Route(target=String(""), tls=False))
+        var invalid = Wizard(
+            workers=17,
+            pin=Secret[Int](42),
+            mode=String("fassst"),
+            alpha=Optional[String]("a"),
+            beta=Optional[String]("b"),
+            auth=Auth(token=None, refresh=True),
+            note=None,
+            root=None,
+            pair=Tup[String, Int]((String("ok"), 1)),
+            routes=bad_routes^,
+            backups=Seq[Route](),
+            fallback=Maybe[Route](),
+        )
+        var checked = clic.check(invalid)
+        assert_true(Bool(checked))
+        ref err = checked.value()
+        assert_equal(err.kind, "validation")
+        assert_false("42" in err.message)
+        assert_true("value 17 must be at most 16" in err.message)
+        assert_true("17 must be even" in err.message)
+        assert_true("value must be at least 100" in err.message)
+        assert_true(
+            "`alpha` cannot be used together with `beta`" in err.message
+        )
+        assert_true("`refresh` requires `token` to be set" in err.message)
+        assert_true("value must not be empty" in err.message)
+        assert_true("did you mean `fast`" in err.message)
+
+        # `clic.validate()` also raises standard `Error` with the rendered message.
+        var threw = False
+        try:
+            clic.validate(invalid)
+        except e:
+            threw = True
+            assert_true("17 must be even" in String(e))
+        assert_true(threw)
+    finally:
+        _cleanup(tmp)
+
+
+# ---------------------------------------------------------------------------
+# 4. Algebraic `ValueEnum` (unit, newtype, struct payloads) & 5-variant `Subcommand`
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct Local(Copyable, Defaultable, Deinitable):
+    pass
+
+
+@fieldwise_init
+struct Remote(ClicVariant, Copyable, Defaultable, Deinitable):
+    var url: String
+
+    @staticmethod
+    def clic_variant() -> VariantInfo:
+        return VariantInfo(newtype=True)
+
+
+@fieldwise_init
+struct Ssh(Copyable, Defaultable, Deinitable):
+    var host: Opt[String, non_empty=True]
+    var port: Opt[UInt16, min=1, max=65535, default=UInt16(22)]
+
+
+@fieldwise_init
+struct Deploy(ClicCommand, Copyable, Defaultable, Deinitable):
+    var target: Opt[
+        ValueEnum[Local, Remote, Ssh],
+        default=ValueEnum[Local, Remote, Ssh].of(Local()),
+    ]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="deploy")
+
+
+@fieldwise_init
+struct Sub1(Copyable, Defaultable, Deinitable):
+    pass
+
+
+@fieldwise_init
+struct Sub2(Copyable, Defaultable, Deinitable):
+    pass
+
+
+@fieldwise_init
+struct Sub3(Copyable, Defaultable, Deinitable):
+    pass
+
+
+@fieldwise_init
+struct Sub4(Copyable, Defaultable, Deinitable):
+    pass
+
+
+@fieldwise_init
+struct Sub5(Copyable, Defaultable, Deinitable):
+    var tag: Opt[String, default="fifth"]
+
+
+@fieldwise_init
+struct ManySubs(ClicCommand, Copyable, Defaultable, Deinitable):
+    var cmd: Subcommand[Sub1, Sub2, Sub3, Sub4, Sub5]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="many")
+
+
+def test_value_enums_and_unbounded_subcommands() raises:
+    var tmp = _make_temp_dir("enums")
+    try:
+        # Unit variant
+        var u_args: List[String] = ["--target", "local"]
+        var u_out = clic.parse_from[Deploy](u_args)
+        assert_true(u_out.is_run())
+        assert_true(u_out.value.target.value.is_a[Local]())
+        assert_equal(u_out.value.target.value.active_name(), "local")
+
+        # Newtype variant via inline table
+        var r_args: List[String] = [
+            "--target",
+            '{ remote = "https://api.example.com" }',
+        ]
+        var r_out = clic.parse_from[Deploy](r_args)
+        assert_true(r_out.is_run())
+        assert_true(r_out.value.target.value.is_a[Remote]())
+        assert_equal(
+            r_out.value.target.value.get[Remote]().url,
+            "https://api.example.com",
+        )
+
+        # Struct variant via TOML config file
+        (tmp / "deploy.toml").write_text(
+            '[target.ssh]\nhost = "prod.internal"\nport = 2222\n'
+        )
+        var s_args: List[String] = ["-c", "deploy.toml"]
+        var s_out = clic.parse_from[Deploy](s_args, cwd=String(tmp))
+        assert_true(s_out.is_run())
+        assert_true(s_out.value.target.value.is_a[Ssh]())
+        var ssh = s_out.value.target.value.get[Ssh]()
+        assert_equal(ssh.host.value, "prod.internal")
+        assert_equal(ssh.port.value, UInt16(2222))
+
+        # Direct `clic.validate` recurses into struct variant payload constraints.
+        var ok_deploy = Deploy(
+            target=ValueEnum[Local, Remote, Ssh].of(
+                Ssh(host=String("ok"), port=UInt16(22))
+            )
+        )
+        clic.validate(ok_deploy)
+        var bad_deploy = Deploy(
+            target=ValueEnum[Local, Remote, Ssh].of(
+                Ssh(host=String(""), port=UInt16(0))
+            )
+        )
+        var enum_err = clic.check(bad_deploy)
+        assert_true(Bool(enum_err))
+        assert_equal(enum_err.value().kind, "validation")
+        assert_true("value must not be empty" in enum_err.value().message)
+        assert_true("at least 1" in enum_err.value().message)
+
+        # Variadic `Subcommand` handles 5+ variants with no fixed cap.
+        var m_args: List[String] = ["sub5", "--tag", "five"]
+        var m_out = clic.parse_from[ManySubs](m_args)
+        assert_true(m_out.is_run())
+        assert_true(m_out.value.cmd.is_a[Sub5]())
+        assert_equal(m_out.value.cmd.get[Sub5]().tag.value, "five")
+    finally:
+        _cleanup(tmp)
+
+
+# ---------------------------------------------------------------------------
+# 5. `ordered()` helper & exit code helpers
+# ---------------------------------------------------------------------------
+
+
+def test_ordered_and_exit_helpers() raises:
+    assert_equal(exit_exited(-5), 0)
+    assert_equal(exit_exited(42), 42)
+    assert_equal(exit_exited(300), 255)
+    assert_equal(exit_signaled(2), 130)
+    assert_equal(exit_signaled(9), 137)
+
+    var mapping = Map[Int]()
+    mapping.set("web", 1)
+    mapping.set("api", 2)
+    mapping.set("admin", 3)
+
+    var ord_keys: List[String] = ["api", "web"]
+    var got = ordered(mapping, Optional[List[String]](ord_keys^))
+    assert_equal(len(got), 2)
+    assert_equal(got[0], 2)
+    assert_equal(got[1], 1)
+
+    var single = Map[Int]()
+    single.set("only", 9)
+    var single_got = ordered(single, None)
+    assert_equal(len(single_got), 1)
+    assert_equal(single_got[0], 9)
+
+    var amb_msg = String()
+    try:
+        _ = ordered(mapping, None)
+    except e:
+        amb_msg = String(e)
+    assert_true("are several" in amb_msg)
+
+    var dup_msg = String()
+    try:
+        var dup_keys: List[String] = ["web", "web"]
+        _ = ordered(mapping, Optional[List[String]](dup_keys^))
+    except e:
+        dup_msg = String(e)
+    assert_true("in the order twice" in dup_msg)
+
+
+# ---------------------------------------------------------------------------
+# 6. Nested subcommands, YAML config, custom subcommand name, collision check
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct Migrate(ClicSubcommand, Copyable, Defaultable, Deinitable):
+    var dry_run: Bool
+    var steps: Opt[Int, default=1]
+
+    @staticmethod
+    def clic_subcommand() -> SubcommandInfo:
+        return SubcommandInfo(
+            name="run-migration", about="Run database migration."
+        )
+
+
+@fieldwise_init
+struct Db(Copyable, Defaultable, Deinitable):
+    var action: Subcommand[Migrate]
+
+
+@fieldwise_init
+struct DbCli(ClicCommand, Copyable, Defaultable, Deinitable):
+    var cmd: Subcommand[Db]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="dbctl", version="1.0.0")
+
+
+@fieldwise_init
+struct BadCli(ClicCommand, Copyable, Defaultable, Deinitable):
+    var config: Opt[String, default="x"]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="bad")
+
+
+def test_nested_subcommands_yaml_and_schema_collision_checks() raises:
+    var tmp = _make_temp_dir("yaml")
+    try:
+        (tmp / "db.yaml").write_text("db:\n  run_migration:\n    steps: 3\n")
+        var args: List[String] = [
+            "-c",
+            "db.yaml",
+            "db",
+            "run-migration",
+            "--dry-run",
+        ]
+        var out = clic.parse_from[DbCli](args, cwd=String(tmp))
+        assert_true(out.is_run())
+        assert_equal(out.value.cmd.active_name(), "db")
+        var db = out.value.cmd.get[Db]()
+        assert_equal(db.action.active_name(), "run-migration")
+        var mig = db.action.get[Migrate]()
+        assert_true(mig.dry_run)
+        assert_equal(mig.steps.value, 3)
+
+        var direct = DbCli(
+            cmd=Subcommand[Db].of(
+                Db(
+                    action=Subcommand[Migrate].of(
+                        Migrate(dry_run=True, steps=2)
+                    )
+                )
+            )
+        )
+        clic.validate(direct)
+
+        # Colliding built-in flag returns structured `ClicError` (`usage`).
+        var bad_out = clic.parse_from[BadCli](List[String]())
+        assert_true(bad_out.is_err())
+        assert_equal(bad_out.err.kind, "usage")
+        assert_true("collides with built-in `--config`" in bad_out.err.message)
+    finally:
+        _cleanup(tmp)
+
+
+# ---------------------------------------------------------------------------
+# 7. Process entrypoints `clic.parse` / `clic.parse_details` & `mojo/README.md`
+# ---------------------------------------------------------------------------
+
+
+def test_process_entrypoint_and_readme_example() raises:
+    var tmp = _make_temp_dir("proc")
+    try:
+        var script = tmp / "echo_cli.mojo"
+        script.write_text(
+            "import clic\nfrom clic import ClicCommand, Command,"
+            " Opt\n@fieldwise_init\nstruct Echo(Copyable, Deinitable,"
+            ' Defaultable, ClicCommand):\n    var port: Opt[Int, short="p",'
+            ' min=1, default=8080]\n    var msg: Opt[String, default="hi"]\n   '
+            " @staticmethod\n    def clic_command() -> Command:\n        return"
+            ' Command(name="echo", version="1.0.0")\ndef main() raises:\n   '
+            " var parsed = clic.parse_details[Echo]()\n   "
+            ' print(String(parsed.value.port.value) + ":" +'
+            " parsed.value.msg.value)\n"
+        )
+        var bin = tmp / "echo_cli"
+        _ = sh_run(
+            "mojo build -I mojo '"
+            + String(script)
+            + "' -o '"
+            + String(bin)
+            + "'"
+        )
+
+        var ok_out = sh_run("ECHO_MSG=hello '" + String(bin) + "' -p 9000")
+        assert_equal(ok_out, "9000:hello")
+
+        var ver_out = sh_run("'" + String(bin) + "' --version")
+        assert_equal(ver_out, "echo 1.0.0")
+
+        var bad_out = sh_run(
+            "out=$('"
+            + String(bin)
+            + '\' --prot 9000 2>&1); rc=$?; echo "$rc:$out"'
+        )
+        assert_true(bad_out.startswith("2:"))
+        assert_true("did you mean `--port`" in bad_out)
+
+        # Execute both examples directly from `mojo/README.md`.
+        var readme = OsPath("mojo/README.md").read_text()
+        var marker = String("```mojo\n")
+        var start_idx = readme.find(marker)
+        assert_true(start_idx >= 0)
+        var body_start = start_idx + marker.byte_length()
+        var rest = String(readme[byte=body_start:])
+        var end_idx = rest.find("\n```")
+        assert_true(end_idx >= 0)
+        var code = String(rest[byte=0:end_idx]) + "\n"
+
+        var example = tmp / "svc.mojo"
+        example.write_text(code)
+        var ex_out = sh_run(
+            "API_TOKEN=secret mojo -I mojo '"
+            + String(example)
+            + "' -vv serve -p 9000 --mode safe --routes.web.target=127.0.0.1:80"
+        )
+        assert_equal(ex_out, 'debug "<redacted>" 9000 safe')
+
+        # Second example (`Job` with payload `ValueEnum`, `Tup`, and `validate`).
+        var after_first = String(rest[byte = end_idx + 4 :])
+        var start2 = after_first.find(marker)
+        assert_true(start2 >= 0)
+        var rest2 = String(after_first[byte = start2 + marker.byte_length() :])
+        var end2 = rest2.find("\n```")
+        assert_true(end2 >= 0)
+        var code2 = (
+            String(rest2[byte=0:end2])
+            + "\ndef main() raises:\n"
+            + "    var job = Job(\n"
+            + "        workers=4,\n"
+            + "        target=ValueEnum[Local, Remote, Ssh].of(\n"
+            + '            Ssh(host=String("box"), port=UInt16(22))\n'
+            + "        ),\n"
+            + '        pair=Tup[String, Int]((String("a"), 1)),\n'
+            + "    )\n"
+            + "    clic.validate(job)\n"
+            + "    print(job.target.get[Ssh]().host.value)\n"
+        )
+        var example2 = tmp / "job.mojo"
+        example2.write_text(code2)
+        var ex2_out = sh_run("mojo -I mojo '" + String(example2) + "'")
+        assert_equal(ex2_out, "box")
+    finally:
+        _cleanup(tmp)
+
+
+def main() raises:
+    test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
+    test_overrides_bare_and_both_syntaxes()
+    test_custom_format_prompter_live_validator_tuples_and_direct_validate()
+    test_value_enums_and_unbounded_subcommands()
+    test_ordered_and_exit_helpers()
+    test_nested_subcommands_yaml_and_schema_collision_checks()
+    test_process_entrypoint_and_readme_example()
+    print("all 7 full-parity mojo clic test suites passed")
