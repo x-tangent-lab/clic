@@ -397,15 +397,72 @@ trait ClicVariant:
 # ---------------------------------------------------------------------------
 
 
+struct Remap(Copyable, Deinitable):
+    """CLI argument remapping rule mapping a canonical path pattern to a CLI alias.
+    """
+
+    var source: String
+    var target: String
+    var short: String
+    var exclusive: Bool
+
+    def __init__(
+        out self,
+        source: String,
+        target: String,
+        *,
+        short: String = "",
+        exclusive: Bool = False,
+    ):
+        self.source = source
+        self.target = target
+        self.short = short
+        self.exclusive = exclusive
+
+    def to_json(self) -> String:
+        var parts = List[String]()
+        parts.append('"from":' + json_quote(self.source))
+        parts.append('"to":' + json_quote(self.target))
+        if self.short.byte_length() > 0:
+            parts.append('"short":' + json_quote(self.short))
+        parts.append('"exclusive":' + ("true" if self.exclusive else "false"))
+        return "{" + _join(parts, ",") + "}"
+
+
+def _remaps_to_json(remaps: List[Remap]) -> String:
+    var items = List[String]()
+    for i in range(len(remaps)):
+        items.append(remaps[i].to_json())
+    return "[" + _join(items, ",") + "]"
+
+
 struct SubcommandInfo(Copyable, Deinitable):
-    """Custom CLI name and help summary for a subcommand struct."""
+    """Custom CLI name, help summary, default source disables, and remaps for a
+    subcommand (or nested section) struct."""
 
     var name: String
     var about: String
+    var no_cli: Bool
+    var no_config: Bool
+    var no_env: Bool
+    var remaps: List[Remap]
 
-    def __init__(out self, *, name: String = "", about: String = ""):
+    def __init__(
+        out self,
+        *,
+        name: String = "",
+        about: String = "",
+        no_cli: Bool = False,
+        no_config: Bool = False,
+        no_env: Bool = False,
+        remaps: List[Remap] = List[Remap](),
+    ):
         self.name = name
         self.about = about
+        self.no_cli = no_cli
+        self.no_config = no_config
+        self.no_env = no_env
+        self.remaps = remaps.copy()
 
 
 struct VariantInfo(Copyable, Deinitable):
@@ -585,14 +642,17 @@ def _push_meta_flag(mut parts: List[String], key: String, flag: MetaFlag):
 
 
 struct Command(Copyable, Deinitable):
-    """Command-level `clic` configuration (name, version, discovery, meta, overrides).
-    """
+    """Command-level `clic` configuration (name, version, discovery, meta,
+    overrides, default source disables, and CLI remaps)."""
 
     var name: String
     var version: String
     var about: String
     var env_prefix: String
     var no_env: Bool
+    var no_cli: Bool
+    var no_config: Bool
+    var remaps: List[Remap]
     var strict_env: Bool
     var discover: Discover
     var config_name: String
@@ -608,6 +668,9 @@ struct Command(Copyable, Deinitable):
         about: String = "",
         env_prefix: String = "",
         no_env: Bool = False,
+        no_cli: Bool = False,
+        no_config: Bool = False,
+        remaps: List[Remap] = List[Remap](),
         strict_env: Bool = False,
         discover: Discover = Discover(),
         config_name: String = "",
@@ -620,6 +683,9 @@ struct Command(Copyable, Deinitable):
         self.about = about
         self.env_prefix = env_prefix
         self.no_env = no_env
+        self.no_cli = no_cli
+        self.no_config = no_config
+        self.remaps = remaps.copy()
         self.strict_env = strict_env
         self.discover = discover.copy()
         self.config_name = config_name
@@ -1643,7 +1709,10 @@ struct Opt[
     doc: String = "",
     positional: Bool = False,
     count: Bool = False,
+    cli: Bool = False,
+    config: Bool = False,
     env: String = "",
+    env_opt_in: Bool = False,
     no_env: Bool = False,
     cli_only: Bool = False,
     config_only: Bool = False,
@@ -1718,18 +1787,30 @@ struct Opt[
             parts.append(
                 '"env":{"mode":"custom","value":' + json_quote(Self.env) + "}"
             )
+        comptime if Self.cli:
+            parts.append('"opt_in_cli":true')
+        comptime if Self.config:
+            parts.append('"opt_in_config":true')
+        comptime if Self.env_opt_in:
+            parts.append('"opt_in_env":true')
         comptime if Self.cli_only:
             parts.append('"source":"cli_only"')
         elif Self.config_only:
             parts.append('"source":"config_only"')
         elif Self.env_only:
             parts.append('"source":"env_only"')
-        elif Self.no_cli:
-            parts.append('"source":"no_cli"')
-        elif Self.no_config:
-            parts.append('"source":"no_config"')
-        elif Self.no_env:
-            parts.append('"source":"no_env"')
+        elif Self.no_cli or Self.no_config or Self.no_env or Self.no_prompt:
+            parts.append(
+                '"source":{"cli":'
+                + ("false" if Self.no_cli else "true")
+                + ',"config":'
+                + ("false" if Self.no_config else "true")
+                + ',"env":'
+                + ("false" if Self.no_env else "true")
+                + ',"prompt":'
+                + ("false" if Self.no_prompt else "true")
+                + "}"
+            )
 
         comptime if Self.no_prompt:
             parts.append('"prompt":{"mode":"never"}')
@@ -2023,6 +2104,16 @@ def _subcommand_entry_json[
     parts.append('"config_key":' + json_quote(config_key))
     if about.byte_length() > 0:
         parts.append('"about":' + json_quote(about))
+    comptime if conforms_to(S, ClicSubcommand):
+        var info = S.clic_subcommand()
+        if info.no_cli:
+            parts.append('"no_cli":true')
+        if info.no_config:
+            parts.append('"no_config":true')
+        if info.no_env:
+            parts.append('"no_env":true')
+        if len(info.remaps) > 0:
+            parts.append('"remaps":' + _remaps_to_json(info.remaps))
     parts.append('"fields":[' + _join(fields, ",") + "]")
     parts.append('"subcommands":' + subs_json)
     parts.append('"subcommand_required":' + ("true" if sub_req else "false"))
@@ -2106,7 +2197,18 @@ def type_schema_of[T: AnyType](mut validators: _ValidatorRegistry) -> String:
     else:
         var fields = List[String]()
         collect_scope_fields_json[T](fields, validators)
-        return '{"kind":"struct","fields":[' + _join(fields, ",") + "]}"
+        var sparts = List[String]()
+        sparts.append('"kind":"struct"')
+        comptime if conforms_to(T, ClicSubcommand):
+            var info = T.clic_subcommand()
+            if info.no_cli:
+                sparts.append('"no_cli":true')
+            if info.no_config:
+                sparts.append('"no_config":true')
+            if info.no_env:
+                sparts.append('"no_env":true')
+        sparts.append('"fields":[' + _join(fields, ",") + "]")
+        return "{" + _join(sparts, ",") + "}"
 
 
 def collect_scope_fields_json[

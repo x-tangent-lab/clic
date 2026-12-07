@@ -49,6 +49,7 @@ from .types import (
     PromptIsInteractiveFn,
     PromptLineFn,
     PromptReportErrorFn,
+    Remap,
     Secret,
     Seq,
     Subcommand,
@@ -59,6 +60,7 @@ from .types import (
     Verbosity,
     Written,
     _join,
+    _remaps_to_json,
     _ValidatorRegistry,
     collect_scope_fields_json,
     collect_scope_subcommand_required,
@@ -208,16 +210,24 @@ def _build_command_schema[
         parts.append('"version":' + json_quote(cmd.version))
     if cmd.about.byte_length() > 0:
         parts.append('"about":' + json_quote(cmd.about))
-    if cmd.no_env:
-        parts.append('"env_prefix":{"mode":"disabled"}')
-    elif cmd.env_prefix.byte_length() > 0:
+    if cmd.env_prefix.byte_length() > 0:
         parts.append(
             '"env_prefix":{"mode":"custom","value":'
             + json_quote(cmd.env_prefix)
             + "}"
         )
+    elif cmd.no_env:
+        parts.append('"env_prefix":{"mode":"disabled"}')
     else:
         parts.append('"env_prefix":{"mode":"auto"}')
+    if cmd.no_cli:
+        parts.append('"no_cli":true')
+    if cmd.no_config:
+        parts.append('"no_config":true')
+    if cmd.no_env:
+        parts.append('"no_env":true')
+    if len(cmd.remaps) > 0:
+        parts.append('"remaps":' + _remaps_to_json(cmd.remaps))
     parts.append('"strict_env":' + ("true" if cmd.strict_env else "false"))
     parts.append('"discover":' + cmd.discover.to_json())
     if cmd.config_name.byte_length() > 0:
