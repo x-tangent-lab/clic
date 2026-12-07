@@ -396,10 +396,12 @@ where
     // Layer files, environment, and CLI operations into one tree.
     let mut tree = Table::new();
     let mut loaded_files = Vec::with_capacity(config_paths.len());
-    for path in config_paths {
-        let file_table = options.formats.parse_file(&path)?;
-        lay(&mut tree, file_table);
-        loaded_files.push(path);
+    if spec.accepts_config() {
+        for path in config_paths {
+            let file_table = options.formats.parse_file(&path)?;
+            lay(&mut tree, file_table);
+            loaded_files.push(path);
+        }
     }
     lay(&mut tree, env_parsed.table);
     apply_cli_ops(&mut tree, cli.ops)?;
@@ -429,7 +431,9 @@ where
 
     // Materialize the typed value and collect all issues in one pass.
     let mut ctx = ReadCtx::new();
-    let value = materialize(&tree, &active_subcommands, &mut ctx);
+    let value = ctx.with_scope_no_config(spec.no_config, |c| {
+        materialize(&tree, &active_subcommands, c)
+    });
     ctx.finish()?;
     let value = value.expect("materialize returned None without recording an issue");
 

@@ -1346,3 +1346,534 @@ fn direct_rust_instantiation_validate_checks_constraints_validators_relations_an
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Source disabling (global/scope/nested/field, opt-ins, combinations)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "nocfg", no_config)]
+struct NoConfigFreeFlagCli {
+    /// User field reusing `-c` / `--config` freed by `no_config`.
+    #[clic(short = 'c', default = "ok")]
+    config: String,
+    #[clic(default = 8080)]
+    port: u16,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct MixedNested {
+    #[clic(config, default = "cfg-ok")]
+    allowed: String,
+    #[clic(default = "cli-only-default")]
+    blocked: String,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum MixedSub {
+    Run {
+        #[clic(config, default = 1)]
+        retries: u8,
+        #[clic(default = false)]
+        force: bool,
+    },
+    #[clic(no_env)]
+    QuietEnv {
+        #[clic(default = "a")]
+        ignored_env: String,
+        #[clic(env, default = "b")]
+        opted_env: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "optcfg", no_config)]
+struct OptInConfigCli {
+    #[clic(config, default = "root-ok")]
+    root_cfg: String,
+    #[clic(default = "root-no-cfg")]
+    root_plain: String,
+    nested: MixedNested,
+    #[clic(subcommand)]
+    cmd: Option<MixedSub>,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct PartialCliNested {
+    #[clic(cli, default = "exposed")]
+    exposed: String,
+    #[clic(default = "hidden-from-cli")]
+    internal: String,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(no_cli, no_config, no_env)]
+struct LockedNested {
+    /// Named `help` to prove container source attrs on nested structs do not
+    /// trigger root built-in collision checks.
+    #[clic(default = "nested-help")]
+    help: String,
+    #[clic(cli, default = "reopened")]
+    reopened: String,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "nocli", no_cli, no_env, env_prefix = "SVC")]
+struct OptInCliAndEnv {
+    #[clic(flatten)]
+    verbosity: clic::Verbosity,
+    #[clic(flatten, cli)]
+    color: clic::Color,
+    #[clic(cli, default = "yes")]
+    flag: String,
+    #[clic(default = "cfg-or-default")]
+    hidden_cli: String,
+    #[clic(env, default = "env-default")]
+    env_opted: String,
+    #[clic(env = "EXPLICIT_SVC_KEY", default = "custom-default")]
+    env_custom: String,
+    #[clic(no_cli, no_config, default = "env-only-combo")]
+    env_combo: String,
+    #[clic(no_cli, no_config, no_env, no_prompt, default = "fixed")]
+    locked_default: String,
+    nested: PartialCliNested,
+    locked_nested: LockedNested,
+}
+
+#[test]
+fn derive_source_controls_global_scope_opt_ins_and_combinations() {
+    #[cfg(feature = "toml")]
+    let dir = temp_dir("source_controls");
+
+    // 1. Global `no_config` with no opt-ins frees `-c`/`--config` for user fields
+    //    and omits `--config` and `--print-default-config` from `--help`.
+    let Outcome::Run(parsed) = NoConfigFreeFlagCli::parse_from(
+        ["-c", "custom", "--port", "9000"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.config, "custom");
+    assert_eq!(parsed.value.port, 9000);
+    let Outcome::Exit { stdout: help, .. } =
+        NoConfigFreeFlagCli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Help exit");
+    };
+    assert!(!help.contains("--print-default-config"), "{help}");
+    assert!(help.contains("-c, --config <string>"), "{help}");
+
+    // 2. Global `no_config` with per-field `#[clic(config)]` opt-ins keeps `-c` active,
+    //    accepts opted-in root/nested/subcommand keys, and rejects non-opted-in keys.
+    #[cfg(feature = "toml")]
+    {
+        let ok_cfg = dir.join("ok.toml");
+        fs::write(
+            &ok_cfg,
+            "root_cfg = \"from-file\"\n[nested]\nallowed = \"nested-file\"\n[run]\nretries = 5\n",
+        )
+        .unwrap();
+        let Outcome::Run(parsed) = OptInConfigCli::parse_from(
+            ["-c", ok_cfg.to_str().unwrap(), "run"],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(parsed.value.root_cfg, "from-file");
+        assert_eq!(parsed.value.nested.allowed, "nested-file");
+        assert_eq!(
+            parsed.value.cmd,
+            Some(MixedSub::Run {
+                retries: 5,
+                force: false
+            })
+        );
+
+        let bad_cfg = dir.join("bad.toml");
+        fs::write(
+            &bad_cfg,
+            "root_plain = \"nope\"\n[nested]\nblocked = \"nope\"\n[run]\nforce = true\n",
+        )
+        .unwrap();
+        let err = OptInConfigCli::parse_from(
+            ["-c", bad_cfg.to_str().unwrap(), "run"],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Operation);
+        let msg = err.to_string();
+        assert!(msg.contains("root_plain"), "{msg}");
+        assert!(msg.contains("nested.blocked"), "{msg}");
+        assert!(msg.contains("run.force"), "{msg}");
+    }
+
+    // `--print-default-config` emits only config-eligible fields.
+    let Outcome::Exit {
+        stdout: def_toml, ..
+    } = OptInConfigCli::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(def_toml.contains("root_cfg"), "{def_toml}");
+    assert!(def_toml.contains("allowed"), "{def_toml}");
+    assert!(def_toml.contains("retries"), "{def_toml}");
+    assert!(!def_toml.contains("root_plain"), "{def_toml}");
+    assert!(!def_toml.contains("blocked"), "{def_toml}");
+    assert!(!def_toml.contains("force"), "{def_toml}");
+
+    // Subcommand-level `no_env` suppresses non-opted-in env while allowing `#[clic(env)]`.
+    let Outcome::Run(parsed) = OptInConfigCli::parse_from(
+        ["quiet-env"],
+        [
+            ("OPTCFG_QUIET_ENV__IGNORED_ENV", "should-not-bind"),
+            ("OPTCFG_QUIET_ENV__OPTED_ENV", "bound"),
+        ],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        parsed.value.cmd,
+        Some(MixedSub::QuietEnv {
+            ignored_env: "a".into(),
+            opted_env: "bound".into(),
+        })
+    );
+    assert_eq!(parsed.warnings.len(), 1);
+
+    // 3. Global `no_cli` + `no_env, env_prefix = "SVC"` + packs + nested structs + combined disables.
+    #[cfg(feature = "toml")]
+    {
+        let cfg = dir.join("nocli.toml");
+        fs::write(&cfg, "hidden_cli = \"from-toml\"\n").unwrap();
+        let Outcome::Run(parsed) = OptInCliAndEnv::parse_from(
+            [
+                "-c",
+                cfg.to_str().unwrap(),
+                "--flag",
+                "cli-flag",
+                "--color",
+                "always",
+                "--nested.exposed",
+                "nested-cli",
+                "--locked-nested.reopened",
+                "reopen-cli",
+            ],
+            [
+                ("SVC_ENV_OPTED", "from-prefixed-env"),
+                ("SVC_HIDDEN_CLI", "ignored-under-no-env"),
+                ("EXPLICIT_SVC_KEY", "from-custom-env"),
+            ],
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(parsed.value.flag, "cli-flag");
+        assert_eq!(parsed.value.color, clic::Color::Always);
+        assert_eq!(parsed.value.hidden_cli, "from-toml");
+        assert_eq!(parsed.value.env_opted, "from-prefixed-env");
+        assert_eq!(parsed.value.env_custom, "from-custom-env");
+        assert_eq!(parsed.value.nested.exposed, "nested-cli");
+        assert_eq!(parsed.value.locked_nested.reopened, "reopen-cli");
+        assert_eq!(parsed.value.locked_nested.help, "nested-help");
+
+        // Combined `no_cli, no_config` rejects config file, and `no_cli, no_config, no_env, no_prompt`
+        // rejects config file too.
+        let bad_combo = dir.join("combo.toml");
+        fs::write(
+            &bad_combo,
+            "env_combo = \"bad\"\nlocked_default = \"bad\"\n",
+        )
+        .unwrap();
+        let err = OptInCliAndEnv::parse_from(
+            ["-c", bad_combo.to_str().unwrap()],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Operation);
+        let msg = err.to_string();
+        assert!(msg.contains("env_combo"), "{msg}");
+        assert!(msg.contains("locked_default"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Non-opted-in pack `-v`, non-opted-in root field, and non-opted-in nested field are rejected on CLI.
+    for bad_args in [
+        vec!["-v"],
+        vec!["--hidden-cli", "x"],
+        vec!["--nested.internal", "x"],
+        vec!["--locked-nested.help", "x"],
+        vec!["--env-combo", "x"],
+    ] {
+        let err = OptInCliAndEnv::parse_from(&bad_args, Vec::<(&str, &str)>::new()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "args {bad_args:?}: {err}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument remapping (concrete, prefix, dynamic, reordered, existing
+// namespace, exclusive, inline-table enforcement, help & completions)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, PartialEq, Clic)]
+struct ForwardRule {
+    /// Local listen address.
+    #[clic(default = "127.0.0.1:0")]
+    listen: String,
+    /// Upstream target address.
+    #[clic(default = "127.0.0.1:80")]
+    to: String,
+}
+
+#[derive(Debug, Default, PartialEq, Clic)]
+struct OtherNs {
+    #[clic(default = "localhost")]
+    host: String,
+    #[clic(default = 443)]
+    port: u16,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(
+    name = "proxy",
+    remap("forwards.web.to" => "to", short = 't', exclusive),
+    remap("forwards.web" => "web"),
+    remap("forwards.*" => "f.*"),
+    remap("forwards.{1}.{2}" => "other.{2}.{1}"),
+    remap("nested.tls" => "tls", exclusive),
+)]
+struct RemapCli {
+    #[clic(default)]
+    forwards: BTreeMap<String, ForwardRule>,
+    #[clic(default)]
+    other: OtherNs,
+    #[clic(default)]
+    nested: RemapNested,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(
+    name = "reordered",
+    remap("forwards.{1}.{2}" => "{2}.{1}"),
+)]
+struct ReorderedRemapCli {
+    #[clic(default)]
+    forwards: BTreeMap<String, ForwardRule>,
+}
+
+#[derive(Debug, Default, PartialEq, Clic)]
+struct RemapNested {
+    /// Enable TLS termination.
+    #[clic(default = false)]
+    tls: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(
+    name = "subremap",
+    no_cli,
+    remap("serve.port" => "port", short = 'p', exclusive),
+)]
+struct SubRemapRoot {
+    #[clic(subcommand)]
+    cmd: SubRemapCmd,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum SubRemapCmd {
+    #[clic(remap("forwards.*.to" => "to.*"))]
+    Serve {
+        #[clic(default = 8080)]
+        port: u16,
+        #[clic(default)]
+        forwards: BTreeMap<String, ForwardRule>,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(
+    name = "bareremap",
+    overrides = "bare",
+    remap("forwards.{1}.{2}" => "other.{2}.{1}", exclusive),
+)]
+struct BareRemapCli {
+    #[clic(default)]
+    forwards: BTreeMap<String, ForwardRule>,
+    #[clic(default)]
+    other: OtherNs,
+}
+
+#[test]
+fn derive_remaps_concrete_dynamic_reordered_exclusive_and_render() {
+    #[cfg(feature = "toml")]
+    let dir = temp_dir("remaps");
+
+    // 1. Concrete leaf + short (`-t`), prefix (`--web.listen`), dynamic under static
+    //    prefix (`--f.api.listen`, quoted key `--f."a.b".to`), existing namespace
+    //    merge (`--other.to.admin`, `--other.host`), and boolean negation (`--no-tls`).
+    let Outcome::Run(parsed) = RemapCli::parse_from(
+        [
+            "-t",
+            "10.0.0.1:8080",
+            "--web.listen",
+            "0.0.0.0:80",
+            "--f.api.listen",
+            "0.0.0.0:9000",
+            "--f.api.to",
+            "10.0.0.2:9000",
+            "--f.\"a.b\".to",
+            "10.0.0.9:80",
+            "--other.to.admin",
+            "10.0.0.3:7000",
+            "--other.host",
+            "edge.local",
+            "--tls",
+            "--no-tls",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.forwards["web"].to, "10.0.0.1:8080");
+    assert_eq!(parsed.value.forwards["web"].listen, "0.0.0.0:80");
+    assert_eq!(parsed.value.forwards["api"].listen, "0.0.0.0:9000");
+    assert_eq!(parsed.value.forwards["api"].to, "10.0.0.2:9000");
+    assert_eq!(parsed.value.forwards["a.b"].to, "10.0.0.9:80");
+    assert_eq!(parsed.value.forwards["admin"].to, "10.0.0.3:7000");
+    assert_eq!(parsed.value.other.host, "edge.local");
+    assert!(!parsed.value.nested.tls);
+
+    // 1b. Root-level capture reordering (`forwards.{1}.{2}` => `{2}.{1}`).
+    let Outcome::Run(reordered) = ReorderedRemapCli::parse_from(
+        [
+            "--listen.metrics",
+            "127.0.0.1:9100",
+            "--to.metrics",
+            "10.0.0.4:9100",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(reordered.value.forwards["metrics"].listen, "127.0.0.1:9100");
+    assert_eq!(reordered.value.forwards["metrics"].to, "10.0.0.4:9100");
+
+    // 2. Exclusive canonical paths are rejected on CLI with a hint to the remap,
+    //    including inline tables writing through an exclusively remapped key.
+    let err = RemapCli::parse_from(
+        ["--forwards.web.to", "1.2.3.4:80"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage);
+    assert!(err.to_string().contains("--to"), "{err}");
+
+    #[cfg(feature = "toml")]
+    {
+        let err_inline = RemapCli::parse_from(
+            ["--forwards.web", "{to = \"1.2.3.4:80\"}"],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err_inline.kind(), ErrorKind::Usage);
+        assert!(err_inline.to_string().contains("--to"), "{err_inline}");
+    }
+
+    let err_tls = RemapCli::parse_from(["--nested.tls"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(err_tls.kind(), ErrorKind::Usage);
+    assert!(err_tls.to_string().contains("--tls"), "{err_tls}");
+
+    // 3. Config files and env vars still use canonical paths, and `--unset` accepts
+    //    both remapped aliases and canonical paths.
+    #[cfg(feature = "toml")]
+    {
+        let cfg = dir.join("proxy.toml");
+        fs::write(
+            &cfg,
+            "[forwards.web]\nlisten = \"0.0.0.0:80\"\nto = \"from-file\"\n[nested]\ntls = true\n",
+        )
+        .unwrap();
+        let Outcome::Run(parsed) = RemapCli::parse_from(
+            [
+                "-c",
+                cfg.to_str().unwrap(),
+                "--unset",
+                "to",
+                "--unset",
+                "nested.tls",
+            ],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(parsed.value.forwards["web"].to, "127.0.0.1:80");
+        assert!(!parsed.value.nested.tls);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 4. Container `no_cli` + remap exposes targeted subcommand leaf and subcommand-level remap.
+    let Outcome::Run(parsed) = SubRemapRoot::parse_from(
+        ["-p", "9090", "serve", "--to.web", "127.0.0.1:3000"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    let SubRemapCmd::Serve { port, forwards } = parsed.value.cmd;
+    assert_eq!(port, 9090);
+    assert_eq!(forwards["web"].to, "127.0.0.1:3000");
+
+    // 5. Bare overrides mode (`overrides = "bare"`) supports remaps and enforces exclusive.
+    let Outcome::Run(parsed) = BareRemapCli::parse_from(
+        ["other.to.web=10.0.0.5:80", "other.host=bare.local"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.forwards["web"].to, "10.0.0.5:80");
+    assert_eq!(parsed.value.other.host, "bare.local");
+    let err_bare =
+        BareRemapCli::parse_from(["forwards.web.to=bad"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(err_bare.kind(), ErrorKind::Usage);
+    assert!(err_bare.to_string().contains("other.to.web"), "{err_bare}");
+
+    // 6. `--help` and `--completions` advertise remaps and hide exclusively remapped canonicals.
+    let Outcome::Exit { stdout: help, .. } =
+        RemapCli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Help");
+    };
+    assert!(help.contains("-t, --to <string>"), "{help}");
+    assert!(help.contains("remaps forwards.web.to"), "{help}");
+    assert!(help.contains("--f.<forwards>.listen <string>"), "{help}");
+    assert!(help.contains("--other.to.<forwards> <string>"), "{help}");
+    assert!(help.contains("--tls"), "{help}");
+    assert!(help.contains("--no-tls"), "{help}");
+    assert!(!help.contains("--nested.tls"), "{help}");
+
+    #[cfg(feature = "completions")]
+    {
+        for shell in ["bash", "zsh", "fish"] {
+            let Outcome::Exit { stdout: script, .. } =
+                RemapCli::parse_from(["--completions", shell], Vec::<(&str, &str)>::new()).unwrap()
+            else {
+                panic!("expected Completions");
+            };
+            assert!(
+                script.contains("--to") || script.contains("-l to"),
+                "{shell}:\n{script}"
+            );
+            assert!(
+                script.contains("--tls") || script.contains("-l tls"),
+                "{shell}:\n{script}"
+            );
+            assert!(!script.contains("nested.tls"), "{shell}:\n{script}");
+        }
+    }
+}

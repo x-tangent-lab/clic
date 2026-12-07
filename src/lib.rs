@@ -17,6 +17,7 @@ pub mod error;
 pub mod format;
 pub mod packs;
 pub mod prompt;
+mod remap;
 mod render;
 pub mod run;
 mod schema;
@@ -34,6 +35,9 @@ pub mod __private {
     }
     pub mod env {
         pub use crate::env::*;
+    }
+    pub mod remap {
+        pub use crate::remap::*;
     }
     pub mod render {
         pub use crate::render::*;
@@ -76,7 +80,23 @@ use std::path::PathBuf;
 ///   `version` reads `CARGO_PKG_VERSION`).
 /// - `about = "..."` — One-line command summary (falls back to struct `///` doc).
 /// - `env_prefix = "APP"` / `no_env` — Environment variable prefix (defaults to
-///   uppercase snake_case of `name`), or disables automatic env binding.
+///   uppercase snake_case of `name`), or disables automatic `<PREFIX>_*` env
+///   binding by default while allowing per-field `#[clic(env)]` or
+///   `#[clic(env = "VAR")]` opt-ins.
+/// - `no_cli` — Disables CLI arguments by default for the struct (and its
+///   descendants) while allowing per-field `#[clic(cli)]` / `#[clic(cli_only)]`
+///   / `#[clic(allow_cli)]` opt-ins or `remap(...)` aliases.
+/// - `no_config` — Disables config files by default while allowing per-field
+///   `#[clic(config)]` / `#[clic(config_only)]` opt-ins. When no field anywhere
+///   in the command opts into config files, `-c`/`--config`, `--no-config`,
+///   `<PREFIX>_CONFIG`, and `--print-default-config` are disabled automatically
+///   (freeing `-c`/`--config` for user fields).
+/// - `remap("canonical.path" => "cli.alias", short = 'x', exclusive)` —
+///   Repeatable CLI argument remapping rule supporting concrete leaves, concrete
+///   prefixes, dynamic `BTreeMap` captures (`*`), and reordered captures
+///   (`{1}`..=`{8}`). `exclusive` rejects the original canonical CLI path with
+///   a hint to the remapped flag. All collisions (including against built-ins,
+///   fields, subcommands, and other remaps) are checked at compile time.
 /// - `strict_env` — Promotes unknown `<PREFIX>_*` env var warnings to hard
 ///   [`ErrorKind::Deserialize`] errors.
 /// - `discover(system, user, walk_up, local)` — Opt-in config file
@@ -118,11 +138,13 @@ use std::path::PathBuf;
 /// - `default` / `default = <expr>` — Fallback value when omitted (`bool`,
 ///   `Option<T>`, all-defaulted nested structs, [`Verbosity`], [`Color`], and
 ///   [`Format`] have implicit defaults automatically).
-/// - `env = "VAR"` / `no_env` — Custom env variable name or disable env binding.
+/// - `cli` / `config` / `env` / `env = "VAR"` — Per-field opt-ins overriding an
+///   enclosing `no_cli`, `no_config`, or `no_env`, or explicit custom env var.
 /// - `prompt` / `prompt = "Label"` / `no_prompt` — Per-field interactive prompt
 ///   control.
-/// - `cli_only` / `config_only` / `env_only` / `no_cli` / `no_config` — Source
-///   layer restrictions.
+/// - `cli_only` / `config_only` / `env_only` / `no_cli` / `no_config` / `no_env`
+///   — Source layer restrictions (individual disables combine freely in any
+///   order and apply recursively into nested structs, maps, lists, and tuples).
 /// - `allow_cli` — Allows a [`Secret<T>`] field to be passed on the CLI.
 /// - `min = <n>` / `max = <n>` / `non_empty` — Built-in declarative bounds.
 /// - `validate = path::to::fn` — Custom validator `fn(&T) -> Result<(), E>`
@@ -135,6 +157,10 @@ use std::path::PathBuf;
 /// # Variant attributes (`#[clic(...)]` on enum variants)
 ///
 /// - `name = "..."` — Overrides the derived kebab-case CLI / variant name.
+/// - `no_cli` / `no_config` / `no_env` — Scope-level source defaults for a
+///   subcommand variant.
+/// - `remap("from" => "to", short = 'x', exclusive)` — Subcommand-scoped CLI
+///   argument remap (repeatable).
 ///
 /// # Example
 ///
@@ -273,6 +299,174 @@ use std::path::PathBuf;
 ///     many: Vec<String>,
 ///     #[clic(positional)]
 ///     after: String,
+/// }
+/// ```
+///
+/// Root `no_config` without any per-field `#[clic(config)]` opt-in cannot be
+/// combined with `discover(...)`:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad", no_config, discover(local))]
+/// struct Bad {
+///     port: u16,
+/// }
+/// ```
+///
+/// Dynamic `BTreeMap` remaps cannot place a dynamic capture at the root (`"*"`):
+///
+/// ```compile_fail
+/// use std::collections::BTreeMap;
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad", remap("forwards.*" => "*"))]
+/// struct Bad {
+///     #[clic(default)]
+///     forwards: BTreeMap<String, String>,
+/// }
+/// ```
+///
+/// Reordered remaps collide at compile time if an expanded static root matches
+/// a scalar option:
+///
+/// ```compile_fail
+/// use std::collections::BTreeMap;
+/// use clic::Clic;
+///
+/// #[derive(Default, Clic)]
+/// struct Fwd {
+///     #[clic(default)]
+///     listen: String,
+///     #[clic(default)]
+///     to: String,
+/// }
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad", remap("forwards.{1}.{2}" => "{2}.{1}"))]
+/// struct Bad {
+///     #[clic(default)]
+///     listen: String,
+///     #[clic(default)]
+///     forwards: BTreeMap<String, Fwd>,
+/// }
+/// ```
+///
+/// Merging into an existing static namespace fails at compile time if an
+/// expanded static child collides with an existing field in that namespace:
+///
+/// ```compile_fail
+/// use std::collections::BTreeMap;
+/// use clic::Clic;
+///
+/// #[derive(Default, Clic)]
+/// struct Fwd {
+///     #[clic(default)]
+///     listen: String,
+///     #[clic(default)]
+///     to: String,
+/// }
+///
+/// #[derive(Default, Clic)]
+/// struct Other {
+///     #[clic(default)]
+///     to: String,
+/// }
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad", remap("forwards.{1}.{2}" => "other.{2}.{1}"))]
+/// struct Bad {
+///     #[clic(default)]
+///     other: Other,
+///     #[clic(default)]
+///     forwards: BTreeMap<String, Fwd>,
+/// }
+/// ```
+///
+/// A dynamic capture cannot be placed directly under an existing static struct
+/// namespace, nor can a remap descend into an existing `BTreeMap`:
+///
+/// ```compile_fail
+/// use std::collections::BTreeMap;
+/// use clic::Clic;
+///
+/// #[derive(Default, Clic)]
+/// struct Other {
+///     #[clic(default)]
+///     host: String,
+/// }
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad", remap("forwards.*" => "other.*"))]
+/// struct Bad {
+///     #[clic(default)]
+///     other: Other,
+///     #[clic(default)]
+///     forwards: BTreeMap<String, String>,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use std::collections::BTreeMap;
+/// use clic::Clic;
+///
+/// #[derive(Default, Clic)]
+/// struct Fwd {
+///     #[clic(default)]
+///     to: String,
+/// }
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad", remap("forwards.{1}.{2}" => "other.{2}.{1}"))]
+/// struct Bad {
+///     #[clic(default)]
+///     other: BTreeMap<String, String>,
+///     #[clic(default)]
+///     forwards: BTreeMap<String, Fwd>,
+/// }
+/// ```
+///
+/// Hard field-level `no_cli` fields cannot be exposed via `remap(...)`, and
+/// overlapping remap prefixes fail at compile time:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Default, Clic)]
+/// struct Inner {
+///     #[clic(no_cli, default)]
+///     secret_port: u16,
+/// }
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad", remap("inner.secret_port" => "port"))]
+/// struct Bad {
+///     #[clic(default)]
+///     inner: Inner,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use std::collections::BTreeMap;
+/// use clic::Clic;
+///
+/// #[derive(Default, Clic)]
+/// struct Fwd {
+///     #[clic(default)]
+///     to: String,
+/// }
+///
+/// #[derive(Clic)]
+/// #[clic(
+///     name = "bad",
+///     remap("forwards.web" => "web"),
+///     remap("forwards.web.to" => "web.to"),
+/// )]
+/// struct Bad {
+///     #[clic(default)]
+///     forwards: BTreeMap<String, Fwd>,
 /// }
 /// ```
 #[cfg(feature = "derive")]

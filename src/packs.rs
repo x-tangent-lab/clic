@@ -148,6 +148,12 @@ impl Verbosity {
             conflicts_with: &["quiet"],
             requires: &[],
             validator: None,
+            opt_in_cli: false,
+            opt_in_config: false,
+            opt_in_env: false,
+            default_no_cli: false,
+            default_no_config: false,
+            default_no_env: false,
         },
         FieldSpec {
             name: "quiet",
@@ -170,6 +176,12 @@ impl Verbosity {
             conflicts_with: &["verbose"],
             requires: &[],
             validator: None,
+            opt_in_cli: false,
+            opt_in_config: false,
+            opt_in_env: false,
+            default_no_cli: false,
+            default_no_config: false,
+            default_no_env: false,
         },
         FieldSpec {
             name: "verbosity",
@@ -192,6 +204,12 @@ impl Verbosity {
             conflicts_with: &[],
             requires: &[],
             validator: None,
+            opt_in_cli: false,
+            opt_in_config: false,
+            opt_in_env: false,
+            default_no_cli: false,
+            default_no_config: false,
+            default_no_env: false,
         },
     ];
 
@@ -406,6 +424,12 @@ impl Color {
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        opt_in_cli: false,
+        opt_in_config: false,
+        opt_in_env: false,
+        default_no_cli: false,
+        default_no_config: false,
+        default_no_env: false,
     }];
 
     /// Canonical string name.
@@ -549,6 +573,12 @@ impl Format {
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        opt_in_cli: false,
+        opt_in_config: false,
+        opt_in_env: false,
+        default_no_cli: false,
+        default_no_config: false,
+        default_no_env: false,
     }];
 
     /// Canonical string name.

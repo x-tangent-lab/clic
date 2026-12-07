@@ -5,6 +5,10 @@
 use std::collections::BTreeSet;
 
 use crate::error::{Error, ErrorKind, Issue};
+use crate::remap::{
+    CanonPath, ConstCheckCtx, RuntimeScopeView, ScopeChain, const_check_scope_remaps,
+    is_canon_excluded, remaps_exclude_canon, validate_scope_remaps,
+};
 use crate::tree::SourceKind;
 
 /// Environment variable prefix configuration for a root command.
@@ -324,6 +328,53 @@ impl Default for MetaConfig {
     }
 }
 
+/// One segment in a CLI argument remap's canonical source path or alias pattern.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemapSegment {
+    /// Fixed literal path segment (such as `"serve"`, `"forwards"`, `"web"`, `"to"`).
+    Literal(&'static str),
+    /// Positional capture placeholder (`1`-based: `{1}`, `{2}`, ..., or `*` shorthand).
+    Capture(u8),
+}
+
+/// CLI argument remapping rule declared on a command or subcommand scope.
+///
+/// Maps `from` (a canonical dotted path pattern relative to the declaring scope)
+/// to `to` (the CLI alias pattern). Static captures (on structs, subcommands, or
+/// enums) expand at compile time; dynamic captures (on `BTreeMap` keys) must
+/// sit under a static parent namespace so all collisions are verified statically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemapSpec {
+    /// Canonical target path segments relative to the declaring scope.
+    pub from: &'static [RemapSegment],
+    /// Remapped CLI alias segments.
+    pub to: &'static [RemapSegment],
+    /// Optional single-character short flag (concrete single-segment leaves only).
+    pub short: Option<char>,
+    /// When `true`, the original canonical CLI path matched by `from` is rejected
+    /// on the CLI in favor of `to`.
+    pub exclusive: bool,
+}
+
+impl RemapSpec {
+    /// Blank placeholder used by `#[derive(Clic)]` when concatenating remap
+    /// slices in a `const` array.
+    #[doc(hidden)]
+    pub const PLACEHOLDER: Self = Self {
+        from: &[],
+        to: &[],
+        short: None,
+        exclusive: false,
+    };
+}
+
+/// Maximum number of distinct `{1}`..=`{8}` capture placeholders per remap rule.
+pub const MAX_REMAP_CAPTURES: usize = 8;
+
+/// Maximum number of dot-separated segments per remap pattern.
+pub const MAX_REMAP_SEGS: usize = 16;
+
 /// Complete specification of a root CLI command.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CommandSpec {
@@ -337,6 +388,21 @@ pub struct CommandSpec {
     pub interactive: bool,
     pub overrides: OverrideSyntax,
     pub meta: MetaConfig,
+    /// When `true`, user CLI arguments are disabled by default unless opted back
+    /// in per field (`#[clic(cli)]`, `#[clic(cli_only)]`, `#[clic(allow_cli)]`)
+    /// or exposed via a remap.
+    pub no_cli: bool,
+    /// When `true`, config files are disabled by default unless opted back in
+    /// per field (`#[clic(config)]`, `#[clic(config_only)]`). When no field in
+    /// the command tree accepts config files, config-file meta-flags and
+    /// `<PREFIX>_CONFIG` are disabled automatically.
+    pub no_config: bool,
+    /// When `true`, automatic `<PREFIX>_*` environment binding is disabled by
+    /// default unless opted back in per field (`#[clic(env)]`,
+    /// `#[clic(env_only)]`, or explicit `#[clic(env = "VAR")]`).
+    pub no_env: bool,
+    /// CLI argument remapping rules active at root scope.
+    pub remaps: &'static [RemapSpec],
     pub fields: &'static [FieldSpec],
     pub subcommands: &'static [SubcommandSpec],
     pub subcommand_required: bool,
@@ -350,6 +416,263 @@ impl CommandSpec {
             None => self.name,
         }
     }
+
+    /// Whether any field in this command (root, nested structs, or subcommands)
+    /// accepts config file values.
+    pub const fn accepts_config(&self) -> bool {
+        if !self.no_config {
+            return true;
+        }
+        scope_accepts_config(self.fields, self.subcommands, true)
+    }
+
+    /// Whether root-level automatic environment binding defaults to disabled.
+    pub const fn root_no_env(&self) -> bool {
+        self.no_env || matches!(self.env_prefix, EnvPrefix::Disabled)
+    }
+
+    /// Whether any field in this command opts into automatic `<PREFIX>_*`
+    /// environment binding under a `no_env` scope.
+    pub const fn has_default_env_opt_in(&self) -> bool {
+        scope_has_default_env_opt_in(self.fields, self.subcommands)
+    }
+
+    /// Resolves the `<PREFIX>` used for automatic environment variable binding,
+    /// returning `None` when `no_env` is active and no field opts into default
+    /// prefixed env vars.
+    pub fn resolve_active_env_prefix(&self) -> Option<String> {
+        if !self.root_no_env() {
+            return self.env_prefix.resolve(self.name);
+        }
+        if !self.has_default_env_opt_in() {
+            return None;
+        }
+        match self.env_prefix {
+            EnvPrefix::Custom(p) => EnvPrefix::Custom(p).resolve(self.name),
+            EnvPrefix::Auto | EnvPrefix::Disabled => EnvPrefix::Auto.resolve(self.name),
+        }
+    }
+}
+
+/// Whether `field` or any descendant inside its type accepts config file values
+/// under `scope_no_config`.
+#[doc(hidden)]
+pub const fn field_accepts_config(field: &FieldSpec, scope_no_config: bool) -> bool {
+    if !field.source.allows(SourceKind::File) {
+        return false;
+    }
+    if field.allows_config_in(scope_no_config) {
+        return true;
+    }
+    type_has_config_opt_in(&field.type_spec)
+}
+
+/// Whether any descendant field inside `ty` explicitly opts into config files.
+#[doc(hidden)]
+pub const fn type_has_config_opt_in(ty: &TypeSpec) -> bool {
+    match ty {
+        TypeSpec::Optional(inner)
+        | TypeSpec::Secret(inner)
+        | TypeSpec::List(inner)
+        | TypeSpec::Map(inner) => type_has_config_opt_in(inner),
+        TypeSpec::Tuple(elems) => {
+            let mut i = 0;
+            while i < elems.len() {
+                if type_has_config_opt_in(&elems[i]) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        TypeSpec::Struct(fields) => {
+            let mut i = 0;
+            while i < fields.len() {
+                let f = &fields[i];
+                if f.source.allows(SourceKind::File)
+                    && (f.opt_in_config || type_has_config_opt_in(&f.type_spec))
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        TypeSpec::Enum(variants) => {
+            let mut i = 0;
+            while i < variants.len() {
+                if let Some(payload) = variants[i].payload
+                    && type_has_config_opt_in(payload)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether any descendant field inside `ty` explicitly opts into CLI exposure.
+pub(crate) const fn type_has_cli_opt_in(ty: &TypeSpec) -> bool {
+    match ty {
+        TypeSpec::Optional(inner)
+        | TypeSpec::Secret(inner)
+        | TypeSpec::List(inner)
+        | TypeSpec::Map(inner) => type_has_cli_opt_in(inner),
+        TypeSpec::Tuple(elems) => {
+            let mut i = 0;
+            while i < elems.len() {
+                if type_has_cli_opt_in(&elems[i]) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        TypeSpec::Struct(fields) => {
+            let mut i = 0;
+            while i < fields.len() {
+                let f = &fields[i];
+                if f.source.allows(SourceKind::Cli)
+                    && (f.opt_in_cli || type_has_cli_opt_in(&f.type_spec))
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        TypeSpec::Enum(variants) => {
+            let mut i = 0;
+            while i < variants.len() {
+                if let Some(payload) = variants[i].payload
+                    && type_has_cli_opt_in(payload)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+const fn type_has_default_env_opt_in(ty: &TypeSpec) -> bool {
+    match ty {
+        TypeSpec::Optional(inner)
+        | TypeSpec::Secret(inner)
+        | TypeSpec::List(inner)
+        | TypeSpec::Map(inner) => type_has_default_env_opt_in(inner),
+        TypeSpec::Tuple(elems) => {
+            let mut i = 0;
+            while i < elems.len() {
+                if type_has_default_env_opt_in(&elems[i]) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        TypeSpec::Struct(fields) => {
+            let mut i = 0;
+            while i < fields.len() {
+                let f = &fields[i];
+                if matches!(f.env, EnvBinding::Default)
+                    && f.source.allows(SourceKind::Env)
+                    && (f.opt_in_env || type_has_default_env_opt_in(&f.type_spec))
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        TypeSpec::Enum(variants) => {
+            let mut i = 0;
+            while i < variants.len() {
+                if let Some(payload) = variants[i].payload
+                    && type_has_default_env_opt_in(payload)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+const fn scope_has_default_env_opt_in(
+    fields: &[FieldSpec],
+    subcommands: &[SubcommandSpec],
+) -> bool {
+    let mut i = 0;
+    while i < fields.len() {
+        let f = &fields[i];
+        if matches!(f.env, EnvBinding::Default)
+            && f.source.allows(SourceKind::Env)
+            && (f.opt_in_env || type_has_default_env_opt_in(&f.type_spec))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    let mut s = 0;
+    while s < subcommands.len() {
+        let sub = &subcommands[s];
+        if scope_has_default_env_opt_in(sub.fields, sub.subcommands) {
+            return true;
+        }
+        s += 1;
+    }
+    false
+}
+
+const fn scope_accepts_config(
+    fields: &[FieldSpec],
+    subcommands: &[SubcommandSpec],
+    scope_no_config: bool,
+) -> bool {
+    let mut i = 0;
+    while i < fields.len() {
+        if field_accepts_config(&fields[i], scope_no_config) {
+            return true;
+        }
+        i += 1;
+    }
+    let mut s = 0;
+    while s < subcommands.len() {
+        let sub = &subcommands[s];
+        if scope_accepts_config(
+            sub.fields,
+            sub.subcommands,
+            scope_no_config || sub.no_config,
+        ) {
+            return true;
+        }
+        s += 1;
+    }
+    false
+}
+
+/// Applies command-level `no_config` meta-flag finalization before validation.
+///
+/// When `spec.no_config` is `true` and no field in the command tree opts into
+/// config files, `-c`/`--config`, `--no-config`, `<PREFIX>_CONFIG`, and
+/// `--print-default-config` are disabled automatically (freeing `-c`/`--config`
+/// for user fields).
+#[doc(hidden)]
+pub const fn finalize_spec(mut spec: CommandSpec) -> CommandSpec {
+    if spec.no_config && !spec.accepts_config() {
+        spec.meta.config = None;
+        spec.meta.no_config = None;
+        spec.meta.print_default_config = None;
+    }
+    spec
 }
 
 /// Specification of a subcommand in a command tree.
@@ -360,6 +683,10 @@ pub struct SubcommandSpec {
     /// Snake_case section name used in config files and env vars (such as `"db_migrate"`).
     pub config_key: &'static str,
     pub about: &'static str,
+    pub no_cli: bool,
+    pub no_config: bool,
+    pub no_env: bool,
+    pub remaps: &'static [RemapSpec],
     pub fields: &'static [FieldSpec],
     pub subcommands: &'static [SubcommandSpec],
     pub subcommand_required: bool,
@@ -388,38 +715,105 @@ pub enum SourceRule {
     NoCli,
     NoEnv,
     NoConfig,
+    /// Arbitrary per-layer allow mask for combining multiple restrictions
+    /// (such as `no_cli` + `no_config` or `no_cli` + `no_env`).
+    Custom {
+        cli: bool,
+        config: bool,
+        env: bool,
+        prompt: bool,
+    },
 }
 
 impl SourceRule {
+    /// Builds a [`SourceRule`] from individual layer allow flags, canonicalizing
+    /// to named variants when applicable.
+    pub const fn from_flags(cli: bool, config: bool, env: bool, prompt: bool) -> Self {
+        match (cli, config, env, prompt) {
+            (true, true, true, true) => Self::Any,
+            (true, false, false, false) => Self::CliOnly,
+            (false, true, false, false) => Self::ConfigOnly,
+            (false, false, true, false) => Self::EnvOnly,
+            (false, true, true, true) => Self::NoCli,
+            (true, true, false, true) => Self::NoEnv,
+            (true, false, true, true) => Self::NoConfig,
+            _ => Self::Custom {
+                cli,
+                config,
+                env,
+                prompt,
+            },
+        }
+    }
+
+    /// Returns `(cli, config, env, prompt)` layer allow flags.
+    pub const fn flags(self) -> (bool, bool, bool, bool) {
+        match self {
+            Self::Any => (true, true, true, true),
+            Self::CliOnly => (true, false, false, false),
+            Self::ConfigOnly => (false, true, false, false),
+            Self::EnvOnly => (false, false, true, false),
+            Self::NoCli => (false, true, true, true),
+            Self::NoEnv => (true, true, false, true),
+            Self::NoConfig => (true, false, true, true),
+            Self::Custom {
+                cli,
+                config,
+                env,
+                prompt,
+            } => (cli, config, env, prompt),
+        }
+    }
+
+    /// Intersects two source rules, keeping only layers allowed by both.
+    pub const fn intersect(self, other: Self) -> Self {
+        let (c1, f1, e1, p1) = self.flags();
+        let (c2, f2, e2, p2) = other.flags();
+        Self::from_flags(c1 && c2, f1 && f2, e1 && e2, p1 && p2)
+    }
+
     /// Whether `source` is permitted by this rule.
     pub const fn allows(self, source: SourceKind) -> bool {
-        match (self, source) {
-            (Self::Any, _) | (_, SourceKind::Default) => true,
-            (Self::CliOnly, SourceKind::Cli) => true,
-            (Self::ConfigOnly, SourceKind::File) => true,
-            (Self::EnvOnly, SourceKind::Env) => true,
-            (Self::NoCli, src) => !matches!(src, SourceKind::Cli),
-            (Self::NoEnv, src) => !matches!(src, SourceKind::Env),
-            (Self::NoConfig, src) => !matches!(src, SourceKind::File),
-            _ => false,
+        let (cli, config, env, prompt) = self.flags();
+        match source {
+            SourceKind::Default => true,
+            SourceKind::Cli => cli,
+            SourceKind::File => config,
+            SourceKind::Env => env,
+            SourceKind::Prompt => prompt,
         }
     }
 
     /// Whether the field is exposed as a CLI option or positional.
     pub const fn exposes_on_cli(self) -> bool {
-        !matches!(self, Self::ConfigOnly | Self::EnvOnly | Self::NoCli)
+        self.allows(SourceKind::Cli)
     }
 
     /// Human-readable description of what this rule requires.
     pub const fn requirement(self) -> &'static str {
-        match self {
-            Self::Any => "any source",
-            Self::CliOnly => "a CLI argument only",
-            Self::ConfigOnly => "a config file only",
-            Self::EnvOnly => "an environment variable only",
-            Self::NoCli => "a config file or environment variable (not CLI)",
-            Self::NoEnv => "a config file or CLI argument (not environment)",
-            Self::NoConfig => "an environment variable or CLI argument (not config file)",
+        match self.flags() {
+            (true, true, true, true) => "any source",
+            (true, false, false, false) => "a CLI argument only",
+            (false, true, false, false) => "a config file only",
+            (false, false, true, false) => "an environment variable only",
+            (false, false, false, true) => "an interactive prompt only",
+            (false, true, true, true) => "a config file or environment variable (not CLI)",
+            (true, true, false, true) => "a config file or CLI argument (not environment)",
+            (true, false, true, true) => {
+                "an environment variable or CLI argument (not config file)"
+            }
+            (true, true, true, false) => {
+                "a config file, environment variable, or CLI argument (not prompt)"
+            }
+            (true, true, false, false) => "a config file or CLI argument",
+            (true, false, true, false) => "an environment variable or CLI argument",
+            (true, false, false, true) => "a CLI argument or interactive prompt",
+            (false, true, true, false) => "a config file or environment variable",
+            (false, true, false, true) => "a config file or interactive prompt",
+            (false, false, true, true) => "an environment variable or interactive prompt",
+            (false, false, false, false) => {
+                "the schema default only (all external sources are disabled)"
+            }
         }
     }
 }
@@ -636,6 +1030,25 @@ pub struct FieldSpec {
     /// Optional full typed parser + validator callback invoked during
     /// interactive prompting for parity with final materialization.
     pub validator: Option<FieldValidator>,
+    /// Explicit per-field opt-in to CLI (`#[clic(cli)]`, `#[clic(cli_only)]`,
+    /// `#[clic(allow_cli)]`), overriding an enclosing scope's `no_cli`.
+    pub opt_in_cli: bool,
+    /// Explicit per-field opt-in to config files (`#[clic(config)]`,
+    /// `#[clic(config_only)]`), overriding an enclosing scope's `no_config`.
+    pub opt_in_config: bool,
+    /// Explicit per-field opt-in to automatic `<PREFIX>_*` env binding
+    /// (`#[clic(env)]`, `#[clic(env_only)]`), overriding an enclosing scope's
+    /// `no_env`.
+    pub opt_in_env: bool,
+    /// Whether this field's declaring struct container had `#[clic(no_cli)]`
+    /// and the field did not opt back into CLI.
+    pub default_no_cli: bool,
+    /// Whether this field's declaring struct container had `#[clic(no_config)]`
+    /// and the field did not opt back into config files.
+    pub default_no_config: bool,
+    /// Whether this field's declaring struct container had `#[clic(no_env)]`
+    /// and the field did not opt back into automatic env binding.
+    pub default_no_env: bool,
 }
 
 impl PartialEq for FieldSpec {
@@ -659,6 +1072,12 @@ impl PartialEq for FieldSpec {
             && self.constraints == other.constraints
             && self.conflicts_with == other.conflicts_with
             && self.requires == other.requires
+            && self.opt_in_cli == other.opt_in_cli
+            && self.opt_in_config == other.opt_in_config
+            && self.opt_in_env == other.opt_in_env
+            && self.default_no_cli == other.default_no_cli
+            && self.default_no_config == other.default_no_config
+            && self.default_no_env == other.default_no_env
     }
 }
 
@@ -687,14 +1106,62 @@ impl FieldSpec {
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        opt_in_cli: false,
+        opt_in_config: false,
+        opt_in_env: false,
+        default_no_cli: false,
+        default_no_config: false,
+        default_no_env: false,
     };
+
+    /// Whether this field is exposed on the CLI given whether its enclosing
+    /// scope defaults to `no_cli`.
+    pub const fn exposes_on_cli_in(&self, scope_no_cli: bool) -> bool {
+        if !self.source.allows(SourceKind::Cli) {
+            return false;
+        }
+        if self.opt_in_cli {
+            return true;
+        }
+        !scope_no_cli && !self.default_no_cli
+    }
+
+    /// Whether this field accepts values from config files given whether its
+    /// enclosing scope defaults to `no_config`.
+    pub const fn allows_config_in(&self, scope_no_config: bool) -> bool {
+        if !self.source.allows(SourceKind::File) {
+            return false;
+        }
+        if self.opt_in_config {
+            return true;
+        }
+        !scope_no_config && !self.default_no_config
+    }
+
+    /// Whether this field binds automatic `<PREFIX>_*` environment variables
+    /// given whether its enclosing scope defaults to `no_env`.
+    pub const fn binds_default_env_in(&self, scope_no_env: bool) -> bool {
+        if !matches!(self.env, EnvBinding::Default) {
+            return false;
+        }
+        if self.opt_in_env {
+            return true;
+        }
+        !scope_no_env && !self.default_no_env
+    }
 
     /// Whether this field should be advertised as a CLI flag in `--help`,
     /// completions, and typo suggestions (secrets without `allow_cli` are
     /// hidden from CLI advertising).
     pub const fn advertises_on_cli(&self) -> bool {
+        self.advertises_on_cli_in(false)
+    }
+
+    /// Like [`Self::advertises_on_cli`], accounting for an enclosing scope's
+    /// `no_cli` default.
+    pub const fn advertises_on_cli_in(&self, scope_no_cli: bool) -> bool {
         !self.hidden
-            && self.source.exposes_on_cli()
+            && self.exposes_on_cli_in(scope_no_cli)
             && (!(self.secret || self.type_spec.is_secret()) || self.allow_cli)
     }
 }
@@ -722,24 +1189,45 @@ pub const fn assert_valid_positionals(fields: &[FieldSpec]) {
 /// Compile-time validation invoked by `#[derive(Clic)]` when constructing
 /// `<T as Clic>::SPEC`. Panics at compile time on built-in flag collisions,
 /// duplicate flags or keys, global/subcommand shadowing, duplicate subcommands,
-/// unknown `conflicts_with`/`requires` targets, or invalid positional order.
+/// unknown `conflicts_with`/`requires` targets, invalid positional order,
+/// invalid `no_config` + `discover(...)` combinations, or colliding remaps.
 #[doc(hidden)]
 pub const fn assert_valid_spec(spec: &CommandSpec) {
     let has_version = spec.version.is_some();
     let has_discover = spec.discover.any();
+    if spec.no_config && !spec.accepts_config() && has_discover {
+        panic!(
+            "clic: `no_config` cannot be combined with `discover(...)` unless at least one field opts in with `#[clic(config)]`"
+        );
+    }
     const_check_builtin_uniqueness(&spec.meta, has_version, has_discover);
-    const_check_scope(
-        spec.fields,
-        spec.subcommands,
-        &spec.meta,
+    let root_ctx = ConstCheckCtx {
+        fields: spec.fields,
+        subcommands: spec.subcommands,
+        remaps: spec.remaps,
+        no_cli: spec.no_cli,
+        depth: 0,
+        scope_canon: CanonPath::EMPTY,
+        parents: &ScopeChain::Empty,
+        meta: &spec.meta,
         has_version,
         has_discover,
-        spec.overrides,
-        &ScopeChain::Empty,
-    );
-    let root_chain = ScopeChain::Cons(spec.fields, &ScopeChain::Empty);
+        overrides: spec.overrides,
+    };
+    const_check_scope(&root_ctx);
+    const_check_scope_remaps(&root_ctx);
+    let root_chain = ScopeChain::Cons {
+        fields: spec.fields,
+        subcommands: spec.subcommands,
+        remaps: spec.remaps,
+        no_cli: spec.no_cli,
+        depth: 0,
+        parent: &ScopeChain::Empty,
+    };
     const_check_subcommands(
         spec.subcommands,
+        spec.no_cli,
+        CanonPath::EMPTY,
         &spec.meta,
         has_version,
         has_discover,
@@ -782,60 +1270,85 @@ const fn const_check_builtin_uniqueness(meta: &MetaConfig, has_version: bool, ha
     }
 }
 
-enum ScopeChain<'a> {
-    Empty,
-    Cons(&'a [FieldSpec], &'a ScopeChain<'a>),
-}
-
-impl<'a> ScopeChain<'a> {
-    const fn contains_long(&self, long: &str) -> bool {
-        let mut cur = self;
-        while let ScopeChain::Cons(fields, next) = cur {
-            let mut i = 0;
-            while i < fields.len() {
-                let f = &fields[i];
-                if !f.positional && f.source.exposes_on_cli() && str_eq(f.long, long) {
+const fn scope_chain_contains_long(
+    chain: &ScopeChain<'_>,
+    scope_canon: CanonPath,
+    long: &str,
+) -> bool {
+    let mut cur = chain;
+    while let ScopeChain::Cons {
+        fields,
+        remaps,
+        no_cli,
+        depth,
+        parent,
+        ..
+    } = cur
+    {
+        let mut anc_canon = scope_canon;
+        if *depth < anc_canon.len {
+            anc_canon.len = *depth;
+        }
+        let mut i = 0;
+        while i < fields.len() {
+            let f = &fields[i];
+            if !f.positional && f.exposes_on_cli_in(*no_cli) && str_eq(f.long, long) {
+                let next_canon = anc_canon.push(f.name);
+                if !is_canon_excluded(parent, remaps, *depth, next_canon.slice()) {
                     return true;
                 }
-                i += 1;
             }
-            cur = next;
+            i += 1;
         }
-        false
+        cur = parent;
     }
-
-    const fn contains_short(&self, short: char) -> bool {
-        let mut cur = self;
-        while let ScopeChain::Cons(fields, next) = cur {
-            let mut i = 0;
-            while i < fields.len() {
-                let f = &fields[i];
-                if !f.positional
-                    && f.source.exposes_on_cli()
-                    && let Some(ch) = f.short
-                    && ch == short
-                {
-                    return true;
-                }
-                i += 1;
-            }
-            cur = next;
-        }
-        false
-    }
+    false
 }
 
-const fn const_check_scope(
-    fields: &[FieldSpec],
-    subcommands: &[SubcommandSpec],
-    meta: &MetaConfig,
-    has_version: bool,
-    has_discover: bool,
-    overrides: OverrideSyntax,
-    parents: &ScopeChain<'_>,
-) {
+const fn scope_chain_contains_short(
+    chain: &ScopeChain<'_>,
+    scope_canon: CanonPath,
+    short: char,
+) -> bool {
+    let mut cur = chain;
+    while let ScopeChain::Cons {
+        fields,
+        remaps,
+        no_cli,
+        depth,
+        parent,
+        ..
+    } = cur
+    {
+        let mut anc_canon = scope_canon;
+        if *depth < anc_canon.len {
+            anc_canon.len = *depth;
+        }
+        let mut i = 0;
+        while i < fields.len() {
+            let f = &fields[i];
+            if !f.positional
+                && f.exposes_on_cli_in(*no_cli)
+                && let Some(ch) = f.short
+                && ch == short
+            {
+                let next_canon = anc_canon.push(f.name);
+                if !is_canon_excluded(parent, remaps, *depth, next_canon.slice()) {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        cur = parent;
+    }
+    false
+}
+
+const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
+    let fields = ctx.fields;
+    let subcommands = ctx.subcommands;
     assert_valid_positionals(fields);
-    let accepts_flags = overrides.accepts_flags();
+    let accepts_flags = ctx.overrides.accepts_flags();
     let mut i = 0;
     while i < fields.len() {
         let field = &fields[i];
@@ -872,10 +1385,17 @@ const fn const_check_scope(
             r += 1;
         }
 
-        if field.source.exposes_on_cli() {
+        let field_canon = ctx.scope_canon.push(field.name);
+        let field_cli_active = field.exposes_on_cli_in(ctx.no_cli)
+            && !is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, field_canon.slice());
+
+        if field_cli_active {
             if !field.positional && !field.long.is_empty() {
                 if accepts_flags {
-                    if meta.has_builtin_long(has_version, has_discover, field.long) {
+                    if ctx
+                        .meta
+                        .has_builtin_long(ctx.has_version, ctx.has_discover, field.long)
+                    {
                         panic!(
                             "clic: CLI flag collides with a built-in flag; configure #[clic(meta(...))], \
                              rename the flag with #[clic(long = \"...\")], mark #[clic(config_only)], \
@@ -883,7 +1403,12 @@ const fn const_check_scope(
                         );
                     }
                     if field.type_spec.is_bool()
-                        && has_builtin_negated(meta, has_version, has_discover, field.long)
+                        && has_builtin_negated(
+                            ctx.meta,
+                            ctx.has_version,
+                            ctx.has_discover,
+                            field.long,
+                        )
                     {
                         panic!(
                             "clic: boolean flag's `--no-<flag>` negation collides with a built-in flag; \
@@ -892,14 +1417,23 @@ const fn const_check_scope(
                         );
                     }
                 }
-                if parents.contains_long(field.long) {
+                if scope_chain_contains_long(ctx.parents, ctx.scope_canon, field.long) {
                     panic!("clic: subcommand option shadows a global option");
                 }
                 let mut j = 0;
                 while j < fields.len() {
                     if j != i {
                         let other = &fields[j];
-                        if !other.positional && other.source.exposes_on_cli() {
+                        let other_canon = ctx.scope_canon.push(other.name);
+                        let other_active = !other.positional
+                            && other.exposes_on_cli_in(ctx.no_cli)
+                            && !is_canon_excluded(
+                                ctx.parents,
+                                ctx.remaps,
+                                ctx.depth,
+                                other_canon.slice(),
+                            );
+                        if other_active {
                             if j < i && str_eq(other.long, field.long) {
                                 panic!("clic: duplicate CLI long flag in command scope");
                             }
@@ -917,20 +1451,27 @@ const fn const_check_scope(
                 }
             }
             if accepts_flags && let Some(short) = field.short {
-                if meta.has_builtin_short(has_version, short) {
+                if ctx.meta.has_builtin_short(ctx.has_version, short) {
                     panic!(
                         "clic: short flag collides with a built-in short flag (`-h`, `-V`, or `-c`); \
                          choose another short flag or disable it in #[clic(meta(...))]"
                     );
                 }
-                if parents.contains_short(short) {
+                if scope_chain_contains_short(ctx.parents, ctx.scope_canon, short) {
                     panic!("clic: subcommand short flag shadows a global short flag");
                 }
                 let mut j = 0;
                 while j < i {
                     let prev = &fields[j];
+                    let prev_canon = ctx.scope_canon.push(prev.name);
                     if !prev.positional
-                        && prev.source.exposes_on_cli()
+                        && prev.exposes_on_cli_in(ctx.no_cli)
+                        && !is_canon_excluded(
+                            ctx.parents,
+                            ctx.remaps,
+                            ctx.depth,
+                            prev_canon.slice(),
+                        )
                         && let Some(prev_ch) = prev.short
                         && prev_ch == short
                     {
@@ -955,8 +1496,11 @@ const fn scope_has_field_name(fields: &[FieldSpec], name: &str) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn const_check_subcommands(
-    subcommands: &[SubcommandSpec],
+    subcommands: &'static [SubcommandSpec],
+    parent_no_cli: bool,
+    parent_canon: CanonPath,
     meta: &MetaConfig,
     has_version: bool,
     has_discover: bool,
@@ -975,18 +1519,35 @@ const fn const_check_subcommands(
             }
             j += 1;
         }
-        const_check_scope(
-            sub.fields,
-            sub.subcommands,
+        let sub_no_cli = parent_no_cli || sub.no_cli;
+        let sub_canon = parent_canon.push(sub.config_key);
+        let sub_ctx = ConstCheckCtx {
+            fields: sub.fields,
+            subcommands: sub.subcommands,
+            remaps: sub.remaps,
+            no_cli: sub_no_cli,
+            depth: sub_canon.len,
+            scope_canon: sub_canon,
+            parents,
             meta,
             has_version,
             has_discover,
             overrides,
-            parents,
-        );
-        let next_chain = ScopeChain::Cons(sub.fields, parents);
+        };
+        const_check_scope(&sub_ctx);
+        const_check_scope_remaps(&sub_ctx);
+        let next_chain = ScopeChain::Cons {
+            fields: sub.fields,
+            subcommands: sub.subcommands,
+            remaps: sub.remaps,
+            no_cli: sub_no_cli,
+            depth: sub_canon.len,
+            parent: parents,
+        };
         const_check_subcommands(
             sub.subcommands,
+            sub_no_cli,
+            sub_canon,
             meta,
             has_version,
             has_discover,
@@ -997,7 +1558,7 @@ const fn const_check_subcommands(
     }
 }
 
-const fn has_builtin_negated(
+pub(crate) const fn has_builtin_negated(
     meta: &MetaConfig,
     has_version: bool,
     has_discover: bool,
@@ -1031,7 +1592,7 @@ const fn has_builtin_negated(
     false
 }
 
-const fn str_eq_no_prefix(flag: &str, base: &str) -> bool {
+pub(crate) const fn str_eq_no_prefix(flag: &str, base: &str) -> bool {
     let f = flag.as_bytes();
     let b = base.as_bytes();
     if f.len() != 3 + b.len() {
@@ -1050,7 +1611,7 @@ const fn str_eq_no_prefix(flag: &str, base: &str) -> bool {
     true
 }
 
-const fn str_eq(a: &str, b: &str) -> bool {
+pub(crate) const fn str_eq(a: &str, b: &str) -> bool {
     let a = a.as_bytes();
     let b = b.as_bytes();
     if a.len() != b.len() {
@@ -1066,12 +1627,22 @@ const fn str_eq(a: &str, b: &str) -> bool {
     true
 }
 
-/// Checks a [`CommandSpec`] for flag collisions, subcommand shadowing, and
-/// positional invariants. Collects every schema conflict found.
+/// Checks a [`CommandSpec`] for flag collisions, subcommand shadowing,
+/// positional invariants, invalid `no_config` + `discover(...)` combinations,
+/// and remap collisions. Collects every schema conflict found.
 pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
     let mut issues = Vec::new();
     let has_version = spec.version.is_some();
     let has_discover = spec.discover.any();
+    if spec.no_config && !spec.accepts_config() && has_discover {
+        issues.push(Issue::new(
+            ErrorKind::Usage,
+            format!(
+                "`{}`: `no_config` cannot be combined with `discover(...)` unless at least one field opts into `config`",
+                spec.name
+            ),
+        ));
+    }
     let active_builtins = spec.meta.active_long_flags(has_version, has_discover);
     let mut builtin_longs: BTreeSet<&'static str> = BTreeSet::new();
     for flag in active_builtins {
@@ -1090,10 +1661,15 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
 
     let mut root_longs = BTreeSet::new();
     let mut root_shorts = BTreeSet::new();
+    let mut ancestors: Vec<RuntimeScopeView> = Vec::new();
     check_scope(
         spec.name,
         spec.fields,
         spec.subcommands,
+        spec.remaps,
+        spec.no_cli,
+        &[],
+        &ancestors,
         spec.overrides,
         &builtin_longs,
         &builtin_shorts,
@@ -1103,10 +1679,38 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
         &mut root_shorts,
         &mut issues,
     );
+    let root_expanded = validate_scope_remaps(
+        spec.name,
+        spec.fields,
+        spec.subcommands,
+        spec.remaps,
+        spec.no_cli,
+        &[],
+        &ancestors,
+        &spec.meta,
+        has_version,
+        has_discover,
+        spec.overrides,
+        &mut issues,
+    );
+
+    ancestors.push(RuntimeScopeView {
+        fields: spec.fields,
+        remaps: spec.remaps,
+        expanded: root_expanded,
+        no_cli: spec.no_cli,
+        canon: Vec::new(),
+    });
 
     check_subcommands(
         spec.name,
         spec.subcommands,
+        spec.no_cli,
+        &[],
+        &mut ancestors,
+        &spec.meta,
+        has_version,
+        has_discover,
         spec.overrides,
         &builtin_longs,
         &builtin_shorts,
@@ -1124,8 +1728,12 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
 #[allow(clippy::too_many_arguments)]
 fn check_scope(
     scope: &str,
-    fields: &[FieldSpec],
-    subcommands: &[SubcommandSpec],
+    fields: &'static [FieldSpec],
+    subcommands: &'static [SubcommandSpec],
+    remaps: &'static [RemapSpec],
+    scope_no_cli: bool,
+    scope_canon: &[&'static str],
+    ancestors: &[RuntimeScopeView],
     overrides: OverrideSyntax,
     builtin_longs: &BTreeSet<&'static str>,
     builtin_shorts: &BTreeSet<char>,
@@ -1136,12 +1744,28 @@ fn check_scope(
     issues: &mut Vec<Issue>,
 ) {
     let accepts_flags = overrides.accepts_flags();
+    let is_excl = |canon: &[&str]| -> bool {
+        if remaps_exclude_canon(remaps, scope_canon.len(), canon) {
+            return true;
+        }
+        ancestors
+            .iter()
+            .any(|anc| remaps_exclude_canon(anc.remaps, anc.canon.len(), canon))
+    };
+
     let mut seen_names = BTreeSet::new();
     let sub_keys: BTreeSet<&str> = subcommands.iter().map(|s| s.config_key).collect();
     let all_field_names: BTreeSet<&str> = fields.iter().map(|f| f.name).collect();
     let all_cli_longs: BTreeSet<&str> = fields
         .iter()
-        .filter(|f| !f.positional && f.source.exposes_on_cli() && !f.long.is_empty())
+        .filter(|f| {
+            if f.positional || !f.exposes_on_cli_in(scope_no_cli) || f.long.is_empty() {
+                return false;
+            }
+            let mut c = scope_canon.to_vec();
+            c.push(f.name);
+            !is_excl(&c)
+        })
         .map(|f| f.long)
         .collect();
 
@@ -1198,7 +1822,9 @@ fn check_scope(
                 variadic_seen = true;
             }
         }
-        if !field.source.exposes_on_cli() {
+        let mut field_canon = scope_canon.to_vec();
+        field_canon.push(field.name);
+        if !field.exposes_on_cli_in(scope_no_cli) || is_excl(&field_canon) {
             continue;
         }
         if !field.positional && !field.long.is_empty() {
@@ -1274,7 +1900,13 @@ fn check_scope(
 #[allow(clippy::too_many_arguments)]
 fn check_subcommands(
     parent_scope: &str,
-    subcommands: &[SubcommandSpec],
+    subcommands: &'static [SubcommandSpec],
+    parent_no_cli: bool,
+    parent_canon: &[&'static str],
+    ancestors: &mut Vec<RuntimeScopeView>,
+    meta: &MetaConfig,
+    has_version: bool,
+    has_discover: bool,
     overrides: OverrideSyntax,
     builtin_longs: &BTreeSet<&'static str>,
     builtin_shorts: &BTreeSet<char>,
@@ -1292,12 +1924,19 @@ fn check_subcommands(
             ));
         }
         let scope = format!("{parent_scope} {}", sub.name);
+        let sub_no_cli = parent_no_cli || sub.no_cli;
+        let mut sub_canon = parent_canon.to_vec();
+        sub_canon.push(sub.config_key);
         let mut sub_longs = BTreeSet::new();
         let mut sub_shorts = BTreeSet::new();
         check_scope(
             &scope,
             sub.fields,
             sub.subcommands,
+            sub.remaps,
+            sub_no_cli,
+            &sub_canon,
+            ancestors,
             overrides,
             builtin_longs,
             builtin_shorts,
@@ -1307,13 +1946,40 @@ fn check_subcommands(
             &mut sub_shorts,
             issues,
         );
+        let sub_expanded = validate_scope_remaps(
+            &scope,
+            sub.fields,
+            sub.subcommands,
+            sub.remaps,
+            sub_no_cli,
+            &sub_canon,
+            ancestors,
+            meta,
+            has_version,
+            has_discover,
+            overrides,
+            issues,
+        );
         let mut combined_longs = parent_longs.clone();
         combined_longs.extend(sub_longs);
         let mut combined_shorts = parent_shorts.clone();
         combined_shorts.extend(sub_shorts);
+        ancestors.push(RuntimeScopeView {
+            fields: sub.fields,
+            remaps: sub.remaps,
+            expanded: sub_expanded,
+            no_cli: sub_no_cli,
+            canon: sub_canon.clone(),
+        });
         check_subcommands(
             &scope,
             sub.subcommands,
+            sub_no_cli,
+            &sub_canon,
+            ancestors,
+            meta,
+            has_version,
+            has_discover,
             overrides,
             builtin_longs,
             builtin_shorts,
@@ -1321,5 +1987,6 @@ fn check_subcommands(
             &combined_shorts,
             issues,
         );
+        ancestors.pop();
     }
 }

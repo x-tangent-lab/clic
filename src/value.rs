@@ -54,7 +54,7 @@ use std::str::FromStr;
 
 use crate::error::{Error, ErrorKind, Issue, suggest};
 pub use crate::schema::TypeSpec;
-use crate::schema::{Constraint, FieldSpec, SourceRule, SubcommandSpec, VariantSpec};
+use crate::schema::{Constraint, FieldSpec, RemapSpec, SourceRule, SubcommandSpec, VariantSpec};
 use crate::tree::{Entry, Node, Scalar, SourceKind, Table};
 
 /// Multi-error context threaded through tree-to-struct materialization.
@@ -65,6 +65,7 @@ pub struct ReadCtx {
     allow_cli_secret: bool,
     in_secret: bool,
     source_rules: Vec<SourceRule>,
+    scope_no_config: bool,
 }
 
 impl ReadCtx {
@@ -122,6 +123,27 @@ impl ReadCtx {
         out
     }
 
+    /// Whether the active command or subcommand scope defaults to `no_config`.
+    #[doc(hidden)]
+    pub fn scope_no_config(&self) -> bool {
+        self.scope_no_config
+    }
+
+    /// Runs `read` with `scope_no_config` temporarily set, restoring the
+    /// previous setting afterwards.
+    #[doc(hidden)]
+    pub fn with_scope_no_config<T>(
+        &mut self,
+        no_config: bool,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prev = self.scope_no_config;
+        self.scope_no_config = no_config;
+        let out = read(self);
+        self.scope_no_config = prev;
+        out
+    }
+
     /// Runs `read` with `rule` pushed onto the active source-rule stack so
     /// nested structs, maps, lists, and tuples inherit enclosing source
     /// restrictions (`config_only`, `no_cli`, etc.).
@@ -139,16 +161,17 @@ impl ReadCtx {
         out
     }
 
-    /// Whether any enclosing field has pushed a non-default [`SourceRule`].
+    /// Whether any enclosing field has pushed a non-default [`SourceRule`] or
+    /// the enclosing scope defaults to `no_config`.
     pub(crate) fn has_active_source_rules(&self) -> bool {
-        !self.source_rules.is_empty()
+        !self.source_rules.is_empty() || self.scope_no_config
     }
 
     /// Recursively verifies every entry inside `entry` satisfies active
     /// enclosing source rules (used by opaque readers such as `Serde<T>`).
     #[cfg(feature = "serde")]
     pub(crate) fn check_tree_sources(&mut self, entry: &Entry) -> bool {
-        if self.source_rules.is_empty() {
+        if !self.has_active_source_rules() {
             return true;
         }
         match &entry.node {
@@ -226,6 +249,23 @@ impl ReadCtx {
     /// Checks whether `entry`'s source layer is permitted by `rule` and any
     /// active enclosing source rules.
     pub fn check_source(&mut self, entry: &Entry, rule: SourceRule) -> bool {
+        self.check_source_inner(entry, rule, false)
+    }
+
+    /// Variant of [`Self::check_source`] that allows descending into a table
+    /// container under an active `scope_no_config` when a nested field opts
+    /// into config files (the inner non-opted-in fields are still rejected).
+    #[doc(hidden)]
+    pub fn check_source_allow_config_container(&mut self, entry: &Entry, rule: SourceRule) -> bool {
+        self.check_source_inner(entry, rule, true)
+    }
+
+    fn check_source_inner(
+        &mut self,
+        entry: &Entry,
+        rule: SourceRule,
+        allow_config_table: bool,
+    ) -> bool {
         if let Some(&violated) = self
             .source_rules
             .iter()
@@ -238,16 +278,26 @@ impl ReadCtx {
             );
             return false;
         }
-        if rule.allows(entry.from.kind) {
-            true
-        } else {
+        if !rule.allows(entry.from.kind) {
             self.error(
                 entry,
                 ErrorKind::Operation,
                 format!("must come from {}", rule.requirement()),
             );
-            false
+            return false;
         }
+        if self.scope_no_config && entry.from.kind == SourceKind::File {
+            if allow_config_table && matches!(entry.node, Node::Table(_)) {
+                return true;
+            }
+            self.error(
+                entry,
+                ErrorKind::Operation,
+                format!("must come from {}", SourceRule::NoConfig.requirement()),
+            );
+            return false;
+        }
+        true
     }
 
     /// Validates signed/unsigned integer constraints (`MinI128`, `MaxI128`).
@@ -658,6 +708,22 @@ pub trait Value: Sized {
     /// Whether a nested subcommand is required when [`Self::IS_SCOPE`] is true.
     #[doc(hidden)]
     const SCOPE_SUBCOMMAND_REQUIRED: bool = false;
+
+    /// Whether this scope defaults to `no_cli` when used as a subcommand newtype.
+    #[doc(hidden)]
+    const SCOPE_NO_CLI: bool = false;
+
+    /// Whether this scope defaults to `no_config` when used as a subcommand newtype.
+    #[doc(hidden)]
+    const SCOPE_NO_CONFIG: bool = false;
+
+    /// Whether this scope defaults to `no_env` when used as a subcommand newtype.
+    #[doc(hidden)]
+    const SCOPE_NO_ENV: bool = false;
+
+    /// Static CLI argument remaps declared on this scope.
+    #[doc(hidden)]
+    const SCOPE_REMAPS: &'static [RemapSpec] = &[];
 
     /// Returns the implicit absent value when [`Self::HAS_IMPLICIT_DEFAULT`] is
     /// true.

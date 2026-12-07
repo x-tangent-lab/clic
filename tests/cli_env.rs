@@ -37,6 +37,7 @@ const FORWARD_FIELDS: &[FieldSpec] = &[
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
     FieldSpec {
         name: "to",
@@ -59,6 +60,7 @@ const FORWARD_FIELDS: &[FieldSpec] = &[
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
 ];
 
@@ -87,6 +89,7 @@ const ROOT_FIELDS: &[FieldSpec] = &[
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
     FieldSpec {
         name: "verbose",
@@ -109,6 +112,7 @@ const ROOT_FIELDS: &[FieldSpec] = &[
         conflicts_with: &["quiet"],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
     FieldSpec {
         name: "quiet",
@@ -131,6 +135,7 @@ const ROOT_FIELDS: &[FieldSpec] = &[
         conflicts_with: &["verbose"],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
     FieldSpec {
         name: "api_token",
@@ -153,6 +158,7 @@ const ROOT_FIELDS: &[FieldSpec] = &[
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
 ];
 
@@ -178,6 +184,7 @@ const SERVE_FIELDS: &[FieldSpec] = &[
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
     FieldSpec {
         name: "strict",
@@ -200,6 +207,7 @@ const SERVE_FIELDS: &[FieldSpec] = &[
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
     FieldSpec {
         name: "allow",
@@ -222,6 +230,7 @@ const SERVE_FIELDS: &[FieldSpec] = &[
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
     FieldSpec {
         name: "forwards",
@@ -244,6 +253,7 @@ const SERVE_FIELDS: &[FieldSpec] = &[
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
     FieldSpec {
         name: "files",
@@ -266,6 +276,7 @@ const SERVE_FIELDS: &[FieldSpec] = &[
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     },
 ];
 
@@ -290,6 +301,7 @@ const CHECK_FIELDS: &[FieldSpec] = &[FieldSpec {
     conflicts_with: &[],
     requires: &[],
     validator: None,
+    ..FieldSpec::PLACEHOLDER
 }];
 
 const SPEC: CommandSpec = CommandSpec {
@@ -308,12 +320,20 @@ const SPEC: CommandSpec = CommandSpec {
         no_interactive: Some("no-interactive"),
         ..MetaConfig::DEFAULT
     },
+    no_cli: false,
+    no_config: false,
+    no_env: false,
+    remaps: &[],
     fields: ROOT_FIELDS,
     subcommands: &[
         SubcommandSpec {
             name: "serve",
             config_key: "serve",
             about: "Start server",
+            no_cli: false,
+            no_config: false,
+            no_env: false,
+            remaps: &[],
             fields: SERVE_FIELDS,
             subcommands: &[],
             subcommand_required: false,
@@ -322,6 +342,10 @@ const SPEC: CommandSpec = CommandSpec {
             name: "check",
             config_key: "check",
             about: "Check config",
+            no_cli: false,
+            no_config: false,
+            no_env: false,
+            remaps: &[],
             fields: CHECK_FIELDS,
             subcommands: &[],
             subcommand_required: false,

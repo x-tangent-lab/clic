@@ -98,11 +98,11 @@ pub fn parse_env(
 
     // 1. Explicit `EnvBinding::Custom(...)` bindings across root + active subcommands.
     let mut custom_targets: Vec<(&str, Vec<String>, &TypeSpec)> = Vec::new();
-    collect_custom_bindings(spec.fields, &[], &mut custom_targets);
+    collect_custom_bindings(spec.fields, &[], false, &mut custom_targets);
     let mut sub_prefix = Vec::new();
     for sub in &active_subs {
         sub_prefix.push(sub.config_key.to_owned());
-        collect_custom_bindings(sub.fields, &sub_prefix, &mut custom_targets);
+        collect_custom_bindings(sub.fields, &sub_prefix, false, &mut custom_targets);
     }
 
     let mut all_custom_names = BTreeSet::new();
@@ -121,11 +121,15 @@ pub fn parse_env(
     }
 
     // 2. Prefixed `<PREFIX>_*` bindings.
-    let Some(prefix) = spec.env_prefix.resolve(spec.name) else {
+    let root_no_env = spec.root_no_env();
+    let Some(prefix) = spec.resolve_active_env_prefix() else {
         return finish(out, issues);
     };
     let full_prefix = format!("{prefix}_");
-    let config_var = spec.meta.config.map(|_| format!("{prefix}_CONFIG"));
+    let config_var = (!root_no_env)
+        .then_some(spec.meta.config)
+        .flatten()
+        .map(|_| format!("{prefix}_CONFIG"));
     let mut known_env_names: Option<Vec<String>> = None;
 
     for &(k, v) in &sorted {
@@ -151,7 +155,13 @@ pub fn parse_env(
         }
 
         let segments: Vec<&str> = rest.split("__").collect();
-        match resolve_env_segments(spec.fields, spec.subcommands, active_subcommands, &segments) {
+        match resolve_env_segments(
+            spec.fields,
+            spec.subcommands,
+            active_subcommands,
+            &segments,
+            root_no_env,
+        ) {
             EnvMatch::Resolved(path, ty) => {
                 insert_env_value(name, v, &path, ty, cwd, &mut out.table, &mut issues);
             }
@@ -228,6 +238,7 @@ fn resolve_env_segments<'a>(
     subcommands: &'a [SubcommandSpec],
     active_subcommands: &[String],
     segments: &[&str],
+    scope_no_env: bool,
 ) -> EnvMatch<'a> {
     let Some((&first, tail)) = segments.split_first() else {
         return EnvMatch::Unknown;
@@ -239,10 +250,11 @@ fn resolve_env_segments<'a>(
     // 1. Try matching a declared field in the current scope.
     if let Some(field) = fields
         .iter()
-        .find(|f| f.env == EnvBinding::Default && f.name.eq_ignore_ascii_case(first))
+        .find(|f| matches!(f.env, EnvBinding::Default) && f.name.eq_ignore_ascii_case(first))
     {
+        let child_no_env = !field.binds_default_env_in(scope_no_env);
         let mut path = vec![field.name.to_owned()];
-        return match resolve_type_tail(&field.type_spec, tail, &mut path) {
+        return match resolve_type_tail(&field.type_spec, tail, child_no_env, &mut path) {
             Some(ty) => EnvMatch::Resolved(path, ty),
             None => EnvMatch::Unknown,
         };
@@ -267,6 +279,7 @@ fn resolve_env_segments<'a>(
             sub.subcommands,
             &active_subcommands[1..],
             tail,
+            scope_no_env || sub.no_env,
         ) {
             EnvMatch::Resolved(mut rest, ty) => {
                 let mut path = Vec::with_capacity(rest.len() + 1);
@@ -284,26 +297,28 @@ fn resolve_env_segments<'a>(
 fn resolve_type_tail<'a>(
     ty: &'a TypeSpec,
     tail: &[&str],
+    scope_no_env: bool,
     out: &mut Vec<String>,
 ) -> Option<&'a TypeSpec> {
     let Some((&head, rest)) = tail.split_first() else {
-        return Some(ty);
+        return (!scope_no_env).then_some(ty);
     };
     if head.is_empty() {
         return None;
     }
     match ty.unwrap_wrappers() {
         TypeSpec::Struct(fields) => {
-            let field = fields
-                .iter()
-                .find(|f| f.env == EnvBinding::Default && f.name.eq_ignore_ascii_case(head))?;
+            let field = fields.iter().find(|f| {
+                matches!(f.env, EnvBinding::Default) && f.name.eq_ignore_ascii_case(head)
+            })?;
+            let child_no_env = !field.binds_default_env_in(scope_no_env);
             out.push(field.name.to_owned());
-            resolve_type_tail(&field.type_spec, rest, out)
+            resolve_type_tail(&field.type_spec, rest, child_no_env, out)
         }
         TypeSpec::Map(inner) => {
             // Dynamic map keys are lowercased deterministically for TOML/JSON interop.
             out.push(head.to_ascii_lowercase());
-            resolve_type_tail(inner, rest, out)
+            resolve_type_tail(inner, rest, scope_no_env, out)
         }
         TypeSpec::Enum(variants) => {
             let candidate = head.to_ascii_lowercase().replace('_', "-");
@@ -312,8 +327,8 @@ fn resolve_type_tail<'a>(
             })?;
             out.push(variant.name.to_owned());
             match variant.payload {
-                Some(payload) => resolve_type_tail(payload, rest, out),
-                None => rest.is_empty().then_some(ty),
+                Some(payload) => resolve_type_tail(payload, rest, scope_no_env, out),
+                None => (rest.is_empty() && !scope_no_env).then_some(ty),
             }
         }
         _ => None,
@@ -339,16 +354,21 @@ fn resolve_active_subs<'a>(
 fn collect_custom_bindings<'a>(
     fields: &'a [FieldSpec],
     prefix: &[String],
+    hard_no_env: bool,
     out: &mut Vec<(&'a str, Vec<String>, &'a TypeSpec)>,
 ) {
     for field in fields {
+        let field_hard_no_env = hard_no_env || !field.source.allows(SourceKind::Env);
+        if field_hard_no_env {
+            continue;
+        }
         let mut path = prefix.to_vec();
         path.push(field.name.to_owned());
         if let EnvBinding::Custom(var) = field.env {
             out.push((var, path.clone(), &field.type_spec));
         }
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
-            collect_custom_bindings(nested, &path, out);
+            collect_custom_bindings(nested, &path, false, out);
         }
     }
 }
@@ -376,35 +396,50 @@ fn collect_active_env_names(
     active_subs: &[&SubcommandSpec],
     prefix: &str,
 ) -> Vec<String> {
+    let root_no_env = spec.root_no_env();
     let mut names = Vec::new();
-    if spec.meta.config.is_some() {
+    if !root_no_env && spec.meta.config.is_some() {
         names.push(format!("{prefix}_CONFIG"));
     }
-    collect_field_env_names(spec.fields, prefix, &mut names);
+    collect_field_env_names(spec.fields, prefix, root_no_env, &mut names);
     let mut sub_prefix = prefix.to_owned();
+    let mut sub_no_env = root_no_env;
     for sub in active_subs {
+        sub_no_env = sub_no_env || sub.no_env;
         sub_prefix.push('_');
         if sub_prefix.len() > prefix.len() + 1 {
             sub_prefix.push('_');
         }
         sub_prefix.push_str(&sub.config_key.to_ascii_uppercase());
-        collect_field_env_names(sub.fields, &format!("{sub_prefix}__"), &mut names);
+        collect_field_env_names(
+            sub.fields,
+            &format!("{sub_prefix}__"),
+            sub_no_env,
+            &mut names,
+        );
     }
     names
 }
 
-fn collect_field_env_names(fields: &[FieldSpec], prefix: &str, out: &mut Vec<String>) {
+fn collect_field_env_names(
+    fields: &[FieldSpec],
+    prefix: &str,
+    scope_no_env: bool,
+    out: &mut Vec<String>,
+) {
     let sep = if prefix.ends_with('_') { "" } else { "_" };
     for field in fields {
-        if field.env != EnvBinding::Default || !field.source.allows(SourceKind::Env) {
+        if !matches!(field.env, EnvBinding::Default) || !field.source.allows(SourceKind::Env) {
             continue;
         }
+        let binds = field.binds_default_env_in(scope_no_env);
         let name = format!("{prefix}{sep}{}", field.name.to_ascii_uppercase());
         match field.type_spec.unwrap_wrappers() {
             TypeSpec::Struct(nested) => {
-                collect_field_env_names(nested, &format!("{name}__"), out);
+                collect_field_env_names(nested, &format!("{name}__"), !binds, out);
             }
-            _ => out.push(name),
+            _ if binds => out.push(name),
+            _ => {}
         }
     }
 }
