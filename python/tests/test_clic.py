@@ -556,3 +556,100 @@ def test_process_entrypoint_and_readme_example(tmp_path: pathlib.Path) -> None:
     )
     assert ex2_run.returncode == clic_exit.OK, ex2_run.stderr
     assert ex2_run.stdout.strip() == "box"
+
+
+def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
+    # 1. Global `no_config` without opt-ins frees `-c`/`--config`.
+    @clic.command(name="nocfg", no_config=True)
+    @dataclass
+    class NoCfg:
+        config: Annotated[str, clic.opt(short="c")] = "default"
+
+    out = NoCfg.parse_from(["-c", "mine"])
+    assert isinstance(out, Run)
+    assert out.value.config == "mine"
+
+    # 2. Global `no_cli` + `no_config` + `no_env` with selective opt-ins and combined disables.
+    @clic.command(name="locked", no_cli=True, no_config=True, no_env=True, env_prefix="LCK")
+    @dataclass
+    class Locked:
+        cli_ok: Annotated[str, clic.opt(cli=True)] = "a"
+        cfg_ok: Annotated[str, clic.opt(config=True)] = "b"
+        env_ok: Annotated[str, clic.opt(env=True)] = "c"
+        combo: Annotated[str, clic.opt(no_cli=True, no_config=True)] = "d"
+
+    cfg_file = tmp_path / "locked.toml"
+    cfg_file.write_text('cfg_ok = "from-toml"\n', encoding="utf-8")
+    out2 = Locked.parse_from(
+        ["-c", str(cfg_file), "--cli-ok", "from-cli"],
+        {"LCK_ENV_OK": "from-env", "LCK_COMBO": "combo-env"},
+    )
+    assert isinstance(out2, Run)
+    assert out2.value.cli_ok == "from-cli"
+    assert out2.value.cfg_ok == "from-toml"
+    assert out2.value.env_ok == "from-env"
+    assert out2.value.combo == "d"  # LCK_COMBO ignored because root no_env without env=True
+
+    with pytest.raises(ClicError) as bad_cli:
+        Locked.parse_from(["--cfg-ok", "nope"])
+    assert bad_cli.value.kind == "usage"
+
+    bad_cfg = tmp_path / "bad.toml"
+    bad_cfg.write_text('cli_ok = "nope"\ncombo = "nope"\n', encoding="utf-8")
+    with pytest.raises(ClicError) as bad_file:
+        Locked.parse_from(["-c", str(bad_cfg)])
+    assert bad_file.value.kind == "operation"
+
+    # 3. Remaps: concrete leaf + short + exclusive and `{1}.{2}` => `other.{2}.{1}`.
+    @dataclass
+    class Fwd:
+        listen: str = "0.0.0.0:0"
+        to: str = "127.0.0.1:80"
+
+    @dataclass
+    class Other:
+        host: str = "localhost"
+
+    @clic.command(
+        name="proxy",
+        remaps=[
+            clic.Remap("forwards.web.to", "to", short="t", exclusive=True),
+            clic.Remap("forwards.{1}.{2}", "other.{2}.{1}"),
+        ],
+    )
+    @dataclass
+    class Proxy:
+        forwards: dict[str, Fwd] = field(default_factory=dict)
+        other: Other = field(default_factory=Other)
+
+    res = Proxy.parse_from(
+        ["-t", "10.0.0.1:80", "--other.listen.api", "0.0.0.0:9000", "--other.host", "edge"]
+    )
+    assert isinstance(res, Run)
+    assert res.value.forwards["web"].to == "10.0.0.1:80"
+    assert res.value.forwards["api"].listen == "0.0.0.0:9000"
+    assert res.value.other.host == "edge"
+
+    with pytest.raises(ClicError) as excl:
+        Proxy.parse_from(["--forwards.web.to", "nope"])
+    assert excl.value.kind == "usage"
+    assert "--to" in excl.value.message
+
+    # 4. Schema collision detection (`other.to` collides with `other.{2}.{1}`).
+    @dataclass
+    class BadOther:
+        to: str = ""
+
+    @clic.command(
+        name="badproxy",
+        remaps=[clic.Remap("forwards.{1}.{2}", "other.{2}.{1}")],
+    )
+    @dataclass
+    class BadProxy:
+        forwards: dict[str, Fwd] = field(default_factory=dict)
+        other: BadOther = field(default_factory=BadOther)
+
+    with pytest.raises(ClicError) as col:
+        BadProxy.parse_from([])
+    assert col.value.kind == "usage"
+    assert "other.to" in col.value.message

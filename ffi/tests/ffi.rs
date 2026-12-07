@@ -467,3 +467,127 @@ fn ffi_hooks_support_custom_format_custom_prompter_and_live_validators() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ffi_supports_source_controls_remaps_and_collision_validation() {
+    let dir = temp_dir("source_remap");
+    fs::write(
+        dir.join("cfg.json"),
+        r#"{"allowed": "from-file", "blocked": "nope"}"#,
+    )
+    .unwrap();
+
+    // 1. Global `no_config` without opt-ins frees `-c` / `--config` for user fields.
+    let free_cfg_schema = r#"{
+        "name": "nocfg",
+        "no_config": true,
+        "fields": [
+            { "name": "config", "short": "c", "type": { "kind": "string" }, "has_default": true, "default_value": "d" }
+        ]
+    }"#;
+    let resp = parse_json(&run_json(&format!(
+        r#"{{ "schema": {free_cfg_schema}, "args": ["-c", "user-val"], "env": [] }}"#
+    )));
+    assert_eq!(str_field(&resp, "status"), "run");
+    let Node::Table(vals) = &resp["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(str_field(vals, "config"), "user-val");
+
+    // 2. Global `no_config` + `no_cli` with opt-ins & combined source mask object.
+    let opt_schema = r#"{
+        "name": "optapp",
+        "no_cli": true,
+        "no_config": true,
+        "fields": [
+            { "name": "allowed", "type": { "kind": "string" }, "config": true, "has_default": true, "default_value": "a" },
+            { "name": "blocked", "type": { "kind": "string" }, "cli": true, "has_default": true, "default_value": "b" },
+            { "name": "combo", "type": { "kind": "string" }, "source": { "cli": false, "config": false, "env": true, "prompt": false }, "has_default": true, "default_value": "c" }
+        ]
+    }"#;
+    let err_cfg = parse_json(&run_json(&format!(
+        r#"{{ "schema": {opt_schema}, "args": ["-c", "cfg.json"], "env": [], "cwd": {:?} }}"#,
+        dir.to_string_lossy()
+    )));
+    assert_eq!(str_field(&err_cfg, "status"), "error");
+    assert_eq!(str_field(&err_cfg, "kind"), "operation");
+    assert!(str_field(&err_cfg, "message").contains("blocked"));
+
+    // 3. Remaps: concrete leaf + short + exclusive, and `{1}.{2}` => `other.{2}.{1}`.
+    let remap_schema = r#"{
+        "name": "proxy",
+        "remaps": [
+            { "from": "forwards.web.to", "to": "to", "short": "t", "exclusive": true },
+            { "from": "forwards.{1}.{2}", "to": "other.{2}.{1}" }
+        ],
+        "fields": [
+            {
+                "name": "forwards",
+                "type": {
+                    "kind": "map",
+                    "inner": {
+                        "kind": "struct",
+                        "fields": [
+                            { "name": "listen", "type": { "kind": "string" }, "has_default": true, "default_value": "0.0.0.0:0" },
+                            { "name": "to", "type": { "kind": "string" }, "has_default": true, "default_value": "127.0.0.1:80" }
+                        ]
+                    }
+                },
+                "has_default": true,
+                "default_value": {}
+            },
+            {
+                "name": "other",
+                "type": {
+                    "kind": "struct",
+                    "fields": [
+                        { "name": "host", "type": { "kind": "string" }, "has_default": true, "default_value": "localhost" }
+                    ]
+                }
+            }
+        ]
+    }"#;
+    let ok = parse_json(&run_json(&format!(
+        r#"{{ "schema": {remap_schema}, "args": ["-t", "10.0.0.1:80", "--other.listen.api", "0.0.0.0:9000", "--other.host", "edge"], "env": [] }}"#
+    )));
+    assert_eq!(str_field(&ok, "status"), "run");
+    let Node::Table(vals) = &ok["values"].node else {
+        panic!("expected values");
+    };
+    let Node::Table(fwds) = &vals["forwards"].node else {
+        panic!("expected forwards map");
+    };
+    let Node::Table(web) = &fwds["web"].node else {
+        panic!("expected web");
+    };
+    assert_eq!(str_field(web, "to"), "10.0.0.1:80");
+    let Node::Table(api) = &fwds["api"].node else {
+        panic!("expected api");
+    };
+    assert_eq!(str_field(api, "listen"), "0.0.0.0:9000");
+
+    // Exclusive canonical path rejected with hint to `--to`.
+    let excl = parse_json(&run_json(&format!(
+        r#"{{ "schema": {remap_schema}, "args": ["--forwards.web.to", "bad"], "env": [] }}"#
+    )));
+    assert_eq!(str_field(&excl, "status"), "error");
+    assert_eq!(str_field(&excl, "kind"), "usage");
+    assert!(str_field(&excl, "message").contains("--to"));
+
+    // Schema collision: leading dynamic wildcard `forwards.* => *` fails validation.
+    let bad_remap = r#"{
+        "name": "bad",
+        "remaps": [{ "from": "forwards.*", "to": "*" }],
+        "fields": [
+            { "name": "forwards", "type": { "kind": "map", "inner": { "kind": "string" } }, "has_default": true, "default_value": {} }
+        ]
+    }"#;
+    let bad_resp = parse_json(&run_json(&format!(
+        r#"{{ "schema": {bad_remap}, "args": [], "env": [] }}"#
+    )));
+    assert_eq!(str_field(&bad_resp, "status"), "error");
+    assert_eq!(str_field(&bad_resp, "kind"), "usage");
+    assert!(str_field(&bad_resp, "message").contains("dynamic"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

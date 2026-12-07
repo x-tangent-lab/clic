@@ -5,7 +5,7 @@ Zero-dependency Python bindings for `clic` backed by `libclic_ffi`: declare CLI 
 ## Scope
 
 - **One schema (`@clic.command`):** root options, nested dataclasses, `dict[str, T]` named collections, fixed-length tuples, unit and payload value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, custom validators, and docstrings live in one dataclass.
-- **Full Rust parity:** shares `clic`'s exact layering engine, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
+- **Full Rust parity:** shares `clic`'s exact layering engine, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), compile-checked CLI argument remapping (`Remap`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
 
 **Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts.
 
@@ -117,8 +117,8 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 
 ### Decorators & entrypoints
 - **`@clic.command(...)`**: Marks a dataclass as a root command and attaches `.parse()`, `.parse_details()`, `.parse_from()`, and `.validate()`.
-  - Keyword options: `name`, `version`, `about`, `env_prefix`, `no_env`, `strict_env`, `discover` (`Discover(...)` or tuple of `"system"`, `"user"`, `"walk_up"`, `"local"`), `config_name`, `interactive`, `overrides` (`"flag"` | `"bare"` | `"both"`), `meta` (`Meta(...)`).
-- **`@clic.subcommand(name=...)`**: Overrides a subcommand dataclass's kebab-case CLI name.
+  - Keyword options: `name`, `version`, `about`, `env_prefix`, `no_env`, `no_cli`, `no_config`, `remaps` (sequence of `Remap(...)`), `strict_env`, `discover` (`Discover(...)` or tuple of `"system"`, `"user"`, `"walk_up"`, `"local"`), `config_name`, `interactive`, `overrides` (`"flag"` | `"bare"` | `"both"`), `meta` (`Meta(...)`).
+- **`@clic.subcommand(name=..., no_cli=False, no_config=False, no_env=False, remaps=())`**: Configures a subcommand (or nested section) dataclass's kebab-case CLI name, default source disables, and CLI argument remaps.
 - **`@clic.variant(name=..., newtype=False)`**: Configures a value-enum variant's CLI name or marks a 1-field dataclass as a newtype payload variant.
 - **`Cli.parse(*, options=None)` / `clic.parse(Cli, ...)`**: Process entrypoint reading `sys.argv[1:]`, `os.environ`, and config files; handles meta-actions (`--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`), prints warnings/errors to `stderr`, and exits with standardized `clic.exit` codes.
 - **`Cli.parse_details(*, options=None)` / `clic.parse_details(Cli, ...)`**: Same as `parse`, returning `Parsed[Cli]` (`value`, `files`, `warnings`).
@@ -127,14 +127,14 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 
 ### Field options (`Annotated[T, clic.opt(...)]`)
 - **CLI & naming:** `short`, `long`, `doc`, `positional`, `subcommand`, `flatten` (`Verbosity`/`Color`/`Format` auto-flatten unless `flatten=False`), `count`, `hidden`, `bits` (`"u8"`..`"u128"`, `"i8"`..`"i128"`, `"f32"`, `"f64"`).
-- **Environment & sources:** `env`, `no_env`, `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `allow_cli` (opt-in CLI secret passing).
+- **Environment & sources:** `cli`, `config`, `env` (`True` to opt into prefixed env or `"VAR"` for a custom name), `no_env`, `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `allow_cli` (opt-in CLI secret passing); individual disables combine freely.
 - **Prompting:** `prompt` (`True` or custom label string), `no_prompt`.
 - **Validation & relations:** `min`, `max`, `non_empty`, `validate` (`fn(value)` raising or returning an error string; runs live during interactive prompting, parsing, and `.validate()`), `conflicts_with`, `requires`.
 
 ### Core types, packs, and hooks
 - **Wrappers:** `Secret[T]` (`.expose()`, redacted `str`/`repr`/`--print-config`), `Path` (relative to the config file or cwd where written), `Written` (`.text`, `.folder`, `.resolve()`).
 - **Option packs:** `Verbosity` + ordered `LogLevel` (`QUIET`..`TRACE`), `Color` (`.use_color(is_terminal, env)`), `Format` (`TEXT`, `JSON`).
-- **Config & hooks:** `Discover`, `Meta(prefix=..., help=..., version=..., config=..., no_config=..., unset=..., interactive=..., no_interactive=..., print_config=..., print_default_config=..., completions=..., short_help=..., short_version=..., short_config=...)`, `ParseOptions`, `ConfigFormat` protocol, `Prompter` protocol, `ordered(mapping, order)`.
+- **Config & hooks:** `Discover`, `Remap(source, target, short=None, exclusive=False)`, `Meta(prefix=..., help=..., version=..., config=..., no_config=..., unset=..., interactive=..., no_interactive=..., print_config=..., print_default_config=..., completions=..., short_help=..., short_version=..., short_config=...)`, `ParseOptions`, `ConfigFormat` protocol, `Prompter` protocol, `ordered(mapping, order)`.
 - **Errors & exit codes:** `ClicError` (`.kind`, `.exit_code`, `.message`, `.issues`), `Issue`, `clic.exit` (`OK`, `ERROR`, `USAGE`, `FAILED`, `exited(code)`, `signaled(sig)`).
 
 ## Build & test

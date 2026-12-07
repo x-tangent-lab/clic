@@ -281,6 +281,7 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         conflicts_with: &[],
         requires: &[],
         validator: None,
+        ..FieldSpec::PLACEHOLDER
     };
     const CONFIG_ONLY_INTERACTIVE: FieldSpec = FieldSpec {
         source: SourceRule::ConfigOnly,
@@ -290,6 +291,10 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         name: "run",
         config_key: "run",
         about: "Run a task.",
+        no_cli: false,
+        no_config: false,
+        no_env: false,
+        remaps: &[],
         fields: &[FieldSpec {
             name: "port",
             long: "port",
@@ -311,6 +316,7 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
             conflicts_with: &[],
             requires: &[],
             validator: None,
+            ..FieldSpec::PLACEHOLDER
         }],
         subcommands: &[],
         subcommand_required: false,
@@ -342,6 +348,10 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         interactive: false,
         overrides: OverrideSyntax::Flag,
         meta: full_meta,
+        no_cli: false,
+        no_config: false,
+        no_env: false,
+        remaps: &[],
         fields: &[INTERACTIVE_FIELD],
         subcommands: &[],
         subcommand_required: false,
@@ -836,6 +846,10 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
         interactive: false,
         overrides: OverrideSyntax::Flag,
         meta: MetaConfig::DEFAULT,
+        no_cli: false,
+        no_config: false,
+        no_env: false,
+        remaps: &[],
         fields: &[
             FieldSpec {
                 name: "color",
@@ -858,6 +872,7 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
                 conflicts_with: &["nonexistent"],
                 requires: &[],
                 validator: None,
+                ..FieldSpec::PLACEHOLDER
             },
             FieldSpec {
                 name: "no_color",
@@ -880,6 +895,7 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
                 conflicts_with: &[],
                 requires: &[],
                 validator: None,
+                ..FieldSpec::PLACEHOLDER
             },
         ],
         subcommands: &[],

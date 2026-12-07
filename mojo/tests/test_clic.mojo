@@ -30,6 +30,7 @@ from clic import (
     ParseOptions,
     Path,
     PrompterSpec,
+    Remap,
     Secret,
     Seq,
     Subcommand,
@@ -870,6 +871,109 @@ def test_process_entrypoint_and_readme_example() raises:
         _cleanup(tmp)
 
 
+# ---------------------------------------------------------------------------
+# 8. Source controls (`no_cli`/`no_config`/`no_env` + opt-ins) & remaps
+# ---------------------------------------------------------------------------
+
+
+@fieldwise_init
+struct NoCfgCmd(Copyable, Deinitable, Defaultable, ClicCommand):
+    var config: Opt[String, short="c", default="ok"]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="nocfg", no_config=True)
+
+
+@fieldwise_init
+struct RemapFwd(Copyable, Deinitable, Defaultable):
+    var listen: Opt[String, default="0.0.0.0:0"]
+    var to: Opt[String, default="127.0.0.1:80"]
+
+
+@fieldwise_init
+struct RemapOther(Copyable, Deinitable, Defaultable):
+    var host: Opt[String, default="localhost"]
+
+
+@fieldwise_init
+struct RemapProxy(Copyable, Deinitable, Defaultable, ClicCommand):
+    var forwards: Map[RemapFwd]
+    var other: RemapOther
+    var env_only_opt: Opt[String, no_cli=True, no_config=True, default="d"]
+
+    @staticmethod
+    def clic_command() -> Command:
+        var remaps = List[Remap]()
+        remaps.append(
+            Remap("forwards.web.to", "to", short="t", exclusive=True)
+        )
+        remaps.append(Remap("forwards.{1}.{2}", "other.{2}.{1}"))
+        return Command(name="proxy", remaps=remaps)
+
+
+@fieldwise_init
+struct BadRemapOther(Copyable, Deinitable, Defaultable):
+    var to: Opt[String, default=""]
+
+
+@fieldwise_init
+struct BadRemapProxy(Copyable, Deinitable, Defaultable, ClicCommand):
+    var forwards: Map[RemapFwd]
+    var other: BadRemapOther
+
+    @staticmethod
+    def clic_command() -> Command:
+        var remaps = List[Remap]()
+        remaps.append(Remap("forwards.{1}.{2}", "other.{2}.{1}"))
+        return Command(name="badproxy", remaps=remaps)
+
+
+def test_source_controls_and_remaps() raises:
+    # 1. Global `no_config` without opt-ins frees `-c`/`--config`.
+    var args1: List[String] = ["-c", "mine"]
+    var out1 = clic.parse_from[NoCfgCmd](args1)
+    assert_true(out1.is_run())
+    assert_equal(out1.value.config.value, "mine")
+
+    # 2. Concrete exclusive leaf remap + dynamic `{1}.{2}` => `other.{2}.{1}`
+    #    merged into existing static `other` namespace.
+    var args2: List[String] = [
+        "-t",
+        "10.0.0.1:80",
+        "--other.listen.api",
+        "0.0.0.0:9000",
+        "--other.host",
+        "edge",
+    ]
+    var out2 = clic.parse_from[RemapProxy](args2)
+    assert_true(out2.is_run())
+    assert_equal(out2.value.forwards.get("web").to.value, "10.0.0.1:80")
+    assert_equal(
+        out2.value.forwards.get("api").listen.value, "0.0.0.0:9000"
+    )
+    assert_equal(out2.value.other.host.value, "edge")
+
+    # Exclusive canonical CLI path rejected with hint to `--to`.
+    var bad_excl: List[String] = ["--forwards.web.to", "nope"]
+    var out_excl = clic.parse_from[RemapProxy](bad_excl)
+    assert_true(out_excl.is_err())
+    assert_equal(out_excl.err.kind, "usage")
+    assert_true("--to" in out_excl.err.message)
+
+    # Combined `no_cli=True, no_config=True` rejects CLI flag.
+    var bad_cli: List[String] = ["--env-only-opt", "nope"]
+    var out_cli = clic.parse_from[RemapProxy](bad_cli)
+    assert_true(out_cli.is_err())
+    assert_equal(out_cli.err.kind, "usage")
+
+    # Collision against existing static namespace fails schema validation.
+    var out_col = clic.parse_from[BadRemapProxy](List[String]())
+    assert_true(out_col.is_err())
+    assert_equal(out_col.err.kind, "usage")
+    assert_true("other.to" in out_col.err.message)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -878,4 +982,5 @@ def main() raises:
     test_ordered_and_exit_helpers()
     test_nested_subcommands_yaml_and_schema_collision_checks()
     test_process_entrypoint_and_readme_example()
-    print("all 7 full-parity mojo clic test suites passed")
+    test_source_controls_and_remaps()
+    print("all 8 full-parity mojo clic test suites passed")

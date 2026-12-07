@@ -41,6 +41,10 @@ pub struct VariantDef {
     pub cli_name: String,
     pub config_key: String,
     pub doc: String,
+    pub no_cli: bool,
+    pub no_config: bool,
+    pub no_env: bool,
+    pub remaps: Vec<RemapAttr>,
     pub kind: VariantKind,
 }
 
@@ -133,6 +137,21 @@ impl Default for MetaAttrs {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemapSegAttr {
+    Literal(String),
+    Capture(u8),
+}
+
+pub struct RemapAttr {
+    pub from: Vec<RemapSegAttr>,
+    pub to: Vec<RemapSegAttr>,
+    pub short: Option<(char, Span)>,
+    pub exclusive: bool,
+    #[allow(dead_code)]
+    pub span: Span,
+}
+
 pub struct ContainerAttrs {
     pub has_root_attr: bool,
     pub name: Option<String>,
@@ -145,6 +164,10 @@ pub struct ContainerAttrs {
     pub interactive: bool,
     pub overrides: OverrideSyntaxAttr,
     pub meta: MetaAttrs,
+    pub no_cli: bool,
+    pub no_config: bool,
+    pub no_env: bool,
+    pub remaps: Vec<RemapAttr>,
 }
 
 impl Default for ContainerAttrs {
@@ -161,6 +184,10 @@ impl Default for ContainerAttrs {
             interactive: false,
             overrides: OverrideSyntaxAttr::Flag,
             meta: MetaAttrs::default(),
+            no_cli: false,
+            no_config: false,
+            no_env: false,
+            remaps: Vec::new(),
         }
     }
 }
@@ -182,14 +209,18 @@ pub enum FieldEnvAttr {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum FieldSourceAttr {
-    Any,
-    CliOnly,
-    ConfigOnly,
-    EnvOnly,
-    NoCli,
-    NoEnv,
-    NoConfig,
+pub enum OnlySourceAttr {
+    Cli,
+    Config,
+    Env,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum LayerPolicy {
+    #[default]
+    Inherit,
+    OptIn,
+    Disable,
 }
 
 pub enum FieldPromptAttr {
@@ -212,7 +243,10 @@ pub struct FieldAttrs {
     pub count: bool,
     pub default: DefaultAttr,
     pub env: FieldEnvAttr,
-    pub source: FieldSourceAttr,
+    pub only_source: Option<OnlySourceAttr>,
+    pub cli_policy: LayerPolicy,
+    pub config_policy: LayerPolicy,
+    pub env_policy: LayerPolicy,
     pub prompt: FieldPromptAttr,
     pub allow_cli: bool,
     pub min: Option<BoundNum>,
@@ -235,7 +269,10 @@ impl Default for FieldAttrs {
             count: false,
             default: DefaultAttr::None,
             env: FieldEnvAttr::Default,
-            source: FieldSourceAttr::Any,
+            only_source: None,
+            cli_policy: LayerPolicy::Inherit,
+            config_policy: LayerPolicy::Inherit,
+            env_policy: LayerPolicy::Inherit,
             prompt: FieldPromptAttr::Inherit,
             allow_cli: false,
             min: None,
@@ -246,6 +283,51 @@ impl Default for FieldAttrs {
             requires: Vec::new(),
             hidden: false,
         }
+    }
+}
+
+impl FieldAttrs {
+    pub fn resolved_source_flags(&self) -> (bool, bool, bool, bool) {
+        let prompt_allowed = !matches!(self.prompt, FieldPromptAttr::Never);
+        match self.only_source {
+            Some(OnlySourceAttr::Cli) => (true, false, false, false),
+            Some(OnlySourceAttr::Config) => (false, true, false, false),
+            Some(OnlySourceAttr::Env) => (false, false, true, false),
+            None => (
+                self.cli_policy != LayerPolicy::Disable,
+                self.config_policy != LayerPolicy::Disable,
+                self.env_policy != LayerPolicy::Disable,
+                prompt_allowed,
+            ),
+        }
+    }
+
+    pub fn allows_cli(&self) -> bool {
+        self.resolved_source_flags().0
+    }
+
+    pub fn opt_in_cli(&self) -> bool {
+        self.cli_policy == LayerPolicy::OptIn
+            || self.only_source == Some(OnlySourceAttr::Cli)
+            || (self.allow_cli && self.allows_cli())
+    }
+
+    pub fn opt_in_config(&self) -> bool {
+        self.config_policy == LayerPolicy::OptIn || self.only_source == Some(OnlySourceAttr::Config)
+    }
+
+    pub fn opt_in_env(&self) -> bool {
+        self.env_policy == LayerPolicy::OptIn || self.only_source == Some(OnlySourceAttr::Env)
+    }
+
+    pub fn has_any_source_modifier(&self) -> bool {
+        self.only_source.is_some()
+            || self.cli_policy != LayerPolicy::Inherit
+            || self.config_policy != LayerPolicy::Inherit
+            || self.env_policy != LayerPolicy::Inherit
+            || !matches!(self.env, FieldEnvAttr::Default)
+            || !matches!(self.prompt, FieldPromptAttr::Inherit)
+            || self.allow_cli
     }
 }
 
@@ -535,9 +617,9 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
             break;
         }
         let doc = extract_doc(&raw_attrs);
-        let mut explicit_name: Option<String> = None;
+        let mut variant_attrs = VariantAttrs::default();
         for group in clic_attr_groups(&raw_attrs)? {
-            parse_variant_attrs(group, &mut explicit_name)?;
+            parse_variant_attrs(group, &mut variant_attrs)?;
         }
         let Some(TokenTree::Ident(ident)) = cur.next() else {
             return Err(DeriveError::new(
@@ -547,7 +629,9 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
         };
         let ident_str = ident.to_string();
         let clean = strip_raw_ident(&ident_str);
-        let cli_name = explicit_name.unwrap_or_else(|| to_kebab_case(clean));
+        let cli_name = variant_attrs
+            .explicit_name
+            .unwrap_or_else(|| to_kebab_case(clean));
         let config_key = cli_name.replace('-', "_");
 
         let kind = match cur.peek() {
@@ -589,6 +673,10 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
             cli_name,
             config_key,
             doc,
+            no_cli: variant_attrs.no_cli,
+            no_config: variant_attrs.no_config,
+            no_env: variant_attrs.no_env,
+            remaps: variant_attrs.remaps,
             kind,
         });
     }
@@ -601,10 +689,16 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
     Ok(variants)
 }
 
-fn parse_variant_attrs(
-    group: Group,
-    explicit_name: &mut Option<String>,
-) -> Result<(), DeriveError> {
+#[derive(Default)]
+struct VariantAttrs {
+    explicit_name: Option<String>,
+    no_cli: bool,
+    no_config: bool,
+    no_env: bool,
+    remaps: Vec<RemapAttr>,
+}
+
+fn parse_variant_attrs(group: Group, attrs: &mut VariantAttrs) -> Result<(), DeriveError> {
     let mut cur = Cursor::new(group.stream());
     while !cur.is_eof() {
         let Some(TokenTree::Ident(key)) = cur.next() else {
@@ -619,8 +713,12 @@ fn parse_variant_attrs(
                 if val.is_empty() {
                     return Err(DeriveError::new(key.span(), "`name` must not be empty"));
                 }
-                *explicit_name = Some(val);
+                attrs.explicit_name = Some(val);
             }
+            "no_cli" => attrs.no_cli = true,
+            "no_config" => attrs.no_config = true,
+            "no_env" => attrs.no_env = true,
+            "remap" => attrs.remaps.push(parse_remap_attr(&mut cur, key.span())?),
             other => {
                 return Err(DeriveError::new(
                     key.span(),
@@ -643,7 +741,10 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
             ));
         };
         let key_str = key.to_string();
-        if key_str != "about" {
+        if !matches!(
+            key_str.as_str(),
+            "about" | "no_cli" | "no_config" | "no_env" | "remap"
+        ) {
             attrs.has_root_attr = true;
         }
         match key_str.as_str() {
@@ -676,7 +777,19 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
                 attrs.env_prefix = EnvPrefixAttr::Custom(val);
             }
             "no_env" => {
-                attrs.env_prefix = EnvPrefixAttr::Disabled;
+                attrs.no_env = true;
+                if matches!(attrs.env_prefix, EnvPrefixAttr::Auto) {
+                    attrs.env_prefix = EnvPrefixAttr::Disabled;
+                }
+            }
+            "no_cli" => {
+                attrs.no_cli = true;
+            }
+            "no_config" => {
+                attrs.no_config = true;
+            }
+            "remap" => {
+                attrs.remaps.push(parse_remap_attr(&mut cur, key.span())?);
             }
             "strict_env" => {
                 attrs.strict_env = true;
@@ -954,38 +1067,42 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 }
             }
             "env" => {
-                if matches!(attrs.env, FieldEnvAttr::Disabled) {
-                    return Err(DeriveError::new(
-                        key.span(),
-                        "cannot combine `env = ...` with `no_env`",
-                    ));
+                if cur.eat_punct('=') {
+                    if attrs.env_policy == LayerPolicy::Disable {
+                        return Err(DeriveError::new(
+                            key.span(),
+                            "cannot combine `env = ...` with `no_env`",
+                        ));
+                    }
+                    if matches!(
+                        attrs.only_source,
+                        Some(OnlySourceAttr::Cli | OnlySourceAttr::Config)
+                    ) {
+                        return Err(DeriveError::new(
+                            key.span(),
+                            "conflicting source restriction attributes: cannot combine `env = ...` with `cli_only` or `config_only`",
+                        ));
+                    }
+                    let val = expect_string_lit(&mut cur, key.span(), "env")?;
+                    if val.is_empty() {
+                        return Err(DeriveError::new(
+                            key.span(),
+                            "`env` variable name must not be empty",
+                        ));
+                    }
+                    attrs.env = FieldEnvAttr::Custom(val);
+                } else {
+                    set_layer_opt_in(attrs, LayerKind::Env, key.span())?;
                 }
-                let val = expect_eq_string(&mut cur, key.span(), "env")?;
-                if val.is_empty() {
-                    return Err(DeriveError::new(
-                        key.span(),
-                        "`env` variable name must not be empty",
-                    ));
-                }
-                attrs.env = FieldEnvAttr::Custom(val);
             }
             "no_env" => {
-                if matches!(attrs.env, FieldEnvAttr::Custom(_)) {
-                    return Err(DeriveError::new(
-                        key.span(),
-                        "cannot combine `no_env` with `env = ...`",
-                    ));
-                }
-                if attrs.source == FieldSourceAttr::EnvOnly {
-                    return Err(DeriveError::new(
-                        key.span(),
-                        "conflicting source restriction attributes: cannot combine `no_env` with `env_only`",
-                    ));
-                }
-                attrs.env = FieldEnvAttr::Disabled;
-                if attrs.source == FieldSourceAttr::Any {
-                    attrs.source = FieldSourceAttr::NoEnv;
-                }
+                set_layer_disable(attrs, LayerKind::Env, key.span())?;
+            }
+            "cli" => {
+                set_layer_opt_in(attrs, LayerKind::Cli, key.span())?;
+            }
+            "config" => {
+                set_layer_opt_in(attrs, LayerKind::Config, key.span())?;
             }
             "prompt" => {
                 if cur.eat_punct('=') {
@@ -996,11 +1113,11 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 }
             }
             "no_prompt" => attrs.prompt = FieldPromptAttr::Never,
-            "cli_only" => set_source_rule(attrs, FieldSourceAttr::CliOnly, key.span())?,
-            "config_only" => set_source_rule(attrs, FieldSourceAttr::ConfigOnly, key.span())?,
-            "env_only" => set_source_rule(attrs, FieldSourceAttr::EnvOnly, key.span())?,
-            "no_cli" => set_source_rule(attrs, FieldSourceAttr::NoCli, key.span())?,
-            "no_config" => set_source_rule(attrs, FieldSourceAttr::NoConfig, key.span())?,
+            "cli_only" => set_only_source(attrs, OnlySourceAttr::Cli, key.span())?,
+            "config_only" => set_only_source(attrs, OnlySourceAttr::Config, key.span())?,
+            "env_only" => set_only_source(attrs, OnlySourceAttr::Env, key.span())?,
+            "no_cli" => set_layer_disable(attrs, LayerKind::Cli, key.span())?,
+            "no_config" => set_layer_disable(attrs, LayerKind::Config, key.span())?,
             "allow_cli" => attrs.allow_cli = true,
             "min" => attrs.min = Some(expect_eq_number(&mut cur, key.span(), "min")?),
             "max" => attrs.max = Some(expect_eq_number(&mut cur, key.span(), "max")?),
@@ -1042,32 +1159,535 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
     Ok(())
 }
 
-fn set_source_rule(
+#[derive(Clone, Copy)]
+enum LayerKind {
+    Cli,
+    Config,
+    Env,
+}
+
+fn set_only_source(
     attrs: &mut FieldAttrs,
-    rule: FieldSourceAttr,
+    only: OnlySourceAttr,
     span: Span,
 ) -> Result<(), DeriveError> {
-    if matches!(attrs.env, FieldEnvAttr::Disabled) && rule == FieldSourceAttr::EnvOnly {
-        return Err(DeriveError::new(
-            span,
-            "conflicting source restriction attributes: cannot combine `env_only` with `no_env`",
-        ));
-    }
-    // Allow combining `no_env` with `config_only` or `cli_only` (both already forbid env).
-    if attrs.source == FieldSourceAttr::NoEnv
-        && matches!(rule, FieldSourceAttr::ConfigOnly | FieldSourceAttr::CliOnly)
+    if let Some(prev) = attrs.only_source
+        && prev != only
     {
-        attrs.source = rule;
-        return Ok(());
-    }
-    if attrs.source != FieldSourceAttr::Any && attrs.source != rule {
         return Err(DeriveError::new(
             span,
             "conflicting source restriction attributes on the same field",
         ));
     }
-    attrs.source = rule;
+    match only {
+        OnlySourceAttr::Cli => {
+            if attrs.cli_policy == LayerPolicy::Disable {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source restriction attributes: cannot combine `cli_only` with `no_cli`",
+                ));
+            }
+            if attrs.config_policy == LayerPolicy::OptIn
+                || attrs.env_policy == LayerPolicy::OptIn
+                || matches!(attrs.env, FieldEnvAttr::Custom(_))
+            {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source restriction attributes: `cli_only` cannot be combined with `config` or `env`",
+                ));
+            }
+        }
+        OnlySourceAttr::Config => {
+            if attrs.config_policy == LayerPolicy::Disable {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source restriction attributes: cannot combine `config_only` with `no_config`",
+                ));
+            }
+            if attrs.cli_policy == LayerPolicy::OptIn
+                || attrs.env_policy == LayerPolicy::OptIn
+                || matches!(attrs.env, FieldEnvAttr::Custom(_))
+            {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source restriction attributes: `config_only` cannot be combined with `cli` or `env`",
+                ));
+            }
+        }
+        OnlySourceAttr::Env => {
+            if attrs.env_policy == LayerPolicy::Disable {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source restriction attributes: cannot combine `env_only` with `no_env`",
+                ));
+            }
+            if attrs.cli_policy == LayerPolicy::OptIn || attrs.config_policy == LayerPolicy::OptIn {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source restriction attributes: `env_only` cannot be combined with `cli` or `config`",
+                ));
+            }
+        }
+    }
+    attrs.only_source = Some(only);
     Ok(())
+}
+
+fn set_layer_opt_in(
+    attrs: &mut FieldAttrs,
+    layer: LayerKind,
+    span: Span,
+) -> Result<(), DeriveError> {
+    match layer {
+        LayerKind::Cli => {
+            if attrs.cli_policy == LayerPolicy::Disable
+                || matches!(
+                    attrs.only_source,
+                    Some(OnlySourceAttr::Config | OnlySourceAttr::Env)
+                )
+            {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source attributes: cannot combine `cli` with `no_cli`, `config_only`, or `env_only`",
+                ));
+            }
+            attrs.cli_policy = LayerPolicy::OptIn;
+        }
+        LayerKind::Config => {
+            if attrs.config_policy == LayerPolicy::Disable
+                || matches!(
+                    attrs.only_source,
+                    Some(OnlySourceAttr::Cli | OnlySourceAttr::Env)
+                )
+            {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source attributes: cannot combine `config` with `no_config`, `cli_only`, or `env_only`",
+                ));
+            }
+            attrs.config_policy = LayerPolicy::OptIn;
+        }
+        LayerKind::Env => {
+            if attrs.env_policy == LayerPolicy::Disable
+                || matches!(
+                    attrs.only_source,
+                    Some(OnlySourceAttr::Cli | OnlySourceAttr::Config)
+                )
+            {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source attributes: cannot combine `env` with `no_env`, `cli_only`, or `config_only`",
+                ));
+            }
+            attrs.env_policy = LayerPolicy::OptIn;
+        }
+    }
+    Ok(())
+}
+
+fn set_layer_disable(
+    attrs: &mut FieldAttrs,
+    layer: LayerKind,
+    span: Span,
+) -> Result<(), DeriveError> {
+    match layer {
+        LayerKind::Cli => {
+            if attrs.cli_policy == LayerPolicy::OptIn
+                || attrs.only_source == Some(OnlySourceAttr::Cli)
+            {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source attributes: cannot combine `no_cli` with `cli` or `cli_only`",
+                ));
+            }
+            attrs.cli_policy = LayerPolicy::Disable;
+        }
+        LayerKind::Config => {
+            if attrs.config_policy == LayerPolicy::OptIn
+                || attrs.only_source == Some(OnlySourceAttr::Config)
+            {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source attributes: cannot combine `no_config` with `config` or `config_only`",
+                ));
+            }
+            attrs.config_policy = LayerPolicy::Disable;
+        }
+        LayerKind::Env => {
+            if attrs.env_policy == LayerPolicy::OptIn
+                || matches!(attrs.env, FieldEnvAttr::Custom(_))
+                || attrs.only_source == Some(OnlySourceAttr::Env)
+            {
+                return Err(DeriveError::new(
+                    span,
+                    "conflicting source attributes: cannot combine `no_env` with `env`, `env = ...`, or `env_only`",
+                ));
+            }
+            attrs.env_policy = LayerPolicy::Disable;
+            attrs.env = FieldEnvAttr::Disabled;
+        }
+    }
+    Ok(())
+}
+
+const MAX_REMAP_SEGS: usize = 16;
+const MAX_REMAP_CAPTURES: usize = 8;
+
+fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveError> {
+    let Some(TokenTree::Group(inner)) = cur.next() else {
+        return Err(DeriveError::new(
+            span,
+            "expected `remap(\"canonical.path\" => \"cli.alias\")`",
+        ));
+    };
+    if inner.delimiter() != Delimiter::Parenthesis {
+        return Err(DeriveError::new(
+            inner.span(),
+            "expected parenthesized arguments for `remap(...)`",
+        ));
+    }
+    let mut rcur = Cursor::new(inner.stream());
+    let from_raw = expect_string_lit(&mut rcur, inner.span(), "remap source path")?;
+    if !(rcur.eat_punct('=') && rcur.eat_punct('>')) {
+        return Err(DeriveError::new(
+            rcur.last_span(),
+            "expected `=>` after source path in `remap(\"from\" => \"to\")`",
+        ));
+    }
+    let to_raw = expect_string_lit(&mut rcur, inner.span(), "remap target path")?;
+
+    let mut short: Option<(char, Span)> = None;
+    let mut exclusive = false;
+    while !rcur.is_eof() {
+        if !rcur.eat_punct(',') {
+            return Err(DeriveError::new(
+                rcur.last_span(),
+                "expected `,` between `remap(...)` options",
+            ));
+        }
+        if rcur.is_eof() {
+            break;
+        }
+        let Some(TokenTree::Ident(opt)) = rcur.next() else {
+            return Err(DeriveError::new(
+                rcur.last_span(),
+                "expected `short = 'x'` or `exclusive` in `remap(...)`",
+            ));
+        };
+        match opt.to_string().as_str() {
+            "short" => {
+                if short.is_some() {
+                    return Err(DeriveError::new(
+                        opt.span(),
+                        "duplicate `short` option in `remap(...)`",
+                    ));
+                }
+                let ch = expect_eq_char(&mut rcur, opt.span(), "short")?;
+                if !ch.is_ascii_alphanumeric() {
+                    return Err(DeriveError::new(
+                        opt.span(),
+                        "`short` flag must be an ASCII letter or digit",
+                    ));
+                }
+                short = Some((ch, opt.span()));
+            }
+            "exclusive" => {
+                if rcur.eat_punct('=') {
+                    match rcur.next() {
+                        Some(TokenTree::Ident(id)) if id.to_string() == "true" => {
+                            exclusive = true;
+                        }
+                        Some(TokenTree::Ident(id)) if id.to_string() == "false" => {
+                            exclusive = false;
+                        }
+                        _ => {
+                            return Err(DeriveError::new(
+                                opt.span(),
+                                "expected `true` or `false` after `exclusive =`",
+                            ));
+                        }
+                    }
+                } else {
+                    exclusive = true;
+                }
+            }
+            other => {
+                return Err(DeriveError::new(
+                    opt.span(),
+                    format!(
+                        "unknown option `{other}` in `remap(...)` (expected `short` or `exclusive`)"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let from = parse_remap_pattern(&from_raw, inner.span(), false)?;
+    let to = parse_remap_pattern(&to_raw, inner.span(), true)?;
+
+    // Verify 1..=k capture bijection between `from` and `to`.
+    let mut from_caps = [0u8; MAX_REMAP_CAPTURES];
+    let mut to_caps = [0u8; MAX_REMAP_CAPTURES];
+    let mut max_cap = 0usize;
+    for seg in &from {
+        if let RemapSegAttr::Capture(n) = *seg {
+            let idx = (n - 1) as usize;
+            if from_caps[idx] > 0 {
+                return Err(DeriveError::new(
+                    inner.span(),
+                    format!("duplicate capture `{{{n}}}` in remap source `{from_raw}`"),
+                ));
+            }
+            from_caps[idx] = 1;
+            if n as usize > max_cap {
+                max_cap = n as usize;
+            }
+        }
+    }
+    for seg in &to {
+        if let RemapSegAttr::Capture(n) = *seg {
+            let idx = (n - 1) as usize;
+            if to_caps[idx] > 0 {
+                return Err(DeriveError::new(
+                    inner.span(),
+                    format!("duplicate capture `{{{n}}}` in remap target `{to_raw}`"),
+                ));
+            }
+            to_caps[idx] = 1;
+            if n as usize > max_cap {
+                max_cap = n as usize;
+            }
+        }
+    }
+    for i in 0..max_cap {
+        let num = i + 1;
+        if from_caps[i] == 0 {
+            return Err(DeriveError::new(
+                inner.span(),
+                format!("remap capture `{{{num}}}` is missing from source `{from_raw}`"),
+            ));
+        }
+        if to_caps[i] == 0 {
+            return Err(DeriveError::new(
+                inner.span(),
+                format!("remap capture `{{{num}}}` is missing from target `{to_raw}`"),
+            ));
+        }
+    }
+
+    if let Some((_, sp)) = short
+        && (to.len() != 1 || !matches!(to[0], RemapSegAttr::Literal(_)))
+    {
+        return Err(DeriveError::new(
+            sp,
+            "`short` on `remap(...)` is only allowed when the target alias is a single static segment",
+        ));
+    }
+
+    if from.len() == to.len()
+        && from.iter().zip(to.iter()).all(|(a, b)| match (a, b) {
+            (RemapSegAttr::Capture(x), RemapSegAttr::Capture(y)) => x == y,
+            (RemapSegAttr::Literal(x), RemapSegAttr::Literal(y)) => {
+                x.replace('_', "-") == y.replace('_', "-")
+            }
+            _ => false,
+        })
+    {
+        return Err(DeriveError::new(
+            inner.span(),
+            format!("remap `{from_raw}` => `{to_raw}` maps a path onto itself"),
+        ));
+    }
+
+    Ok(RemapAttr {
+        from,
+        to,
+        short,
+        exclusive,
+        span,
+    })
+}
+
+fn parse_remap_pattern(
+    raw: &str,
+    span: Span,
+    is_target: bool,
+) -> Result<Vec<RemapSegAttr>, DeriveError> {
+    if raw.is_empty() {
+        return Err(DeriveError::new(
+            span,
+            "remap path pattern must not be empty",
+        ));
+    }
+    let mut segs = Vec::new();
+    let mut used_star = false;
+    let mut used_numbered = false;
+    let mut next_star: u8 = 1;
+
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    loop {
+        if pos >= bytes.len() {
+            return Err(DeriveError::new(
+                span,
+                format!("remap pattern `{raw}` has an empty segment"),
+            ));
+        }
+        let seg = if bytes[pos] == b'"' {
+            pos += 1;
+            let mut lit = String::new();
+            let mut closed = false;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if b == b'\\' {
+                    pos += 1;
+                    if pos >= bytes.len() {
+                        return Err(DeriveError::new(
+                            span,
+                            format!("unterminated escape in remap pattern `{raw}`"),
+                        ));
+                    }
+                    let esc = bytes[pos] as char;
+                    match esc {
+                        '"' | '\\' => lit.push(esc),
+                        other => {
+                            return Err(DeriveError::new(
+                                span,
+                                format!("unsupported escape `\\{other}` in remap pattern `{raw}`"),
+                            ));
+                        }
+                    }
+                    pos += 1;
+                } else if b == b'"' {
+                    pos += 1;
+                    closed = true;
+                    break;
+                } else {
+                    let ch = raw[pos..].chars().next().unwrap();
+                    lit.push(ch);
+                    pos += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return Err(DeriveError::new(
+                    span,
+                    format!("unterminated quoted segment in remap pattern `{raw}`"),
+                ));
+            }
+            if lit.is_empty() {
+                return Err(DeriveError::new(
+                    span,
+                    format!("remap pattern `{raw}` has an empty quoted segment"),
+                ));
+            }
+            if pos < bytes.len() && bytes[pos] != b'.' {
+                return Err(DeriveError::new(
+                    span,
+                    format!("expected `.` after quoted segment in remap pattern `{raw}`"),
+                ));
+            }
+            RemapSegAttr::Literal(lit)
+        } else {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'.' {
+                pos += 1;
+            }
+            let part = &raw[start..pos];
+            if part.is_empty() {
+                return Err(DeriveError::new(
+                    span,
+                    format!("remap pattern `{raw}` has an empty segment"),
+                ));
+            }
+            if part == "*" {
+                used_star = true;
+                if next_star as usize > MAX_REMAP_CAPTURES {
+                    return Err(DeriveError::new(
+                        span,
+                        format!(
+                            "remap pattern `{raw}` exceeds maximum of {MAX_REMAP_CAPTURES} captures"
+                        ),
+                    ));
+                }
+                let id = next_star;
+                next_star += 1;
+                RemapSegAttr::Capture(id)
+            } else if let Some(inner) = part.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                used_numbered = true;
+                let Ok(num) = inner.parse::<u8>() else {
+                    return Err(DeriveError::new(
+                        span,
+                        format!(
+                            "invalid capture placeholder `{part}` in remap pattern `{raw}` (expected `{{1}}`..=`{{{MAX_REMAP_CAPTURES}}}`)"
+                        ),
+                    ));
+                };
+                if num == 0 || num as usize > MAX_REMAP_CAPTURES {
+                    return Err(DeriveError::new(
+                        span,
+                        format!(
+                            "capture placeholder `{part}` out of range (expected `{{1}}`..=`{{{MAX_REMAP_CAPTURES}}}`)"
+                        ),
+                    ));
+                }
+                RemapSegAttr::Capture(num)
+            } else {
+                if part.contains('*') || part.contains('{') || part.contains('}') {
+                    return Err(DeriveError::new(
+                        span,
+                        format!(
+                            "wildcards `*` and `{{N}}` must occupy a full segment in remap pattern `{raw}`"
+                        ),
+                    ));
+                }
+                if part.contains('=') || part.chars().any(char::is_whitespace) {
+                    return Err(DeriveError::new(
+                        span,
+                        format!(
+                            "unquoted segment `{part}` in remap pattern `{raw}` must not contain `=` or whitespace"
+                        ),
+                    ));
+                }
+                RemapSegAttr::Literal(part.to_owned())
+            }
+        };
+
+        if is_target
+            && segs.is_empty()
+            && let RemapSegAttr::Literal(ref lit) = seg
+            && (lit.starts_with('-') || lit.contains('=') || lit.chars().any(char::is_whitespace))
+        {
+            return Err(DeriveError::new(
+                span,
+                format!(
+                    "remap alias root `{lit}` must not start with `-` or contain `=` or whitespace"
+                ),
+            ));
+        }
+
+        segs.push(seg);
+        if segs.len() > MAX_REMAP_SEGS {
+            return Err(DeriveError::new(
+                span,
+                format!("remap pattern `{raw}` exceeds maximum of {MAX_REMAP_SEGS} segments"),
+            ));
+        }
+
+        if pos == bytes.len() {
+            break;
+        }
+        // Consume `.` separator.
+        pos += 1;
+    }
+
+    if used_star && used_numbered {
+        return Err(DeriveError::new(
+            span,
+            format!("remap pattern `{raw}` cannot mix `*` and numbered `{{N}}` captures"),
+        ));
+    }
+
+    Ok(segs)
 }
 
 fn collect_type_tokens(cur: &mut Cursor) -> Vec<TokenTree> {

@@ -330,6 +330,26 @@ class Meta:
 
 
 @dataclass(frozen=True)
+class Remap:
+    """CLI argument remapping rule mapping a canonical path pattern to a CLI alias."""
+
+    source: str
+    target: str
+    short: str | None = None
+    exclusive: bool = False
+
+    def to_schema(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "from": self.source,
+            "to": self.target,
+            "exclusive": self.exclusive,
+        }
+        if self.short is not None:
+            out["short"] = self.short
+        return out
+
+
+@dataclass(frozen=True)
 class Opt:
     """Field-level `clic` metadata attached via `Annotated[T, clic.opt(...)]`."""
 
@@ -340,7 +360,9 @@ class Opt:
     subcommand: bool = False
     flatten: bool | None = None
     count: bool = False
-    env: str | None = None
+    cli: bool = False
+    config: bool = False
+    env: str | bool | None = None
     no_env: bool = False
     prompt: bool | str = False
     no_prompt: bool = False
@@ -369,7 +391,9 @@ def opt(
     subcommand: bool = False,
     flatten: bool | None = None,
     count: bool = False,
-    env: str | None = None,
+    cli: bool = False,
+    config: bool = False,
+    env: str | bool | None = None,
     no_env: bool = False,
     prompt: bool | str = False,
     no_prompt: bool = False,
@@ -403,6 +427,8 @@ def opt(
         subcommand=subcommand,
         flatten=flatten,
         count=count,
+        cli=cli,
+        config=config,
         env=env,
         no_env=no_env,
         prompt=prompt,

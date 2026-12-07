@@ -63,9 +63,13 @@ use std::path::PathBuf;
 
 use crate::error::{Error, ErrorKind, Issue};
 #[cfg(feature = "completions")]
+use crate::remap::{ExpandedRemap, ExpandedSeg};
+use crate::remap::{TargetCursor, expand_scope_remaps, find_exclusive_remap_hint};
+#[cfg(feature = "completions")]
 use crate::schema::MetaConfig;
 use crate::schema::{
-    CommandSpec, Constraint, EnvBinding, FieldSpec, OverrideSyntax, SubcommandSpec, TypeSpec,
+    CommandSpec, Constraint, EnvBinding, FieldSpec, OverrideSyntax, RemapSpec, SubcommandSpec,
+    TypeSpec, field_accepts_config, type_has_cli_opt_in,
 };
 use crate::tree::{Entry, Node, Scalar, SourceKind, Table, format_path};
 
@@ -86,20 +90,29 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
         cmd_display.push_str(sub.name);
     }
 
-    let (about, fields, subcommands, subcommand_required) = match active.last() {
-        Some(sub) => (
-            sub.about,
-            sub.fields,
-            sub.subcommands,
-            sub.subcommand_required,
-        ),
-        None => (
-            spec.about,
-            spec.fields,
-            spec.subcommands,
-            spec.subcommand_required,
-        ),
-    };
+    let (about, fields, subcommands, subcommand_required, active_remaps, active_name) =
+        match active.last() {
+            Some(sub) => (
+                sub.about,
+                sub.fields,
+                sub.subcommands,
+                sub.subcommand_required,
+                sub.remaps,
+                sub.name,
+            ),
+            None => (
+                spec.about,
+                spec.fields,
+                spec.subcommands,
+                spec.subcommand_required,
+                spec.remaps,
+                spec.name,
+            ),
+        };
+
+    let active_no_cli = spec.no_cli || active.iter().any(|s| s.no_cli);
+    let active_no_env = spec.root_no_env() || active.iter().any(|s| s.no_env);
+    let active_canon: Vec<String> = active.iter().map(|s| s.config_key.to_owned()).collect();
 
     let mut out = String::new();
     // Header
@@ -116,15 +129,27 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
         out.push('\n');
     }
 
-    let env_prefix = spec.env_prefix.resolve(spec.name);
+    let env_prefix = spec.resolve_active_env_prefix();
     let scope_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &active);
 
     // Collect options early so Usage can show `[KEY=VALUE]...` in bare mode.
     let mut visible_opts: Vec<HelpOptionRow<'_>> = Vec::new();
     collect_help_options(
+        spec,
         fields,
+        &active_canon,
         "",
         scope_env_prefix.as_deref(),
+        active_no_cli,
+        active_no_env,
+        spec.overrides,
+        &mut visible_opts,
+    );
+    collect_remap_help_options(
+        active_name,
+        fields,
+        subcommands,
+        active_remaps,
         spec.overrides,
         &mut visible_opts,
     );
@@ -132,18 +157,49 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
     if !active.is_empty() {
         let root_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &[]);
         collect_help_options(
+            spec,
             spec.fields,
+            &[],
             "",
             root_env_prefix.as_deref(),
+            spec.no_cli,
+            spec.root_no_env(),
             spec.overrides,
             &mut globals,
         );
+        collect_remap_help_options(
+            spec.name,
+            spec.fields,
+            spec.subcommands,
+            spec.remaps,
+            spec.overrides,
+            &mut globals,
+        );
+        let mut parent_canon = Vec::new();
+        let mut parent_no_cli = spec.no_cli;
+        let mut parent_no_env = spec.root_no_env();
         for depth in 0..active.len().saturating_sub(1) {
+            let sub = active[depth];
+            parent_canon.push(sub.config_key.to_owned());
+            parent_no_cli = parent_no_cli || sub.no_cli;
+            parent_no_env = parent_no_env || sub.no_env;
             let pfx = build_scope_env_prefix(env_prefix.as_deref(), &active[..=depth]);
             collect_help_options(
-                active[depth].fields,
+                spec,
+                sub.fields,
+                &parent_canon,
                 "",
                 pfx.as_deref(),
+                parent_no_cli,
+                parent_no_env,
+                spec.overrides,
+                &mut globals,
+            );
+            collect_remap_help_options(
+                sub.name,
+                sub.fields,
+                sub.subcommands,
+                sub.remaps,
                 spec.overrides,
                 &mut globals,
             );
@@ -158,7 +214,7 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
         out.push_str(" [KEY=VALUE]...");
     }
     for field in fields {
-        if field.positional && !field.hidden && field.source.exposes_on_cli() {
+        if field.positional && !field.hidden && field.exposes_on_cli_in(active_no_cli) {
             let upper = field.name.to_ascii_uppercase();
             if field.variadic {
                 if field.required {
@@ -185,7 +241,7 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
     // Arguments (positionals)
     let positionals: Vec<&FieldSpec> = fields
         .iter()
-        .filter(|f| f.positional && !f.hidden && f.source.exposes_on_cli())
+        .filter(|f| f.positional && !f.hidden && f.exposes_on_cli_in(active_no_cli))
         .collect();
     if !positionals.is_empty() {
         out.push_str("\nArguments:\n");
@@ -203,6 +259,10 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
                 "",
                 field,
                 scope_env_prefix.as_deref(),
+                active_no_cli,
+                active_no_env,
+                None,
+                None,
                 spec.overrides,
             );
         }
@@ -235,14 +295,7 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
             out.push_str("\nOptions:\n");
         }
         for row in visible_opts {
-            render_field_help_line(
-                &mut out,
-                &row.label,
-                &row.long_prefix,
-                row.field,
-                row.env_prefix.as_deref(),
-                spec.overrides,
-            );
+            render_help_row(&mut out, &row, spec.overrides);
         }
     }
 
@@ -254,14 +307,7 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
             out.push_str("\nGlobal options:\n");
         }
         for row in globals {
-            render_field_help_line(
-                &mut out,
-                &row.label,
-                &row.long_prefix,
-                row.field,
-                row.env_prefix.as_deref(),
-                spec.overrides,
-            );
+            render_help_row(&mut out, &row, spec.overrides);
         }
     }
 
@@ -275,20 +321,81 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
 struct HelpOptionRow<'a> {
     label: String,
     long_prefix: String,
-    field: &'a FieldSpec,
+    field: Option<&'a FieldSpec>,
+    fallback_type: Option<&'a TypeSpec>,
     env_prefix: Option<String>,
+    scope_no_cli: bool,
+    scope_no_env: bool,
+    remaps_target: Option<String>,
+    single_alias: Option<&'static str>,
 }
 
+fn render_help_row(out: &mut String, row: &HelpOptionRow<'_>, overrides: OverrideSyntax) {
+    if let Some(field) = row.field {
+        render_field_help_line(
+            out,
+            &row.label,
+            &row.long_prefix,
+            field,
+            row.env_prefix.as_deref(),
+            row.scope_no_cli,
+            row.scope_no_env,
+            row.remaps_target.as_deref(),
+            row.single_alias,
+            overrides,
+        );
+    } else {
+        let mut meta_tags = Vec::new();
+        if let Some(target) = &row.remaps_target {
+            meta_tags.push(format!("remaps {target}"));
+        }
+        if let Some(TypeSpec::Enum(variants)) = row.fallback_type.map(TypeSpec::unwrap_wrappers) {
+            let names: Vec<&str> = variants.iter().map(|v| v.name).collect();
+            if !names.is_empty() {
+                meta_tags.push(format!("possible values: {}", names.join(", ")));
+            }
+        }
+        let _ = write!(out, "  {:<28}", row.label);
+        if !meta_tags.is_empty() {
+            let _ = write!(out, " [{}]", meta_tags.join("; "));
+        }
+        out.push('\n');
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_help_options<'a>(
+    spec: &CommandSpec,
     fields: &'a [FieldSpec],
+    canon_prefix: &[String],
     long_prefix: &str,
     env_prefix: Option<&str>,
+    scope_no_cli: bool,
+    scope_no_env: bool,
     overrides: OverrideSyntax,
     out: &mut Vec<HelpOptionRow<'a>>,
 ) {
     for field in fields {
-        if field.positional || field.hidden || !field.source.exposes_on_cli() {
+        if field.positional || field.hidden || !field.source.allows(SourceKind::Cli) {
             continue;
+        }
+        let exposes = field.exposes_on_cli_in(scope_no_cli);
+        if !exposes && !type_has_cli_opt_in(&field.type_spec) {
+            continue;
+        }
+        let mut field_canon = canon_prefix.to_vec();
+        field_canon.push(field.name.to_owned());
+        if find_exclusive_remap_hint(spec, &field_canon).is_some() {
+            continue;
+        }
+        // Hide a BTreeMap root from `--help` if all of its dynamic entries are
+        // covered by an exclusive wildcard remap (such as `forwards.* => f.*`).
+        if matches!(field.type_spec.unwrap_wrappers(), TypeSpec::Map(_)) {
+            let mut probe = field_canon.clone();
+            probe.push("*".to_owned());
+            if find_exclusive_remap_hint(spec, &probe).is_some() {
+                continue;
+            }
         }
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers()
             && !nested.is_empty()
@@ -296,10 +403,24 @@ fn collect_help_options<'a>(
         {
             let next_long = format!("{long_prefix}{}.", field.long);
             let next_env = env_prefix.map(|p| format!("{p}{}__", field.name.to_ascii_uppercase()));
-            collect_help_options(nested, &next_long, next_env.as_deref(), overrides, out);
+            let child_no_env = !field.binds_default_env_in(scope_no_env);
+            collect_help_options(
+                spec,
+                nested,
+                &field_canon,
+                &next_long,
+                next_env.as_deref(),
+                !exposes,
+                child_no_env,
+                overrides,
+                out,
+            );
             continue;
         }
-        let label = if field.advertises_on_cli() {
+        if !exposes {
+            continue;
+        }
+        let label = if field.advertises_on_cli_in(scope_no_cli) {
             format_option_label(field, long_prefix, overrides)
         } else {
             format!("    {long_prefix}{} <secret>", field.name)
@@ -307,10 +428,143 @@ fn collect_help_options<'a>(
         out.push(HelpOptionRow {
             label,
             long_prefix: long_prefix.to_owned(),
-            field,
+            field: Some(field),
+            fallback_type: None,
             env_prefix: env_prefix.map(str::to_owned),
+            scope_no_cli,
+            scope_no_env,
+            remaps_target: None,
+            single_alias: None,
         });
     }
+}
+
+fn collect_remap_help_options<'a>(
+    scope_name: &str,
+    fields: &'static [FieldSpec],
+    subcommands: &'static [SubcommandSpec],
+    remaps: &'static [RemapSpec],
+    overrides: OverrideSyntax,
+    out: &mut Vec<HelpOptionRow<'a>>,
+) {
+    if remaps.is_empty() {
+        return;
+    }
+    let expanded = expand_scope_remaps(scope_name, fields, subcommands, remaps, None);
+    for exp in expanded {
+        if exp.is_secret && !exp.allow_cli {
+            continue;
+        }
+        if let Some(f) = exp.leaf_field
+            && f.hidden
+        {
+            continue;
+        }
+        let alias_disp = exp.format_alias();
+        let canon_disp = exp.format_canonical();
+        // Expand struct targets (such as `forwards.* => f.*` or `serve.forwards.web => web`)
+        // into their concrete CLI-exposed leaf options.
+        if let TargetCursor::Type(ty) = exp.cursor
+            && let TypeSpec::Struct(nested) = ty.unwrap_wrappers()
+            && !nested.is_empty()
+            && !exp.is_secret
+        {
+            collect_remap_struct_leaves(&alias_disp, &canon_disp, nested, overrides, out);
+            continue;
+        }
+        let ty = exp.cursor.type_spec();
+        let countable = exp.leaf_field.is_some_and(|f| f.countable)
+            && exp.leaf_field.map(|f| &f.type_spec) == ty;
+        let is_bool = exp.cursor.is_bool();
+        let label = format_remap_label(&alias_disp, exp.short, ty, countable, is_bool, overrides);
+        let single_alias = exp.single_literal();
+        out.push(HelpOptionRow {
+            label,
+            long_prefix: if single_alias.is_some() {
+                String::new()
+            } else {
+                ".".to_owned()
+            },
+            field: exp.leaf_field.filter(|f| ty == Some(&f.type_spec)),
+            fallback_type: ty,
+            env_prefix: None,
+            scope_no_cli: false,
+            scope_no_env: true,
+            remaps_target: Some(canon_disp),
+            single_alias,
+        });
+    }
+}
+
+fn collect_remap_struct_leaves<'a>(
+    alias_prefix: &str,
+    canon_prefix: &str,
+    fields: &'static [FieldSpec],
+    overrides: OverrideSyntax,
+    out: &mut Vec<HelpOptionRow<'a>>,
+) {
+    for field in fields {
+        if field.positional || field.hidden || !field.exposes_on_cli_in(false) {
+            continue;
+        }
+        let child_alias = format!("{alias_prefix}.{}", field.long);
+        let child_canon = format!("{canon_prefix}.{}", field.name);
+        if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers()
+            && !nested.is_empty()
+            && !(field.secret || field.type_spec.is_secret())
+        {
+            collect_remap_struct_leaves(&child_alias, &child_canon, nested, overrides, out);
+            continue;
+        }
+        if !field.advertises_on_cli_in(false) {
+            continue;
+        }
+        let label = format_remap_label(
+            &child_alias,
+            None,
+            Some(&field.type_spec),
+            field.countable,
+            field.type_spec.is_bool(),
+            overrides,
+        );
+        out.push(HelpOptionRow {
+            label,
+            long_prefix: format!("{alias_prefix}."),
+            field: Some(field),
+            fallback_type: Some(&field.type_spec),
+            env_prefix: None,
+            scope_no_cli: false,
+            scope_no_env: true,
+            remaps_target: Some(child_canon),
+            single_alias: None,
+        });
+    }
+}
+
+fn format_remap_label(
+    alias: &str,
+    short: Option<char>,
+    ty: Option<&TypeSpec>,
+    countable: bool,
+    is_bool: bool,
+    overrides: OverrideSyntax,
+) -> String {
+    if !overrides.accepts_flags() {
+        let placeholder = ty.map_or("value", field_value_placeholder);
+        return format!("    {alias}=<{placeholder}>");
+    }
+    let mut s = String::new();
+    if let Some(ch) = short {
+        let _ = write!(s, "-{ch}, ");
+    } else {
+        s.push_str("    ");
+    }
+    let _ = write!(s, "--{alias}");
+    if !countable && (!is_bool || alias.contains('.')) {
+        let placeholder = ty.map_or("value", field_value_placeholder);
+        let _ = write!(s, " <{placeholder}>");
+    }
+    s
 }
 
 fn format_option_label(field: &FieldSpec, long_prefix: &str, overrides: OverrideSyntax) -> String {
@@ -343,16 +597,24 @@ fn field_value_placeholder(ty: &TypeSpec) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_field_help_line(
     out: &mut String,
     label: &str,
     long_prefix: &str,
     field: &FieldSpec,
     scope_env_prefix: Option<&str>,
+    scope_no_cli: bool,
+    scope_no_env: bool,
+    remaps_target: Option<&str>,
+    single_alias: Option<&'static str>,
     overrides: OverrideSyntax,
 ) {
     let mut meta_tags = Vec::new();
     let is_secret = field.secret || field.type_spec.is_secret();
+    if let Some(target) = remaps_target {
+        meta_tags.push(format!("remaps {target}"));
+    }
     if let Some(def) = field.default_display {
         if is_secret {
             meta_tags.push("default: <redacted>".to_owned());
@@ -363,27 +625,29 @@ fn render_field_help_line(
     } else if field.required {
         meta_tags.push("required".to_owned());
     }
-    if field.source.allows(SourceKind::Env) {
+    if remaps_target.is_none() && field.source.allows(SourceKind::Env) {
         match field.env {
             EnvBinding::Custom(var) => meta_tags.push(format!("env: {var}")),
-            EnvBinding::Default => {
+            EnvBinding::Default if field.binds_default_env_in(scope_no_env) => {
                 if let Some(pfx) = scope_env_prefix {
                     meta_tags.push(format!("env: {pfx}{}", field.name.to_ascii_uppercase()));
                 }
             }
-            EnvBinding::Disabled => {}
+            _ => {}
         }
     }
-    if !field.advertises_on_cli() && is_secret {
+    let advertised = remaps_target.is_some() || field.advertises_on_cli_in(scope_no_cli);
+    if !advertised && is_secret {
         meta_tags.push("config/env/prompt only".to_owned());
     }
-    if !field.positional && field.advertises_on_cli() {
+    if !field.positional && advertised {
+        let neg_name = single_alias.unwrap_or(field.long);
         if overrides.accepts_flags()
             && field.type_spec.is_bool()
             && !field.countable
             && long_prefix.is_empty()
         {
-            meta_tags.push(format!("--no-{}", field.long));
+            meta_tags.push(format!("--no-{neg_name}"));
         }
         if field.type_spec.is_list() {
             meta_tags.push("repeatable".to_owned());
@@ -543,7 +807,7 @@ pub fn render_print_default_config(
         OutputFormat::Toml => {
             let mut out = String::new();
             let _ = writeln!(out, "# Default configuration template for {}", spec.name);
-            let env_prefix = spec.env_prefix.resolve(spec.name);
+            let env_prefix = spec.resolve_active_env_prefix();
             let root_env = env_prefix.as_deref().map(|p| format!("{p}_"));
             emit_default_toml_scope(
                 &mut out,
@@ -551,11 +815,13 @@ pub fn render_print_default_config(
                 spec.fields,
                 spec.subcommands,
                 root_env.as_deref(),
+                spec.no_config,
+                spec.root_no_env(),
             );
             Ok(out)
         }
         OutputFormat::Json => {
-            let table = build_default_json_scope(spec.fields, spec.subcommands);
+            let table = build_default_json_scope(spec.fields, spec.subcommands, spec.no_config);
             let mut out = String::new();
             emit_json_table(&mut out, &table, 0);
             out.push('\n');
@@ -1022,27 +1288,52 @@ fn emit_default_toml_scope(
     fields: &[FieldSpec],
     subcommands: &[SubcommandSpec],
     env_prefix: Option<&str>,
+    scope_no_config: bool,
+    scope_no_env: bool,
 ) {
-    emit_default_toml_scope_inner(out, path, fields, subcommands, env_prefix, false);
+    emit_default_toml_scope_inner(
+        out,
+        path,
+        fields,
+        subcommands,
+        env_prefix,
+        scope_no_config,
+        scope_no_env,
+        false,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_default_toml_scope_inner(
     out: &mut String,
     path: &[String],
     fields: &[FieldSpec],
     subcommands: &[SubcommandSpec],
     env_prefix: Option<&str>,
+    scope_no_config: bool,
+    scope_no_env: bool,
     commented_out: bool,
 ) {
-    let mut nested_structs: Vec<(&FieldSpec, &[FieldSpec], bool)> = Vec::new();
+    let mut nested_structs: Vec<(&FieldSpec, &[FieldSpec], bool, bool, bool)> = Vec::new();
     let comment_pfx = if commented_out { "# " } else { "" };
 
     for field in fields {
-        if !field.source.allows(SourceKind::File) {
+        if !field_accepts_config(field, scope_no_config) {
             continue;
         }
+        let allows = field.allows_config_in(scope_no_config);
+        let child_no_env = !field.binds_default_env_in(scope_no_env);
         if let TypeSpec::Struct(inner) = field.type_spec.unwrap_wrappers() {
-            nested_structs.push((field, inner, commented_out || field.type_spec.is_optional()));
+            nested_structs.push((
+                field,
+                inner,
+                commented_out || field.type_spec.is_optional(),
+                !allows,
+                child_no_env,
+            ));
+            continue;
+        }
+        if !allows {
             continue;
         }
         if !field.doc.is_empty() {
@@ -1051,7 +1342,7 @@ fn emit_default_toml_scope_inner(
             }
         }
         let k = format_toml_key(field.name);
-        let env_hint = default_env_hint(field, env_prefix);
+        let env_hint = default_env_hint(field, env_prefix, scope_no_env);
         let is_secret = field.secret || field.type_spec.is_secret();
         if let Some(def) = field.default_display {
             if is_secret {
@@ -1104,7 +1395,7 @@ fn emit_default_toml_scope_inner(
         }
     }
 
-    for (field, inner, child_commented) in nested_structs {
+    for (field, inner, child_commented, child_no_config, child_no_env) in nested_structs {
         let mut next = path.to_vec();
         next.push(field.name.to_owned());
         out.push('\n');
@@ -1120,12 +1411,26 @@ fn emit_default_toml_scope_inner(
             format_path(next.iter().map(String::as_str))
         );
         let next_env = env_prefix.map(|p| format!("{p}{}__", field.name.to_ascii_uppercase()));
-        emit_default_toml_scope_inner(out, &next, inner, &[], next_env.as_deref(), child_commented);
+        emit_default_toml_scope_inner(
+            out,
+            &next,
+            inner,
+            &[],
+            next_env.as_deref(),
+            child_no_config,
+            child_no_env,
+            child_commented,
+        );
     }
 
     for sub in subcommands {
         let mut next = path.to_vec();
         next.push(sub.config_key.to_owned());
+        let sub_no_config = scope_no_config || sub.no_config;
+        let sub_no_env = scope_no_env || sub.no_env;
+        if sub_no_config && !sub_has_any_config_field(sub, sub_no_config) {
+            continue;
+        }
         out.push('\n');
         if !sub.about.is_empty() {
             for line in sub.about.lines() {
@@ -1140,25 +1445,42 @@ fn emit_default_toml_scope_inner(
             sub.fields,
             sub.subcommands,
             next_env.as_deref(),
+            sub_no_config,
+            sub_no_env,
             commented_out,
         );
     }
 }
 
+fn sub_has_any_config_field(sub: &SubcommandSpec, scope_no_config: bool) -> bool {
+    sub.fields
+        .iter()
+        .any(|f| field_accepts_config(f, scope_no_config))
+        || sub
+            .subcommands
+            .iter()
+            .any(|child| sub_has_any_config_field(child, scope_no_config || child.no_config))
+}
+
 fn build_default_json_scope(
     fields: &[FieldSpec],
     subcommands: &[SubcommandSpec],
+    scope_no_config: bool,
 ) -> Vec<(String, RenderedEntry)> {
     let mut items = Vec::new();
     for field in fields {
-        if !field.source.allows(SourceKind::File) {
+        if !field_accepts_config(field, scope_no_config) {
             continue;
         }
+        let allows = field.allows_config_in(scope_no_config);
         if let TypeSpec::Struct(inner) = field.type_spec.unwrap_wrappers() {
             if field.type_spec.is_optional() {
                 continue;
             }
-            let children = build_default_json_scope(inner, &[]);
+            let children = build_default_json_scope(inner, &[], !allows);
+            if !allows && children.is_empty() {
+                continue;
+            }
             items.push((
                 field.name.to_owned(),
                 RenderedEntry {
@@ -1166,7 +1488,7 @@ fn build_default_json_scope(
                     provenance: "default".into(),
                 },
             ));
-        } else if let Some(def) = field.default_display {
+        } else if allows && let Some(def) = field.default_display {
             let val = if field.secret || field.type_spec.is_secret() {
                 Some(RenderedValue::String("<redacted>".into()))
             } else {
@@ -1184,7 +1506,11 @@ fn build_default_json_scope(
         }
     }
     for sub in subcommands {
-        let children = build_default_json_scope(sub.fields, sub.subcommands);
+        let sub_no_config = scope_no_config || sub.no_config;
+        if sub_no_config && !sub_has_any_config_field(sub, sub_no_config) {
+            continue;
+        }
+        let children = build_default_json_scope(sub.fields, sub.subcommands, sub_no_config);
         items.push((
             sub.config_key.to_owned(),
             RenderedEntry {
@@ -1196,16 +1522,20 @@ fn build_default_json_scope(
     items
 }
 
-fn default_env_hint(field: &FieldSpec, env_prefix: Option<&str>) -> Option<String> {
+fn default_env_hint(
+    field: &FieldSpec,
+    env_prefix: Option<&str>,
+    scope_no_env: bool,
+) -> Option<String> {
     if !field.source.allows(SourceKind::Env) {
         return None;
     }
     match field.env {
         EnvBinding::Custom(var) => Some(var.to_owned()),
-        EnvBinding::Default => {
+        EnvBinding::Default if field.binds_default_env_in(scope_no_env) => {
             env_prefix.map(|p| format!("{p}{}", field.name.to_ascii_uppercase()))
         }
-        EnvBinding::Disabled => None,
+        _ => None,
     }
 }
 
@@ -1390,9 +1720,146 @@ fn sanitize_shell_ident(name: &str) -> String {
 }
 
 #[cfg(feature = "completions")]
-fn collect_bare_keys(fields: &[FieldSpec], prefix: &str, out: &mut Vec<(String, &'static str)>) {
+struct CompletionOpt {
+    long: String,
+    short: Option<char>,
+    doc: &'static str,
+    type_spec: Option<&'static TypeSpec>,
+    countable: bool,
+    is_bool: bool,
+}
+
+#[cfg(feature = "completions")]
+fn collect_scope_completion_opts(
+    spec: &CommandSpec,
+    scope_name: &str,
+    fields: &'static [FieldSpec],
+    subcommands: &'static [SubcommandSpec],
+    remaps: &'static [RemapSpec],
+    canon_prefix: &[String],
+    scope_no_cli: bool,
+) -> Vec<CompletionOpt> {
+    let mut opts = Vec::new();
     for f in fields {
-        if f.positional || !f.advertises_on_cli() {
+        if f.positional || !f.advertises_on_cli_in(scope_no_cli) {
+            continue;
+        }
+        let mut canon = canon_prefix.to_vec();
+        canon.push(f.name.to_owned());
+        if find_exclusive_remap_hint(spec, &canon).is_some() {
+            continue;
+        }
+        if matches!(f.type_spec.unwrap_wrappers(), TypeSpec::Map(_)) {
+            let mut probe = canon;
+            probe.push("*".to_owned());
+            if find_exclusive_remap_hint(spec, &probe).is_some() {
+                continue;
+            }
+        }
+        opts.push(CompletionOpt {
+            long: f.long.to_owned(),
+            short: f.short,
+            doc: f.doc,
+            type_spec: Some(&f.type_spec),
+            countable: f.countable,
+            is_bool: f.type_spec.is_bool(),
+        });
+    }
+    if !remaps.is_empty() {
+        for exp in expand_scope_remaps(scope_name, fields, subcommands, remaps, None) {
+            collect_remap_completion_opts(&exp, &mut opts);
+        }
+    }
+    opts
+}
+
+#[cfg(feature = "completions")]
+fn collect_remap_completion_opts(exp: &ExpandedRemap, out: &mut Vec<CompletionOpt>) {
+    if exp.is_secret && !exp.allow_cli {
+        return;
+    }
+    if exp.leaf_field.is_some_and(|f| f.hidden) {
+        return;
+    }
+    if exp
+        .alias
+        .iter()
+        .any(|seg| matches!(seg, ExpandedSeg::Dynamic { .. }))
+    {
+        return;
+    }
+    let alias = exp.format_alias();
+    if let TargetCursor::Type(ty) = exp.cursor
+        && let TypeSpec::Struct(nested) = ty.unwrap_wrappers()
+        && !nested.is_empty()
+        && !exp.is_secret
+    {
+        collect_remap_struct_completion_opts(&alias, nested, out);
+        return;
+    }
+    let ty = exp.cursor.type_spec();
+    let doc = exp.leaf_field.map_or("", |f| f.doc);
+    let countable =
+        exp.leaf_field.is_some_and(|f| f.countable) && exp.leaf_field.map(|f| &f.type_spec) == ty;
+    out.push(CompletionOpt {
+        long: alias,
+        short: exp.short,
+        doc,
+        type_spec: ty,
+        countable,
+        is_bool: exp.cursor.is_bool(),
+    });
+}
+
+#[cfg(feature = "completions")]
+fn collect_remap_struct_completion_opts(
+    prefix: &str,
+    fields: &'static [FieldSpec],
+    out: &mut Vec<CompletionOpt>,
+) {
+    for f in fields {
+        if f.positional || !f.advertises_on_cli_in(false) {
+            continue;
+        }
+        let next = format!("{prefix}.{}", f.long);
+        if let TypeSpec::Struct(nested) = f.type_spec.unwrap_wrappers()
+            && !nested.is_empty()
+            && !(f.secret || f.type_spec.is_secret())
+        {
+            collect_remap_struct_completion_opts(&next, nested, out);
+            continue;
+        }
+        out.push(CompletionOpt {
+            long: next,
+            short: None,
+            doc: f.doc,
+            type_spec: Some(&f.type_spec),
+            countable: f.countable,
+            is_bool: f.type_spec.is_bool(),
+        });
+    }
+}
+
+#[cfg(feature = "completions")]
+fn collect_bare_keys(
+    spec: &CommandSpec,
+    fields: &'static [FieldSpec],
+    canon_prefix: &[String],
+    prefix: &str,
+    scope_no_cli: bool,
+    out: &mut Vec<(String, &'static str)>,
+) {
+    for f in fields {
+        if f.positional || !f.source.allows(SourceKind::Cli) {
+            continue;
+        }
+        let exposes = f.exposes_on_cli_in(scope_no_cli);
+        if !exposes && !type_has_cli_opt_in(&f.type_spec) {
+            continue;
+        }
+        let mut canon = canon_prefix.to_vec();
+        canon.push(f.name.to_owned());
+        if find_exclusive_remap_hint(spec, &canon).is_some() {
             continue;
         }
         if let TypeSpec::Struct(nested) = f.type_spec.unwrap_wrappers()
@@ -1400,7 +1867,10 @@ fn collect_bare_keys(fields: &[FieldSpec], prefix: &str, out: &mut Vec<(String, 
             && !(f.secret || f.type_spec.is_secret())
         {
             let next = format!("{prefix}{}.", f.long);
-            collect_bare_keys(nested, &next, out);
+            collect_bare_keys(spec, nested, &canon, &next, !exposes, out);
+            continue;
+        }
+        if !exposes || !f.advertises_on_cli_in(scope_no_cli) {
             continue;
         }
         out.push((format!("{prefix}{}=", f.long), f.doc));
@@ -1408,8 +1878,15 @@ fn collect_bare_keys(fields: &[FieldSpec], prefix: &str, out: &mut Vec<(String, 
 }
 
 #[cfg(feature = "completions")]
+#[allow(clippy::too_many_arguments)]
 fn collect_scope_flags(
-    fields: &[FieldSpec],
+    spec: &CommandSpec,
+    scope_name: &str,
+    fields: &'static [FieldSpec],
+    subcommands: &'static [SubcommandSpec],
+    remaps: &'static [RemapSpec],
+    canon_prefix: &[String],
+    scope_no_cli: bool,
     overrides: OverrideSyntax,
     meta: Option<&MetaConfig>,
     has_version: bool,
@@ -1425,23 +1902,37 @@ fn collect_scope_flags(
         }
     }
     if overrides.accepts_flags() {
-        for f in fields {
-            if f.positional || !f.advertises_on_cli() {
-                continue;
+        for opt in collect_scope_completion_opts(
+            spec,
+            scope_name,
+            fields,
+            subcommands,
+            remaps,
+            canon_prefix,
+            scope_no_cli,
+        ) {
+            flags.push(format!("--{}", opt.long));
+            if opt.is_bool && !opt.long.contains('.') {
+                flags.push(format!("--no-{}", opt.long));
             }
-            flags.push(format!("--{}", f.long));
-            if f.type_spec.is_bool() {
-                flags.push(format!("--no-{}", f.long));
-            }
-            if let Some(ch) = f.short {
+            if let Some(ch) = opt.short {
                 flags.push(format!("-{ch}"));
             }
         }
     } else {
         let mut bare = Vec::new();
-        collect_bare_keys(fields, "", &mut bare);
+        collect_bare_keys(spec, fields, canon_prefix, "", scope_no_cli, &mut bare);
         for (key_eq, _) in bare {
             flags.push(key_eq);
+        }
+        if !remaps.is_empty() {
+            let mut remap_opts = Vec::new();
+            for exp in expand_scope_remaps(scope_name, fields, subcommands, remaps, None) {
+                collect_remap_completion_opts(&exp, &mut remap_opts);
+            }
+            for opt in remap_opts {
+                flags.push(format!("{}=", opt.long));
+            }
         }
     }
     flags
@@ -1452,7 +1943,13 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
     let name = spec.name;
     let fn_name = format!("_{}_completions", sanitize_shell_ident(name));
     let root_flags = collect_scope_flags(
+        spec,
+        spec.name,
         spec.fields,
+        spec.subcommands,
+        spec.remaps,
+        &[],
+        spec.no_cli,
         spec.overrides,
         Some(&spec.meta),
         spec.version.is_some(),
@@ -1493,13 +1990,31 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
         );
     }
     if spec.overrides.accepts_flags() {
-        emit_bash_value_cases(&mut out, "*", spec.fields);
-        emit_bash_subcommand_value_cases(&mut out, "", spec.subcommands);
+        let root_opts = collect_scope_completion_opts(
+            spec,
+            spec.name,
+            spec.fields,
+            spec.subcommands,
+            spec.remaps,
+            &[],
+            spec.no_cli,
+        );
+        emit_bash_value_cases(&mut out, "*", &root_opts);
+        emit_bash_subcommand_value_cases(&mut out, spec, "", &[], spec.no_cli, spec.subcommands);
     }
     out.push_str("    esac\n\n");
 
     out.push_str("    case \"$cmd_path\" in\n");
-    emit_bash_scope_cases(&mut out, "", &root_flags, spec.overrides, spec.subcommands);
+    emit_bash_scope_cases(
+        &mut out,
+        spec,
+        "",
+        &[],
+        spec.no_cli,
+        &root_flags,
+        spec.overrides,
+        spec.subcommands,
+    );
     let mut top_words = root_flags;
     for sub in spec.subcommands {
         top_words.push(sub.name.to_owned());
@@ -1533,30 +2048,13 @@ fn emit_bash_subcommand_transitions(out: &mut String, prefix: &str, subs: &[Subc
 }
 
 #[cfg(feature = "completions")]
-fn emit_bash_subcommand_value_cases(out: &mut String, prefix: &str, subs: &[SubcommandSpec]) {
-    for sub in subs {
-        let next = if prefix.is_empty() {
-            sub.name.to_owned()
-        } else {
-            format!("{prefix}:{}", sub.name)
-        };
-        let scope_pat = if sub.subcommands.is_empty() {
-            next.clone()
-        } else {
-            format!("{next}|{next}:*")
-        };
-        emit_bash_value_cases(out, &scope_pat, sub.fields);
-        emit_bash_subcommand_value_cases(out, &next, sub.subcommands);
-    }
-}
-
-#[cfg(feature = "completions")]
-fn emit_bash_scope_cases(
+fn emit_bash_subcommand_value_cases(
     out: &mut String,
+    spec: &CommandSpec,
     prefix: &str,
-    inherited_flags: &[String],
-    overrides: OverrideSyntax,
-    subs: &[SubcommandSpec],
+    canon_prefix: &[String],
+    parent_no_cli: bool,
+    subs: &'static [SubcommandSpec],
 ) {
     for sub in subs {
         let next = if prefix.is_empty() {
@@ -1564,7 +2062,69 @@ fn emit_bash_scope_cases(
         } else {
             format!("{prefix}:{}", sub.name)
         };
-        let mut combined = collect_scope_flags(sub.fields, overrides, None, false, false);
+        let mut next_canon = canon_prefix.to_vec();
+        next_canon.push(sub.config_key.to_owned());
+        let sub_no_cli = parent_no_cli || sub.no_cli;
+        let scope_pat = if sub.subcommands.is_empty() {
+            next.clone()
+        } else {
+            format!("{next}|{next}:*")
+        };
+        let opts = collect_scope_completion_opts(
+            spec,
+            sub.name,
+            sub.fields,
+            sub.subcommands,
+            sub.remaps,
+            &next_canon,
+            sub_no_cli,
+        );
+        emit_bash_value_cases(out, &scope_pat, &opts);
+        emit_bash_subcommand_value_cases(
+            out,
+            spec,
+            &next,
+            &next_canon,
+            sub_no_cli,
+            sub.subcommands,
+        );
+    }
+}
+
+#[cfg(feature = "completions")]
+#[allow(clippy::too_many_arguments)]
+fn emit_bash_scope_cases(
+    out: &mut String,
+    spec: &CommandSpec,
+    prefix: &str,
+    canon_prefix: &[String],
+    parent_no_cli: bool,
+    inherited_flags: &[String],
+    overrides: OverrideSyntax,
+    subs: &'static [SubcommandSpec],
+) {
+    for sub in subs {
+        let next = if prefix.is_empty() {
+            sub.name.to_owned()
+        } else {
+            format!("{prefix}:{}", sub.name)
+        };
+        let mut next_canon = canon_prefix.to_vec();
+        next_canon.push(sub.config_key.to_owned());
+        let sub_no_cli = parent_no_cli || sub.no_cli;
+        let mut combined = collect_scope_flags(
+            spec,
+            sub.name,
+            sub.fields,
+            sub.subcommands,
+            sub.remaps,
+            &next_canon,
+            sub_no_cli,
+            overrides,
+            None,
+            false,
+            false,
+        );
         combined.extend(inherited_flags.iter().cloned());
         let mut words = combined.clone();
         for child in sub.subcommands {
@@ -1575,25 +2135,34 @@ fn emit_bash_scope_cases(
             "        \"{next}\") COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ) ;;",
             words.join(" ")
         );
-        emit_bash_scope_cases(out, &next, &combined, overrides, sub.subcommands);
+        emit_bash_scope_cases(
+            out,
+            spec,
+            &next,
+            &next_canon,
+            sub_no_cli,
+            &combined,
+            overrides,
+            sub.subcommands,
+        );
     }
 }
 
 #[cfg(feature = "completions")]
-fn emit_bash_value_cases(out: &mut String, scope_pat: &str, fields: &[FieldSpec]) {
-    for f in fields {
-        if f.positional || !f.advertises_on_cli() {
+fn emit_bash_value_cases(out: &mut String, scope_pat: &str, opts: &[CompletionOpt]) {
+    for opt in opts {
+        let Some(ty) = opt.type_spec else {
             continue;
-        }
+        };
         let pats: Vec<String> = scope_pat
             .split('|')
-            .flat_map(|sp| match f.short {
-                Some(ch) => vec![format!("{sp}:-{ch}"), format!("{sp}:--{}", f.long)],
-                None => vec![format!("{sp}:--{}", f.long)],
+            .flat_map(|sp| match opt.short {
+                Some(ch) => vec![format!("{sp}:-{ch}"), format!("{sp}:--{}", opt.long)],
+                None => vec![format!("{sp}:--{}", opt.long)],
             })
             .collect();
         let pat = pats.join("|");
-        match f.type_spec.unwrap_wrappers() {
+        match ty.unwrap_wrappers() {
             TypeSpec::Enum(variants) => {
                 let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
                 let _ = writeln!(
@@ -1681,7 +2250,16 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
         );
     }
     if spec.overrides.accepts_flags() {
-        emit_zsh_field_specs(&mut out, spec.fields);
+        let root_opts = collect_scope_completion_opts(
+            spec,
+            spec.name,
+            spec.fields,
+            spec.subcommands,
+            spec.remaps,
+            &[],
+            spec.no_cli,
+        );
+        emit_zsh_opt_specs(&mut out, &root_opts);
     }
     out.push_str("    )\n");
 
@@ -1689,7 +2267,15 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
     out.push_str("}\n");
 
     // Emit recursive helper functions for nested subcommands.
-    emit_zsh_subcommand_helpers(&mut out, &fn_name, spec.overrides, spec.subcommands);
+    emit_zsh_subcommand_helpers(
+        &mut out,
+        spec,
+        &fn_name,
+        &[],
+        spec.no_cli,
+        spec.overrides,
+        spec.subcommands,
+    );
 
     let _ = writeln!(out, "{fn_name} \"$@\"");
     out
@@ -1733,47 +2319,69 @@ fn emit_zsh_subcommand_dispatch(
 #[cfg(feature = "completions")]
 fn emit_zsh_subcommand_helpers(
     out: &mut String,
+    spec: &CommandSpec,
     fn_prefix: &str,
+    canon_prefix: &[String],
+    parent_no_cli: bool,
     overrides: OverrideSyntax,
-    subcommands: &[SubcommandSpec],
+    subcommands: &'static [SubcommandSpec],
 ) {
     for sub in subcommands {
         let child_fn = format!("{fn_prefix}_{}", sanitize_shell_ident(sub.name));
+        let mut next_canon = canon_prefix.to_vec();
+        next_canon.push(sub.config_key.to_owned());
+        let sub_no_cli = parent_no_cli || sub.no_cli;
         let _ = writeln!(out, "\n{child_fn}() {{");
         out.push_str("    local -a sub_opts commands\n");
         out.push_str("    sub_opts=(\n");
         if overrides.accepts_flags() {
-            emit_zsh_field_specs(out, sub.fields);
+            let sub_opts = collect_scope_completion_opts(
+                spec,
+                sub.name,
+                sub.fields,
+                sub.subcommands,
+                sub.remaps,
+                &next_canon,
+                sub_no_cli,
+            );
+            emit_zsh_opt_specs(out, &sub_opts);
         }
         out.push_str("    )\n");
         emit_zsh_subcommand_dispatch(out, &child_fn, sub.subcommands, "    ", "$opts $sub_opts");
         out.push_str("}\n");
-        emit_zsh_subcommand_helpers(out, &child_fn, overrides, sub.subcommands);
+        emit_zsh_subcommand_helpers(
+            out,
+            spec,
+            &child_fn,
+            &next_canon,
+            sub_no_cli,
+            overrides,
+            sub.subcommands,
+        );
     }
 }
 
 #[cfg(feature = "completions")]
-fn emit_zsh_field_specs(out: &mut String, fields: &[FieldSpec]) {
-    for f in fields {
-        if f.positional || !f.advertises_on_cli() {
-            continue;
-        }
-        let desc = sanitize_shell_desc(f.doc);
-        let suffix = match f.type_spec.unwrap_wrappers() {
-            TypeSpec::Bool => String::new(),
-            TypeSpec::Enum(variants) => {
+fn emit_zsh_opt_specs(out: &mut String, opts: &[CompletionOpt]) {
+    for opt in opts {
+        let desc = sanitize_shell_desc(opt.doc);
+        let label_name = opt.long.rsplit('.').next().unwrap_or(&opt.long);
+        let suffix = match opt.type_spec.map(TypeSpec::unwrap_wrappers) {
+            Some(TypeSpec::Bool) if !opt.long.contains('.') => String::new(),
+            Some(TypeSpec::Enum(variants)) => {
                 let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
-                format!(":{}:({})", f.name, vals.join(" "))
+                format!(":{label_name}:({})", vals.join(" "))
             }
-            TypeSpec::Path => format!(":{}:_files", f.name),
-            _ if f.countable => String::new(),
-            other => format!(":{}: ", other.label()),
+            Some(TypeSpec::Path) => format!(":{label_name}:_files"),
+            _ if opt.countable => String::new(),
+            Some(other) => format!(":{}: ", other.label()),
+            None => ":value: ".to_owned(),
         };
-        let _ = writeln!(out, "        '--{}[{desc}]{suffix}'", f.long);
-        if f.type_spec.is_bool() {
-            let _ = writeln!(out, "        '--no-{}[Disable {}]'", f.long, f.long);
+        let _ = writeln!(out, "        '--{}[{desc}]{suffix}'", opt.long);
+        if opt.is_bool && !opt.long.contains('.') {
+            let _ = writeln!(out, "        '--no-{}[Disable {}]'", opt.long, opt.long);
         }
-        if let Some(ch) = f.short {
+        if let Some(ch) = opt.short {
             let _ = writeln!(out, "        '-{ch}[{desc}]{suffix}'");
         }
     }
@@ -1854,18 +2462,43 @@ fn render_fish_completions(spec: &CommandSpec) -> String {
         );
     }
 
-    emit_fish_fields(&mut out, name, None, spec.overrides, spec.fields);
-    emit_fish_subcommands(&mut out, name, &[], spec.overrides, spec.subcommands);
+    emit_fish_fields(
+        &mut out,
+        spec,
+        name,
+        spec.name,
+        None,
+        spec.overrides,
+        spec.fields,
+        spec.subcommands,
+        spec.remaps,
+        &[],
+        spec.no_cli,
+    );
+    emit_fish_subcommands(
+        &mut out,
+        spec,
+        name,
+        &[],
+        &[],
+        spec.no_cli,
+        spec.overrides,
+        spec.subcommands,
+    );
     out
 }
 
 #[cfg(feature = "completions")]
+#[allow(clippy::too_many_arguments)]
 fn emit_fish_subcommands(
     out: &mut String,
+    spec: &CommandSpec,
     cmd: &str,
     ancestors: &[&str],
+    canon_prefix: &[String],
+    parent_no_cli: bool,
     overrides: OverrideSyntax,
-    subcommands: &[SubcommandSpec],
+    subcommands: &'static [SubcommandSpec],
 ) {
     if subcommands.is_empty() {
         return;
@@ -1890,23 +2523,54 @@ fn emit_fish_subcommands(
         );
         let mut next_ancestors = ancestors.to_vec();
         next_ancestors.push(sub.name);
+        let mut next_canon = canon_prefix.to_vec();
+        next_canon.push(sub.config_key.to_owned());
+        let sub_no_cli = parent_no_cli || sub.no_cli;
         let field_cond: String = next_ancestors
             .iter()
             .map(|a| format!("__fish_seen_subcommand_from {a}"))
             .collect::<Vec<_>>()
             .join("; and ");
-        emit_fish_fields(out, cmd, Some(&field_cond), overrides, sub.fields);
-        emit_fish_subcommands(out, cmd, &next_ancestors, overrides, sub.subcommands);
+        emit_fish_fields(
+            out,
+            spec,
+            cmd,
+            sub.name,
+            Some(&field_cond),
+            overrides,
+            sub.fields,
+            sub.subcommands,
+            sub.remaps,
+            &next_canon,
+            sub_no_cli,
+        );
+        emit_fish_subcommands(
+            out,
+            spec,
+            cmd,
+            &next_ancestors,
+            &next_canon,
+            sub_no_cli,
+            overrides,
+            sub.subcommands,
+        );
     }
 }
 
 #[cfg(feature = "completions")]
+#[allow(clippy::too_many_arguments)]
 fn emit_fish_fields(
     out: &mut String,
+    spec: &CommandSpec,
     cmd: &str,
+    scope_name: &str,
     cond: Option<&str>,
     overrides: OverrideSyntax,
-    fields: &[FieldSpec],
+    fields: &'static [FieldSpec],
+    subcommands: &'static [SubcommandSpec],
+    remaps: &'static [RemapSpec],
+    canon_prefix: &[String],
+    scope_no_cli: bool,
 ) {
     let cond_arg = match cond {
         Some(c) => format!(" -n '{c}'"),
@@ -1914,7 +2578,7 @@ fn emit_fish_fields(
     };
     if !overrides.accepts_flags() {
         let mut bare = Vec::new();
-        collect_bare_keys(fields, "", &mut bare);
+        collect_bare_keys(spec, fields, canon_prefix, "", scope_no_cli, &mut bare);
         for (key_eq, doc) in bare {
             let desc = sanitize_fish_desc(doc);
             let _ = writeln!(
@@ -1922,37 +2586,56 @@ fn emit_fish_fields(
                 "complete -c {cmd}{cond_arg} -f -a '{key_eq}' -d '{desc}'"
             );
         }
+        if !remaps.is_empty() {
+            let mut remap_opts = Vec::new();
+            for exp in expand_scope_remaps(scope_name, fields, subcommands, remaps, None) {
+                collect_remap_completion_opts(&exp, &mut remap_opts);
+            }
+            for opt in remap_opts {
+                let desc = sanitize_fish_desc(opt.doc);
+                let _ = writeln!(
+                    out,
+                    "complete -c {cmd}{cond_arg} -f -a '{}=' -d '{desc}'",
+                    opt.long
+                );
+            }
+        }
         return;
     }
-    for f in fields {
-        if f.positional || !f.advertises_on_cli() {
-            continue;
-        }
-        let desc = sanitize_fish_desc(f.doc);
-        let short = match f.short {
+    for opt in collect_scope_completion_opts(
+        spec,
+        scope_name,
+        fields,
+        subcommands,
+        remaps,
+        canon_prefix,
+        scope_no_cli,
+    ) {
+        let desc = sanitize_fish_desc(opt.doc);
+        let short = match opt.short {
             Some(ch) => format!(" -s {ch}"),
             None => String::new(),
         };
-        let extra = match f.type_spec.unwrap_wrappers() {
-            TypeSpec::Bool => String::new(),
-            TypeSpec::Enum(variants) => {
+        let extra = match opt.type_spec.map(TypeSpec::unwrap_wrappers) {
+            Some(TypeSpec::Bool) if !opt.long.contains('.') => String::new(),
+            Some(TypeSpec::Enum(variants)) => {
                 let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
                 format!(" -x -a '{}'", vals.join(" "))
             }
-            TypeSpec::Path => " -r -F".to_owned(),
-            _ if f.countable => String::new(),
+            Some(TypeSpec::Path) => " -r -F".to_owned(),
+            _ if opt.countable => String::new(),
             _ => " -r".to_owned(),
         };
         let _ = writeln!(
             out,
             "complete -c {cmd}{cond_arg}{short} -l {}{extra} -d '{desc}'",
-            f.long
+            opt.long
         );
-        if f.type_spec.is_bool() {
+        if opt.is_bool && !opt.long.contains('.') {
             let _ = writeln!(
                 out,
                 "complete -c {cmd}{cond_arg} -l no-{} -d 'Disable {}'",
-                f.long, f.long
+                opt.long, opt.long
             );
         }
     }

@@ -29,20 +29,37 @@ from .types import (
     ParseOptions,
     Parsed,
     Prompter,
+    Remap,
     Run,
 )
 
 C = TypeVar("C", bound=type[Any])
 
 
-def subcommand(*, name: str | None = None) -> Callable[[C], C]:
-    """Optional decorator overriding a subcommand dataclass's kebab-case CLI name."""
+def subcommand(
+    *,
+    name: str | None = None,
+    no_cli: bool = False,
+    no_config: bool = False,
+    no_env: bool = False,
+    remaps: Sequence[Remap] = (),
+) -> Callable[[C], C]:
+    """Optional decorator configuring a subcommand (or nested section) dataclass's
+    CLI name, default source disables, and CLI argument remaps."""
 
     def decorator(cls: C) -> C:
         if not is_dataclass(cls):
             cls = dataclass(cls)
         if name is not None:
             setattr(cls, "__clic_subcommand_name__", name)
+        if no_cli:
+            setattr(cls, "__clic_no_cli__", True)
+        if no_config:
+            setattr(cls, "__clic_no_config__", True)
+        if no_env:
+            setattr(cls, "__clic_no_env__", True)
+        if remaps:
+            setattr(cls, "__clic_remaps__", tuple(remaps))
         return cls
 
     return decorator
@@ -71,6 +88,9 @@ def command(
     about: str | None = None,
     env_prefix: str | None = None,
     no_env: bool = False,
+    no_cli: bool = False,
+    no_config: bool = False,
+    remaps: Sequence[Remap] = (),
     strict_env: bool = False,
     discover: Discover | tuple[str, ...] | list[str] | None = None,
     config_name: str | None = None,
@@ -97,6 +117,9 @@ def command(
             about=about,
             env_prefix=env_prefix,
             no_env=no_env,
+            no_cli=no_cli,
+            no_config=no_config,
+            remaps=remaps,
             strict_env=strict_env,
             discover=discover,
             config_name=config_name,

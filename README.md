@@ -6,7 +6,7 @@
 
 - **One schema (`#[derive(Clic)]`):** root options, nested structs, `BTreeMap` named collections, value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, and doc comments live in one typed Rust structure (with zero `serde` dependency by default).
 - **Format-agnostic merge with provenance:** every source writes into one origin-tracked tree (`file:line`, `env VAR`, `cli ...`, `prompt`, `default`). Type checks, defaults, and cross-field constraints run once on the merged result and collect all errors together.
-- **Built-in standard CLI features:** `--help`, `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` (with provenance and secret redaction), `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, configurable `#[clic(meta(...))]` prefixing/renaming/opt-out, optional `#[clic(overrides = "bare" | "both")]` key=value syntax, and standardized `clic::exit` codes.
+- **Built-in standard CLI features:** `--help`, `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` (with provenance and secret redaction), `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, global/scope/field source controls (`no_cli`, `no_config`, `no_env` with per-field opt-ins), compile-time-checked CLI argument remapping (`#[clic(remap(...))]`), configurable `#[clic(meta(...))]` prefixing/renaming/opt-out, optional `#[clic(overrides = "bare" | "both")]` key=value syntax, and standardized `clic::exit` codes.
 
 **Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts.
 
@@ -359,6 +359,67 @@ unset = "draft"  # from cli --unset draft
 key = "<redacted>"  # from env TOOL_KEY
 
 $ kv --unset port port=9000 unset=foo
+```
+
+### Source disabling (`no_cli` / `no_config` / `no_env`) and CLI argument remapping (`remap(...)`)
+
+```rust
+use std::collections::BTreeMap;
+use clic::{Clic, Outcome};
+
+#[derive(Debug, Default, PartialEq, Clic)]
+struct Forward {
+    #[clic(default = "0.0.0.0:0")]
+    listen: String,
+    #[clic(default = "127.0.0.1:80")]
+    to: String,
+}
+
+#[derive(Debug, Default, PartialEq, Clic)]
+struct Other {
+    #[clic(default = "localhost")]
+    host: String,
+}
+
+// `no_config` disables config files by default (freeing `-c`/`--config` when no field opts in).
+// `remap(...)` creates compile-time collision-checked CLI aliases, including exclusive aliases
+// and dynamic `BTreeMap` capture reordering merged into an existing static namespace.
+#[derive(Debug, PartialEq, Clic)]
+#[clic(
+    name = "proxy",
+    no_config,
+    remap("forwards.web.to" => "to", short = 't', exclusive),
+    remap("forwards.{1}.{2}" => "other.{2}.{1}"),
+)]
+struct Proxy {
+    /// User `-c`/`--config` field freed automatically by `no_config`
+    #[clic(short = 'c', default = "default")]
+    config: String,
+    /// Dynamic map of named forwards
+    #[clic(default)]
+    forwards: BTreeMap<String, Forward>,
+    /// Existing static namespace sharing disjoint children with `other.{2}.{1}`
+    #[clic(default)]
+    other: Other,
+    /// Combinable per-field source disables (env-only without CLI or config)
+    #[clic(no_cli, no_config, default = "prod")]
+    region: String,
+}
+
+let Outcome::Run(parsed) = Proxy::parse_from(
+    ["-c", "edge", "-t", "10.0.0.1:80", "--other.listen.api", "0.0.0.0:9000", "--other.host", "gw"],
+    [("PROXY_REGION", "eu-west")],
+)
+.unwrap() else {
+    panic!("expected Run");
+};
+assert_eq!(parsed.value.config, "edge");
+assert_eq!(parsed.value.forwards["web"].to, "10.0.0.1:80");
+assert_eq!(parsed.value.forwards["api"].listen, "0.0.0.0:9000");
+assert_eq!(parsed.value.other.host, "gw");
+assert_eq!(parsed.value.region, "eu-west");
+// Exclusive canonical CLI paths are rejected with a hint pointing to `--to`.
+assert!(Proxy::parse_from(["--forwards.web.to", "bad"], Vec::<(&str, &str)>::new()).is_err());
 ```
 
 ## Features

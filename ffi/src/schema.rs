@@ -4,14 +4,15 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use clic::__private::remap::{OwnedRemapSeg, parse_remap_pattern_owned};
 use clic::__private::schema::{
     CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig,
-    OverrideSyntax, PromptMode, SourceRule, SubcommandSpec, TypeSpec, VariantSpec,
-    validate_command_spec,
+    OverrideSyntax, PromptMode, RemapSegment, RemapSpec, SourceRule, SubcommandSpec, TypeSpec,
+    VariantSpec, finalize_spec, type_has_config_opt_in, validate_command_spec,
 };
 use clic::error::{Error, ErrorKind, Issue};
 use clic::packs::{Color, Format, LogLevel, Verbosity};
-use clic::tree::{Entry, Node, Scalar, Table};
+use clic::tree::{Entry, Node, Scalar, SourceKind, Table};
 
 use crate::json_out::JsonVal;
 
@@ -28,6 +29,10 @@ pub struct ScopePlan {
     pub subcommands: Vec<SubcommandPlan>,
     pub subcommands_spec: &'static [SubcommandSpec],
     pub subcommand_required: bool,
+    pub no_cli: bool,
+    pub no_config: bool,
+    pub no_env: bool,
+    pub remaps_spec: &'static [RemapSpec],
 }
 
 impl ScopePlan {
@@ -76,8 +81,13 @@ fn find_field_in_type<'a>(ty: &'a TypePlan, path: &[String]) -> Option<&'a Field
 
 /// One entry in a scope: either a regular field or a flattened standard pack.
 pub enum ScopeItem {
-    Field(FieldPlan),
-    Pack { field_name: String, kind: PackKind },
+    Field(Box<FieldPlan>),
+    Pack {
+        field_name: String,
+        kind: PackKind,
+        source: SourceRule,
+        opt_in_config: bool,
+    },
 }
 
 /// Standard option pack expanded via `flatten`.
@@ -103,6 +113,8 @@ pub struct FieldPlan {
     pub default_value: Option<JsonVal>,
     pub countable: bool,
     pub source: SourceRule,
+    pub opt_in_config: bool,
+    pub has_config_descendant: bool,
     pub secret: bool,
     pub allow_cli: bool,
     pub constraints: &'static [Constraint],
@@ -257,9 +269,9 @@ fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
     let interactive = opt_bool(table, "interactive")?.unwrap_or(false);
     let overrides = parse_overrides(opt_str(table, "overrides")?)?;
     let meta = parse_meta(table.get("meta"), interactive)?;
-    let root = parse_scope(table)?;
+    let root = parse_scope(table, matches!(env_prefix, EnvPrefix::Disabled))?;
 
-    let spec = CommandSpec {
+    let raw_spec = CommandSpec {
         name: leak_str(name),
         version,
         about,
@@ -270,15 +282,25 @@ fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
         interactive,
         overrides,
         meta,
+        no_cli: root.no_cli,
+        no_config: root.no_config,
+        no_env: root.no_env,
+        remaps: root.remaps_spec,
         fields: root.fields_spec,
         subcommands: root.subcommands_spec,
         subcommand_required: root.subcommand_required,
     };
+    let spec = finalize_spec(raw_spec);
 
     Ok(CompiledCommand { spec, root })
 }
 
-fn parse_scope(table: &Table) -> Result<ScopePlan, Error> {
+fn parse_scope(table: &Table, implicit_no_env: bool) -> Result<ScopePlan, Error> {
+    let scope_no_cli = opt_bool(table, "no_cli")?.unwrap_or(false);
+    let scope_no_config = opt_bool(table, "no_config")?.unwrap_or(false);
+    let scope_no_env = opt_bool(table, "no_env")?.unwrap_or(false) || implicit_no_env;
+    let remaps_spec = leak_slice(parse_remaps(table.get("remaps"))?);
+
     let mut items = Vec::new();
     let mut field_specs = Vec::new();
 
@@ -288,30 +310,57 @@ fn parse_scope(table: &Table) -> Result<ScopePlan, Error> {
             let ftable = expect_object(item_entry, "field")?;
             if let Some(pack_name) = opt_str(ftable, "pack")? {
                 let field_name = req_str(ftable, "name")?.to_owned();
-                let kind = match pack_name {
-                    "verbosity" => {
-                        field_specs.extend_from_slice(Verbosity::FIELDS);
-                        PackKind::Verbosity
-                    }
-                    "color" => {
-                        field_specs.extend_from_slice(Color::FIELDS);
-                        PackKind::Color
-                    }
-                    "format" => {
-                        field_specs.extend_from_slice(Format::FIELDS);
-                        PackKind::Format
-                    }
+                let source = parse_source_rule(ftable.get("source"))?;
+                let opt_in_cli =
+                    parse_opt_in(ftable, "cli", "opt_in_cli")? || source == SourceRule::CliOnly;
+                let opt_in_config = parse_opt_in(ftable, "config", "opt_in_config")?
+                    || source == SourceRule::ConfigOnly;
+                let opt_in_env = parse_opt_in(ftable, "env_opt_in", "opt_in_env")?
+                    || source == SourceRule::EnvOnly;
+                let (base_fields, kind) = match pack_name {
+                    "verbosity" => (Verbosity::FIELDS, PackKind::Verbosity),
+                    "color" => (Color::FIELDS, PackKind::Color),
+                    "format" => (Format::FIELDS, PackKind::Format),
                     other => {
                         return Err(schema_err(format!(
                             "unknown pack `{other}` (expected `verbosity`, `color`, or `format`)"
                         )));
                     }
                 };
-                items.push(ScopeItem::Pack { field_name, kind });
+                for &base in base_fields {
+                    let mut f = base;
+                    f.source = f.source.intersect(source);
+                    if !f.source.allows(SourceKind::Env) {
+                        f.env = EnvBinding::Disabled;
+                    }
+                    if opt_in_cli && f.source.allows(SourceKind::Cli) {
+                        f.opt_in_cli = true;
+                    } else if scope_no_cli && !f.opt_in_cli {
+                        f.default_no_cli = true;
+                    }
+                    if opt_in_config && f.source.allows(SourceKind::File) {
+                        f.opt_in_config = true;
+                    } else if scope_no_config && !f.opt_in_config {
+                        f.default_no_config = true;
+                    }
+                    if opt_in_env && f.source.allows(SourceKind::Env) {
+                        f.opt_in_env = true;
+                    } else if scope_no_env && !f.opt_in_env {
+                        f.default_no_env = true;
+                    }
+                    field_specs.push(f);
+                }
+                items.push(ScopeItem::Pack {
+                    field_name,
+                    kind,
+                    source,
+                    opt_in_config,
+                });
             } else {
-                let (plan, spec) = parse_field(ftable)?;
+                let (plan, spec) =
+                    parse_field(ftable, (scope_no_cli, scope_no_config, scope_no_env))?;
                 field_specs.push(spec);
-                items.push(ScopeItem::Field(plan));
+                items.push(ScopeItem::Field(Box::new(plan)));
             }
         }
     }
@@ -330,11 +379,15 @@ fn parse_scope(table: &Table) -> Result<ScopePlan, Error> {
                     .as_str(),
             );
             let about = leak_str(opt_str(stable, "about")?.unwrap_or(""));
-            let scope = parse_scope(stable)?;
+            let scope = parse_scope(stable, false)?;
             sub_specs.push(SubcommandSpec {
                 name: sub_name,
                 config_key,
                 about,
+                no_cli: scope.no_cli,
+                no_config: scope.no_config,
+                no_env: scope.no_env,
+                remaps: scope.remaps_spec,
                 fields: scope.fields_spec,
                 subcommands: scope.subcommands_spec,
                 subcommand_required: scope.subcommand_required,
@@ -355,10 +408,18 @@ fn parse_scope(table: &Table) -> Result<ScopePlan, Error> {
         subcommands,
         subcommands_spec: leak_slice(sub_specs),
         subcommand_required,
+        no_cli: scope_no_cli,
+        no_config: scope_no_config,
+        no_env: scope_no_env,
+        remaps_spec,
     })
 }
 
-fn parse_field(table: &Table) -> Result<(FieldPlan, FieldSpec), Error> {
+fn parse_field(
+    table: &Table,
+    scope_defaults: (bool, bool, bool),
+) -> Result<(FieldPlan, FieldSpec), Error> {
+    let (scope_no_cli, scope_no_config, scope_no_env) = scope_defaults;
     let name = leak_str(req_str(table, "name")?);
     let positional = opt_bool(table, "positional")?.unwrap_or(false);
     let long = if positional {
@@ -424,7 +485,7 @@ fn parse_field(table: &Table) -> Result<(FieldPlan, FieldSpec), Error> {
         .unwrap_or(!(has_default || countable || ty.has_implicit_default()));
     let variadic = opt_bool(table, "variadic")?.unwrap_or(positional && ty.is_list());
     let env = parse_field_env(table.get("env"))?;
-    let source = parse_source_rule(opt_str(table, "source")?)?;
+    let source = parse_source_rule(table.get("source"))?;
     let prompt = parse_prompt_mode(table.get("prompt"))?;
     let secret = opt_bool(table, "secret")?.unwrap_or(false) || ty.is_secret();
     let allow_cli = opt_bool(table, "allow_cli")?.unwrap_or(false);
@@ -433,6 +494,18 @@ fn parse_field(table: &Table) -> Result<(FieldPlan, FieldSpec), Error> {
     let conflicts_with = leak_slice(parse_str_list(table.get("conflicts_with"))?);
     let requires = leak_slice(parse_str_list(table.get("requires"))?);
     let validator_id = opt_str(table, "validator")?.map(leak_str);
+
+    let opt_in_cli = parse_opt_in(table, "cli", "opt_in_cli")?
+        || source == SourceRule::CliOnly
+        || (allow_cli && source.allows(SourceKind::Cli));
+    let opt_in_config =
+        parse_opt_in(table, "config", "opt_in_config")? || source == SourceRule::ConfigOnly;
+    let opt_in_env =
+        parse_opt_in(table, "env_opt_in", "opt_in_env")? || source == SourceRule::EnvOnly;
+    let default_no_cli = scope_no_cli && !opt_in_cli;
+    let default_no_config = scope_no_config && !opt_in_config;
+    let default_no_env = scope_no_env && !opt_in_env;
+    let has_config_descendant = type_has_config_opt_in(&type_spec);
 
     let spec = FieldSpec {
         name,
@@ -455,6 +528,12 @@ fn parse_field(table: &Table) -> Result<(FieldPlan, FieldSpec), Error> {
         conflicts_with,
         requires,
         validator: None,
+        opt_in_cli,
+        opt_in_config,
+        opt_in_env,
+        default_no_cli,
+        default_no_config,
+        default_no_env,
     };
 
     let plan = FieldPlan {
@@ -464,6 +543,8 @@ fn parse_field(table: &Table) -> Result<(FieldPlan, FieldSpec), Error> {
         default_value,
         countable,
         source,
+        opt_in_config,
+        has_config_descendant,
         secret,
         allow_cli,
         constraints,
@@ -606,7 +687,7 @@ fn parse_type(entry: &Entry) -> Result<(TypePlan, TypeSpec), Error> {
             ))
         }
         "struct" => {
-            let scope = parse_scope(table)?;
+            let scope = parse_scope(table, false)?;
             let fields_spec = scope.fields_spec;
             Ok((TypePlan::Struct(scope), TypeSpec::Struct(fields_spec)))
         }
@@ -888,16 +969,92 @@ fn parse_field_env(entry: Option<&Entry>) -> Result<EnvBinding, Error> {
     }
 }
 
-fn parse_source_rule(raw: Option<&str>) -> Result<SourceRule, Error> {
-    match raw {
-        None | Some("any") => Ok(SourceRule::Any),
-        Some("cli_only") => Ok(SourceRule::CliOnly),
-        Some("config_only") => Ok(SourceRule::ConfigOnly),
-        Some("env_only") => Ok(SourceRule::EnvOnly),
-        Some("no_cli") => Ok(SourceRule::NoCli),
-        Some("no_env") => Ok(SourceRule::NoEnv),
-        Some("no_config") => Ok(SourceRule::NoConfig),
-        Some(other) => Err(schema_err(format!("unknown `source` rule `{other}`"))),
+fn parse_opt_in(table: &Table, primary: &str, alias: &str) -> Result<bool, Error> {
+    Ok(opt_bool(table, primary)?.unwrap_or(false) || opt_bool(table, alias)?.unwrap_or(false))
+}
+
+fn parse_remaps(entry: Option<&Entry>) -> Result<Vec<RemapSpec>, Error> {
+    let Some(entry) = entry else {
+        return Ok(Vec::new());
+    };
+    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+        return Ok(Vec::new());
+    }
+    let list = expect_list(entry, "remaps")?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let rtable = expect_object(item, "remap")?;
+        let from_raw = req_str(rtable, "from")?;
+        let to_raw = req_str(rtable, "to")?;
+        let (from_owned, _) =
+            parse_remap_pattern_owned(from_raw, "remap `from`").map_err(schema_err)?;
+        let (to_owned, _) = parse_remap_pattern_owned(to_raw, "remap `to`").map_err(schema_err)?;
+        let short = match opt_str(rtable, "short")? {
+            Some(s) => {
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) if ch.is_ascii_alphanumeric() => Some(ch),
+                    _ => {
+                        return Err(schema_err(format!(
+                            "invalid `short` flag `{s}` on remap `{from_raw}` => `{to_raw}` (expected single ASCII letter or digit)"
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
+        let exclusive = opt_bool(rtable, "exclusive")?.unwrap_or(false);
+        let from_segs: Vec<RemapSegment> = from_owned
+            .into_iter()
+            .map(|seg| match seg {
+                OwnedRemapSeg::Literal(s) => RemapSegment::Literal(leak_str(&s)),
+                OwnedRemapSeg::Capture(n) => RemapSegment::Capture(n),
+            })
+            .collect();
+        let to_segs: Vec<RemapSegment> = to_owned
+            .into_iter()
+            .map(|seg| match seg {
+                OwnedRemapSeg::Literal(s) => RemapSegment::Literal(leak_str(&s)),
+                OwnedRemapSeg::Capture(n) => RemapSegment::Capture(n),
+            })
+            .collect();
+        out.push(RemapSpec {
+            from: leak_slice(from_segs),
+            to: leak_slice(to_segs),
+            short,
+            exclusive,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_source_rule(entry: Option<&Entry>) -> Result<SourceRule, Error> {
+    let Some(entry) = entry else {
+        return Ok(SourceRule::Any);
+    };
+    match &entry.node {
+        Node::Scalar(Scalar::Null) => Ok(SourceRule::Any),
+        Node::Scalar(Scalar::String(raw)) => match raw.as_str() {
+            "any" => Ok(SourceRule::Any),
+            "cli_only" => Ok(SourceRule::CliOnly),
+            "config_only" => Ok(SourceRule::ConfigOnly),
+            "env_only" => Ok(SourceRule::EnvOnly),
+            "no_cli" => Ok(SourceRule::NoCli),
+            "no_env" => Ok(SourceRule::NoEnv),
+            "no_config" => Ok(SourceRule::NoConfig),
+            other => Err(schema_err(format!("unknown `source` rule `{other}`"))),
+        },
+        Node::Table(table) => {
+            let cli = opt_bool(table, "cli")?.unwrap_or(true);
+            let config = opt_bool(table, "config")?.unwrap_or(true);
+            let env = opt_bool(table, "env")?.unwrap_or(true);
+            let prompt = opt_bool(table, "prompt")?.unwrap_or(true);
+            Ok(SourceRule::from_flags(cli, config, env, prompt))
+        }
+        other => Err(schema_err(format!(
+            "expected string or object for `source`, found {}",
+            other.type_name()
+        ))),
     }
 }
 

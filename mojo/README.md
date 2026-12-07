@@ -5,7 +5,7 @@ Zero-dependency Mojo bindings for `clic` driven by compile-time struct reflectio
 ## Scope
 
 - **One schema (`@fieldwise_init struct`):** root options, nested structs, `Map[V]` named collections, variadic `Tup[*Ts]` tuples, unit and payload `ValueEnum[*Variants]`, positionals, unbounded variadic `Subcommand[*Variants]`, defaults, declarative bounds, custom `validate` callbacks, and docs live in one reflected Mojo struct.
-- **Full Rust parity:** shares `clic`'s exact layering engine, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`/`LogLevel`, `Color`, `Format`), `Meta` / `MetaFlag` prefixing/renames/disables, `overrides="bare"|"both"`, custom `FormatSpec`, custom `PrompterSpec`, live re-prompting custom validators, typed `ClicError`, and direct `clic.validate(cli)`.
+- **Full Rust parity:** shares `clic`'s exact layering engine, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`/`LogLevel`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), CLI argument remapping (`Remap`), `Meta` / `MetaFlag` prefixing/renames/disables, `overrides="bare"|"both"`, custom `FormatSpec`, custom `PrompterSpec`, live re-prompting custom validators, typed `ClicError`, and direct `clic.validate(cli)`.
 
 **Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts.
 
@@ -133,8 +133,8 @@ Directly instantiated structs run all declarative, enum, cross-field, and custom
 ## API Reference
 
 ### Entrypoints & command configuration
-- **`ClicCommand` / `Command(...)`**: Optional trait declaring command metadata in one place on the CLI struct (`name`, `version`, `about`, `env_prefix`, `no_env`, `strict_env`, `discover`, `config_name`, `interactive`, `overrides`, `meta`).
-- **`ClicSubcommand` / `SubcommandInfo(name=..., about=...)`**: Optional trait overriding a subcommand struct's CLI name and help summary.
+- **`ClicCommand` / `Command(...)`**: Optional trait declaring command metadata in one place on the CLI struct (`name`, `version`, `about`, `env_prefix`, `no_env`, `no_cli`, `no_config`, `remaps`, `strict_env`, `discover`, `config_name`, `interactive`, `overrides`, `meta`).
+- **`ClicSubcommand` / `SubcommandInfo(name=..., about=..., no_cli=..., no_config=..., no_env=..., remaps=...)`**: Optional trait configuring a subcommand (or nested section) struct's CLI name, help summary, default source disables, and CLI remaps.
 - **`ClicVariant` / `VariantInfo(name=..., about=..., newtype=...)`**: Optional trait configuring a value-enum variant struct.
 - **`clic.parse[Cli](*, command=None, options=ParseOptions()) -> Cli`**: Process entrypoint reading `sys.argv[1:]`, process env, and config files; handles meta-actions (`--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`), prints warnings/errors to `stderr`, and exits with standardized `clic` exit codes.
 - **`clic.parse_details[Cli](*, command=None, options=ParseOptions()) -> Parsed[Cli]`**: Same as `parse`, returning `Parsed[Cli]` (`value`, `files`, `warnings`).
@@ -144,14 +144,14 @@ Directly instantiated structs run all declarative, enum, cross-field, and custom
 
 ### Field wrapper `Opt[T, ...]`
 - **CLI & naming:** `short`, `long`, `doc`, `positional`, `count`, `hidden`, `choices` (comma-separated unit choice enum shorthand).
-- **Environment & sources:** `env`, `no_env`, `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `allow_cli` (opt-in CLI secret passing).
+- **Environment & sources:** `cli`, `config`, `env`, `env_opt_in`, `no_env`, `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `allow_cli` (opt-in CLI secret passing); individual disables combine freely.
 - **Prompting:** `prompt=True` (default label), `prompt_label="..."`, `no_prompt=True`.
 - **Defaults & validation:** `default`, `default_empty`, `min`, `max`, `min_float`, `max_float`, `non_empty`, `validate=my_fn` (`def(T) raises -> None`; runs live during interactive prompting, parsing, and `clic.validate`), `conflicts_with`, `requires`.
 
 ### Core types, packs, and hooks
 - **Wrappers & containers:** `Secret[T]` (`.expose()`, redacted `Writable`), `Path`, `Written` (`.text`, `.folder`, `.resolve()`), `Map[V]`, `Seq[T]`, `Maybe[T]`, `Tup[*Ts]`, `ValueEnum[*Variants]`, `Subcommand[*Variants, required=True]`, `Flatten[S]`, `ordered(map, order)`.
 - **Option packs:** `Verbosity` + ordered `LogLevel` (`QUIET`..`TRACE`), `Color` (`.use_color(is_terminal, env)`), `Format` (`TEXT`, `JSON`).
-- **Config & hooks:** `Discover`, `Meta` + `MetaFlag` (`MetaFlag.default()`, `MetaFlag.disabled()`, `MetaFlag.rename("...")`), `ParseOptions`, `FormatSpec`, `PrompterSpec`.
+- **Config & hooks:** `Discover`, `Remap(source, target, *, short="", exclusive=False)`, `Meta` + `MetaFlag` (`MetaFlag.default()`, `MetaFlag.disabled()`, `MetaFlag.rename("...")`), `ParseOptions`, `FormatSpec`, `PrompterSpec`.
 - **Errors & exit codes:** `ClicError` (`.kind`, `.exit_code`, `.message`, `.issues`), `Issue`, `EXIT_OK`, `EXIT_ERROR`, `EXIT_USAGE`, `EXIT_FAILED`, `exit_exited(code)`, `exit_signaled(sig)`.
 
 ## Build & test
