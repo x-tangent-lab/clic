@@ -64,7 +64,20 @@ pub fn materialize_scope(
     validator: &mut ValidatorFn<'_>,
 ) -> Option<JsonVal> {
     check_unknown_keys(table, scope.fields_spec, scope.subcommands_spec, ctx);
+    let next_no_config = ctx.scope_no_config() || scope.no_config;
+    ctx.with_scope_no_config(next_no_config, |ctx| {
+        materialize_scope_inner(scope, table, active_subcommands, container, ctx, validator)
+    })
+}
 
+fn materialize_scope_inner(
+    scope: &ScopePlan,
+    table: &Table,
+    active_subcommands: &[String],
+    container: Option<&Entry>,
+    ctx: &mut ReadCtx,
+    validator: &mut ValidatorFn<'_>,
+) -> Option<JsonVal> {
     let mut ok = true;
     for item in &scope.items {
         if let ScopeItem::Field(f) = item
@@ -79,14 +92,26 @@ pub fn materialize_scope(
 
     for item in &scope.items {
         match item {
-            ScopeItem::Pack { field_name, kind } => {
-                let val = match kind {
+            ScopeItem::Pack {
+                field_name,
+                kind,
+                source,
+                opt_in_config,
+            } => {
+                let read_pack = |ctx: &mut ReadCtx| match kind {
                     PackKind::Verbosity => Verbosity::read_flattened(table, ctx)
                         .map(|v| JsonVal::String(v.level.as_str().to_owned())),
                     PackKind::Color => Color::read_flattened(table, container, ctx)
                         .map(|c| JsonVal::String(c.as_str().to_owned())),
                     PackKind::Format => Format::read_flattened(table, container, ctx)
                         .map(|f| JsonVal::String(f.as_str().to_owned())),
+                };
+                let val = if *opt_in_config {
+                    ctx.with_scope_no_config(false, |ctx| {
+                        ctx.with_source_rule(*source, |ctx| read_pack(ctx))
+                    })
+                } else {
+                    ctx.with_source_rule(*source, |ctx| read_pack(ctx))
                 };
                 match val {
                     Some(v) => out.push((field_name.clone(), v)),
@@ -97,43 +122,60 @@ pub fn materialize_scope(
                 ctx.push(f.name);
                 let val = match table.get(f.name) {
                     Some(entry) => {
-                        let src_ok = ctx.check_source(entry, f.source);
-                        let parsed = if src_ok {
-                            ctx.with_source_rule(f.source, |c| {
-                                c.with_secret(f.secret, |c| {
-                                    if f.allow_cli {
-                                        c.with_allow_cli_secret(true, |c| {
+                        let mut read_present = |ctx: &mut ReadCtx| {
+                            let src_ok = if !f.opt_in_config && f.has_config_descendant {
+                                ctx.check_source_allow_config_container(entry, f.source)
+                            } else {
+                                ctx.check_source(entry, f.source)
+                            };
+                            let parsed = if src_ok {
+                                ctx.with_source_rule(f.source, |c| {
+                                    c.with_secret(f.secret, |c| {
+                                        if f.allow_cli {
+                                            c.with_allow_cli_secret(true, |c| {
+                                                read_type(&f.ty, entry, c, validator)
+                                            })
+                                        } else {
                                             read_type(&f.ty, entry, c, validator)
-                                        })
-                                    } else {
-                                        read_type(&f.ty, entry, c, validator)
-                                    }
-                                })
-                            })
-                        } else {
-                            None
-                        };
-                        match parsed {
-                            Some(v) => {
-                                let mut field_ok = src_ok;
-                                if !f.constraints.is_empty()
-                                    && !ctx.with_secret(f.secret, |c| {
-                                        check_json_constraints(&v, &f.ty, entry, f.constraints, c)
+                                        }
                                     })
-                                {
-                                    field_ok = false;
+                                })
+                            } else {
+                                None
+                            };
+                            match parsed {
+                                Some(v) => {
+                                    let mut field_ok = src_ok;
+                                    if !f.constraints.is_empty()
+                                        && !ctx.with_secret(f.secret, |c| {
+                                            check_json_constraints(
+                                                &v,
+                                                &f.ty,
+                                                entry,
+                                                f.constraints,
+                                                c,
+                                            )
+                                        })
+                                    {
+                                        field_ok = false;
+                                    }
+                                    if let Some(vid) = f.validator_id
+                                        && let Err(msg) = validator(vid, &v)
+                                    {
+                                        ctx.with_secret(f.secret, |c| {
+                                            c.error(entry, ErrorKind::Validation, msg);
+                                        });
+                                        field_ok = false;
+                                    }
+                                    field_ok.then_some(v)
                                 }
-                                if let Some(vid) = f.validator_id
-                                    && let Err(msg) = validator(vid, &v)
-                                {
-                                    ctx.with_secret(f.secret, |c| {
-                                        c.error(entry, ErrorKind::Validation, msg);
-                                    });
-                                    field_ok = false;
-                                }
-                                field_ok.then_some(v)
+                                None => None,
                             }
-                            None => None,
+                        };
+                        if f.opt_in_config {
+                            ctx.with_scope_no_config(false, read_present)
+                        } else {
+                            read_present(ctx)
                         }
                     }
                     None => {
@@ -552,7 +594,10 @@ pub fn validate_scope(
             return value_entry_is_active(entry);
         }
         for item in &scope.items {
-            if let ScopeItem::Pack { field_name, kind } = item {
+            if let ScopeItem::Pack {
+                field_name, kind, ..
+            } = item
+            {
                 match (kind, name) {
                     (PackKind::Verbosity, "quiet") => {
                         return matches!(
