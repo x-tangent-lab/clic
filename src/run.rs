@@ -269,144 +269,188 @@ pub trait Clic: Value {
         K: Into<OsString>,
         V: Into<OsString>,
     {
-        let args_vec: Vec<OsString> = args.into_iter().map(Into::into).collect();
-        let env_vec: Vec<(OsString, OsString)> =
-            env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
-        let cwd = match options.cwd {
-            Some(dir) => dir,
-            None => env::current_dir().map_err(|error| {
-                Error::from_issue(Issue::new(
-                    ErrorKind::Io,
-                    format!("could not determine working directory: {error}"),
-                ))
-            })?,
-        };
-        let system_dir = options
-            .system_config_dir
-            .unwrap_or_else(|| PathBuf::from("/etc"));
-
-        let mut prompter = options.prompter.unwrap_or_else(|| Box::new(NoPrompt));
-        let spec = &Self::SPEC;
-        let cli = parse_args(spec, &args_vec, &cwd)?;
-
-        // Early meta-actions that do not depend on merged config values.
-        if let Some(meta) = &cli.meta {
-            match meta {
-                MetaAction::Version => {
-                    return Ok(Outcome::Exit {
-                        stdout: render_version(spec),
-                        code: exit::OK,
-                    });
-                }
-                MetaAction::Help { subcommand_path } => {
-                    return Ok(Outcome::Exit {
-                        stdout: render_help(spec, subcommand_path),
-                        code: exit::OK,
-                    });
-                }
-                MetaAction::PrintDefaultConfig { format } => {
-                    return Ok(Outcome::Exit {
-                        stdout: render_print_default_config(spec, format.as_deref())?,
-                        code: exit::OK,
-                    });
-                }
-                MetaAction::Completions { shell } => {
-                    return Ok(Outcome::Exit {
-                        stdout: render_completions(spec, shell)?,
-                        code: exit::OK,
-                    });
-                }
-                MetaAction::PrintConfig { .. } => {}
-            }
-        }
-
-        // Parse environment variables against active subcommands.
-        let mut active_subcommands = cli.subcommands;
-        let env_parsed = parse_env(spec, &active_subcommands, &env_vec, &cwd)?;
-
-        // Collect config files in exact precedence order:
-        // discovered -> <PREFIX>_CONFIG -> --config / -c
-        let mut config_paths = Vec::new();
-        if !cli.no_config && spec.discover.any() {
-            let discovered = discover_files_in(
-                spec,
-                &options.formats,
-                &cwd,
-                |key| {
-                    env_vec
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| k.to_str() == Some(key))
-                        .map(|(_, v)| v.clone())
-                },
-                &system_dir,
-            )?;
-            config_paths.extend(discovered);
-        }
-        for path in env_parsed.config_files.into_iter().chain(cli.config_files) {
-            config_paths.push(resolve_config_path(&cwd, path));
-        }
-
-        let mut env_warnings = env_parsed.warnings;
-
-        // Layer files, environment, and CLI operations into one tree.
-        let mut tree = Table::new();
-        let mut loaded_files = Vec::with_capacity(config_paths.len());
-        for path in config_paths {
-            let file_table = options.formats.parse_file(&path)?;
-            lay(&mut tree, file_table);
-            loaded_files.push(path);
-        }
-        lay(&mut tree, env_parsed.table);
-        apply_cli_ops(&mut tree, cli.ops)?;
-        validate_no_table_in_list(&tree)?;
-
-        // Prompt interactively for missing values when active and permitted.
-        // If prompting selects a subcommand that was not passed on the CLI,
-        // re-parse env bindings for that subcommand and layer them below CLI
-        // overrides before prompting its missing fields.
-        prompt_missing_with_hook(
-            spec,
-            &mut active_subcommands,
-            &mut tree,
-            prompter.as_mut(),
-            cli.interactive,
-            &env_vec,
-            &cwd,
-            |selected_subs, tree| {
-                let sub_env = parse_env(spec, selected_subs, &env_vec, &cwd)?;
-                merge_env_below_cli(tree, sub_env.table);
-                env_warnings = sub_env.warnings;
-                Ok(())
-            },
-        )?;
-        validate_no_table_in_list(&tree)?;
-
-        // Materialize the typed struct and collect all issues in one pass.
-        let mut ctx = ReadCtx::new();
-        let value = Self::from_merged(&tree, &active_subcommands, &mut ctx);
-        ctx.finish()?;
-        let value = value.expect("Clic::from_merged returned None without recording an issue");
-
-        if let Some(MetaAction::PrintConfig { format }) = cli.meta {
-            return Ok(Outcome::Exit {
-                stdout: render_print_config(
-                    spec,
-                    &active_subcommands,
-                    &tree,
-                    &loaded_files,
-                    format.as_deref(),
-                )?,
-                code: exit::OK,
-            });
-        }
-
-        Ok(Outcome::Run(Parsed {
-            value,
-            files: loaded_files,
-            warnings: env_warnings,
-        }))
+        run_spec(&Self::SPEC, args, env, options, Self::from_merged)
     }
+}
+
+/// Runs `clic`'s full parsing pipeline (CLI flags, env vars, opt-in
+/// auto-discovery, explicit config files, merging, interactive prompting, and
+/// built-in meta-actions) against any [`CommandSpec`], materializing the final
+/// value with `materialize`.
+#[doc(hidden)]
+pub fn run_spec<T, A, Arg, E, K, V>(
+    spec: &CommandSpec,
+    args: A,
+    env: E,
+    options: ParseOptions,
+    materialize: impl FnOnce(&Table, &[String], &mut ReadCtx) -> Option<T>,
+) -> Result<Outcome<T>, Error>
+where
+    A: IntoIterator<Item = Arg>,
+    Arg: Into<OsString>,
+    E: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    run_spec_with_prompt_validator(spec, args, env, options, |_, _| Ok(()), materialize)
+}
+
+/// Like [`run_spec`], additionally invoking `prompt_validator` for each
+/// interactively prompted field so host-language custom validators can trigger
+/// live re-prompting.
+#[doc(hidden)]
+pub fn run_spec_with_prompt_validator<T, A, Arg, E, K, V>(
+    spec: &CommandSpec,
+    args: A,
+    env: E,
+    options: ParseOptions,
+    mut prompt_validator: impl FnMut(&[String], &Entry) -> Result<(), String>,
+    materialize: impl FnOnce(&Table, &[String], &mut ReadCtx) -> Option<T>,
+) -> Result<Outcome<T>, Error>
+where
+    A: IntoIterator<Item = Arg>,
+    Arg: Into<OsString>,
+    E: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+    V: Into<OsString>,
+{
+    let args_vec: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let env_vec: Vec<(OsString, OsString)> =
+        env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    let cwd = match options.cwd {
+        Some(dir) => dir,
+        None => env::current_dir().map_err(|error| {
+            Error::from_issue(Issue::new(
+                ErrorKind::Io,
+                format!("could not determine working directory: {error}"),
+            ))
+        })?,
+    };
+    let system_dir = options
+        .system_config_dir
+        .unwrap_or_else(|| PathBuf::from("/etc"));
+
+    let mut prompter = options.prompter.unwrap_or_else(|| Box::new(NoPrompt));
+    let cli = parse_args(spec, &args_vec, &cwd)?;
+
+    // Early meta-actions that do not depend on merged config values.
+    if let Some(meta) = &cli.meta {
+        match meta {
+            MetaAction::Version => {
+                return Ok(Outcome::Exit {
+                    stdout: render_version(spec),
+                    code: exit::OK,
+                });
+            }
+            MetaAction::Help { subcommand_path } => {
+                return Ok(Outcome::Exit {
+                    stdout: render_help(spec, subcommand_path),
+                    code: exit::OK,
+                });
+            }
+            MetaAction::PrintDefaultConfig { format } => {
+                return Ok(Outcome::Exit {
+                    stdout: render_print_default_config(spec, format.as_deref())?,
+                    code: exit::OK,
+                });
+            }
+            MetaAction::Completions { shell } => {
+                return Ok(Outcome::Exit {
+                    stdout: render_completions(spec, shell)?,
+                    code: exit::OK,
+                });
+            }
+            MetaAction::PrintConfig { .. } => {}
+        }
+    }
+
+    // Parse environment variables against active subcommands.
+    let mut active_subcommands = cli.subcommands;
+    let env_parsed = parse_env(spec, &active_subcommands, &env_vec, &cwd)?;
+
+    // Collect config files in exact precedence order:
+    // discovered -> <PREFIX>_CONFIG -> --config / -c
+    let mut config_paths = Vec::new();
+    if !cli.no_config && spec.discover.any() {
+        let discovered = discover_files_in(
+            spec,
+            &options.formats,
+            &cwd,
+            |key| {
+                env_vec
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.to_str() == Some(key))
+                    .map(|(_, v)| v.clone())
+            },
+            &system_dir,
+        )?;
+        config_paths.extend(discovered);
+    }
+    for path in env_parsed.config_files.into_iter().chain(cli.config_files) {
+        config_paths.push(resolve_config_path(&cwd, path));
+    }
+
+    let mut env_warnings = env_parsed.warnings;
+
+    // Layer files, environment, and CLI operations into one tree.
+    let mut tree = Table::new();
+    let mut loaded_files = Vec::with_capacity(config_paths.len());
+    for path in config_paths {
+        let file_table = options.formats.parse_file(&path)?;
+        lay(&mut tree, file_table);
+        loaded_files.push(path);
+    }
+    lay(&mut tree, env_parsed.table);
+    apply_cli_ops(&mut tree, cli.ops)?;
+    validate_no_table_in_list(&tree)?;
+
+    // Prompt interactively for missing values when active and permitted.
+    // If prompting selects a subcommand that was not passed on the CLI,
+    // re-parse env bindings for that subcommand and layer them below CLI
+    // overrides before prompting its missing fields.
+    prompt_missing_with_hook(
+        spec,
+        &mut active_subcommands,
+        &mut tree,
+        prompter.as_mut(),
+        cli.interactive,
+        &env_vec,
+        &cwd,
+        |selected_subs, tree| {
+            let sub_env = parse_env(spec, selected_subs, &env_vec, &cwd)?;
+            merge_env_below_cli(tree, sub_env.table);
+            env_warnings = sub_env.warnings;
+            Ok(())
+        },
+        &mut prompt_validator,
+    )?;
+    validate_no_table_in_list(&tree)?;
+
+    // Materialize the typed value and collect all issues in one pass.
+    let mut ctx = ReadCtx::new();
+    let value = materialize(&tree, &active_subcommands, &mut ctx);
+    ctx.finish()?;
+    let value = value.expect("materialize returned None without recording an issue");
+
+    if let Some(MetaAction::PrintConfig { format }) = cli.meta {
+        return Ok(Outcome::Exit {
+            stdout: render_print_config(
+                spec,
+                &active_subcommands,
+                &tree,
+                &loaded_files,
+                format.as_deref(),
+            )?,
+            code: exit::OK,
+        });
+    }
+
+    Ok(Outcome::Run(Parsed {
+        value,
+        files: loaded_files,
+        warnings: env_warnings,
+    }))
 }
 
 fn merge_env_below_cli(dst: &mut Table, src: Table) {

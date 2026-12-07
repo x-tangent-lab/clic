@@ -1,0 +1,794 @@
+//! C-ABI bridge exposing `clic`'s unified CLI, environment variable,
+//! multi-format configuration file, and interactive prompt engine to non-Rust
+//! language bindings (Python, Mojo, and any other FFI consumer).
+
+#[cfg(feature = "json")]
+mod eval;
+#[cfg(feature = "json")]
+mod json_out;
+#[cfg(feature = "json")]
+mod schema;
+
+use std::ffi::{CStr, CString, c_char, c_void};
+
+#[cfg(feature = "json")]
+use std::collections::VecDeque;
+#[cfg(feature = "json")]
+use std::io;
+#[cfg(feature = "json")]
+use std::path::PathBuf;
+#[cfg(feature = "json")]
+use std::rc::Rc;
+
+#[cfg(feature = "json")]
+use clic::error::{Error, ErrorKind};
+#[cfg(feature = "json")]
+use clic::format::ConfigFormat;
+#[cfg(feature = "json")]
+use clic::format::json::JsonFormat;
+#[cfg(feature = "json")]
+use clic::prompt::Prompter;
+#[cfg(feature = "json")]
+use clic::run::run_spec_with_prompt_validator;
+#[cfg(feature = "json")]
+use clic::tree::{Node, Origin, Scalar, Table};
+#[cfg(feature = "json")]
+use clic::value::ReadCtx;
+#[cfg(feature = "json")]
+use clic::{Outcome, ParseOptions};
+
+#[cfg(feature = "json")]
+use crate::json_out::JsonVal;
+
+/// Current C-ABI protocol version exported by [`clic_abi_version`].
+pub const ABI_VERSION: u32 = 1;
+
+/// Result-writer callback passed by Rust into host-language callbacks so
+/// callers (Python, Mojo, C) can return UTF-8 JSON bytes synchronously without
+/// cross-allocator memory management.
+pub type ClicWriteResult =
+    unsafe extern "C" fn(rust_ctx: *mut c_void, ptr: *const c_char, len: usize);
+
+/// Generic synchronous callback signature shared across custom formats,
+/// custom prompters, and custom field validators.
+///
+/// The callback reads NUL-terminated UTF-8 JSON from `req_json` and writes its
+/// UTF-8 JSON response via `write_result(rust_ctx, ptr, len)` before returning.
+pub type ClicCallback = unsafe extern "C" fn(
+    user_data: *mut c_void,
+    req_json: *const c_char,
+    write_result: ClicWriteResult,
+    rust_ctx: *mut c_void,
+);
+
+/// Optional host-language callback table passed to [`clic_run_with_hooks`] and
+/// [`clic_validate_with_hooks`]. Any callback field may be `None` / null.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ClicHooks {
+    pub user_data: *mut c_void,
+    pub prompt_cb: Option<ClicCallback>,
+    pub format_cb: Option<ClicCallback>,
+    pub validate_cb: Option<ClicCallback>,
+}
+
+/// Returns the C-ABI protocol version ([`ABI_VERSION`]) so language bindings
+/// can verify shared-library compatibility at load time.
+#[unsafe(no_mangle)]
+pub extern "C" fn clic_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Executes `clic`'s full parsing pipeline against a JSON request describing
+/// the schema, CLI arguments, environment variables, working directory, and
+/// prompting options. Always returns a valid JSON response string.
+pub fn run_json(request_json: &str) -> String {
+    run_json_with_hooks(request_json, None)
+}
+
+/// Like [`run_json`], enabling optional host callbacks for custom formats,
+/// custom prompters, and live custom field validators.
+pub fn run_json_with_hooks(request_json: &str, hooks: Option<ClicHooks>) -> String {
+    #[cfg(not(feature = "json"))]
+    {
+        let _ = (request_json, hooks);
+        error_json_raw(
+            "usage",
+            clic::exit::USAGE,
+            "clic-ffi requires the `json` feature to be enabled",
+        )
+    }
+    #[cfg(feature = "json")]
+    match run_json_inner(request_json, hooks) {
+        Ok(val) => val.to_json_string(),
+        Err(err) => error_to_json(&err).to_json_string(),
+    }
+}
+
+/// Validates a directly instantiated value map against a JSON schema,
+/// collecting all declarative constraint, enum, and cross-field relation errors.
+pub fn validate_json(request_json: &str) -> String {
+    validate_json_with_hooks(request_json, None)
+}
+
+/// Like [`validate_json`], enabling optional host custom field validators.
+pub fn validate_json_with_hooks(request_json: &str, hooks: Option<ClicHooks>) -> String {
+    #[cfg(not(feature = "json"))]
+    {
+        let _ = (request_json, hooks);
+        error_json_raw(
+            "usage",
+            clic::exit::USAGE,
+            "clic-ffi requires the `json` feature to be enabled",
+        )
+    }
+    #[cfg(feature = "json")]
+    match validate_json_inner(request_json, hooks) {
+        Ok(val) => val.to_json_string(),
+        Err(err) => error_to_json(&err).to_json_string(),
+    }
+}
+
+/// C-ABI entrypoint wrapping [`run_json`]. The returned NUL-terminated UTF-8
+/// JSON string must be freed with [`clic_free`].
+///
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clic_run(request_json: *const c_char) -> *mut c_char {
+    unsafe { clic_run_with_hooks(request_json, std::ptr::null()) }
+}
+
+/// C-ABI entrypoint wrapping [`run_json_with_hooks`]. The returned
+/// NUL-terminated UTF-8 JSON string must be freed with [`clic_free`].
+///
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string pointer.
+/// `hooks` must be null or point to a valid [`ClicHooks`] struct whose
+/// callbacks remain valid for the duration of this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clic_run_with_hooks(
+    request_json: *const c_char,
+    hooks: *const ClicHooks,
+) -> *mut c_char {
+    let hooks_opt = if hooks.is_null() {
+        None
+    } else {
+        Some(unsafe { *hooks })
+    };
+    let response = match unsafe { read_c_str(request_json) } {
+        Ok(text) => run_json_with_hooks(text, hooks_opt),
+        Err(msg) => error_json_raw("usage", clic::exit::USAGE, msg),
+    };
+    into_c_string(response)
+}
+
+/// C-ABI entrypoint wrapping [`validate_json`]. The returned NUL-terminated
+/// UTF-8 JSON string must be freed with [`clic_free`].
+///
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clic_validate(request_json: *const c_char) -> *mut c_char {
+    unsafe { clic_validate_with_hooks(request_json, std::ptr::null()) }
+}
+
+/// C-ABI entrypoint wrapping [`validate_json_with_hooks`]. The returned
+/// NUL-terminated UTF-8 JSON string must be freed with [`clic_free`].
+///
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string pointer.
+/// `hooks` must be null or point to a valid [`ClicHooks`] struct whose
+/// callbacks remain valid for the duration of this synchronous call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clic_validate_with_hooks(
+    request_json: *const c_char,
+    hooks: *const ClicHooks,
+) -> *mut c_char {
+    let hooks_opt = if hooks.is_null() {
+        None
+    } else {
+        Some(unsafe { *hooks })
+    };
+    let response = match unsafe { read_c_str(request_json) } {
+        Ok(text) => validate_json_with_hooks(text, hooks_opt),
+        Err(msg) => error_json_raw("usage", clic::exit::USAGE, msg),
+    };
+    into_c_string(response)
+}
+
+/// Frees a C string previously returned by [`clic_run`], [`clic_run_with_hooks`],
+/// [`clic_validate`], or [`clic_validate_with_hooks`].
+///
+/// # Safety
+/// `ptr` must be null or a pointer returned by one of the `clic_*` functions
+/// that has not already been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clic_free(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(unsafe { CString::from_raw(ptr) });
+    }
+}
+
+unsafe fn read_c_str<'a>(ptr: *const c_char) -> Result<&'a str, &'static str> {
+    if ptr.is_null() {
+        return Err("null request pointer");
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|_| "request JSON must be valid UTF-8")
+}
+
+fn into_c_string(mut text: String) -> *mut c_char {
+    if text.contains('\0') {
+        text = text.replace('\0', "\\u0000");
+    }
+    CString::new(text)
+        .expect("NUL bytes already escaped")
+        .into_raw()
+}
+
+fn error_json_raw(kind: &str, exit_code: u8, message: &str) -> String {
+    format!(
+        "{{\"status\":\"error\",\"kind\":\"{kind}\",\"exit_code\":{exit_code},\"message\":\"{message}\",\"issues\":[{{\"kind\":\"{kind}\",\"origin\":null,\"path\":[],\"line\":null,\"message\":\"{message}\"}}]}}"
+    )
+}
+
+#[cfg(feature = "json")]
+unsafe extern "C" fn write_result_buf(rust_ctx: *mut c_void, ptr: *const c_char, len: usize) {
+    if rust_ctx.is_null() || ptr.is_null() || len == 0 {
+        return;
+    }
+    let out = unsafe { &mut *(rust_ctx as *mut String) };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+    out.clear();
+    out.push_str(&String::from_utf8_lossy(bytes));
+}
+
+#[cfg(feature = "json")]
+fn invoke_callback(cb: ClicCallback, user_data: *mut c_void, req: &JsonVal) -> String {
+    let mut text = req.to_json_string();
+    if text.contains('\0') {
+        text = text.replace('\0', "\\u0000");
+    }
+    let c_req = CString::new(text).expect("NUL bytes already escaped");
+    let mut out = String::new();
+    unsafe {
+        cb(
+            user_data,
+            c_req.as_ptr(),
+            write_result_buf,
+            (&mut out as *mut String).cast::<c_void>(),
+        );
+    }
+    out
+}
+
+#[cfg(feature = "json")]
+fn call_host_validator(hooks: Option<ClicHooks>, id: &str, val: &JsonVal) -> Result<(), String> {
+    let Some(h) = hooks else {
+        return Ok(());
+    };
+    let Some(cb) = h.validate_cb else {
+        return Ok(());
+    };
+    let req = JsonVal::Object(vec![
+        ("id".to_owned(), JsonVal::String(id.to_owned())),
+        ("value".to_owned(), val.clone()),
+    ]);
+    let raw = invoke_callback(cb, h.user_data, &req);
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let origin = Origin::file("", PathBuf::new(), String::new());
+    let table = JsonFormat
+        .parse(&origin, &raw)
+        .map_err(|e| format!("invalid validator callback response: {e}"))?;
+    if let Some(err) = schema::opt_str(&table, "err").map_err(|e| e.to_string())? {
+        return Err(err.to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "json")]
+fn run_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<JsonVal, Error> {
+    let origin = Origin::file("", PathBuf::new(), String::new());
+    let req = JsonFormat.parse(&origin, request_json)?;
+
+    let schema_entry = req
+        .get("schema")
+        .ok_or_else(|| schema::schema_err("request missing `schema` object"))?;
+    let schema_table = schema::expect_object(schema_entry, "schema")?;
+    let compiled = schema::compile_cached(schema_table)?;
+
+    let args = parse_string_array(req.get("args"), "args")?;
+    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+        if schema::opt_bool(&req, "use_process_env")?.unwrap_or(false) {
+            std::env::vars_os().collect()
+        } else {
+            parse_env_pairs(req.get("env"))?
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect()
+        };
+
+    let mut options = ParseOptions::new();
+    if let Some(cwd) = schema::opt_str(&req, "cwd")? {
+        options = options.with_cwd(PathBuf::from(cwd));
+    }
+    if let Some(sys_dir) = schema::opt_str(&req, "system_config_dir")? {
+        options = options.with_system_config_dir(PathBuf::from(sys_dir));
+    }
+
+    if let Some(fmts_entry) = req.get("custom_formats")
+        && !matches!(fmts_entry.node, Node::Scalar(Scalar::Null))
+    {
+        let Some(format_cb) = hooks.and_then(|h| h.format_cb) else {
+            return Err(schema::schema_err(
+                "`custom_formats` requires `ClicHooks.format_cb`",
+            ));
+        };
+        let user_data = hooks.map_or(std::ptr::null_mut(), |h| h.user_data);
+        for item in schema::expect_list(fmts_entry, "custom_formats")? {
+            let obj = schema::expect_object(item, "custom_format")?;
+            let id = schema::opt_str(obj, "id")?
+                .ok_or_else(|| schema::schema_err("custom_format missing `id`"))?
+                .to_owned();
+            let exts = parse_string_array(obj.get("extensions"), "extensions")?;
+            if exts.is_empty() {
+                return Err(schema::schema_err(
+                    "custom_format requires at least one extension",
+                ));
+            }
+            options = options.with_format(FfiFormat {
+                id,
+                extensions: intern_extensions(exts),
+                cb: format_cb,
+                user_data,
+            });
+        }
+    }
+
+    if schema::opt_bool(&req, "custom_prompter")?.unwrap_or(false) {
+        let Some(prompt_cb) = hooks.and_then(|h| h.prompt_cb) else {
+            return Err(schema::schema_err(
+                "`custom_prompter` requires `ClicHooks.prompt_cb`",
+            ));
+        };
+        let user_data = hooks.map_or(std::ptr::null_mut(), |h| h.user_data);
+        options = options.with_prompter(FfiPrompter {
+            cb: prompt_cb,
+            user_data,
+        });
+    } else if let Some(mock_entry) = req.get("mock_prompts")
+        && !matches!(mock_entry.node, Node::Scalar(Scalar::Null))
+    {
+        let items = schema::expect_list(mock_entry, "mock_prompts")?;
+        let mut answers = VecDeque::with_capacity(items.len());
+        for item in items {
+            match &item.node {
+                Node::Scalar(Scalar::Null) => answers.push_back(None),
+                Node::Scalar(Scalar::String(s)) => answers.push_back(Some(s.clone())),
+                _ => {
+                    return Err(schema::schema_err(
+                        "`mock_prompts` entries must be strings or null",
+                    ));
+                }
+            }
+        }
+        options = options.with_prompter(MockPrompter { answers });
+    } else if schema::opt_bool(&req, "interactive_tty")?.unwrap_or(false) {
+        #[cfg(feature = "interactive")]
+        {
+            options = options.with_prompter(clic::TerminalPrompter);
+        }
+    }
+
+    let mut chosen_subcommands = Vec::new();
+    let outcome = run_spec_with_prompt_validator(
+        &compiled.spec,
+        args,
+        env,
+        options,
+        |path, entry| {
+            eval::validate_prompted_field(&compiled.root, path, entry, &mut |id, val| {
+                call_host_validator(hooks, id, val)
+            })
+        },
+        |table, active, ctx| {
+            chosen_subcommands = active.to_vec();
+            eval::materialize_scope(&compiled.root, table, active, None, ctx, &mut |id, val| {
+                call_host_validator(hooks, id, val)
+            })
+        },
+    )?;
+
+    match outcome {
+        Outcome::Run(parsed) => Ok(JsonVal::Object(vec![
+            ("status".to_owned(), JsonVal::String("run".to_owned())),
+            ("values".to_owned(), parsed.value),
+            (
+                "subcommands".to_owned(),
+                JsonVal::Array(
+                    chosen_subcommands
+                        .into_iter()
+                        .map(JsonVal::String)
+                        .collect(),
+                ),
+            ),
+            (
+                "files".to_owned(),
+                JsonVal::Array(
+                    parsed
+                        .files
+                        .into_iter()
+                        .map(|p| JsonVal::String(p.to_string_lossy().into_owned()))
+                        .collect(),
+                ),
+            ),
+            (
+                "warnings".to_owned(),
+                JsonVal::Array(
+                    parsed
+                        .warnings
+                        .into_iter()
+                        .map(|w| JsonVal::String(w.to_string()))
+                        .collect(),
+                ),
+            ),
+        ])),
+        Outcome::Exit { stdout, code } => Ok(JsonVal::Object(vec![
+            ("status".to_owned(), JsonVal::String("exit".to_owned())),
+            ("stdout".to_owned(), JsonVal::String(stdout)),
+            ("code".to_owned(), JsonVal::Uint(u128::from(code))),
+        ])),
+    }
+}
+
+#[cfg(feature = "json")]
+fn validate_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<JsonVal, Error> {
+    let origin = Origin::file("", PathBuf::new(), String::new());
+    let req = JsonFormat.parse(&origin, request_json)?;
+
+    let schema_entry = req
+        .get("schema")
+        .ok_or_else(|| schema::schema_err("request missing `schema` object"))?;
+    let schema_table = schema::expect_object(schema_entry, "schema")?;
+    let compiled = schema::compile_cached(schema_table)?;
+
+    let values_entry = req
+        .get("values")
+        .ok_or_else(|| schema::schema_err("request missing `values` object"))?;
+    let values_table = schema::expect_object(values_entry, "values")?;
+    let subcommands = parse_string_array(req.get("subcommands"), "subcommands")?;
+
+    let mut ctx = ReadCtx::new();
+    eval::validate_scope(
+        &compiled.root,
+        values_table,
+        &subcommands,
+        &mut ctx,
+        &mut |id, val| call_host_validator(hooks, id, val),
+    );
+    ctx.finish()?;
+
+    Ok(JsonVal::Object(vec![(
+        "status".to_owned(),
+        JsonVal::String("ok".to_owned()),
+    )]))
+}
+
+#[cfg(feature = "json")]
+fn parse_string_array(
+    entry: Option<&clic::tree::Entry>,
+    label: &str,
+) -> Result<Vec<String>, Error> {
+    let Some(entry) = entry else {
+        return Ok(Vec::new());
+    };
+    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+        return Ok(Vec::new());
+    }
+    let list = schema::expect_list(entry, label)?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        match &item.node {
+            Node::Scalar(Scalar::String(s)) => out.push(s.clone()),
+            _ => return Err(schema::schema_err(format!("`{label}` must hold strings"))),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "json")]
+fn parse_env_pairs(entry: Option<&clic::tree::Entry>) -> Result<Vec<(String, String)>, Error> {
+    let Some(entry) = entry else {
+        return Ok(Vec::new());
+    };
+    match &entry.node {
+        Node::Scalar(Scalar::Null) => Ok(Vec::new()),
+        Node::Table(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                match &v.node {
+                    Node::Scalar(Scalar::String(s)) => out.push((k.clone(), s.clone())),
+                    _ => return Err(schema::schema_err("`env` object values must be strings")),
+                }
+            }
+            Ok(out)
+        }
+        Node::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let pair = schema::expect_list(item, "env pair")?;
+                if pair.len() != 2 {
+                    return Err(schema::schema_err("each `env` entry must be [key, value]"));
+                }
+                match (&pair[0].node, &pair[1].node) {
+                    (Node::Scalar(Scalar::String(k)), Node::Scalar(Scalar::String(v))) => {
+                        out.push((k.clone(), v.clone()));
+                    }
+                    _ => {
+                        return Err(schema::schema_err(
+                            "`env` pair entries must be [string, string]",
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(schema::schema_err(
+            "`env` must be a JSON object or array of [key, value] pairs",
+        )),
+    }
+}
+
+#[cfg(feature = "json")]
+fn error_to_json(err: &Error) -> JsonVal {
+    let issues = err
+        .issues()
+        .iter()
+        .map(|issue| {
+            JsonVal::Object(vec![
+                (
+                    "kind".to_owned(),
+                    JsonVal::String(error_kind_name(issue.kind()).to_owned()),
+                ),
+                (
+                    "origin".to_owned(),
+                    match issue.origin() {
+                        Some(o) => JsonVal::String(o.to_owned()),
+                        None => JsonVal::Null,
+                    },
+                ),
+                (
+                    "path".to_owned(),
+                    JsonVal::Array(
+                        issue
+                            .path()
+                            .iter()
+                            .map(|p| JsonVal::String(p.clone()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "line".to_owned(),
+                    match issue.line() {
+                        Some(l) => JsonVal::String(l.to_owned()),
+                        None => JsonVal::Null,
+                    },
+                ),
+                (
+                    "message".to_owned(),
+                    JsonVal::String(issue.message().to_owned()),
+                ),
+            ])
+        })
+        .collect();
+    JsonVal::Object(vec![
+        ("status".to_owned(), JsonVal::String("error".to_owned())),
+        (
+            "kind".to_owned(),
+            JsonVal::String(error_kind_name(err.kind()).to_owned()),
+        ),
+        (
+            "exit_code".to_owned(),
+            JsonVal::Uint(u128::from(err.exit_code())),
+        ),
+        ("message".to_owned(), JsonVal::String(err.to_string())),
+        ("issues".to_owned(), JsonVal::Array(issues)),
+    ])
+}
+
+#[cfg(feature = "json")]
+fn error_kind_name(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::Usage => "usage",
+        ErrorKind::Io => "io",
+        ErrorKind::Syntax => "syntax",
+        ErrorKind::Operation => "operation",
+        ErrorKind::Deserialize => "deserialize",
+        ErrorKind::Validation => "validation",
+        ErrorKind::Order => "order",
+        ErrorKind::Cancelled => "cancelled",
+        _ => "error",
+    }
+}
+
+#[cfg(feature = "json")]
+struct MockPrompter {
+    answers: VecDeque<Option<String>>,
+}
+
+#[cfg(feature = "json")]
+impl Prompter for MockPrompter {
+    fn is_interactive(&self) -> bool {
+        true
+    }
+
+    fn prompt_line(&mut self, _prompt: &str) -> io::Result<Option<String>> {
+        Ok(self.answers.pop_front().flatten())
+    }
+}
+
+#[cfg(feature = "json")]
+struct FfiPrompter {
+    cb: ClicCallback,
+    user_data: *mut c_void,
+}
+
+#[cfg(feature = "json")]
+impl FfiPrompter {
+    fn call_line(&mut self, op: &str, prompt: &str) -> io::Result<Option<String>> {
+        let req = JsonVal::Object(vec![
+            ("op".to_owned(), JsonVal::String(op.to_owned())),
+            ("prompt".to_owned(), JsonVal::String(prompt.to_owned())),
+        ]);
+        let raw = invoke_callback(self.cb, self.user_data, &req);
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let origin = Origin::file("", PathBuf::new(), String::new());
+        let table = JsonFormat
+            .parse(&origin, &raw)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        if let Some(err) =
+            schema::opt_str(&table, "err").map_err(|e| io::Error::other(e.to_string()))?
+        {
+            return Err(io::Error::other(err.to_owned()));
+        }
+        match table.get("ok").map(|e| &e.node) {
+            Some(Node::Scalar(Scalar::String(s))) => Ok(Some(s.clone())),
+            Some(Node::Scalar(Scalar::Null)) | None => Ok(None),
+            Some(other) => Err(io::Error::other(format!(
+                "prompter callback returned unexpected type {}",
+                other.type_name()
+            ))),
+        }
+    }
+}
+
+#[cfg(feature = "json")]
+impl Prompter for FfiPrompter {
+    fn is_interactive(&self) -> bool {
+        let req = JsonVal::Object(vec![(
+            "op".to_owned(),
+            JsonVal::String("is_interactive".to_owned()),
+        )]);
+        let raw = invoke_callback(self.cb, self.user_data, &req);
+        let origin = Origin::file("", PathBuf::new(), String::new());
+        let Ok(table) = JsonFormat.parse(&origin, &raw) else {
+            return false;
+        };
+        schema::opt_bool(&table, "ok")
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
+    fn prompt_line(&mut self, prompt: &str) -> io::Result<Option<String>> {
+        self.call_line("prompt_line", prompt)
+    }
+
+    fn prompt_secret(&mut self, prompt: &str) -> io::Result<Option<String>> {
+        self.call_line("prompt_secret", prompt)
+    }
+
+    fn report_error(&mut self, message: &str) {
+        let req = JsonVal::Object(vec![
+            ("op".to_owned(), JsonVal::String("report_error".to_owned())),
+            ("message".to_owned(), JsonVal::String(message.to_owned())),
+        ]);
+        let _ = invoke_callback(self.cb, self.user_data, &req);
+    }
+}
+
+#[cfg(feature = "json")]
+fn intern_extensions(exts: Vec<String>) -> &'static [&'static str] {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, &'static [&'static str]>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&slice) = guard.get(&exts)
+    {
+        return slice;
+    }
+    let leaked_strs: Vec<&'static str> = exts
+        .iter()
+        .map(|s| -> &'static str { Box::leak(s.clone().into_boxed_str()) })
+        .collect();
+    let slice: &'static [&'static str] = Box::leak(leaked_strs.into_boxed_slice());
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(exts, slice);
+    }
+    slice
+}
+
+#[cfg(feature = "json")]
+struct FfiFormat {
+    id: String,
+    extensions: &'static [&'static str],
+    cb: ClicCallback,
+    user_data: *mut c_void,
+}
+
+// SAFETY: `FfiFormat` lives exclusively inside the synchronous `run_json_inner`
+// call on the caller's thread and is dropped before `clic_run_with_hooks` returns.
+#[cfg(feature = "json")]
+unsafe impl Send for FfiFormat {}
+#[cfg(feature = "json")]
+unsafe impl Sync for FfiFormat {}
+
+#[cfg(feature = "json")]
+impl ConfigFormat for FfiFormat {
+    fn extensions(&self) -> &[&str] {
+        self.extensions
+    }
+
+    fn parse(&self, origin: &Rc<Origin>, text: &str) -> Result<Table, Error> {
+        let req = JsonVal::Object(vec![
+            ("id".to_owned(), JsonVal::String(self.id.clone())),
+            ("name".to_owned(), JsonVal::String(origin.name.clone())),
+            ("text".to_owned(), JsonVal::String(text.to_owned())),
+        ]);
+        let raw = invoke_callback(self.cb, self.user_data, &req);
+        let file_origin = Origin::file(
+            origin.name.clone(),
+            origin.folder.clone().unwrap_or_default(),
+            String::new(),
+        );
+        let resp = JsonFormat.parse(&file_origin, &raw).map_err(|e| {
+            Error::new(
+                ErrorKind::Syntax,
+                format!("custom format `{}` returned invalid JSON: {e}", self.id),
+            )
+        })?;
+        if let Some(err) = schema::opt_str(&resp, "err")? {
+            return Err(Error::from_issue(
+                clic::Issue::new(ErrorKind::Syntax, err).with_origin(origin.name.clone()),
+            ));
+        }
+        let ok_entry = resp.get("ok").ok_or_else(|| {
+            Error::new(
+                ErrorKind::Syntax,
+                format!("custom format `{}` response missing `ok` or `err`", self.id),
+            )
+        })?;
+        match &ok_entry.node {
+            Node::Table(table) => Ok(table.clone()),
+            other => Err(Error::from_issue(
+                clic::Issue::new(
+                    ErrorKind::Syntax,
+                    format!(
+                        "custom format `{}` must return a JSON object, got {}",
+                        self.id,
+                        other.type_name()
+                    ),
+                )
+                .with_origin(origin.name.clone()),
+            )),
+        }
+    }
+}

@@ -1,0 +1,1106 @@
+//! Compiles JSON command schemas into validated, cached [`CommandSpec`]
+//! descriptors and dynamic evaluation plans shared across `clic-ffi` bindings.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use clic::__private::schema::{
+    CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig,
+    OverrideSyntax, PromptMode, SourceRule, SubcommandSpec, TypeSpec, VariantSpec,
+    validate_command_spec,
+};
+use clic::error::{Error, ErrorKind, Issue};
+use clic::packs::{Color, Format, LogLevel, Verbosity};
+use clic::tree::{Entry, Node, Scalar, Table};
+
+use crate::json_out::JsonVal;
+
+/// Compiled command specification paired with its dynamic evaluation plan.
+pub struct CompiledCommand {
+    pub spec: CommandSpec,
+    pub root: ScopePlan,
+}
+
+/// Evaluation plan for one struct or subcommand scope.
+pub struct ScopePlan {
+    pub items: Vec<ScopeItem>,
+    pub fields_spec: &'static [FieldSpec],
+    pub subcommands: Vec<SubcommandPlan>,
+    pub subcommands_spec: &'static [SubcommandSpec],
+    pub subcommand_required: bool,
+}
+
+impl ScopePlan {
+    /// Whether every field in this scope has a default (so an omitted nested
+    /// table can be materialized from defaults alone).
+    pub fn all_defaulted(&self) -> bool {
+        if self.subcommand_required {
+            return false;
+        }
+        self.items.iter().all(|item| match item {
+            ScopeItem::Pack { .. } => true,
+            ScopeItem::Field(f) => f.has_default || f.countable || f.ty.has_implicit_default(),
+        })
+    }
+
+    /// Resolves a dotted key path (such as `["serve", "port"]`) to its
+    /// [`FieldPlan`] for interactive prompt validation.
+    pub fn find_field(&self, path: &[String]) -> Option<&FieldPlan> {
+        let (head, tail) = path.split_first()?;
+        for item in &self.items {
+            if let ScopeItem::Field(f) = item
+                && f.name == head
+            {
+                if tail.is_empty() {
+                    return Some(f);
+                }
+                return find_field_in_type(&f.ty, tail);
+            }
+        }
+        for sub in &self.subcommands {
+            if sub.config_key == head {
+                return sub.scope.find_field(tail);
+            }
+        }
+        None
+    }
+}
+
+fn find_field_in_type<'a>(ty: &'a TypePlan, path: &[String]) -> Option<&'a FieldPlan> {
+    match ty {
+        TypePlan::Optional(inner) | TypePlan::Secret(inner) => find_field_in_type(inner, path),
+        TypePlan::Struct(scope) => scope.find_field(path),
+        _ => None,
+    }
+}
+
+/// One entry in a scope: either a regular field or a flattened standard pack.
+pub enum ScopeItem {
+    Field(FieldPlan),
+    Pack { field_name: String, kind: PackKind },
+}
+
+/// Standard option pack expanded via `flatten`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackKind {
+    Verbosity,
+    Color,
+    Format,
+}
+
+/// Evaluation plan for one subcommand variant.
+pub struct SubcommandPlan {
+    pub name: &'static str,
+    pub config_key: &'static str,
+    pub scope: ScopePlan,
+}
+
+/// Evaluation plan for one field.
+pub struct FieldPlan {
+    pub name: &'static str,
+    pub ty: TypePlan,
+    pub has_default: bool,
+    pub default_value: Option<JsonVal>,
+    pub countable: bool,
+    pub source: SourceRule,
+    pub secret: bool,
+    pub allow_cli: bool,
+    pub constraints: &'static [Constraint],
+    pub conflicts_with: &'static [&'static str],
+    pub requires: &'static [&'static str],
+    pub validator_id: Option<&'static str>,
+}
+
+/// Integer width tag for exact typed parsing and bounds checking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntKind {
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Usize,
+}
+
+impl IntKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::I128 => "i128",
+            Self::Isize => "isize",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::U128 => "u128",
+            Self::Usize => "usize",
+        }
+    }
+}
+
+/// Floating-point width tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatKind {
+    F32,
+    F64,
+}
+
+impl FloatKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        }
+    }
+}
+
+/// Evaluation plan for one value enum variant.
+pub struct VariantPlan {
+    pub name: &'static str,
+    pub payload: Option<TypePlan>,
+}
+
+/// Dynamic type tree mirroring [`TypeSpec`] with exact width and struct plans.
+pub enum TypePlan {
+    Bool,
+    Int(IntKind),
+    Float(FloatKind),
+    Char,
+    String,
+    Path,
+    Written,
+    Verbosity,
+    Color,
+    Format,
+    Optional(Box<TypePlan>),
+    Secret(Box<TypePlan>),
+    List(Box<TypePlan>),
+    Map(Box<TypePlan>),
+    Tuple(Vec<TypePlan>),
+    Enum {
+        variants: Vec<VariantPlan>,
+        spec: &'static [VariantSpec],
+    },
+    Struct(ScopePlan),
+}
+
+impl TypePlan {
+    /// Whether omitting a field of this type yields an implicit default.
+    pub fn has_implicit_default(&self) -> bool {
+        match self {
+            Self::Bool | Self::Optional(_) | Self::Verbosity | Self::Color | Self::Format => true,
+            Self::Struct(scope) => scope.all_defaulted(),
+            _ => false,
+        }
+    }
+
+    /// Whether this outermost type is directly a `Secret`.
+    pub fn is_secret(&self) -> bool {
+        match self {
+            Self::Secret(_) => true,
+            Self::Optional(inner) => inner.is_secret(),
+            _ => false,
+        }
+    }
+
+    /// Whether this type is a `List` (possibly wrapped in `Optional`/`Secret`).
+    pub fn is_list(&self) -> bool {
+        match self {
+            Self::List(_) => true,
+            Self::Optional(inner) | Self::Secret(inner) => inner.is_list(),
+            _ => false,
+        }
+    }
+}
+
+/// Compiles `schema_table` into a cached, validated [`CompiledCommand`].
+pub fn compile_cached(schema_table: &Table) -> Result<&'static CompiledCommand, Error> {
+    let cache_key = node_to_json(&Node::Table(schema_table.clone())).to_json_string();
+    let cache = SCHEMA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&compiled) = guard.get(&cache_key)
+    {
+        return Ok(compiled);
+    }
+
+    let compiled = compile_command(schema_table)?;
+    validate_command_spec(&compiled.spec)?;
+    let leaked: &'static CompiledCommand = Box::leak(Box::new(compiled));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, leaked);
+    }
+    Ok(leaked)
+}
+
+static SCHEMA_CACHE: OnceLock<Mutex<HashMap<String, &'static CompiledCommand>>> = OnceLock::new();
+
+fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
+    let name = req_str(table, "name")?;
+    if name.is_empty() {
+        return Err(schema_err("command `name` must not be empty"));
+    }
+    let version = opt_str(table, "version")?.map(leak_str);
+    let about = leak_str(opt_str(table, "about")?.unwrap_or(""));
+    let env_prefix = parse_env_prefix(table.get("env_prefix"))?;
+    let strict_env = opt_bool(table, "strict_env")?.unwrap_or(false);
+    let discover = parse_discover(table.get("discover"))?;
+    let config_name = opt_str(table, "config_name")?.map(leak_str);
+    let interactive = opt_bool(table, "interactive")?.unwrap_or(false);
+    let overrides = parse_overrides(opt_str(table, "overrides")?)?;
+    let meta = parse_meta(table.get("meta"), interactive)?;
+    let root = parse_scope(table)?;
+
+    let spec = CommandSpec {
+        name: leak_str(name),
+        version,
+        about,
+        env_prefix,
+        strict_env,
+        discover,
+        config_name,
+        interactive,
+        overrides,
+        meta,
+        fields: root.fields_spec,
+        subcommands: root.subcommands_spec,
+        subcommand_required: root.subcommand_required,
+    };
+
+    Ok(CompiledCommand { spec, root })
+}
+
+fn parse_scope(table: &Table) -> Result<ScopePlan, Error> {
+    let mut items = Vec::new();
+    let mut field_specs = Vec::new();
+
+    if let Some(fields_entry) = table.get("fields") {
+        let list = expect_list(fields_entry, "fields")?;
+        for item_entry in list {
+            let ftable = expect_object(item_entry, "field")?;
+            if let Some(pack_name) = opt_str(ftable, "pack")? {
+                let field_name = req_str(ftable, "name")?.to_owned();
+                let kind = match pack_name {
+                    "verbosity" => {
+                        field_specs.extend_from_slice(Verbosity::FIELDS);
+                        PackKind::Verbosity
+                    }
+                    "color" => {
+                        field_specs.extend_from_slice(Color::FIELDS);
+                        PackKind::Color
+                    }
+                    "format" => {
+                        field_specs.extend_from_slice(Format::FIELDS);
+                        PackKind::Format
+                    }
+                    other => {
+                        return Err(schema_err(format!(
+                            "unknown pack `{other}` (expected `verbosity`, `color`, or `format`)"
+                        )));
+                    }
+                };
+                items.push(ScopeItem::Pack { field_name, kind });
+            } else {
+                let (plan, spec) = parse_field(ftable)?;
+                field_specs.push(spec);
+                items.push(ScopeItem::Field(plan));
+            }
+        }
+    }
+
+    let mut subcommands = Vec::new();
+    let mut sub_specs = Vec::new();
+    if let Some(subs_entry) = table.get("subcommands") {
+        let list = expect_list(subs_entry, "subcommands")?;
+        for sub_entry in list {
+            let stable = expect_object(sub_entry, "subcommand")?;
+            let sub_name = leak_str(req_str(stable, "name")?);
+            let config_key = leak_str(
+                opt_str(stable, "config_key")?
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| sub_name.replace('-', "_"))
+                    .as_str(),
+            );
+            let about = leak_str(opt_str(stable, "about")?.unwrap_or(""));
+            let scope = parse_scope(stable)?;
+            sub_specs.push(SubcommandSpec {
+                name: sub_name,
+                config_key,
+                about,
+                fields: scope.fields_spec,
+                subcommands: scope.subcommands_spec,
+                subcommand_required: scope.subcommand_required,
+            });
+            subcommands.push(SubcommandPlan {
+                name: sub_name,
+                config_key,
+                scope,
+            });
+        }
+    }
+
+    let subcommand_required = opt_bool(table, "subcommand_required")?.unwrap_or(false);
+
+    Ok(ScopePlan {
+        items,
+        fields_spec: leak_slice(field_specs),
+        subcommands,
+        subcommands_spec: leak_slice(sub_specs),
+        subcommand_required,
+    })
+}
+
+fn parse_field(table: &Table) -> Result<(FieldPlan, FieldSpec), Error> {
+    let name = leak_str(req_str(table, "name")?);
+    let positional = opt_bool(table, "positional")?.unwrap_or(false);
+    let long = if positional {
+        ""
+    } else {
+        match opt_str(table, "long")? {
+            Some(explicit) => {
+                validate_flag_name(explicit, "long")?;
+                leak_str(explicit)
+            }
+            None => leak_str(&name.replace('_', "-")),
+        }
+    };
+    let short = match opt_str(table, "short")? {
+        Some(s) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) if ch.is_ascii_alphanumeric() => Some(ch),
+                _ => {
+                    return Err(schema_err(format!(
+                        "invalid `short` flag `{s}` on `{name}` (expected single ASCII letter or digit)"
+                    )));
+                }
+            }
+        }
+        None => None,
+    };
+    let doc = leak_str(opt_str(table, "doc")?.unwrap_or(""));
+
+    let ty_entry = table
+        .get("type")
+        .ok_or_else(|| schema_err(format!("field `{name}` missing `type`")))?;
+    let (ty, type_spec) = parse_type(ty_entry)?;
+
+    let countable = opt_bool(table, "countable")?.unwrap_or(false);
+    let has_default = opt_bool(table, "has_default")?.unwrap_or(false);
+    let default_value = if has_default {
+        table
+            .get("default_value")
+            .map(|e| node_to_json(&e.node))
+            .or(Some(JsonVal::Null))
+    } else {
+        None
+    };
+
+    let default_display = match opt_str(table, "default_display")? {
+        Some(d) => Some(leak_str(d)),
+        None if countable => Some("0"),
+        None if has_default => default_value
+            .as_ref()
+            .and_then(format_json_default_display)
+            .map(|s| leak_str(&s)),
+        None => match &ty {
+            TypePlan::Bool => Some("false"),
+            TypePlan::Verbosity => Some("warn"),
+            TypePlan::Color => Some("auto"),
+            TypePlan::Format => Some("text"),
+            _ => None,
+        },
+    };
+
+    let required = opt_bool(table, "required")?
+        .unwrap_or(!(has_default || countable || ty.has_implicit_default()));
+    let variadic = opt_bool(table, "variadic")?.unwrap_or(positional && ty.is_list());
+    let env = parse_field_env(table.get("env"))?;
+    let source = parse_source_rule(opt_str(table, "source")?)?;
+    let prompt = parse_prompt_mode(table.get("prompt"))?;
+    let secret = opt_bool(table, "secret")?.unwrap_or(false) || ty.is_secret();
+    let allow_cli = opt_bool(table, "allow_cli")?.unwrap_or(false);
+    let hidden = opt_bool(table, "hidden")?.unwrap_or(false);
+    let constraints = leak_slice(parse_constraints(table.get("constraints"))?);
+    let conflicts_with = leak_slice(parse_str_list(table.get("conflicts_with"))?);
+    let requires = leak_slice(parse_str_list(table.get("requires"))?);
+    let validator_id = opt_str(table, "validator")?.map(leak_str);
+
+    let spec = FieldSpec {
+        name,
+        long,
+        short,
+        doc,
+        type_spec,
+        required,
+        default_display,
+        positional,
+        variadic,
+        countable,
+        env,
+        source,
+        prompt,
+        secret,
+        allow_cli,
+        hidden,
+        constraints,
+        conflicts_with,
+        requires,
+        validator: None,
+    };
+
+    let plan = FieldPlan {
+        name,
+        ty,
+        has_default,
+        default_value,
+        countable,
+        source,
+        secret,
+        allow_cli,
+        constraints,
+        conflicts_with,
+        requires,
+        validator_id,
+    };
+
+    Ok((plan, spec))
+}
+
+fn parse_type(entry: &Entry) -> Result<(TypePlan, TypeSpec), Error> {
+    let table = expect_object(entry, "type")?;
+    let kind = req_str(table, "kind")?;
+    match kind {
+        "bool" => Ok((TypePlan::Bool, TypeSpec::Bool)),
+        "int" => {
+            let bits = match opt_str(table, "bits")?.unwrap_or("i64") {
+                "i8" => IntKind::I8,
+                "i16" => IntKind::I16,
+                "i32" => IntKind::I32,
+                "i64" | "int" => IntKind::I64,
+                "i128" => IntKind::I128,
+                "isize" => IntKind::Isize,
+                "u8" => IntKind::U8,
+                "u16" => IntKind::U16,
+                "u32" => IntKind::U32,
+                "u64" => IntKind::U64,
+                "u128" => IntKind::U128,
+                "usize" => IntKind::Usize,
+                other => return Err(schema_err(format!("unknown int width `{other}`"))),
+            };
+            Ok((TypePlan::Int(bits), TypeSpec::Integer(bits.label())))
+        }
+        "float" => {
+            let bits = match opt_str(table, "bits")?.unwrap_or("f64") {
+                "f32" => FloatKind::F32,
+                "f64" | "float" => FloatKind::F64,
+                other => return Err(schema_err(format!("unknown float width `{other}`"))),
+            };
+            Ok((TypePlan::Float(bits), TypeSpec::Float(bits.label())))
+        }
+        "char" => Ok((TypePlan::Char, TypeSpec::Char)),
+        "string" => Ok((TypePlan::String, TypeSpec::String)),
+        "path" => Ok((TypePlan::Path, TypeSpec::Path)),
+        "written" => Ok((TypePlan::Written, TypeSpec::Written)),
+        "verbosity" => Ok((TypePlan::Verbosity, TypeSpec::Enum(LogLevel::VARIANTS))),
+        "color" => Ok((TypePlan::Color, TypeSpec::Enum(Color::VARIANTS))),
+        "format" => Ok((TypePlan::Format, TypeSpec::Enum(Format::VARIANTS))),
+        "optional" => {
+            let inner = table
+                .get("inner")
+                .ok_or_else(|| schema_err("`optional` type requires `inner`"))?;
+            let (plan, spec) = parse_type(inner)?;
+            Ok((
+                TypePlan::Optional(Box::new(plan)),
+                TypeSpec::Optional(leak_box(spec)),
+            ))
+        }
+        "secret" => {
+            let inner = table
+                .get("inner")
+                .ok_or_else(|| schema_err("`secret` type requires `inner`"))?;
+            let (plan, spec) = parse_type(inner)?;
+            Ok((
+                TypePlan::Secret(Box::new(plan)),
+                TypeSpec::Secret(leak_box(spec)),
+            ))
+        }
+        "list" => {
+            let inner = table
+                .get("inner")
+                .ok_or_else(|| schema_err("`list` type requires `inner`"))?;
+            let (plan, spec) = parse_type(inner)?;
+            Ok((
+                TypePlan::List(Box::new(plan)),
+                TypeSpec::List(leak_box(spec)),
+            ))
+        }
+        "map" => {
+            let inner = table
+                .get("inner")
+                .ok_or_else(|| schema_err("`map` type requires `inner`"))?;
+            let (plan, spec) = parse_type(inner)?;
+            Ok((TypePlan::Map(Box::new(plan)), TypeSpec::Map(leak_box(spec))))
+        }
+        "tuple" => {
+            let elems_entry = table
+                .get("elems")
+                .ok_or_else(|| schema_err("`tuple` type requires `elems`"))?;
+            let list = expect_list(elems_entry, "elems")?;
+            let mut plans = Vec::with_capacity(list.len());
+            let mut specs = Vec::with_capacity(list.len());
+            for elem in list {
+                let (p, s) = parse_type(elem)?;
+                plans.push(p);
+                specs.push(s);
+            }
+            Ok((TypePlan::Tuple(plans), TypeSpec::Tuple(leak_slice(specs))))
+        }
+        "enum" => {
+            let vars_entry = table
+                .get("variants")
+                .ok_or_else(|| schema_err("`enum` type requires `variants`"))?;
+            let list = expect_list(vars_entry, "variants")?;
+            let mut plans = Vec::with_capacity(list.len());
+            let mut specs = Vec::with_capacity(list.len());
+            for v in list {
+                let vtable = expect_object(v, "variant")?;
+                let vname = leak_str(req_str(vtable, "name")?);
+                let vdoc = leak_str(opt_str(vtable, "doc")?.unwrap_or(""));
+                let (payload_plan, payload_spec) = match vtable.get("payload") {
+                    None
+                    | Some(Entry {
+                        node: Node::Scalar(Scalar::Null),
+                        ..
+                    }) => (None, None),
+                    Some(p) => {
+                        let (pp, ps) = parse_type(p)?;
+                        (Some(pp), Some(leak_box(ps)))
+                    }
+                };
+                plans.push(VariantPlan {
+                    name: vname,
+                    payload: payload_plan,
+                });
+                specs.push(VariantSpec {
+                    name: vname,
+                    doc: vdoc,
+                    payload: payload_spec,
+                });
+            }
+            let leaked = leak_slice(specs);
+            Ok((
+                TypePlan::Enum {
+                    variants: plans,
+                    spec: leaked,
+                },
+                TypeSpec::Enum(leaked),
+            ))
+        }
+        "struct" => {
+            let scope = parse_scope(table)?;
+            let fields_spec = scope.fields_spec;
+            Ok((TypePlan::Struct(scope), TypeSpec::Struct(fields_spec)))
+        }
+        other => Err(schema_err(format!("unknown type kind `{other}`"))),
+    }
+}
+
+fn parse_env_prefix(entry: Option<&Entry>) -> Result<EnvPrefix, Error> {
+    let Some(entry) = entry else {
+        return Ok(EnvPrefix::Auto);
+    };
+    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+        return Ok(EnvPrefix::Auto);
+    }
+    let table = expect_object(entry, "env_prefix")?;
+    match req_str(table, "mode")? {
+        "auto" => Ok(EnvPrefix::Auto),
+        "disabled" => Ok(EnvPrefix::Disabled),
+        "custom" => {
+            let val = req_str(table, "value")?;
+            if val.is_empty() {
+                return Err(schema_err("`env_prefix` custom value must not be empty"));
+            }
+            Ok(EnvPrefix::Custom(leak_str(val)))
+        }
+        other => Err(schema_err(format!("unknown `env_prefix` mode `{other}`"))),
+    }
+}
+
+fn parse_discover(entry: Option<&Entry>) -> Result<Discover, Error> {
+    let Some(entry) = entry else {
+        return Ok(Discover::NONE);
+    };
+    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+        return Ok(Discover::NONE);
+    }
+    let table = expect_object(entry, "discover")?;
+    Ok(Discover {
+        system: opt_bool(table, "system")?.unwrap_or(false),
+        user: opt_bool(table, "user")?.unwrap_or(false),
+        walk_up: opt_bool(table, "walk_up")?.unwrap_or(false),
+        local: opt_bool(table, "local")?.unwrap_or(false),
+    })
+}
+
+fn parse_overrides(raw: Option<&str>) -> Result<OverrideSyntax, Error> {
+    match raw {
+        None | Some("flag") => Ok(OverrideSyntax::Flag),
+        Some("bare") => Ok(OverrideSyntax::Bare),
+        Some("both") => Ok(OverrideSyntax::Both),
+        Some(other) => Err(schema_err(format!(
+            "unknown `overrides` value `{other}` (expected `flag`, `bare`, or `both`)"
+        ))),
+    }
+}
+
+enum MetaFlagSpec {
+    Default,
+    Disabled,
+    Renamed(String),
+}
+
+fn parse_meta_flag(table: &Table, key: &str) -> Result<MetaFlagSpec, Error> {
+    let Some(entry) = table.get(key) else {
+        return Ok(MetaFlagSpec::Default);
+    };
+    match &entry.node {
+        Node::Scalar(Scalar::Null) | Node::Scalar(Scalar::Bool(true)) => Ok(MetaFlagSpec::Default),
+        Node::Scalar(Scalar::Bool(false)) => Ok(MetaFlagSpec::Disabled),
+        Node::Scalar(Scalar::String(s)) => {
+            validate_flag_name(s, key)?;
+            Ok(MetaFlagSpec::Renamed(s.clone()))
+        }
+        _ => Err(schema_err(format!(
+            "`meta.{key}` must be a string, `false`, or `true`"
+        ))),
+    }
+}
+
+fn parse_meta(entry: Option<&Entry>, root_interactive: bool) -> Result<MetaConfig, Error> {
+    let empty = Table::new();
+    let table = match entry {
+        None
+        | Some(Entry {
+            node: Node::Scalar(Scalar::Null),
+            ..
+        }) => &empty,
+        Some(e) => expect_object(e, "meta")?,
+    };
+
+    let prefix: Option<String> = match table.get("prefix") {
+        None
+        | Some(Entry {
+            node: Node::Scalar(Scalar::Null),
+            ..
+        }) => None,
+        Some(Entry {
+            node: Node::Scalar(Scalar::Bool(true)),
+            ..
+        }) => Some("clic".to_owned()),
+        Some(Entry {
+            node: Node::Scalar(Scalar::Bool(false)),
+            ..
+        }) => None,
+        Some(Entry {
+            node: Node::Scalar(Scalar::String(s)),
+            ..
+        }) => {
+            let trimmed = s.trim_end_matches('-');
+            validate_flag_name(trimmed, "meta.prefix")?;
+            Some(trimmed.to_owned())
+        }
+        _ => return Err(schema_err("`meta.prefix` must be a string or boolean")),
+    };
+
+    let prefixed = |base: &str| -> &'static str {
+        match &prefix {
+            Some(p) => leak_str(&format!("{p}-{base}")),
+            None => leak_str(base),
+        }
+    };
+
+    let help = match table.get("help") {
+        None
+        | Some(Entry {
+            node: Node::Scalar(Scalar::Null),
+            ..
+        }) => "help",
+        Some(Entry {
+            node: Node::Scalar(Scalar::Bool(false)),
+            ..
+        }) => {
+            return Err(schema_err(
+                "`meta.help` cannot be disabled; rename it instead",
+            ));
+        }
+        Some(Entry {
+            node: Node::Scalar(Scalar::String(s)),
+            ..
+        }) => {
+            validate_flag_name(s, "meta.help")?;
+            leak_str(s)
+        }
+        _ => return Err(schema_err("`meta.help` must be a flag name string")),
+    };
+    let version = match table.get("version") {
+        None
+        | Some(Entry {
+            node: Node::Scalar(Scalar::Null),
+            ..
+        }) => "version",
+        Some(Entry {
+            node: Node::Scalar(Scalar::Bool(false)),
+            ..
+        }) => {
+            return Err(schema_err(
+                "`meta.version` is controlled by command `version`; rename it instead",
+            ));
+        }
+        Some(Entry {
+            node: Node::Scalar(Scalar::String(s)),
+            ..
+        }) => {
+            validate_flag_name(s, "meta.version")?;
+            leak_str(s)
+        }
+        _ => return Err(schema_err("`meta.version` must be a flag name string")),
+    };
+
+    let short_help = opt_bool(table, "short_help")?.unwrap_or(true);
+    let short_version = opt_bool(table, "short_version")?.unwrap_or(true);
+    let short_config = opt_bool(table, "short_config")?.unwrap_or(true);
+
+    let config = match parse_meta_flag(table, "config")? {
+        MetaFlagSpec::Default => Some("config"),
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => Some(leak_str(&s)),
+    };
+    let no_config = match parse_meta_flag(table, "no_config")? {
+        MetaFlagSpec::Default => Some(prefixed("no-config")),
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => Some(leak_str(&s)),
+    };
+    let unset = match parse_meta_flag(table, "unset")? {
+        MetaFlagSpec::Default => Some(prefixed("unset")),
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => Some(leak_str(&s)),
+    };
+
+    let interactive_spec = parse_meta_flag(table, "interactive")?;
+    let no_interactive_spec = parse_meta_flag(table, "no_interactive")?;
+    let interactive = match &interactive_spec {
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => Some(leak_str(s)),
+        MetaFlagSpec::Default => {
+            if root_interactive || MetaConfig::DEFAULT.interactive.is_some() {
+                Some(prefixed("interactive"))
+            } else {
+                None
+            }
+        }
+    };
+    let no_interactive = match &no_interactive_spec {
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => Some(leak_str(s)),
+        MetaFlagSpec::Default => match &interactive_spec {
+            MetaFlagSpec::Disabled => None,
+            MetaFlagSpec::Renamed(i) => Some(leak_str(&format!("no-{i}"))),
+            MetaFlagSpec::Default => {
+                if root_interactive || MetaConfig::DEFAULT.no_interactive.is_some() {
+                    Some(prefixed("no-interactive"))
+                } else {
+                    None
+                }
+            }
+        },
+    };
+
+    let print_config_spec = parse_meta_flag(table, "print_config")?;
+    let print_default_spec = parse_meta_flag(table, "print_default_config")?;
+    let print_config = match &print_config_spec {
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => Some(leak_str(s)),
+        MetaFlagSpec::Default => Some(prefixed("print-config")),
+    };
+    let print_default_config = match &print_default_spec {
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => Some(leak_str(s)),
+        MetaFlagSpec::Default => match &print_config_spec {
+            MetaFlagSpec::Disabled => None,
+            _ => Some(prefixed("print-default-config")),
+        },
+    };
+
+    let completions = match parse_meta_flag(table, "completions")? {
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => MetaConfig::DEFAULT.completions.map(|_| leak_str(&s)),
+        MetaFlagSpec::Default => MetaConfig::DEFAULT
+            .completions
+            .map(|_| prefixed("completions")),
+    };
+
+    Ok(MetaConfig {
+        help,
+        short_help,
+        version,
+        short_version,
+        config,
+        short_config,
+        no_config,
+        unset,
+        interactive,
+        no_interactive,
+        print_config,
+        print_default_config,
+        completions,
+    })
+}
+
+fn parse_field_env(entry: Option<&Entry>) -> Result<EnvBinding, Error> {
+    let Some(entry) = entry else {
+        return Ok(EnvBinding::Default);
+    };
+    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+        return Ok(EnvBinding::Default);
+    }
+    let table = expect_object(entry, "env")?;
+    match req_str(table, "mode")? {
+        "default" => Ok(EnvBinding::Default),
+        "disabled" => Ok(EnvBinding::Disabled),
+        "custom" => {
+            let val = req_str(table, "value")?;
+            if val.is_empty() {
+                return Err(schema_err("`env` custom name must not be empty"));
+            }
+            Ok(EnvBinding::Custom(leak_str(val)))
+        }
+        other => Err(schema_err(format!("unknown `env` mode `{other}`"))),
+    }
+}
+
+fn parse_source_rule(raw: Option<&str>) -> Result<SourceRule, Error> {
+    match raw {
+        None | Some("any") => Ok(SourceRule::Any),
+        Some("cli_only") => Ok(SourceRule::CliOnly),
+        Some("config_only") => Ok(SourceRule::ConfigOnly),
+        Some("env_only") => Ok(SourceRule::EnvOnly),
+        Some("no_cli") => Ok(SourceRule::NoCli),
+        Some("no_env") => Ok(SourceRule::NoEnv),
+        Some("no_config") => Ok(SourceRule::NoConfig),
+        Some(other) => Err(schema_err(format!("unknown `source` rule `{other}`"))),
+    }
+}
+
+fn parse_prompt_mode(entry: Option<&Entry>) -> Result<PromptMode, Error> {
+    let Some(entry) = entry else {
+        return Ok(PromptMode::Inherit);
+    };
+    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+        return Ok(PromptMode::Inherit);
+    }
+    let table = expect_object(entry, "prompt")?;
+    match req_str(table, "mode")? {
+        "inherit" => Ok(PromptMode::Inherit),
+        "never" => Ok(PromptMode::Never),
+        "always" => Ok(PromptMode::Always(opt_str(table, "label")?.map(leak_str))),
+        other => Err(schema_err(format!("unknown `prompt` mode `{other}`"))),
+    }
+}
+
+fn parse_constraints(entry: Option<&Entry>) -> Result<Vec<Constraint>, Error> {
+    let Some(entry) = entry else {
+        return Ok(Vec::new());
+    };
+    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+        return Ok(Vec::new());
+    }
+    let list = expect_list(entry, "constraints")?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let ctable = expect_object(item, "constraint")?;
+        match req_str(ctable, "kind")? {
+            "min_int" => out.push(Constraint::MinI128(req_i128(ctable, "value")?)),
+            "max_int" => out.push(Constraint::MaxI128(req_i128(ctable, "value")?)),
+            "min_float" => out.push(Constraint::MinF64(req_f64(ctable, "value")?)),
+            "max_float" => out.push(Constraint::MaxF64(req_f64(ctable, "value")?)),
+            "non_empty" => out.push(Constraint::NonEmpty),
+            other => return Err(schema_err(format!("unknown constraint kind `{other}`"))),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_str_list(entry: Option<&Entry>) -> Result<Vec<&'static str>, Error> {
+    let Some(entry) = entry else {
+        return Ok(Vec::new());
+    };
+    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+        return Ok(Vec::new());
+    }
+    let list = expect_list(entry, "string list")?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        match &item.node {
+            Node::Scalar(Scalar::String(s)) => out.push(leak_str(s)),
+            _ => return Err(schema_err("expected string inside string list")),
+        }
+    }
+    Ok(out)
+}
+
+fn validate_flag_name(val: &str, name: &str) -> Result<(), Error> {
+    if val.is_empty()
+        || val.starts_with('-')
+        || val.contains('=')
+        || val.chars().any(char::is_whitespace)
+    {
+        return Err(schema_err(format!(
+            "`{name}` must be a non-empty flag name without leading `-`, `=`, or whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn format_json_default_display(val: &JsonVal) -> Option<String> {
+    match val {
+        JsonVal::Null => None,
+        JsonVal::Bool(b) => Some(b.to_string()),
+        JsonVal::Int(v) => Some(v.to_string()),
+        JsonVal::Uint(v) => Some(v.to_string()),
+        JsonVal::Float(v) => Some(v.to_string()),
+        JsonVal::String(s) => Some(s.clone()),
+        JsonVal::Array(a) if a.is_empty() => Some("[]".to_owned()),
+        JsonVal::Object(o) if o.is_empty() => Some("{}".to_owned()),
+        other => Some(other.to_json_string()),
+    }
+}
+
+/// Converts a parsed JSON [`Node`] directly into an owned [`JsonVal`].
+pub fn node_to_json(node: &Node) -> JsonVal {
+    match node {
+        Node::Scalar(Scalar::Null) => JsonVal::Null,
+        Node::Scalar(Scalar::Bool(b)) => JsonVal::Bool(*b),
+        Node::Scalar(Scalar::Int(v)) => JsonVal::Int(*v),
+        Node::Scalar(Scalar::Uint(v)) => JsonVal::Uint(*v),
+        Node::Scalar(Scalar::Float(v)) => JsonVal::Float(*v),
+        Node::Scalar(Scalar::String(s)) => JsonVal::String(s.clone()),
+        Node::Scalar(Scalar::OsString(s)) => JsonVal::String(s.to_string_lossy().into_owned()),
+        Node::Typed { value, .. } => JsonVal::String(value.clone()),
+        Node::List(items) => JsonVal::Array(items.iter().map(|e| node_to_json(&e.node)).collect()),
+        Node::Table(map) => JsonVal::Object(
+            map.iter()
+                .map(|(k, e)| (k.clone(), node_to_json(&e.node)))
+                .collect(),
+        ),
+        _ => JsonVal::Null,
+    }
+}
+
+pub fn expect_object<'a>(entry: &'a Entry, label: &str) -> Result<&'a Table, Error> {
+    match &entry.node {
+        Node::Table(t) => Ok(t),
+        other => Err(schema_err(format!(
+            "expected JSON object for `{label}`, found {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub fn expect_list<'a>(entry: &'a Entry, label: &str) -> Result<&'a [Entry], Error> {
+    match &entry.node {
+        Node::List(l) => Ok(l.as_slice()),
+        other => Err(schema_err(format!(
+            "expected JSON array for `{label}`, found {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub fn req_str<'a>(table: &'a Table, key: &str) -> Result<&'a str, Error> {
+    opt_str(table, key)?.ok_or_else(|| schema_err(format!("missing required string key `{key}`")))
+}
+
+pub fn opt_str<'a>(table: &'a Table, key: &str) -> Result<Option<&'a str>, Error> {
+    let Some(entry) = table.get(key) else {
+        return Ok(None);
+    };
+    match &entry.node {
+        Node::Scalar(Scalar::Null) => Ok(None),
+        Node::Scalar(Scalar::String(s)) => Ok(Some(s.as_str())),
+        other => Err(schema_err(format!(
+            "expected string for `{key}`, found {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub fn opt_bool(table: &Table, key: &str) -> Result<Option<bool>, Error> {
+    let Some(entry) = table.get(key) else {
+        return Ok(None);
+    };
+    match &entry.node {
+        Node::Scalar(Scalar::Null) => Ok(None),
+        Node::Scalar(Scalar::Bool(b)) => Ok(Some(*b)),
+        other => Err(schema_err(format!(
+            "expected bool for `{key}`, found {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn req_i128(table: &Table, key: &str) -> Result<i128, Error> {
+    let entry = table
+        .get(key)
+        .ok_or_else(|| schema_err(format!("missing integer key `{key}`")))?;
+    match &entry.node {
+        Node::Scalar(Scalar::Int(v)) => Ok(*v),
+        Node::Scalar(Scalar::Uint(v)) => {
+            i128::try_from(*v).map_err(|_| schema_err(format!("integer `{key}` out of i128 range")))
+        }
+        other => Err(schema_err(format!(
+            "expected integer for `{key}`, found {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn req_f64(table: &Table, key: &str) -> Result<f64, Error> {
+    let entry = table
+        .get(key)
+        .ok_or_else(|| schema_err(format!("missing float key `{key}`")))?;
+    match &entry.node {
+        Node::Scalar(Scalar::Float(v)) if v.is_finite() => Ok(*v),
+        Node::Scalar(Scalar::Int(v)) => Ok(*v as f64),
+        Node::Scalar(Scalar::Uint(v)) => Ok(*v as f64),
+        other => Err(schema_err(format!(
+            "expected finite number for `{key}`, found {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub fn schema_err(message: impl Into<String>) -> Error {
+    Error::from_issue(Issue::new(ErrorKind::Usage, message))
+}
+
+fn leak_str(s: &str) -> &'static str {
+    Box::leak(s.to_owned().into_boxed_str())
+}
+
+fn leak_box<T>(val: T) -> &'static T {
+    Box::leak(Box::new(val))
+}
+
+fn leak_slice<T>(vals: Vec<T>) -> &'static [T] {
+    Box::leak(vals.into_boxed_slice())
+}

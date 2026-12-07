@@ -9,7 +9,7 @@ These are the owner's rules. They come before any preference of yours.
 
 ## A library with a scope
 
-- The repository holds one public library (`clic`), with an optional internal proc-macro companion crate (`derive/` -> `clic-derive`) re-exported through `clic`. It holds no logic that belongs to another scope.
+- The repository holds one core Rust library (`clic`), its internal proc-macro companion crate (`derive/` -> `clic-derive`) re-exported through `clic`, and its language bindings (`ffi/` -> `clic-ffi`, `python/`, `mojo/`) driven by `clic`. It holds no logic that belongs to another scope.
 - It knows nothing of the projects that use it, and names none: not in its code, its comments, its messages, its README or its examples.
 - Each file states its scope at its top, and holds nothing that belongs to another file's scope.
 - It is a generic solution to its problem. Do not assume it has one user: when it can offer everything its mechanism allows, it does.

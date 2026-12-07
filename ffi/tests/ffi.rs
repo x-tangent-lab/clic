@@ -1,0 +1,469 @@
+//! Integration tests for `clic-ffi`: Rust JSON API (`run_json`,
+//! `validate_json`) and raw C-ABI symbols (`clic_run`, `clic_validate`,
+//! `clic_free`).
+
+#![cfg(feature = "json")]
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clic::format::ConfigFormat;
+use clic::format::json::JsonFormat;
+use clic::tree::{Node, Origin, Scalar, Table};
+use clic_ffi::{
+    ABI_VERSION, ClicHooks, ClicWriteResult, clic_abi_version, clic_free, clic_run,
+    clic_run_with_hooks, clic_validate, clic_validate_with_hooks, run_json, validate_json,
+};
+
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("clic-ffi-{label}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn parse_json(text: &str) -> Table {
+    let origin = Origin::file("<resp>", PathBuf::new(), text.to_owned());
+    JsonFormat.parse(&origin, text).unwrap()
+}
+
+fn str_field<'a>(t: &'a Table, k: &str) -> &'a str {
+    match &t[k].node {
+        Node::Scalar(Scalar::String(s)) => s.as_str(),
+        other => panic!("expected string at `{k}`, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "toml")]
+const SVC_SCHEMA: &str = r#"{
+    "name": "svc",
+    "version": "1.0.0",
+    "about": "FFI test service.",
+    "discover": { "local": true },
+    "meta": { "prefix": "clic", "unset": "clear" },
+    "fields": [
+        { "name": "verbosity", "pack": "verbosity" },
+        { "name": "color", "pack": "color" },
+        {
+            "name": "token",
+            "type": { "kind": "secret", "inner": { "kind": "string" } },
+            "env": { "mode": "custom", "value": "API_TOKEN" },
+            "doc": "API access token"
+        },
+        {
+            "name": "unset",
+            "type": { "kind": "optional", "inner": { "kind": "string" } },
+            "doc": "User field freed by meta.unset rename"
+        }
+    ],
+    "subcommands": [
+        {
+            "name": "serve",
+            "about": "Run server",
+            "fields": [
+                {
+                    "name": "port",
+                    "short": "p",
+                    "type": { "kind": "int", "bits": "u16" },
+                    "has_default": true,
+                    "default_value": 8080,
+                    "constraints": [
+                        { "kind": "min_int", "value": 1 },
+                        { "kind": "max_int", "value": 65535 }
+                    ]
+                },
+                {
+                    "name": "routes",
+                    "type": {
+                        "kind": "map",
+                        "inner": {
+                            "kind": "struct",
+                            "fields": [
+                                { "name": "target", "type": { "kind": "string" }, "constraints": [{ "kind": "non_empty" }] },
+                                { "name": "tls", "type": { "kind": "bool" } }
+                            ]
+                        }
+                    },
+                    "has_default": true,
+                    "default_value": {}
+                }
+            ]
+        },
+        { "name": "status", "about": "Check status" }
+    ],
+    "subcommand_required": true
+}"#;
+
+#[cfg(feature = "toml")]
+#[test]
+fn ffi_runs_full_pipeline_packs_secrets_meta_renames_and_print_config() {
+    {
+        let dir = temp_dir("full");
+        fs::write(
+            dir.join("svc.toml"),
+            "[serve]\nport = 7000\n[serve.routes.web]\ntarget = \"127.0.0.1:80\"\n[serve.routes.old]\ntarget = \"127.0.0.1:1\"\n",
+        )
+        .unwrap();
+
+        let req = format!(
+            r#"{{
+                "schema": {SVC_SCHEMA},
+                "args": ["-vv", "--color", "always", "--unset", "draft", "serve", "--routes.web.tls=true", "--clear", "routes.old"],
+                "env": [["API_TOKEN", "top-secret"], ["SVC_SERVE__ROUTES__API__TARGET", "127.0.0.1:9000"], ["SVC_SERVE__PROT", "1"]],
+                "cwd": {:?}
+            }}"#,
+            dir.to_string_lossy()
+        );
+        let resp = parse_json(&run_json(&req));
+        assert_eq!(str_field(&resp, "status"), "run");
+
+        let Node::Table(values) = &resp["values"].node else {
+            panic!("expected values object");
+        };
+        assert_eq!(str_field(values, "verbosity"), "debug");
+        assert_eq!(str_field(values, "color"), "always");
+        assert_eq!(str_field(values, "token"), "top-secret");
+        assert_eq!(str_field(values, "unset"), "draft");
+
+        let Node::Table(serve) = &values["serve"].node else {
+            panic!("expected serve object");
+        };
+        assert_eq!(serve["port"].node, Node::Scalar(Scalar::Int(7000)));
+        let Node::Table(routes) = &serve["routes"].node else {
+            panic!("expected routes object");
+        };
+        assert!(!routes.contains_key("old"));
+        assert!(routes.contains_key("api"));
+        let Node::Table(web) = &routes["web"].node else {
+            panic!("expected web route");
+        };
+        assert_eq!(web["tls"].node, Node::Scalar(Scalar::Bool(true)));
+
+        let Node::List(warnings) = &resp["warnings"].node else {
+            panic!("expected warnings list");
+        };
+        assert_eq!(warnings.len(), 1);
+
+        // `--clic-print-config` exits cleanly with redacted secret.
+        let print_req = format!(
+            r#"{{
+                "schema": {SVC_SCHEMA},
+                "args": ["--clic-print-config", "serve"],
+                "env": [["API_TOKEN", "top-secret"]],
+                "cwd": {:?}
+            }}"#,
+            dir.to_string_lossy()
+        );
+        let print_resp = parse_json(&run_json(&print_req));
+        assert_eq!(str_field(&print_resp, "status"), "exit");
+        assert_eq!(print_resp["code"].node, Node::Scalar(Scalar::Int(0)));
+        let stdout = str_field(&print_resp, "stdout");
+        assert!(stdout.contains("token = \"<redacted>\""), "{stdout}");
+        assert!(!stdout.contains("top-secret"), "{stdout}");
+
+        // Secret passed via CLI is refused and does not leak in diagnostics.
+        let bad_secret = format!(
+            r#"{{
+                "schema": {SVC_SCHEMA},
+                "args": ["--token=LEAKED_SECRET", "status"],
+                "env": [],
+                "cwd": {:?}
+            }}"#,
+            dir.to_string_lossy()
+        );
+        let err = parse_json(&run_json(&bad_secret));
+        assert_eq!(str_field(&err, "status"), "error");
+        assert_eq!(str_field(&err, "kind"), "operation");
+        assert!(!str_field(&err, "message").contains("LEAKED_SECRET"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn ffi_supports_bare_overrides_mock_prompts_validate_and_raw_c_abi() {
+    let bare_schema = r#"{
+        "name": "kv",
+        "overrides": "bare",
+        "interactive": true,
+        "fields": [
+            {
+                "name": "port",
+                "type": { "kind": "int", "bits": "u16" },
+                "constraints": [{ "kind": "min_int", "value": 1 }, { "kind": "max_int", "value": 65535 }]
+            },
+            {
+                "name": "unset",
+                "type": { "kind": "optional", "inner": { "kind": "string" } }
+            },
+            {
+                "name": "alpha",
+                "type": { "kind": "optional", "inner": { "kind": "string" } },
+                "conflicts_with": ["beta"]
+            },
+            {
+                "name": "beta",
+                "type": { "kind": "optional", "inner": { "kind": "string" } }
+            }
+        ]
+    }"#;
+
+    // 1. Bare mode + mock prompt re-prompting on out-of-range value.
+    let run_req = format!(
+        r#"{{
+            "schema": {bare_schema},
+            "args": ["unset=kept"],
+            "env": [],
+            "mock_prompts": ["0", "8080"]
+        }}"#
+    );
+    let c_in = CString::new(run_req).unwrap();
+    let c_out = unsafe { clic_run(c_in.as_ptr()) };
+    let text = unsafe { CStr::from_ptr(c_out) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(c_out) };
+
+    let resp = parse_json(&text);
+    assert_eq!(str_field(&resp, "status"), "run", "{text}");
+    let Node::Table(values) = &resp["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(values["port"].node, Node::Scalar(Scalar::Int(8080)));
+    assert_eq!(str_field(values, "unset"), "kept");
+
+    // 2. Direct `clic_validate` collects constraint and conflict errors.
+    let val_req = format!(
+        r#"{{
+            "schema": {bare_schema},
+            "values": {{ "port": 0, "unset": null, "alpha": "a", "beta": "b" }}
+        }}"#
+    );
+    let c_val_in = CString::new(val_req).unwrap();
+    let c_val_out = unsafe { clic_validate(c_val_in.as_ptr()) };
+    let val_text = unsafe { CStr::from_ptr(c_val_out) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(c_val_out) };
+
+    let val_resp = parse_json(&val_text);
+    assert_eq!(str_field(&val_resp, "status"), "error", "{val_text}");
+    assert_eq!(str_field(&val_resp, "kind"), "validation");
+    let msg = str_field(&val_resp, "message");
+    assert!(msg.contains("at least 1"), "{msg}");
+    assert!(
+        msg.contains("`alpha` cannot be used together with `beta`"),
+        "{msg}"
+    );
+
+    // 3. Valid direct payload passes `validate_json`.
+    let ok_req = format!(
+        r#"{{
+            "schema": {bare_schema},
+            "values": {{ "port": 8080, "unset": null, "alpha": "a", "beta": null }}
+        }}"#
+    );
+    let ok_resp = parse_json(&validate_json(&ok_req));
+    assert_eq!(str_field(&ok_resp, "status"), "ok");
+    assert_eq!(clic_abi_version(), ABI_VERSION);
+
+    // 4. Direct validation rejects invalid unit enum variants without leaking secrets.
+    let enum_schema = r#"{
+        "name": "e",
+        "fields": [
+            { "name": "pin", "type": { "kind": "secret", "inner": { "kind": "int", "bits": "i64" } }, "constraints": [{ "kind": "min_int", "value": 100 }] },
+            { "name": "mode", "type": { "kind": "enum", "variants": [{ "name": "fast" }, { "name": "safe" }] } }
+        ]
+    }"#;
+    let enum_val =
+        format!(r#"{{ "schema": {enum_schema}, "values": {{ "pin": 42, "mode": "fas" }} }}"#);
+    let enum_resp = parse_json(&validate_json(&enum_val));
+    assert_eq!(str_field(&enum_resp, "status"), "error");
+    let emsg = str_field(&enum_resp, "message");
+    assert!(emsg.contains("did you mean `fast`"), "{emsg}");
+    assert!(
+        !emsg.contains("42"),
+        "secret leaked in validate error: {emsg}"
+    );
+    assert!(!emsg.contains("\"schema\""), "raw FFI JSON leaked: {emsg}");
+
+    // 5. `use_process_env: true` reads directly from the host process environment.
+    if let Ok(expected_path) = std::env::var("PATH") {
+        let env_req = r#"{
+            "schema": {
+                "name": "procenv",
+                "fields": [
+                    { "name": "sys_path", "type": { "kind": "string" }, "env": { "mode": "custom", "value": "PATH" } }
+                ]
+            },
+            "args": [],
+            "use_process_env": true
+        }"#;
+        let env_resp = parse_json(&run_json(env_req));
+        assert_eq!(str_field(&env_resp, "status"), "run", "{env_resp:?}");
+        let Node::Table(vals) = &env_resp["values"].node else {
+            panic!("expected values");
+        };
+        assert_eq!(str_field(vals, "sys_path"), expected_path);
+    }
+}
+
+#[test]
+fn ffi_hooks_support_custom_format_custom_prompter_and_live_validators() {
+    struct HookState {
+        answers: std::collections::VecDeque<String>,
+        reported_errors: Vec<String>,
+    }
+
+    unsafe extern "C" fn prompt_cb(
+        user_data: *mut c_void,
+        req_json: *const c_char,
+        write_res: ClicWriteResult,
+        rust_ctx: *mut c_void,
+    ) {
+        let state = unsafe { &mut *(user_data as *mut HookState) };
+        let req = parse_json(unsafe { CStr::from_ptr(req_json) }.to_str().unwrap());
+        let resp = match str_field(&req, "op") {
+            "is_interactive" => r#"{"ok":true}"#.to_owned(),
+            "prompt_line" | "prompt_secret" => match state.answers.pop_front() {
+                Some(ans) => format!(r#"{{"ok":{ans:?}}}"#),
+                None => r#"{"ok":null}"#.to_owned(),
+            },
+            "report_error" => {
+                state
+                    .reported_errors
+                    .push(str_field(&req, "message").to_owned());
+                "{}".to_owned()
+            }
+            _ => "{}".to_owned(),
+        };
+        unsafe { write_res(rust_ctx, resp.as_ptr().cast::<c_char>(), resp.len()) };
+    }
+
+    unsafe extern "C" fn format_cb(
+        _user_data: *mut c_void,
+        req_json: *const c_char,
+        write_res: ClicWriteResult,
+        rust_ctx: *mut c_void,
+    ) {
+        let req = parse_json(unsafe { CStr::from_ptr(req_json) }.to_str().unwrap());
+        let text = str_field(&req, "text");
+        let mut entries = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            if let Some((k, v)) = line.split_once('=') {
+                entries.push(format!("{:?}:{:?}", k.trim(), v.trim()));
+            }
+        }
+        let resp = format!(r#"{{"ok":{{{}}}}}"#, entries.join(","));
+        unsafe { write_res(rust_ctx, resp.as_ptr().cast::<c_char>(), resp.len()) };
+    }
+
+    unsafe extern "C" fn validate_cb(
+        _user_data: *mut c_void,
+        req_json: *const c_char,
+        write_res: ClicWriteResult,
+        rust_ctx: *mut c_void,
+    ) {
+        let req = parse_json(unsafe { CStr::from_ptr(req_json) }.to_str().unwrap());
+        let resp = match (str_field(&req, "id"), &req["value"].node) {
+            ("even", Node::Scalar(Scalar::Int(n))) if n % 2 != 0 => {
+                format!(r#"{{"err":"{n} must be even"}}"#)
+            }
+            _ => r#"{"ok":true}"#.to_owned(),
+        };
+        unsafe { write_res(rust_ctx, resp.as_ptr().cast::<c_char>(), resp.len()) };
+    }
+
+    let dir = temp_dir("hooks");
+    let sub = dir.join("cfg");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("app.kv"), "root = public\n").unwrap();
+
+    let schema = r#"{
+        "name": "hooked",
+        "interactive": true,
+        "fields": [
+            { "name": "root", "type": { "kind": "path" } },
+            {
+                "name": "workers",
+                "type": { "kind": "int", "bits": "i64" },
+                "constraints": [{ "kind": "min_int", "value": 2 }, { "kind": "max_int", "value": 16 }],
+                "validator": "even"
+            },
+            { "name": "token", "type": { "kind": "secret", "inner": { "kind": "string" } } }
+        ]
+    }"#;
+
+    let mut state = HookState {
+        answers: ["99", "5", "4", "s3cr3t"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        reported_errors: Vec::new(),
+    };
+    let hooks = ClicHooks {
+        user_data: (&mut state as *mut HookState).cast::<c_void>(),
+        prompt_cb: Some(prompt_cb),
+        format_cb: Some(format_cb),
+        validate_cb: Some(validate_cb),
+    };
+
+    let req = format!(
+        r#"{{
+            "schema": {schema},
+            "args": ["-c", "cfg/app.kv"],
+            "env": [],
+            "cwd": {:?},
+            "custom_formats": [{{ "id": "kv", "extensions": ["kv"] }}],
+            "custom_prompter": true
+        }}"#,
+        dir.to_string_lossy()
+    );
+    let c_in = CString::new(req).unwrap();
+    let c_out = unsafe { clic_run_with_hooks(c_in.as_ptr(), &hooks) };
+    let text = unsafe { CStr::from_ptr(c_out) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(c_out) };
+
+    let resp = parse_json(&text);
+    assert_eq!(str_field(&resp, "status"), "run", "{text}");
+    let Node::Table(values) = &resp["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(
+        str_field(values, "root"),
+        sub.join("public").to_string_lossy()
+    );
+    assert_eq!(values["workers"].node, Node::Scalar(Scalar::Int(4)));
+    assert_eq!(str_field(values, "token"), "s3cr3t");
+    assert_eq!(state.reported_errors.len(), 2);
+    assert!(state.reported_errors[0].contains("at most 16"));
+    assert!(state.reported_errors[1].contains("5 must be even"));
+
+    // Direct `clic_validate_with_hooks` also invokes the host validator callback.
+    let val_req = format!(
+        r#"{{ "schema": {schema}, "values": {{ "root": "/tmp", "workers": 7, "token": "ok" }} }}"#
+    );
+    let c_val = CString::new(val_req).unwrap();
+    let c_val_out = unsafe { clic_validate_with_hooks(c_val.as_ptr(), &hooks) };
+    let val_text = unsafe { CStr::from_ptr(c_val_out) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(c_val_out) };
+
+    let val_resp = parse_json(&val_text);
+    assert_eq!(str_field(&val_resp, "status"), "error", "{val_text}");
+    assert!(str_field(&val_resp, "message").contains("7 must be even"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
