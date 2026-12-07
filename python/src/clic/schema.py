@@ -8,7 +8,7 @@ from enum import Enum
 import inspect
 import pathlib
 import types
-from typing import Annotated, Any, Callable, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Callable, Sequence, Union, get_args, get_origin, get_type_hints
 
 from .types import (
     Color,
@@ -18,6 +18,7 @@ from .types import (
     Meta,
     Opt,
     Path,
+    Remap,
     Secret,
     Verbosity,
     Written,
@@ -125,6 +126,9 @@ def build_command_schema(
     about: str | None,
     env_prefix: str | None,
     no_env: bool,
+    no_cli: bool = False,
+    no_config: bool = False,
+    remaps: Sequence[Remap] = (),
     strict_env: bool,
     discover: Discover | tuple[str, ...] | list[str] | None,
     config_name: str | None,
@@ -143,10 +147,10 @@ def build_command_schema(
     cmd_name = name if name is not None else to_kebab_case(cls.__name__)
     cmd_about = about if about is not None else clean_class_doc(cls)
 
-    if no_env:
-        env_prefix_schema: dict[str, Any] = {"mode": "disabled"}
-    elif env_prefix is not None:
-        env_prefix_schema = {"mode": "custom", "value": env_prefix}
+    if env_prefix is not None:
+        env_prefix_schema: dict[str, Any] = {"mode": "custom", "value": env_prefix}
+    elif no_env:
+        env_prefix_schema = {"mode": "disabled"}
     else:
         env_prefix_schema = {"mode": "auto"}
 
@@ -164,6 +168,14 @@ def build_command_schema(
         "subcommands": scope_schema["subcommands"],
         "subcommand_required": scope_schema["subcommand_required"],
     }
+    if no_cli:
+        schema["no_cli"] = True
+    if no_config:
+        schema["no_config"] = True
+    if no_env:
+        schema["no_env"] = True
+    if remaps:
+        schema["remaps"] = [r.to_schema() for r in remaps]
     if version is not None:
         schema["version"] = version
     if config_name is not None:
@@ -249,16 +261,23 @@ def _build_scope(
                 sub_schema, sub_plan = _build_scope(
                     sub_cls, localns=localns, validators=validators
                 )
-                schema_subcommands.append(
-                    {
-                        "name": cli_name,
-                        "config_key": config_key,
-                        "about": clean_class_doc(sub_cls),
-                        "fields": sub_schema["fields"],
-                        "subcommands": sub_schema["subcommands"],
-                        "subcommand_required": sub_schema["subcommand_required"],
-                    }
-                )
+                sub_entry: dict[str, Any] = {
+                    "name": cli_name,
+                    "config_key": config_key,
+                    "about": clean_class_doc(sub_cls),
+                    "fields": sub_schema["fields"],
+                    "subcommands": sub_schema["subcommands"],
+                    "subcommand_required": sub_schema["subcommand_required"],
+                }
+                if sub_schema.get("no_cli"):
+                    sub_entry["no_cli"] = True
+                if sub_schema.get("no_config"):
+                    sub_entry["no_config"] = True
+                if sub_schema.get("no_env"):
+                    sub_entry["no_env"] = True
+                if sub_schema.get("remaps"):
+                    sub_entry["remaps"] = sub_schema["remaps"]
+                schema_subcommands.append(sub_entry)
                 subcommand_variants.append(
                     SubcommandVariant(
                         cli_name=cli_name,
@@ -282,7 +301,17 @@ def _build_scope(
                 if base_tp is Color
                 else "format"
             )
-            schema_fields.append({"name": f.name, "pack": pack_kind})
+            pack_schema: dict[str, Any] = {"name": f.name, "pack": pack_kind}
+            pack_source = _resolve_source_rule(f.name, opt_meta)
+            if pack_source != "any":
+                pack_schema["source"] = pack_source
+            if opt_meta.cli:
+                pack_schema["opt_in_cli"] = True
+            if opt_meta.config:
+                pack_schema["opt_in_config"] = True
+            if opt_meta.env is True:
+                pack_schema["opt_in_env"] = True
+            schema_fields.append(pack_schema)
             pack_bindings.append(PackBinding(f.name, pack_kind))
             continue
 
@@ -295,7 +324,22 @@ def _build_scope(
                     raise ValueError(
                         f"cannot flatten dataclass `{base_tp.__name__}` containing a subcommand"
                     )
-                schema_fields.extend(sub_schema["fields"])
+                flat_source = _resolve_source_rule(f.name, opt_meta)
+                for sub_f in sub_schema["fields"]:
+                    copied = dict(sub_f)
+                    if flat_source != "any":
+                        copied["source"] = _intersect_source_rules(
+                            copied.get("source", "any"), flat_source
+                        )
+                    if opt_meta.no_env:
+                        copied["env"] = {"mode": "disabled"}
+                    if opt_meta.cli:
+                        copied["opt_in_cli"] = True
+                    if opt_meta.config:
+                        copied["opt_in_config"] = True
+                    if opt_meta.env is True:
+                        copied["opt_in_env"] = True
+                    schema_fields.append(copied)
                 flattened_bindings.append(FlattenedBinding(f.name, sub_plan))
                 continue
             raise TypeError(
@@ -327,12 +371,33 @@ def _build_scope(
             f_schema["has_default"] = True
             f_schema["default_value"] = serialize_value(type_plan, raw_def)
 
-        if opt_meta.env is not None and opt_meta.no_env:
-            raise ValueError(f"field `{f.name}` cannot combine `env` and `no_env`")
-        if opt_meta.no_env:
-            f_schema["env"] = {"mode": "disabled"}
-        elif opt_meta.env is not None:
+        if opt_meta.env is True:
+            if opt_meta.no_env or opt_meta.cli_only or opt_meta.config_only:
+                raise ValueError(
+                    f"field `{f.name}` cannot combine `env=True` with `no_env`, `cli_only`, or `config_only`"
+                )
+            f_schema["opt_in_env"] = True
+        elif isinstance(opt_meta.env, str):
+            if opt_meta.no_env or opt_meta.cli_only or opt_meta.config_only:
+                raise ValueError(
+                    f"field `{f.name}` cannot combine `env=...` with `no_env`, `cli_only`, or `config_only`"
+                )
             f_schema["env"] = {"mode": "custom", "value": opt_meta.env}
+        elif opt_meta.no_env:
+            f_schema["env"] = {"mode": "disabled"}
+
+        if opt_meta.cli:
+            if opt_meta.no_cli or opt_meta.config_only or opt_meta.env_only:
+                raise ValueError(
+                    f"field `{f.name}` cannot combine `cli=True` with `no_cli`, `config_only`, or `env_only`"
+                )
+            f_schema["opt_in_cli"] = True
+        if opt_meta.config:
+            if opt_meta.no_config or opt_meta.cli_only or opt_meta.env_only:
+                raise ValueError(
+                    f"field `{f.name}` cannot combine `config=True` with `no_config`, `cli_only`, or `env_only`"
+                )
+            f_schema["opt_in_config"] = True
 
         source = _resolve_source_rule(f.name, opt_meta)
         if source != "any":
@@ -380,11 +445,20 @@ def _build_scope(
             )
         )
 
-    scope_schema = {
+    scope_schema: dict[str, Any] = {
         "fields": schema_fields,
         "subcommands": schema_subcommands,
         "subcommand_required": subcommand_attr is not None and not subcommand_optional,
     }
+    if getattr(cls, "__clic_no_cli__", False):
+        scope_schema["no_cli"] = True
+    if getattr(cls, "__clic_no_config__", False):
+        scope_schema["no_config"] = True
+    if getattr(cls, "__clic_no_env__", False):
+        scope_schema["no_env"] = True
+    cls_remaps = getattr(cls, "__clic_remaps__", ())
+    if cls_remaps:
+        scope_schema["remaps"] = [r.to_schema() for r in cls_remaps]
     scope_plan = ScopePlan(
         cls=cls,
         fields=tuple(field_bindings),
@@ -397,25 +471,78 @@ def _build_scope(
     return scope_schema, scope_plan
 
 
-def _resolve_source_rule(field_name: str, opt_meta: Opt) -> str:
-    chosen: list[str] = []
-    if opt_meta.cli_only:
-        chosen.append("cli_only")
-    if opt_meta.config_only:
-        chosen.append("config_only")
-    if opt_meta.env_only:
-        chosen.append("env_only")
-    if opt_meta.no_cli:
-        chosen.append("no_cli")
-    if opt_meta.no_config:
-        chosen.append("no_config")
-    if opt_meta.no_env and not chosen:
-        chosen.append("no_env")
-    elif opt_meta.no_env and "env_only" in chosen:
-        raise ValueError(f"field `{field_name}` cannot combine `no_env` and `env_only`")
-    if len(chosen) > 1:
-        raise ValueError(f"conflicting source rules on field `{field_name}`: {chosen}")
-    return chosen[0] if chosen else "any"
+def _source_flags(rule: str | dict[str, bool]) -> tuple[bool, bool, bool, bool]:
+    if isinstance(rule, dict):
+        return (
+            bool(rule.get("cli", True)),
+            bool(rule.get("config", True)),
+            bool(rule.get("env", True)),
+            bool(rule.get("prompt", True)),
+        )
+    mapping = {
+        "any": (True, True, True, True),
+        "cli_only": (True, False, False, False),
+        "config_only": (False, True, False, False),
+        "env_only": (False, False, True, False),
+        "no_cli": (False, True, True, True),
+        "no_env": (True, True, False, True),
+        "no_config": (True, False, True, True),
+    }
+    return mapping[rule]
+
+
+def _encode_source_flags(
+    cli: bool, config: bool, env: bool, prompt: bool
+) -> str | dict[str, bool]:
+    named = {
+        (True, True, True, True): "any",
+        (True, False, False, False): "cli_only",
+        (False, True, False, False): "config_only",
+        (False, False, True, False): "env_only",
+        (False, True, True, True): "no_cli",
+        (True, True, False, True): "no_env",
+        (True, False, True, True): "no_config",
+    }
+    key = (cli, config, env, prompt)
+    if key in named:
+        return named[key]
+    return {"cli": cli, "config": config, "env": env, "prompt": prompt}
+
+
+def _intersect_source_rules(
+    a: str | dict[str, bool], b: str | dict[str, bool]
+) -> str | dict[str, bool]:
+    c1, f1, e1, p1 = _source_flags(a)
+    c2, f2, e2, p2 = _source_flags(b)
+    return _encode_source_flags(c1 and c2, f1 and f2, e1 and e2, p1 and p2)
+
+
+def _resolve_source_rule(field_name: str, opt_meta: Opt) -> str | dict[str, bool]:
+    only = [
+        name
+        for name, enabled in (
+            ("cli_only", opt_meta.cli_only),
+            ("config_only", opt_meta.config_only),
+            ("env_only", opt_meta.env_only),
+        )
+        if enabled
+    ]
+    if len(only) > 1:
+        raise ValueError(f"conflicting source rules on field `{field_name}`: {only}")
+    if only:
+        kind = only[0]
+        if kind == "cli_only" and opt_meta.no_cli:
+            raise ValueError(f"field `{field_name}` cannot combine `cli_only` and `no_cli`")
+        if kind == "config_only" and opt_meta.no_config:
+            raise ValueError(f"field `{field_name}` cannot combine `config_only` and `no_config`")
+        if kind == "env_only" and opt_meta.no_env:
+            raise ValueError(f"field `{field_name}` cannot combine `env_only` and `no_env`")
+        return kind
+    cli = not opt_meta.no_cli
+    config = not opt_meta.no_config
+    env = not opt_meta.no_env
+    prompt = not opt_meta.no_prompt
+    return _encode_source_flags(cli, config, env, prompt)
 
 
 def _extract_subcommand_classes(
@@ -652,8 +779,15 @@ def _build_type(
             raise TypeError(
                 f"nested table dataclass `{tp.__name__}` cannot declare a subcommand"
             )
+        struct_obj: dict[str, Any] = {"kind": "struct", "fields": sub_schema["fields"]}
+        if sub_schema.get("no_cli"):
+            struct_obj["no_cli"] = True
+        if sub_schema.get("no_config"):
+            struct_obj["no_config"] = True
+        if sub_schema.get("no_env"):
+            struct_obj["no_env"] = True
         return (
-            {"kind": "struct", "fields": sub_schema["fields"]},
+            struct_obj,
             TypePlan(kind="struct", py_type=tp, struct_plan=sub_plan),
         )
 
