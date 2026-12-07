@@ -1,6 +1,69 @@
 //! Root [`Clic`] trait, [`ParseOptions`], and the unified layering pipeline
 //! combining auto-discovered config files, explicit config files, environment
-//! variables, and CLI arguments.
+//! variables, CLI arguments, and optional interactive prompts.
+//!
+//! # Layer precedence (lowest -> highest)
+//!
+//! 1. Schema defaults (`#[clic(default)]`, `#[clic(default = ...)]`, and
+//!    implicit defaults on `Option<T>`, `bool`, and standard option packs)
+//! 2. Auto-discovered config files (opt-in via `#[clic(discover(...))]`,
+//!    skipped when `--no-config` is passed): `system` -> `user` -> `walk_up` ->
+//!    `local`
+//! 3. Explicit config files: `<PREFIX>_CONFIG` environment variable, then
+//!    `-c` / `--config` CLI flags in order
+//! 4. Environment variables (`<PREFIX>_*` and explicit `#[clic(env = "...")]`)
+//! 5. CLI arguments (flags, dotted nested overrides, positionals, `--unset`)
+//!    applied left-to-right
+//! 6. Interactive prompts (TTY-only, when active) for remaining missing fields
+//!
+//! # Entrypoints
+//!
+//! - [`Clic::parse`] / [`Clic::parse_details`] read `std::env::args_os()` and
+//!   `std::env::vars_os()`, print warnings or diagnostics to `stderr`, handle
+//!   meta-actions (`--help`, `--version`, etc.) on `stdout`, and exit with
+//!   standardized [`crate::exit`] codes.
+//! - [`Clic::parse_from`] / [`Clic::parse_with`] are pure and non-exiting for
+//!   libraries and tests, returning `Result<`[`Outcome`]`<Self>, `[`Error`]`>`.
+//! - [`Clic::validate`] runs all declarative constraints (`min`, `max`,
+//!   `non_empty`), custom `validate` callbacks, and cross-field relations
+//!   (`conflicts_with`, `requires`) recursively on a directly instantiated
+//!   Rust struct.
+//!
+//! ```rust
+//! # #[cfg(feature = "derive")]
+//! # fn main() {
+//! use clic::{Clic, Outcome, ParseOptions};
+//!
+//! #[derive(Debug, PartialEq, Clic)]
+//! #[clic(name = "app", version = "1.0.0")]
+//! struct App {
+//!     #[clic(short = 'p', default = 8080, min = 1, max = 65535)]
+//!     port: u16,
+//! }
+//!
+//! // Pure parsing via `parse_from`: env overrides defaults, CLI overrides env.
+//! let Outcome::Run(parsed) = App::parse_from(["--port", "9090"], [("APP_PORT", "7000")]).unwrap()
+//! else {
+//!     panic!("expected Run");
+//! };
+//! assert_eq!(parsed.value.port, 9090);
+//!
+//! // Direct Rust instantiation can run the same field checkers via `.validate()`.
+//! assert!(App { port: 8080 }.validate().is_ok());
+//! assert!(App { port: 0 }.validate().is_err());
+//!
+//! // Meta-actions return `Outcome::Exit` instead of terminating the process.
+//! let Outcome::Exit { stdout, code } =
+//!     App::parse_with(["--version"], Vec::<(&str, &str)>::new(), ParseOptions::new()).unwrap()
+//! else {
+//!     panic!("expected Exit");
+//! };
+//! assert_eq!(code, 0);
+//! assert_eq!(stdout, "app 1.0.0\n");
+//! # }
+//! # #[cfg(not(feature = "derive"))]
+//! # fn main() {}
+//! ```
 
 use std::env;
 use std::ffi::OsString;
@@ -12,27 +75,23 @@ use crate::cli::{MetaAction, apply_cli_ops, parse_args};
 use crate::env::parse_env;
 use crate::error::{Error, ErrorKind, Issue, exit};
 use crate::format::{ConfigFormat, FormatRegistry, discover_files_in};
-use crate::prompt::{NoPrompt, Prompter, prompt_missing};
+use crate::prompt::{NoPrompt, Prompter, prompt_missing_with_hook};
 use crate::render::{
     render_completions, render_help, render_print_config, render_print_default_config,
     render_version,
 };
 use crate::schema::CommandSpec;
-use crate::tree::{Table, lay, validate_no_table_in_list};
-use crate::value::ReadCtx;
+use crate::tree::{Entry, Node, SourceKind, Table, lay, validate_no_table_in_list};
+use crate::value::{ReadCtx, Value};
 use crate::{Outcome, Parsed};
 
-/// Options controlling pure parsing via [`Clic::parse_with`].
+/// Options controlling parsing via [`Clic::parse_with`],
+/// [`Clic::parse_with_options`], and [`Clic::parse_details_with`].
 pub struct ParseOptions {
-    /// Registered configuration file formats (defaults to enabled built-ins).
-    pub formats: FormatRegistry,
-    /// Working directory used to resolve relative paths and local discovery.
-    /// When `None`, falls back to [`std::env::current_dir`].
-    pub cwd: Option<PathBuf>,
-    /// System configuration directory root (defaults to `/etc`).
-    pub system_config_dir: Option<PathBuf>,
-    /// Interactive prompter (defaults to [`NoPrompt`] in pure entrypoints).
-    pub prompter: Box<dyn Prompter>,
+    formats: FormatRegistry,
+    cwd: Option<PathBuf>,
+    system_config_dir: Option<PathBuf>,
+    prompter: Option<Box<dyn Prompter>>,
 }
 
 impl Default for ParseOptions {
@@ -41,7 +100,7 @@ impl Default for ParseOptions {
             formats: FormatRegistry::defaults(),
             cwd: None,
             system_config_dir: None,
-            prompter: Box::new(NoPrompt),
+            prompter: None,
         }
     }
 }
@@ -78,23 +137,56 @@ impl ParseOptions {
 
     /// Injects a custom [`Prompter`] for interactive missing-field prompts.
     pub fn with_prompter(mut self, prompter: impl Prompter + 'static) -> Self {
-        self.prompter = Box::new(prompter);
+        self.prompter = Some(Box::new(prompter));
         self
+    }
+
+    /// Registered configuration file formats.
+    pub fn formats(&self) -> &FormatRegistry {
+        &self.formats
+    }
+
+    /// Explicit working directory override, if set.
+    pub fn cwd(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
+
+    /// Explicit system config directory override, if set.
+    pub fn system_config_dir(&self) -> Option<&Path> {
+        self.system_config_dir.as_deref()
     }
 }
 
 /// Root command interface implemented by `#[derive(Clic)]` structs.
 ///
 /// Provides zero-boilerplate process entrypoints ([`Clic::parse`],
-/// [`Clic::parse_details`]) alongside pure, testable library entrypoints
+/// [`Clic::parse_details`], [`Clic::parse_with_options`],
+/// [`Clic::parse_details_with`]) alongside pure, testable library entrypoints
 /// ([`Clic::parse_from`], [`Clic::parse_with`]).
-pub trait Clic: Sized {
+pub trait Clic: Value {
     /// Complete validated static command specification.
+    #[doc(hidden)]
     const SPEC: CommandSpec;
 
     /// Materializes `Self` from the final merged `table` and `active_subcommands`.
+    #[doc(hidden)]
     fn from_merged(table: &Table, active_subcommands: &[String], ctx: &mut ReadCtx)
     -> Option<Self>;
+
+    /// Validates declarative field constraints (`min`, `max`, `non_empty`),
+    /// custom `validate` callbacks, and cross-field relations
+    /// (`conflicts_with`, `requires`) recursively on an already-constructed
+    /// value, collecting all errors together.
+    ///
+    /// Useful when instantiating a `#[derive(Clic)]` struct directly in Rust
+    /// rather than going through CLI/config/env parsing. Source-layer rules
+    /// (`cli_only`, `config_only`, `env_only`, `allow_cli`) do not apply to
+    /// direct Rust instances.
+    fn validate(&self) -> Result<(), Error> {
+        let mut ctx = ReadCtx::new();
+        self.validate_into(&mut ctx);
+        ctx.finish()
+    }
 
     /// Parses process arguments, environment variables, and config files.
     ///
@@ -108,18 +200,32 @@ pub trait Clic: Sized {
     /// Same as [`Clic::parse`], returning the full [`Parsed`] result including
     /// loaded config file paths and non-fatal warnings.
     fn parse_details() -> Parsed<Self> {
+        Self::parse_details_with(ParseOptions::default())
+    }
+
+    /// Like [`Clic::parse`], applying custom [`ParseOptions`] (such as a custom
+    /// [`ConfigFormat`] or [`Prompter`]) while keeping standard process
+    /// argument/env reading, printing, and exit codes.
+    fn parse_with_options(options: ParseOptions) -> Self {
+        Self::parse_details_with(options).value
+    }
+
+    /// Like [`Clic::parse_details`], applying custom [`ParseOptions`].
+    fn parse_details_with(options: ParseOptions) -> Parsed<Self> {
         let args: Vec<OsString> = env::args_os().skip(1).collect();
         let vars: Vec<(OsString, OsString)> = env::vars_os().collect();
         #[cfg(feature = "interactive")]
-        let options = ParseOptions::default().with_prompter(crate::prompt::TerminalPrompter);
-        #[cfg(not(feature = "interactive"))]
-        let options = ParseOptions::default();
+        let options = if options.prompter.is_none() {
+            options.with_prompter(crate::prompt::TerminalPrompter)
+        } else {
+            options
+        };
 
         match Self::parse_with(args, vars, options) {
             Ok(Outcome::Run(parsed)) => {
                 let mut stderr = io::stderr().lock();
                 for warning in &parsed.warnings {
-                    let _ = writeln!(stderr, "warning: {warning}");
+                    let _ = writeln!(stderr, "{warning}");
                 }
                 parsed
             }
@@ -179,7 +285,7 @@ pub trait Clic: Sized {
             .system_config_dir
             .unwrap_or_else(|| PathBuf::from("/etc"));
 
-        let mut prompter = options.prompter;
+        let mut prompter = options.prompter.unwrap_or_else(|| Box::new(NoPrompt));
         let spec = &Self::SPEC;
         let cli = parse_args(spec, &args_vec, &cwd)?;
 
@@ -241,6 +347,8 @@ pub trait Clic: Sized {
             config_paths.push(resolve_config_path(&cwd, path));
         }
 
+        let mut env_warnings = env_parsed.warnings;
+
         // Layer files, environment, and CLI operations into one tree.
         let mut tree = Table::new();
         let mut loaded_files = Vec::with_capacity(config_paths.len());
@@ -254,7 +362,10 @@ pub trait Clic: Sized {
         validate_no_table_in_list(&tree)?;
 
         // Prompt interactively for missing values when active and permitted.
-        prompt_missing(
+        // If prompting selects a subcommand that was not passed on the CLI,
+        // re-parse env bindings for that subcommand and layer them below CLI
+        // overrides before prompting its missing fields.
+        prompt_missing_with_hook(
             spec,
             &mut active_subcommands,
             &mut tree,
@@ -262,7 +373,14 @@ pub trait Clic: Sized {
             cli.interactive,
             &env_vec,
             &cwd,
+            |selected_subs, tree| {
+                let sub_env = parse_env(spec, selected_subs, &env_vec, &cwd)?;
+                merge_env_below_cli(tree, sub_env.table);
+                env_warnings = sub_env.warnings;
+                Ok(())
+            },
         )?;
+        validate_no_table_in_list(&tree)?;
 
         // Materialize the typed struct and collect all issues in one pass.
         let mut ctx = ReadCtx::new();
@@ -286,8 +404,28 @@ pub trait Clic: Sized {
         Ok(Outcome::Run(Parsed {
             value,
             files: loaded_files,
-            warnings: env_parsed.warnings,
+            warnings: env_warnings,
         }))
+    }
+}
+
+fn merge_env_below_cli(dst: &mut Table, src: Table) {
+    for (key, entry) in src {
+        match (dst.get_mut(&key), entry.node) {
+            (Some(existing), Node::Table(src_tbl)) if matches!(existing.node, Node::Table(_)) => {
+                if let Node::Table(dst_tbl) = &mut existing.node {
+                    merge_env_below_cli(dst_tbl, src_tbl);
+                }
+            }
+            (Some(existing), _)
+                if matches!(existing.from.kind, SourceKind::Cli | SourceKind::Prompt) =>
+            {
+                // Preserve higher-precedence CLI and prompt entries.
+            }
+            (_, node) => {
+                dst.insert(key, Entry::new(node, entry.from, entry.at));
+            }
+        }
     }
 }
 

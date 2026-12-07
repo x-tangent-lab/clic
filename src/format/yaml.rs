@@ -11,6 +11,8 @@ use crate::tree::{Entry, Node, Origin, Scalar, Table};
 /// Built-in `.yaml` / `.yml` format parser (enabled by the `yaml` feature).
 pub struct YamlFormat;
 
+const MAX_DEPTH: usize = 128;
+
 impl ConfigFormat for YamlFormat {
     fn extensions(&self) -> &[&str] {
         &["yaml", "yml"]
@@ -18,21 +20,21 @@ impl ConfigFormat for YamlFormat {
 
     fn parse(&self, origin: &Rc<Origin>, text: &str) -> Result<Table, Error> {
         let docs = MarkedYaml::load_from_str(text).map_err(|error| {
-            let at = error.marker().index();
+            let at = origin.line_start(error.marker().line());
             let mut issue =
                 Issue::new(ErrorKind::Syntax, error.info()).with_origin(origin.name.clone());
-            if let Some(line) = origin.line(at) {
+            if let Some(line) = at.and_then(|offset| origin.line(offset)) {
                 issue = issue.with_line(line);
             }
             Error::from_issue(issue)
         })?;
         match docs.as_slice() {
             [] => Ok(Table::new()),
-            [doc] => match convert_yaml(doc, origin)? {
+            [doc] => match convert_yaml(doc, origin, 0)? {
                 Node::Table(table) => Ok(table),
                 Node::Scalar(Scalar::Null) => Ok(Table::new()),
                 other => {
-                    let at = doc.span.start.index();
+                    let at = origin.line_start(doc.span.start.line());
                     let mut issue = Issue::new(
                         ErrorKind::Syntax,
                         format!(
@@ -41,7 +43,7 @@ impl ConfigFormat for YamlFormat {
                         ),
                     )
                     .with_origin(origin.name.clone());
-                    if let Some(line) = origin.line(at) {
+                    if let Some(line) = at.and_then(|offset| origin.line(offset)) {
                         issue = issue.with_line(line);
                     }
                     Err(Error::from_issue(issue))
@@ -58,14 +60,23 @@ impl ConfigFormat for YamlFormat {
     }
 }
 
-fn convert_yaml(yaml: &MarkedYaml<'_>, origin: &Rc<Origin>) -> Result<Node, Error> {
+fn convert_yaml(yaml: &MarkedYaml<'_>, origin: &Rc<Origin>, depth: usize) -> Result<Node, Error> {
+    if depth > MAX_DEPTH {
+        let at = origin.line_start(yaml.span.start.line());
+        let mut issue = Issue::new(ErrorKind::Syntax, "YAML nesting exceeds maximum depth")
+            .with_origin(origin.name.clone());
+        if let Some(line) = at.and_then(|offset| origin.line(offset)) {
+            issue = issue.with_line(line);
+        }
+        return Err(Error::from_issue(issue));
+    }
     match &yaml.data {
         YamlData::Mapping(map) => {
             let mut table = Table::new();
             for (key, value) in map {
                 let key_text = yaml_key_string(key, origin)?;
-                let at = Some(key.span.start.index());
-                let node = convert_yaml(value, origin)?;
+                let at = origin.line_start(key.span.start.line());
+                let node = convert_yaml(value, origin, depth + 1)?;
                 table.insert(key_text, Entry::new(node, Rc::clone(origin), at));
             }
             Ok(Node::Table(table))
@@ -73,20 +84,20 @@ fn convert_yaml(yaml: &MarkedYaml<'_>, origin: &Rc<Origin>) -> Result<Node, Erro
         YamlData::Sequence(items) => {
             let mut list = Vec::with_capacity(items.len());
             for item in items {
-                let at = Some(item.span.start.index());
-                let node = convert_yaml(item, origin)?;
+                let at = origin.line_start(item.span.start.line());
+                let node = convert_yaml(item, origin, depth + 1)?;
                 list.push(Entry::new(node, Rc::clone(origin), at));
             }
             Ok(Node::List(list))
         }
         YamlData::Value(scalar) => Ok(Node::Scalar(convert_scalar(scalar))),
-        YamlData::Tagged(_, inner) => convert_yaml(inner, origin),
+        YamlData::Tagged(_, inner) => convert_yaml(inner, origin, depth + 1),
         YamlData::Representation(raw, _, _) => Ok(Node::Scalar(Scalar::String(raw.to_string()))),
         YamlData::Alias(_) | YamlData::BadValue => {
-            let at = yaml.span.start.index();
+            let at = origin.line_start(yaml.span.start.line());
             let mut issue = Issue::new(ErrorKind::Syntax, "invalid YAML value")
                 .with_origin(origin.name.clone());
-            if let Some(line) = origin.line(at) {
+            if let Some(line) = at.and_then(|offset| origin.line(offset)) {
                 issue = issue.with_line(line);
             }
             Err(Error::from_issue(issue))
@@ -110,10 +121,10 @@ fn yaml_key_string(key: &MarkedYaml<'_>, origin: &Rc<Origin>) -> Result<String, 
         YamlData::Value(YamlScalar::Integer(i)) => Ok(i.to_string()),
         YamlData::Value(YamlScalar::Boolean(b)) => Ok(b.to_string()),
         _ => {
-            let at = key.span.start.index();
+            let at = origin.line_start(key.span.start.line());
             let mut issue = Issue::new(ErrorKind::Syntax, "YAML mapping key must be a string")
                 .with_origin(origin.name.clone());
-            if let Some(line) = origin.line(at) {
+            if let Some(line) = at.and_then(|offset| origin.line(offset)) {
                 issue = issue.with_line(line);
             }
             Err(Error::from_issue(issue))

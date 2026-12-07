@@ -7,9 +7,9 @@ use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use clic::schema::{
-    CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig, PromptMode,
-    SourceRule, SubcommandSpec, TypeSpec, validate_command_spec,
+use clic::__private::schema::{
+    CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig,
+    OverrideSyntax, PromptMode, SourceRule, SubcommandSpec, TypeSpec, validate_command_spec,
 };
 use clic::tree::{
     Entry, Node, Origin, Scalar, Table, format_path, lay, parse_key_path, set_at, unset_at,
@@ -184,7 +184,7 @@ fn tree_merges_unsets_with_null_and_rejects_lists_of_tables() {
     assert_eq!(web["listen"].node, Node::Scalar(Scalar::String("a".into())));
     assert_eq!(web["to"].node, Node::Scalar(Scalar::String("c".into())));
     assert_eq!(
-        web["listen"].from.provenance(web["listen"].at),
+        web["listen"].from.provenance(web["listen"].at, false),
         "from base.toml:3"
     );
 
@@ -280,6 +280,7 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     };
     const CONFIG_ONLY_INTERACTIVE: FieldSpec = FieldSpec {
         source: SourceRule::ConfigOnly,
@@ -309,11 +310,27 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
             constraints: &[],
             conflicts_with: &[],
             requires: &[],
+            validator: None,
         }],
         subcommands: &[],
         subcommand_required: false,
     };
 
+    assert_eq!(
+        MetaConfig::DEFAULT.completions.is_some(),
+        cfg!(feature = "completions")
+    );
+    assert_eq!(
+        MetaConfig::DEFAULT.interactive.is_some(),
+        cfg!(feature = "interactive")
+    );
+
+    let full_meta = MetaConfig {
+        completions: Some("completions"),
+        interactive: Some("interactive"),
+        no_interactive: Some("no-interactive"),
+        ..MetaConfig::DEFAULT
+    };
     let base = CommandSpec {
         name: "sandbox",
         version: Some("1.0.0"),
@@ -323,7 +340,8 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         discover: Discover::NONE,
         config_name: None,
         interactive: false,
-        meta: MetaConfig::DEFAULT,
+        overrides: OverrideSyntax::Flag,
+        meta: full_meta,
         fields: &[INTERACTIVE_FIELD],
         subcommands: &[],
         subcommand_required: false,
@@ -332,18 +350,18 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
     // Plain default meta-flags collide with user's `interactive` field.
     let err = validate_command_spec(&base).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Usage);
-    assert!(err.to_string().contains("meta_prefix"), "{err}");
+    assert!(err.to_string().contains("meta(...)"), "{err}");
 
-    // Resolution 1: namespace clic's meta-flags (`meta_prefix = Some("clic")`).
+    // Resolution 1: namespace clic's meta-flags (`MetaConfig::CLIC_PREFIXED`).
     let prefixed = CommandSpec {
         meta: MetaConfig {
-            prefix: Some("clic"),
-            ..MetaConfig::DEFAULT
+            interactive: Some("clic-interactive"),
+            no_interactive: Some("clic-no-interactive"),
+            ..MetaConfig::CLIC_PREFIXED
         },
         ..base
     };
     assert!(validate_command_spec(&prefixed).is_ok());
-    assert_eq!(prefixed.meta.meta_flag("interactive"), "clic-interactive");
 
     // Resolution 2: config-only field never collides on CLI.
     let cfg_only = CommandSpec {
@@ -355,12 +373,38 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
     // Resolution 3: disable built-in interactive flag.
     let no_builtin = CommandSpec {
         meta: MetaConfig {
-            interactive: false,
-            ..MetaConfig::DEFAULT
+            interactive: None,
+            no_interactive: None,
+            ..full_meta
         },
         ..base
     };
     assert!(validate_command_spec(&no_builtin).is_ok());
+
+    // Resolution 4: `OverrideSyntax::Bare` isolates user fields from `--` meta-flags.
+    let bare = CommandSpec {
+        overrides: OverrideSyntax::Bare,
+        ..base
+    };
+    assert!(validate_command_spec(&bare).is_ok());
+
+    // Duplicate built-in meta-flag names are rejected.
+    let dup_meta = CommandSpec {
+        fields: &[],
+        meta: MetaConfig {
+            unset: Some("clear"),
+            config: Some("clear"),
+            ..full_meta
+        },
+        ..base
+    };
+    let dup_err = validate_command_spec(&dup_meta).unwrap_err();
+    assert!(
+        dup_err
+            .to_string()
+            .contains("duplicate built-in meta-flag `--clear`"),
+        "{dup_err}"
+    );
 
     // Subcommand shadowing a global flag is rejected.
     let shadowed = CommandSpec {
@@ -611,4 +655,240 @@ fn value_readers_enforce_types_collect_all_errors_and_preserve_non_utf8_paths() 
         "{err}"
     );
     assert!(err.to_string().contains("requires `c`"), "{err}");
+}
+
+#[test]
+fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
+    // 1. Deterministic exit code precedence across mixed issue kinds:
+    //    Cancelled (130) > Usage (2) > everything else (1).
+    let mixed_usage = Error::from_issues(vec![
+        Issue::new(ErrorKind::Deserialize, "bad int"),
+        Issue::new(ErrorKind::Usage, "bad flag"),
+    ])
+    .unwrap();
+    assert_eq!(mixed_usage.exit_code(), exit::USAGE);
+
+    let mixed_cancel = Error::from_issues(vec![
+        Issue::new(ErrorKind::Usage, "bad flag"),
+        Issue::new(ErrorKind::Cancelled, "eof"),
+    ])
+    .unwrap();
+    assert_eq!(mixed_cancel.exit_code(), exit::signaled(2));
+
+    let mixed_err = Error::from_issues(vec![
+        Issue::new(ErrorKind::Io, "io"),
+        Issue::new(ErrorKind::Validation, "range"),
+    ])
+    .unwrap();
+    assert_eq!(mixed_err.exit_code(), exit::ERROR);
+
+    // 2. `lay` and `set_at` strip nested `Scalar::Null` and never create phantom tables.
+    let cli = Origin::cli("--k=v", PathBuf::from("/work"));
+    let mut base = Table::new();
+    set_at(
+        &mut base,
+        &["ghost".into(), "leaf".into()],
+        Entry::new(Node::Scalar(Scalar::Null), cli.clone(), None),
+    )
+    .unwrap();
+    assert!(
+        !base.contains_key("ghost"),
+        "Null set_at must not create phantom table"
+    );
+
+    let mut nested = Table::new();
+    nested.insert(
+        "keep".into(),
+        Entry::new(Node::Scalar(Scalar::Int(1)), cli.clone(), None),
+    );
+    nested.insert(
+        "drop".into(),
+        Entry::new(Node::Scalar(Scalar::Null), cli.clone(), None),
+    );
+    let mut over = Table::new();
+    over.insert(
+        "section".into(),
+        Entry::new(Node::Table(nested), cli.clone(), None),
+    );
+    lay(&mut base, over);
+    let Node::Table(sec) = &base["section"].node else {
+        panic!("expected section table");
+    };
+    assert!(sec.contains_key("keep"));
+    assert!(
+        !sec.contains_key("drop"),
+        "Null inside newly inserted table must be stripped"
+    );
+
+    // 3. `format_path` / `parse_key_path` round-trip control chars, quotes, backslashes, and Unicode.
+    for key in ["a\"b\\c", "line\nbreak\ttab", "café", "esc\u{001b}seq"] {
+        let formatted = format_path(["root", key]);
+        let (parsed, tail) = parse_key_path(&formatted).expect("formatted path must parse back");
+        assert_eq!(tail, "");
+        assert_eq!(parsed, vec!["root".to_owned(), key.to_owned()]);
+    }
+
+    // `Origin::provenance` sanitizes newlines and redacts CLI secret arguments.
+    let multiline_file = Origin::file("bad\nname.toml", PathBuf::from("/cfg"), "x = 1\n".into());
+    assert!(!multiline_file.provenance(Some(0), false).contains('\n'));
+    let secret_cli = Origin::cli("--token s3cr3t", PathBuf::from("/work"));
+    assert_eq!(secret_cli.provenance(None, true), "from cli");
+
+    // 4. Value edge cases: OsString, Box<T>, Written::resolve, empty clic::Path + NonEmpty,
+    //    float overflow, NaN / MinI128 on floats, and Secret error redaction.
+    let mut ctx = ReadCtx::new();
+    let os_val = std::ffi::OsString::read(
+        &Entry::new(Node::typed("hello"), cli.clone(), None),
+        &mut ctx,
+    );
+    assert_eq!(os_val, Some(std::ffi::OsString::from("hello")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(vec![b'a', 0xff, b'b']);
+        let got = std::ffi::OsString::read(
+            &Entry::new(
+                Node::Scalar(Scalar::OsString(raw.clone())),
+                cli.clone(),
+                None,
+            ),
+            &mut ctx,
+        );
+        assert_eq!(got, Some(raw));
+    }
+    let boxed = Box::<u16>::read(&Entry::new(Node::typed("42"), cli.clone(), None), &mut ctx);
+    assert_eq!(boxed, Some(Box::new(42)));
+    let written = clic::Written::read(
+        &Entry::new(Node::typed("rel/file.txt"), cli.clone(), None),
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(written.resolve(), PathBuf::from("/work/rel/file.txt"));
+    assert!(ctx.finish().is_ok());
+
+    // Empty `clic::Path` stays empty so `Constraint::NonEmpty` catches it.
+    let mut ctx = ReadCtx::new();
+    let empty_entry = Entry::new(Node::typed(""), cli.clone(), None);
+    let p = clic::Path::read(&empty_entry, &mut ctx).unwrap();
+    assert!(p.as_os_str().is_empty());
+    assert!(!clic::CheckConstraints::check_constraints(
+        &p,
+        &empty_entry,
+        &[Constraint::NonEmpty],
+        &mut ctx,
+    ));
+    assert!(ctx.finish().is_err());
+
+    // Float overflow (`f64 -> f32` and `"1e500"`), `MinI128` on float, and `NaN` rejection.
+    let mut ctx = ReadCtx::new();
+    assert!(
+        f32::read(
+            &Entry::new(Node::Scalar(Scalar::Float(1e300)), cli.clone(), None),
+            &mut ctx
+        )
+        .is_none()
+    );
+    assert!(
+        f64::read(
+            &Entry::new(Node::typed("1e500"), cli.clone(), None),
+            &mut ctx
+        )
+        .is_none()
+    );
+    assert!(!ctx.check_float_constraints(
+        &empty_entry,
+        0.5,
+        &[Constraint::MinI128(1), Constraint::MaxI128(10)],
+    ));
+    assert!(!ctx.check_float_constraints(&empty_entry, f64::NAN, &[Constraint::MinF64(0.0)],));
+    assert_eq!(ctx.finish().unwrap_err().issues().len(), 4);
+
+    // Secret parse failure suppresses both raw value and file source line snippet.
+    let secret_file = Origin::file(
+        "secrets.toml",
+        PathBuf::from("/cfg"),
+        "pin = \"9999999999\"\n".into(),
+    );
+    let secret_entry = Entry::new(Node::typed("9999999999"), secret_file, Some(6));
+    let mut ctx = ReadCtx::new();
+    ctx.push("pin");
+    assert!(Secret::<u16>::read(&secret_entry, &mut ctx).is_none());
+    let err = ctx.finish().unwrap_err().to_string();
+    assert!(
+        !err.contains("9999999999"),
+        "secret value leaked in error: {err}"
+    );
+    assert!(
+        !err.contains("1 | pin ="),
+        "secret source line leaked in error: {err}"
+    );
+
+    // 5. `validate_command_spec` catches duplicate config keys, unknown relation targets,
+    //    and `--no-<bool>` colliding with another user flag.
+    let bad_spec = CommandSpec {
+        name: "bad",
+        version: None,
+        about: "",
+        env_prefix: EnvPrefix::Auto,
+        strict_env: false,
+        discover: Discover::NONE,
+        config_name: None,
+        interactive: false,
+        overrides: OverrideSyntax::Flag,
+        meta: MetaConfig::DEFAULT,
+        fields: &[
+            FieldSpec {
+                name: "color",
+                long: "color",
+                short: None,
+                doc: "",
+                type_spec: TypeSpec::Bool,
+                required: false,
+                default_display: Some("false"),
+                positional: false,
+                variadic: false,
+                countable: false,
+                env: EnvBinding::Default,
+                source: SourceRule::Any,
+                prompt: PromptMode::Inherit,
+                secret: false,
+                allow_cli: false,
+                hidden: false,
+                constraints: &[],
+                conflicts_with: &["nonexistent"],
+                requires: &[],
+                validator: None,
+            },
+            FieldSpec {
+                name: "no_color",
+                long: "no-color",
+                short: None,
+                doc: "",
+                type_spec: TypeSpec::Bool,
+                required: false,
+                default_display: Some("false"),
+                positional: false,
+                variadic: false,
+                countable: false,
+                env: EnvBinding::Default,
+                source: SourceRule::Any,
+                prompt: PromptMode::Inherit,
+                secret: false,
+                allow_cli: false,
+                hidden: false,
+                constraints: &[],
+                conflicts_with: &[],
+                requires: &[],
+                validator: None,
+            },
+        ],
+        subcommands: &[],
+        subcommand_required: false,
+    };
+    let spec_err = validate_command_spec(&bad_spec).unwrap_err().to_string();
+    assert!(
+        spec_err.contains("unknown field `nonexistent`"),
+        "{spec_err}"
+    );
+    assert!(spec_err.contains("--no-color"), "{spec_err}");
 }

@@ -55,7 +55,6 @@ pub struct FieldDef {
     pub key: String,
     pub span: Span,
     pub ty: Vec<TokenTree>,
-    pub is_vec: bool,
     pub doc: String,
     pub attrs: FieldAttrs,
 }
@@ -80,6 +79,60 @@ pub enum EnvPrefixAttr {
     Disabled,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum OverrideSyntaxAttr {
+    #[default]
+    Flag,
+    Bare,
+    Both,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub enum MetaFlagAttr {
+    #[default]
+    Default,
+    Disabled,
+    Renamed(String),
+}
+
+pub struct MetaAttrs {
+    pub prefix: Option<String>,
+    pub help: Option<String>,
+    pub version: Option<String>,
+    pub short_help: bool,
+    pub short_version: bool,
+    pub short_config: bool,
+    pub config: MetaFlagAttr,
+    pub no_config: MetaFlagAttr,
+    pub unset: MetaFlagAttr,
+    pub interactive: MetaFlagAttr,
+    pub no_interactive: MetaFlagAttr,
+    pub print_config: MetaFlagAttr,
+    pub print_default_config: MetaFlagAttr,
+    pub completions: MetaFlagAttr,
+}
+
+impl Default for MetaAttrs {
+    fn default() -> Self {
+        Self {
+            prefix: None,
+            help: None,
+            version: None,
+            short_help: true,
+            short_version: true,
+            short_config: true,
+            config: MetaFlagAttr::Default,
+            no_config: MetaFlagAttr::Default,
+            unset: MetaFlagAttr::Default,
+            interactive: MetaFlagAttr::Default,
+            no_interactive: MetaFlagAttr::Default,
+            print_config: MetaFlagAttr::Default,
+            print_default_config: MetaFlagAttr::Default,
+            completions: MetaFlagAttr::Default,
+        }
+    }
+}
+
 pub struct ContainerAttrs {
     pub has_root_attr: bool,
     pub name: Option<String>,
@@ -90,14 +143,8 @@ pub struct ContainerAttrs {
     pub discover: DiscoverAttrs,
     pub config_name: Option<String>,
     pub interactive: bool,
-    pub meta_prefix: Option<String>,
-    pub config_flag: Option<String>,
-    pub no_config_flag: bool,
-    pub short_config: bool,
-    pub short_version: bool,
-    pub print_config: bool,
-    pub completions: bool,
-    pub meta_interactive: bool,
+    pub overrides: OverrideSyntaxAttr,
+    pub meta: MetaAttrs,
 }
 
 impl Default for ContainerAttrs {
@@ -112,14 +159,8 @@ impl Default for ContainerAttrs {
             discover: DiscoverAttrs::default(),
             config_name: None,
             interactive: false,
-            meta_prefix: None,
-            config_flag: Some("config".to_owned()),
-            no_config_flag: false,
-            short_config: true,
-            short_version: true,
-            print_config: true,
-            completions: true,
-            meta_interactive: true,
+            overrides: OverrideSyntaxAttr::Flag,
+            meta: MetaAttrs::default(),
         }
     }
 }
@@ -465,21 +506,19 @@ fn parse_named_fields(stream: TokenStream) -> Result<Vec<FieldDef>, DeriveError>
                 format!("expected `:` after field `{ident_str}`"),
             ));
         }
-        let ty = collect_until_top_level_comma(&mut cur);
+        let ty = collect_type_tokens(&mut cur);
         if ty.is_empty() {
             return Err(DeriveError::new(
                 ident.span(),
                 format!("expected type for field `{ident_str}`"),
             ));
         }
-        let is_vec = is_vec_type(&ty);
         cur.eat_punct(',');
         fields.push(FieldDef {
             ident: ident_str,
             key,
             span: ident.span(),
             ty,
-            is_vec,
             doc,
             attrs,
         });
@@ -525,7 +564,7 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
                 let mut tcur = Cursor::new(tuple.stream());
                 let _inner_attrs = parse_outer_attrs(&mut tcur)?;
                 skip_visibility(&mut tcur);
-                let ty = collect_until_top_level_comma(&mut tcur);
+                let ty = collect_type_tokens(&mut tcur);
                 tcur.eat_punct(',');
                 if ty.is_empty() || !tcur.is_eof() {
                     return Err(DeriveError::new(
@@ -604,7 +643,9 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
             ));
         };
         let key_str = key.to_string();
-        attrs.has_root_attr = true;
+        if key_str != "about" {
+            attrs.has_root_attr = true;
+        }
         match key_str.as_str() {
             "name" => {
                 let val = expect_eq_string(&mut cur, key.span(), "name")?;
@@ -697,54 +738,153 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
             "interactive" => {
                 attrs.interactive = true;
             }
-            "meta_prefix" => {
-                if cur.eat_punct('=') {
-                    let val = expect_string_lit(&mut cur, key.span(), "meta_prefix")?;
-                    if val.is_empty() || val.starts_with('-') {
+            "overrides" => {
+                let val = expect_eq_string(&mut cur, key.span(), "overrides")?;
+                attrs.overrides = match val.as_str() {
+                    "flag" => OverrideSyntaxAttr::Flag,
+                    "bare" => OverrideSyntaxAttr::Bare,
+                    "both" => OverrideSyntaxAttr::Both,
+                    other => {
                         return Err(DeriveError::new(
                             key.span(),
-                            "`meta_prefix` must be a non-empty flag prefix without leading `-`",
+                            format!(
+                                "unknown `overrides` value `{other}` (expected `\"flag\"`, `\"bare\"`, or `\"both\"`)"
+                            ),
                         ));
                     }
-                    attrs.meta_prefix = Some(val);
-                } else {
-                    attrs.meta_prefix = Some("clic".to_owned());
-                }
+                };
             }
-            "config_flag" => {
-                let val = expect_eq_string(&mut cur, key.span(), "config_flag")?;
-                if val.is_empty() || val.starts_with('-') {
+            "meta" => {
+                let Some(TokenTree::Group(inner)) = cur.next() else {
                     return Err(DeriveError::new(
                         key.span(),
-                        "`config_flag` must be a non-empty flag name without leading `-`",
+                        "expected parenthesized list for `meta(...)`",
+                    ));
+                };
+                if inner.delimiter() != Delimiter::Parenthesis {
+                    return Err(DeriveError::new(
+                        inner.span(),
+                        "expected parenthesized list for `meta(...)`",
                     ));
                 }
-                attrs.config_flag = Some(val);
-                attrs.no_config_flag = false;
-            }
-            "no_config_flag" => {
-                attrs.config_flag = None;
-                attrs.no_config_flag = true;
-            }
-            "no_short_config" => {
-                attrs.short_config = false;
-            }
-            "no_short_version" => {
-                attrs.short_version = false;
-            }
-            "no_print_config" => {
-                attrs.print_config = false;
-            }
-            "no_completions" => {
-                attrs.completions = false;
-            }
-            "no_interactive" => {
-                attrs.meta_interactive = false;
+                parse_meta_attrs(inner, &mut attrs.meta)?;
             }
             other => {
                 return Err(DeriveError::new(
                     key.span(),
                     format!("unknown container attribute `#[clic({other})]`"),
+                ));
+            }
+        }
+        cur.eat_punct(',');
+    }
+    Ok(())
+}
+
+fn parse_meta_attrs(group: Group, meta: &mut MetaAttrs) -> Result<(), DeriveError> {
+    let mut cur = Cursor::new(group.stream());
+    if cur.is_eof() {
+        return Err(DeriveError::new(
+            group.span(),
+            "`meta(...)` requires at least one setting (such as `prefix`, `unset = \"...\"`, or `short_help = false`)",
+        ));
+    }
+    while !cur.is_eof() {
+        let Some(TokenTree::Ident(key)) = cur.next() else {
+            return Err(DeriveError::new(
+                cur.last_span(),
+                "expected setting name in `#[clic(meta(...))]`",
+            ));
+        };
+        match key.to_string().as_str() {
+            "prefix" => {
+                if cur.eat_punct('=') {
+                    let val = expect_string_lit(&mut cur, key.span(), "prefix")?;
+                    let trimmed = val.trim_end_matches('-');
+                    validate_flag_name(trimmed, key.span(), "prefix")?;
+                    meta.prefix = Some(trimmed.to_owned());
+                } else {
+                    meta.prefix = Some("clic".to_owned());
+                }
+            }
+            "help" => {
+                if !cur.eat_punct('=') {
+                    return Err(DeriveError::new(key.span(), "expected `help = \"...\"`"));
+                }
+                match cur.next() {
+                    Some(TokenTree::Ident(id)) if id.to_string() == "false" => {
+                        return Err(DeriveError::new(
+                            id.span(),
+                            "`help` cannot be disabled; rename it with `help = \"...\"` instead",
+                        ));
+                    }
+                    Some(TokenTree::Literal(lit)) => {
+                        let val = parse_string_lit(&lit)?;
+                        validate_flag_name(&val, lit.span(), "help")?;
+                        meta.help = Some(val);
+                    }
+                    _ => {
+                        return Err(DeriveError::new(
+                            key.span(),
+                            "expected string literal for `help`",
+                        ));
+                    }
+                }
+            }
+            "version" => {
+                if !cur.eat_punct('=') {
+                    return Err(DeriveError::new(key.span(), "expected `version = \"...\"`"));
+                }
+                match cur.next() {
+                    Some(TokenTree::Ident(id)) if id.to_string() == "false" => {
+                        return Err(DeriveError::new(
+                            id.span(),
+                            "`version` is enabled or disabled via container `#[clic(version)]`; rename it with `version = \"...\"` instead",
+                        ));
+                    }
+                    Some(TokenTree::Literal(lit)) => {
+                        let val = parse_string_lit(&lit)?;
+                        validate_flag_name(&val, lit.span(), "version")?;
+                        meta.version = Some(val);
+                    }
+                    _ => {
+                        return Err(DeriveError::new(
+                            key.span(),
+                            "expected string literal for `version`",
+                        ));
+                    }
+                }
+            }
+            "short_help" => meta.short_help = expect_eq_bool(&mut cur, key.span(), "short_help")?,
+            "short_version" => {
+                meta.short_version = expect_eq_bool(&mut cur, key.span(), "short_version")?;
+            }
+            "short_config" => {
+                meta.short_config = expect_eq_bool(&mut cur, key.span(), "short_config")?;
+            }
+            "config" => meta.config = expect_eq_meta_flag(&mut cur, key.span(), "config")?,
+            "no_config" => meta.no_config = expect_eq_meta_flag(&mut cur, key.span(), "no_config")?,
+            "unset" => meta.unset = expect_eq_meta_flag(&mut cur, key.span(), "unset")?,
+            "interactive" => {
+                meta.interactive = expect_eq_meta_flag(&mut cur, key.span(), "interactive")?;
+            }
+            "no_interactive" => {
+                meta.no_interactive = expect_eq_meta_flag(&mut cur, key.span(), "no_interactive")?;
+            }
+            "print_config" => {
+                meta.print_config = expect_eq_meta_flag(&mut cur, key.span(), "print_config")?;
+            }
+            "print_default_config" => {
+                meta.print_default_config =
+                    expect_eq_meta_flag(&mut cur, key.span(), "print_default_config")?;
+            }
+            "completions" => {
+                meta.completions = expect_eq_meta_flag(&mut cur, key.span(), "completions")?;
+            }
+            other => {
+                return Err(DeriveError::new(
+                    key.span(),
+                    format!("unknown meta setting `{other}` in `#[clic(meta(...))]`"),
                 ));
             }
         }
@@ -790,7 +930,7 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
             "count" => attrs.count = true,
             "default" => {
                 if cur.eat_punct('=') {
-                    let expr = collect_until_top_level_comma(&mut cur);
+                    let expr = collect_expr_tokens(&mut cur);
                     if expr.is_empty() {
                         return Err(DeriveError::new(
                             key.span(),
@@ -814,6 +954,12 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 }
             }
             "env" => {
+                if matches!(attrs.env, FieldEnvAttr::Disabled) {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "cannot combine `env = ...` with `no_env`",
+                    ));
+                }
                 let val = expect_eq_string(&mut cur, key.span(), "env")?;
                 if val.is_empty() {
                     return Err(DeriveError::new(
@@ -824,8 +970,22 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 attrs.env = FieldEnvAttr::Custom(val);
             }
             "no_env" => {
+                if matches!(attrs.env, FieldEnvAttr::Custom(_)) {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "cannot combine `no_env` with `env = ...`",
+                    ));
+                }
+                if attrs.source == FieldSourceAttr::EnvOnly {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "conflicting source restriction attributes: cannot combine `no_env` with `env_only`",
+                    ));
+                }
                 attrs.env = FieldEnvAttr::Disabled;
-                set_source_rule(attrs, FieldSourceAttr::NoEnv, key.span())?;
+                if attrs.source == FieldSourceAttr::Any {
+                    attrs.source = FieldSourceAttr::NoEnv;
+                }
             }
             "prompt" => {
                 if cur.eat_punct('=') {
@@ -852,7 +1012,7 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                         "expected `validate = path::to::fn`",
                     ));
                 }
-                let path = collect_until_top_level_comma(&mut cur);
+                let path = collect_expr_tokens(&mut cur);
                 if path.is_empty() {
                     return Err(DeriveError::new(
                         key.span(),
@@ -887,6 +1047,19 @@ fn set_source_rule(
     rule: FieldSourceAttr,
     span: Span,
 ) -> Result<(), DeriveError> {
+    if matches!(attrs.env, FieldEnvAttr::Disabled) && rule == FieldSourceAttr::EnvOnly {
+        return Err(DeriveError::new(
+            span,
+            "conflicting source restriction attributes: cannot combine `env_only` with `no_env`",
+        ));
+    }
+    // Allow combining `no_env` with `config_only` or `cli_only` (both already forbid env).
+    if attrs.source == FieldSourceAttr::NoEnv
+        && matches!(rule, FieldSourceAttr::ConfigOnly | FieldSourceAttr::CliOnly)
+    {
+        attrs.source = rule;
+        return Ok(());
+    }
     if attrs.source != FieldSourceAttr::Any && attrs.source != rule {
         return Err(DeriveError::new(
             span,
@@ -897,7 +1070,7 @@ fn set_source_rule(
     Ok(())
 }
 
-fn collect_until_top_level_comma(cur: &mut Cursor) -> Vec<TokenTree> {
+fn collect_type_tokens(cur: &mut Cursor) -> Vec<TokenTree> {
     let mut out = Vec::new();
     let mut angle_depth: usize = 0;
     while let Some(tok) = cur.peek() {
@@ -912,6 +1085,38 @@ fn collect_until_top_level_comma(cur: &mut Cursor) -> Vec<TokenTree> {
                 out.push(cur.next().unwrap());
             }
             _ => out.push(cur.next().unwrap()),
+        }
+    }
+    out
+}
+
+fn collect_expr_tokens(cur: &mut Cursor) -> Vec<TokenTree> {
+    let mut out = Vec::new();
+    let mut turbofish_depth: usize = 0;
+    let mut prev_colons: u8 = 0;
+    while let Some(tok) = cur.peek() {
+        match tok {
+            TokenTree::Punct(p) if p.as_char() == ',' && turbofish_depth == 0 => break,
+            TokenTree::Punct(p) if p.as_char() == ':' => {
+                prev_colons = prev_colons.saturating_add(1);
+                out.push(cur.next().unwrap());
+            }
+            TokenTree::Punct(p) if p.as_char() == '<' => {
+                if prev_colons >= 2 || turbofish_depth > 0 {
+                    turbofish_depth += 1;
+                }
+                prev_colons = 0;
+                out.push(cur.next().unwrap());
+            }
+            TokenTree::Punct(p) if p.as_char() == '>' => {
+                turbofish_depth = turbofish_depth.saturating_sub(1);
+                prev_colons = 0;
+                out.push(cur.next().unwrap());
+            }
+            _ => {
+                prev_colons = 0;
+                out.push(cur.next().unwrap());
+            }
         }
     }
     out
@@ -933,6 +1138,65 @@ fn expect_string_lit(cur: &mut Cursor, span: Span, name: &str) -> Result<String,
         _ => Err(DeriveError::new(
             span,
             format!("expected string literal for `{name}`"),
+        )),
+    }
+}
+
+fn validate_flag_name(val: &str, span: Span, name: &str) -> Result<(), DeriveError> {
+    if val.is_empty()
+        || val.starts_with('-')
+        || val.contains('=')
+        || val.chars().any(char::is_whitespace)
+    {
+        return Err(DeriveError::new(
+            span,
+            format!(
+                "`{name}` must be a non-empty flag name without leading `-`, `=`, or whitespace"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn expect_eq_bool(cur: &mut Cursor, span: Span, name: &str) -> Result<bool, DeriveError> {
+    if !cur.eat_punct('=') {
+        return Err(DeriveError::new(
+            span,
+            format!("expected `{name} = true` or `{name} = false`"),
+        ));
+    }
+    match cur.next() {
+        Some(TokenTree::Ident(id)) if id.to_string() == "true" => Ok(true),
+        Some(TokenTree::Ident(id)) if id.to_string() == "false" => Ok(false),
+        _ => Err(DeriveError::new(
+            span,
+            format!("expected `true` or `false` for `{name}`"),
+        )),
+    }
+}
+
+fn expect_eq_meta_flag(
+    cur: &mut Cursor,
+    span: Span,
+    name: &str,
+) -> Result<MetaFlagAttr, DeriveError> {
+    if !cur.eat_punct('=') {
+        return Err(DeriveError::new(
+            span,
+            format!("expected `{name} = \"...\"` or `{name} = false`"),
+        ));
+    }
+    match cur.next() {
+        Some(TokenTree::Ident(id)) if id.to_string() == "false" => Ok(MetaFlagAttr::Disabled),
+        Some(TokenTree::Ident(id)) if id.to_string() == "true" => Ok(MetaFlagAttr::Default),
+        Some(TokenTree::Literal(lit)) => {
+            let val = parse_string_lit(&lit)?;
+            validate_flag_name(&val, lit.span(), name)?;
+            Ok(MetaFlagAttr::Renamed(val))
+        }
+        _ => Err(DeriveError::new(
+            span,
+            format!("expected string literal or `false` for `{name}`"),
         )),
     }
 }
@@ -967,10 +1231,16 @@ fn expect_eq_number(cur: &mut Cursor, span: Span, name: &str) -> Result<BoundNum
     let raw = lit.to_string().replace('_', "");
     let signed = if negative { format!("-{raw}") } else { raw };
     if signed.contains('.') || signed.contains('e') || signed.contains('E') {
-        signed
+        let value = signed
             .parse::<f64>()
-            .map(BoundNum::Float)
-            .map_err(|_| DeriveError::new(lit.span(), format!("invalid float bound `{signed}`")))
+            .map_err(|_| DeriveError::new(lit.span(), format!("invalid float bound `{signed}`")))?;
+        if !value.is_finite() {
+            return Err(DeriveError::new(
+                lit.span(),
+                format!("float bound `{signed}` must be finite"),
+            ));
+        }
+        Ok(BoundNum::Float(value))
     } else {
         signed
             .parse::<i128>()
@@ -1032,6 +1302,12 @@ fn unescape_rust_str(s: &str, span: Span) -> Result<String, DeriveError> {
                     chars.next();
                 }
             }
+            Some('\r') if chars.peek() == Some(&'\n') => {
+                chars.next();
+                while matches!(chars.peek(), Some(' ' | '\t' | '\r' | '\n')) {
+                    chars.next();
+                }
+            }
             Some('x') => {
                 let hi = chars
                     .next()
@@ -1067,21 +1343,6 @@ fn unescape_rust_str(s: &str, span: Span) -> Result<String, DeriveError> {
         }
     }
     Ok(out)
-}
-
-fn is_vec_type(ty: &[TokenTree]) -> bool {
-    let mut last_ident: Option<String> = None;
-    for tok in ty {
-        match tok {
-            TokenTree::Ident(id) => last_ident = Some(id.to_string()),
-            TokenTree::Punct(p) if p.as_char() == '<' => {
-                return last_ident.as_deref() == Some("Vec");
-            }
-            TokenTree::Punct(p) if p.as_char() == ':' => {}
-            _ => return false,
-        }
-    }
-    false
 }
 
 fn tokens_to_display(tokens: &[TokenTree]) -> String {

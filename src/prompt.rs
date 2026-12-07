@@ -1,5 +1,67 @@
-//! TTY-safe interactive prompting (`Prompter` trait, `NoPrompt`,
+//! TTY-safe interactive prompting ([`Prompter`] trait, [`NoPrompt`],
 //! `TerminalPrompter`, and schema-guided missing-field prompt orchestration).
+//!
+//! # Activation and safety rules
+//!
+//! Prompting runs only when **both** of the following hold:
+//! 1. Prompting is requested via `#[clic(interactive)]` on the root struct,
+//!    `#[clic(prompt)]` / `#[clic(prompt = "Label")]` on a field, or the
+//!    `--interactive` CLI flag.
+//! 2. The session is interactive: [`Prompter::is_interactive`] is `true`
+//!    (`TerminalPrompter` checks `std::io::IsTerminal` on both `stdin` and
+//!    `stderr`), the `CI` environment variable is unset/empty, and
+//!    `--no-interactive` was not passed.
+//!
+//! Prompts write to `stderr` and read from `stdin`, keeping `stdout` clean for
+//! pipelines such as `tool --interactive --print-config > config.toml`. Invalid
+//! answers re-prompt immediately; EOF returns [`ErrorKind::Cancelled`].
+//!
+//! # Example terminal session
+//!
+//! ```text
+//! $ login --interactive --print-config > login.toml
+//! username: alice
+//! password:
+//! # `stdout` (redirected to `login.toml`) receives only clean TOML:
+//! #   username = "alice"  # from prompt
+//! #   password = "<redacted>"  # from prompt
+//! ```
+//!
+//! ```rust
+//! # #[cfg(feature = "derive")]
+//! # fn main() {
+//! use std::collections::VecDeque;
+//! use std::io;
+//! use clic::{Clic, Outcome, ParseOptions, Prompter, Secret};
+//!
+//! #[derive(Debug, PartialEq, Clic)]
+//! #[clic(name = "login", interactive)]
+//! struct Login {
+//!     username: String,
+//!     password: Secret<String>,
+//! }
+//!
+//! struct Mock(VecDeque<String>);
+//! impl Prompter for Mock {
+//!     fn is_interactive(&self) -> bool { true }
+//!     fn prompt_line(&mut self, _: &str) -> io::Result<Option<String>> { Ok(self.0.pop_front()) }
+//! }
+//!
+//! let Outcome::Run(parsed) = Login::parse_with(
+//!     Vec::<&str>::new(),
+//!     Vec::<(&str, &str)>::new(),
+//!     ParseOptions::new().with_prompter(Mock(["alice".into(), "s3cr3t".into()].into())),
+//! )
+//! .unwrap()
+//! else {
+//!     panic!("expected Run");
+//! };
+//! assert_eq!(parsed.value.username, "alice");
+//! assert_eq!(parsed.value.password.expose(), "s3cr3t");
+//! # }
+//! # #[cfg(not(feature = "derive"))]
+//! # fn main() {}
+//! ```
 
 use std::ffi::OsString;
 use std::io;
@@ -81,12 +143,12 @@ impl Prompter for TerminalPrompter {
 
     fn prompt_secret(&mut self, prompt: &str) -> io::Result<Option<String>> {
         use std::io::Write;
+        let _guard = EchoGuard::disable()?;
         let mut stderr = io::stderr().lock();
         stderr.write_all(prompt.as_bytes())?;
         stderr.flush()?;
         drop(stderr);
 
-        let _guard = EchoGuard::disable();
         let mut line = String::new();
         let bytes = io::stdin().read_line(&mut line)?;
         drop(_guard);
@@ -109,35 +171,45 @@ fn trim_line_end(line: &str) -> &str {
 }
 
 #[cfg(all(feature = "interactive", unix))]
-struct EchoGuard {
-    disabled: bool,
-}
+struct EchoGuard;
 
 #[cfg(all(feature = "interactive", unix))]
 impl EchoGuard {
-    fn disable() -> Self {
-        let ok = std::process::Command::new("stty")
+    fn disable() -> io::Result<Self> {
+        let status = std::process::Command::new("stty")
             .arg("-echo")
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|s| s.success());
-        Self { disabled: ok }
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot disable terminal echo via `stty -echo` for secret prompt ({err}); \
+                         supply this value via environment variable or config file"
+                    ),
+                )
+            })?;
+        if !status.success() {
+            return Err(io::Error::other(
+                "cannot disable terminal echo via `stty -echo` for secret prompt; \
+                 supply this value via environment variable or config file",
+            ));
+        }
+        Ok(Self)
     }
 }
 
 #[cfg(all(feature = "interactive", unix))]
 impl Drop for EchoGuard {
     fn drop(&mut self) {
-        if self.disabled {
-            let _ = std::process::Command::new("stty")
-                .arg("echo")
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
+        let _ = std::process::Command::new("stty")
+            .arg("echo")
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 
@@ -146,8 +218,12 @@ struct EchoGuard;
 
 #[cfg(all(feature = "interactive", not(unix)))]
 impl EchoGuard {
-    fn disable() -> Self {
-        Self
+    fn disable() -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no-echo secret prompting is not supported on this platform; \
+             supply this value via environment variable or config file",
+        ))
     }
 }
 
@@ -155,6 +231,7 @@ impl EchoGuard {
 /// subcommands) when prompting is active and permitted by TTY / `CI` /
 /// `--no-interactive` rules.
 #[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
 pub fn prompt_missing(
     spec: &CommandSpec,
     active_subcommands: &mut Vec<String>,
@@ -164,6 +241,36 @@ pub fn prompt_missing(
     env_vars: &[(OsString, OsString)],
     cwd: &Path,
 ) -> Result<(), Error> {
+    prompt_missing_with_hook(
+        spec,
+        active_subcommands,
+        tree,
+        prompter,
+        cli_interactive,
+        env_vars,
+        cwd,
+        |_, _| Ok(()),
+    )
+}
+
+/// Like [`prompt_missing`], invoking `on_subcommand_selected` whenever
+/// interactive prompting selects a subcommand that was not given on the CLI so
+/// the caller can load that subcommand's environment bindings before prompting
+/// its missing fields.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prompt_missing_with_hook<F>(
+    spec: &CommandSpec,
+    active_subcommands: &mut Vec<String>,
+    tree: &mut Table,
+    prompter: &mut dyn Prompter,
+    cli_interactive: Option<bool>,
+    env_vars: &[(OsString, OsString)],
+    cwd: &Path,
+    mut on_subcommand_selected: F,
+) -> Result<(), Error>
+where
+    F: FnMut(&[String], &mut Table) -> Result<(), Error>,
+{
     if cli_interactive == Some(false) {
         return Ok(());
     }
@@ -199,6 +306,7 @@ pub fn prompt_missing(
         forced,
         global_active,
         cwd,
+        &mut on_subcommand_selected,
     )
 }
 
@@ -211,7 +319,7 @@ fn is_ci_env(env_vars: &[(OsString, OsString)]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prompt_subcommand_chain(
+fn prompt_subcommand_chain<F>(
     subcommands: &[SubcommandSpec],
     subcommand_required: bool,
     active_subcommands: &mut Vec<String>,
@@ -222,22 +330,31 @@ fn prompt_subcommand_chain(
     forced: bool,
     global_active: bool,
     cwd: &Path,
-) -> Result<(), Error> {
+    on_subcommand_selected: &mut F,
+) -> Result<(), Error>
+where
+    F: FnMut(&[String], &mut Table) -> Result<(), Error>,
+{
     if subcommands.is_empty() {
         return Ok(());
     }
 
+    let mut newly_selected = false;
     let selected: Option<&SubcommandSpec> = if let Some(key) = active_subcommands.get(depth) {
         subcommands.iter().find(|s| s.config_key == key)
     } else if (subcommand_required && global_active) || forced {
         prompt_subcommand_choice(subcommands, subcommand_required, prompter)?.inspect(|sub| {
             active_subcommands.push(sub.config_key.to_owned());
+            newly_selected = true;
         })
     } else {
         None
     };
 
     if let Some(sub) = selected {
+        if newly_selected {
+            on_subcommand_selected(active_subcommands, tree)?;
+        }
         path.push(sub.config_key.to_owned());
         prompt_fields(sub.fields, path, tree, prompter, forced, global_active, cwd)?;
         prompt_subcommand_chain(
@@ -251,6 +368,7 @@ fn prompt_subcommand_chain(
             forced,
             global_active,
             cwd,
+            on_subcommand_selected,
         )?;
         path.pop();
     }
@@ -315,24 +433,32 @@ fn prompt_fields(
         if !field.source.allows(SourceKind::Prompt) {
             continue;
         }
-        if matches!(unwrap_secret(&field.type_spec), TypeSpec::Map(_)) {
+        if matches!(field.type_spec.unwrap_wrappers(), TypeSpec::Map(_)) {
             continue;
         }
 
         path.push(field.name.to_owned());
 
-        // Recurse into nested structs when not already fully populated as a leaf.
-        if let TypeSpec::Struct(nested) = unwrap_secret(&field.type_spec) {
+        // Recurse into nested structs when applicable; skip absent `Option<Struct>`
+        // unless explicitly marked `PromptMode::Always` or partially populated.
+        if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
             let child_forced = forced || matches!(field.prompt, PromptMode::Always(_));
-            prompt_fields(
-                nested,
-                path,
-                tree,
-                prompter,
-                child_forced,
-                global_active || child_forced,
-                cwd,
-            )?;
+            let should_descend = if field.type_spec.is_optional() {
+                path_present(tree, path) || matches!(field.prompt, PromptMode::Always(_))
+            } else {
+                true
+            };
+            if should_descend {
+                prompt_fields(
+                    nested,
+                    path,
+                    tree,
+                    prompter,
+                    child_forced,
+                    global_active || child_forced,
+                    cwd,
+                )?;
+            }
             path.pop();
             continue;
         }
@@ -370,15 +496,15 @@ fn prompt_single_field(
     cwd: &Path,
 ) -> Result<Option<Node>, Error> {
     let label = field_prompt_label(field);
-    let secret = field.secret || field.type_spec.is_secret();
-    let ty = unwrap_secret(&field.type_spec);
+    let secret = field.secret || field.type_spec.contains_secret();
+    let ty = field.type_spec.unwrap_wrappers();
 
     match ty {
         TypeSpec::Bool => prompt_bool(&label, field, prompter),
-        TypeSpec::Enum(variants) => prompt_enum(&label, field, variants, prompter),
-        TypeSpec::List(elem) => prompt_list(&label, field, elem, prompter, cwd),
+        TypeSpec::Enum(variants) => prompt_enum(&label, field, variants, secret, prompter, cwd),
+        TypeSpec::List(elem) => prompt_list(&label, field, elem, secret, prompter, cwd),
         TypeSpec::Tuple(_) | TypeSpec::Map(_) | TypeSpec::Struct(_) => Ok(None),
-        _ => prompt_scalar(&label, field, ty, secret, prompter),
+        _ => prompt_scalar(&label, field, ty, secret, prompter, cwd),
     }
 }
 
@@ -408,7 +534,9 @@ fn prompt_enum(
     label: &str,
     field: &FieldSpec,
     variants: &[VariantSpec],
+    secret: bool,
     prompter: &mut dyn Prompter,
+    cwd: &Path,
 ) -> Result<Option<Node>, Error> {
     // Only prompt unit-only enums interactively; complex payload enums stay config/CLI.
     if variants.is_empty() || variants.iter().any(|v| v.payload.is_some()) {
@@ -421,11 +549,18 @@ fn prompt_enum(
         .collect();
     let def = field
         .default_display
-        .map(|d| format!(" [default: {d}]"))
+        .map(|d| {
+            if secret {
+                " [default set]".to_owned()
+            } else {
+                let shown = crate::render::format_default_display(d, &field.type_spec);
+                format!(" [default: {shown}]")
+            }
+        })
         .unwrap_or_default();
     let prompt = format!("{label} ({}){def}: ", choices.join(", "));
     loop {
-        let raw = read_line_or_cancel(prompter, &prompt, false)?;
+        let raw = read_line_or_cancel(prompter, &prompt, secret)?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             if !field.required {
@@ -434,26 +569,50 @@ fn prompt_enum(
             prompter.report_error("a value is required");
             continue;
         }
-        if let Ok(num) = trimmed.parse::<usize>()
+        let chosen = if let Ok(num) = trimmed.parse::<usize>()
             && (1..=variants.len()).contains(&num)
         {
-            return Ok(Some(Node::typed(variants[num - 1].name)));
-        }
-        if let Some(v) = variants
-            .iter()
-            .find(|v| v.name.eq_ignore_ascii_case(trimmed))
-        {
-            return Ok(Some(Node::typed(v.name)));
-        }
-        prompter.report_error(&format!(
-            "invalid choice `{trimmed}`; pick 1..={} or one of: {}",
-            variants.len(),
+            Some(variants[num - 1].name)
+        } else {
             variants
                 .iter()
+                .find(|v| v.name.eq_ignore_ascii_case(trimmed))
                 .map(|v| v.name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        };
+        let Some(name) = chosen else {
+            if secret {
+                prompter.report_error(&format!(
+                    "invalid choice; pick 1..={} or one of: {}",
+                    variants.len(),
+                    variants
+                        .iter()
+                        .map(|v| v.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            } else {
+                prompter.report_error(&format!(
+                    "invalid choice `{trimmed}`; pick 1..={} or one of: {}",
+                    variants.len(),
+                    variants
+                        .iter()
+                        .map(|v| v.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            continue;
+        };
+        let node = Node::typed(name);
+        if let Some(validator) = field.validator {
+            let entry = Entry::new(node, Origin::prompt(cwd.to_path_buf()), None);
+            if let Err(msg) = validator(&entry) {
+                prompter.report_error(&msg);
+                continue;
+            }
+            return Ok(Some(entry.node));
+        }
+        return Ok(Some(node));
     }
 }
 
@@ -461,23 +620,28 @@ fn prompt_list(
     label: &str,
     field: &FieldSpec,
     elem_ty: &TypeSpec,
+    secret: bool,
     prompter: &mut dyn Prompter,
     cwd: &Path,
 ) -> Result<Option<Node>, Error> {
     if matches!(
-        unwrap_secret(elem_ty),
+        elem_ty.unwrap_wrappers(),
         TypeSpec::Struct(_) | TypeSpec::Map(_) | TypeSpec::List(_) | TypeSpec::Tuple(_)
     ) {
         return Ok(None);
     }
     let hint = match field.default_display {
-        Some(d) => format!(" (comma-separated) [default: {d}]"),
+        Some(_) if secret => " (comma-separated) [default set]".to_owned(),
+        Some(d) => {
+            let shown = crate::render::format_default_display(d, &field.type_spec);
+            format!(" (comma-separated) [default: {shown}]")
+        }
         None if !field.required => " (comma-separated, optional)".to_owned(),
         None => " (comma-separated)".to_owned(),
     };
     let prompt = format!("{label}{hint}: ");
     loop {
-        let raw = read_line_or_cancel(prompter, &prompt, false)?;
+        let raw = read_line_or_cancel(prompter, &prompt, secret)?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             if !field.required && !field.constraints.contains(&Constraint::NonEmpty) {
@@ -495,9 +659,23 @@ fn prompt_list(
             prompter.report_error("value must not be empty");
             continue;
         }
+        let origin = Origin::prompt(cwd.to_path_buf());
+        let entries: Vec<Entry> = parts
+            .iter()
+            .map(|p| Entry::new(Node::typed(*p), origin.clone(), None))
+            .collect();
+        let node = Node::List(entries);
+        if let Some(validator) = field.validator {
+            let list_entry = Entry::new(node, origin, None);
+            if let Err(msg) = validator(&list_entry) {
+                prompter.report_error(&msg);
+                continue;
+            }
+            return Ok(Some(list_entry.node));
+        }
         let mut invalid: Option<String> = None;
         for item in &parts {
-            if let Err(msg) = validate_scalar_text(item, unwrap_secret(elem_ty), &[]) {
+            if let Err(msg) = validate_scalar_text(item, elem_ty.unwrap_wrappers(), &[], secret) {
                 invalid = Some(msg);
                 break;
             }
@@ -506,12 +684,7 @@ fn prompt_list(
             prompter.report_error(&msg);
             continue;
         }
-        let origin = Origin::prompt(cwd.to_path_buf());
-        let entries = parts
-            .into_iter()
-            .map(|p| Entry::new(Node::typed(p), origin.clone(), None))
-            .collect();
-        return Ok(Some(Node::List(entries)));
+        return Ok(Some(node));
     }
 }
 
@@ -521,10 +694,14 @@ fn prompt_scalar(
     ty: &TypeSpec,
     secret: bool,
     prompter: &mut dyn Prompter,
+    cwd: &Path,
 ) -> Result<Option<Node>, Error> {
     let suffix = match field.default_display {
         Some(_) if secret => " [default set]".to_owned(),
-        Some(d) => format!(" [default: {d}]"),
+        Some(d) => {
+            let shown = crate::render::format_default_display(d, &field.type_spec);
+            format!(" [default: {shown}]")
+        }
         None if !field.required => " (optional)".to_owned(),
         None => String::new(),
     };
@@ -539,11 +716,20 @@ fn prompt_scalar(
             prompter.report_error("a value is required");
             continue;
         }
-        if let Err(msg) = validate_scalar_text(trimmed, ty, field.constraints) {
+        let node = Node::typed(trimmed);
+        if let Some(validator) = field.validator {
+            let entry = Entry::new(node, Origin::prompt(cwd.to_path_buf()), None);
+            if let Err(msg) = validator(&entry) {
+                prompter.report_error(&msg);
+                continue;
+            }
+            return Ok(Some(entry.node));
+        }
+        if let Err(msg) = validate_scalar_text(trimmed, ty, field.constraints, secret) {
             prompter.report_error(&msg);
             continue;
         }
-        return Ok(Some(Node::typed(trimmed)));
+        return Ok(Some(node));
     }
 }
 
@@ -551,6 +737,7 @@ fn validate_scalar_text(
     text: &str,
     ty: &TypeSpec,
     constraints: &[Constraint],
+    secret: bool,
 ) -> Result<(), String> {
     if constraints.contains(&Constraint::NonEmpty) && text.is_empty() {
         return Err("value must not be empty".to_owned());
@@ -561,10 +748,18 @@ fn validate_scalar_text(
                 for c in constraints {
                     match *c {
                         Constraint::MinI128(min) if v < min => {
-                            return Err(format!("value {v} must be at least {min}"));
+                            return Err(if secret {
+                                format!("value must be at least {min}")
+                            } else {
+                                format!("value {v} must be at least {min}")
+                            });
                         }
                         Constraint::MaxI128(max) if v > max => {
-                            return Err(format!("value {v} must be at most {max}"));
+                            return Err(if secret {
+                                format!("value must be at most {max}")
+                            } else {
+                                format!("value {v} must be at most {max}")
+                            });
                         }
                         _ => {}
                     }
@@ -577,30 +772,52 @@ fn validate_scalar_text(
                 for c in constraints {
                     match *c {
                         Constraint::MinI128(min) if min > 0 && v < min as u128 => {
-                            return Err(format!("value {v} must be at least {min}"));
+                            return Err(if secret {
+                                format!("value must be at least {min}")
+                            } else {
+                                format!("value {v} must be at least {min}")
+                            });
                         }
                         Constraint::MaxI128(max) if max < 0 || v > max as u128 => {
-                            return Err(format!("value {v} must be at most {max}"));
+                            return Err(if secret {
+                                format!("value must be at most {max}")
+                            } else {
+                                format!("value {v} must be at most {max}")
+                            });
                         }
                         _ => {}
                     }
                 }
                 Ok(())
             } else {
-                Err(format!("invalid {kind} `{text}`"))
+                Err(if secret {
+                    format!("invalid {kind}")
+                } else {
+                    format!("invalid {kind} `{text}`")
+                })
             }
         }
         TypeSpec::Float(kind) => {
-            let v = text
-                .parse::<f64>()
-                .map_err(|_| format!("invalid {kind} `{text}`"))?;
+            let v = text.parse::<f64>().map_err(|_| {
+                if secret {
+                    format!("invalid {kind}")
+                } else {
+                    format!("invalid {kind} `{text}`")
+                }
+            })?;
             for c in constraints {
                 match *c {
-                    Constraint::MinF64(min) if v < min => {
-                        return Err(format!("value {v} must be at least {min}"));
+                    Constraint::MinF64(min) if v.is_nan() || v < min => {
+                        return Err(format!("value must be at least {min}"));
                     }
-                    Constraint::MaxF64(max) if v > max => {
-                        return Err(format!("value {v} must be at most {max}"));
+                    Constraint::MaxF64(max) if v.is_nan() || v > max => {
+                        return Err(format!("value must be at most {max}"));
+                    }
+                    Constraint::MinI128(min) if v.is_nan() || v < min as f64 => {
+                        return Err(format!("value must be at least {min}"));
+                    }
+                    Constraint::MaxI128(max) if v.is_nan() || v > max as f64 => {
+                        return Err(format!("value must be at most {max}"));
                     }
                     _ => {}
                 }
@@ -608,13 +825,23 @@ fn validate_scalar_text(
             Ok(())
         }
         TypeSpec::Char => {
-            text.parse::<char>()
-                .map_err(|_| format!("expected a single character, got `{text}`"))?;
+            text.parse::<char>().map_err(|_| {
+                if secret {
+                    "expected a single character".to_owned()
+                } else {
+                    format!("expected a single character, got `{text}`")
+                }
+            })?;
             Ok(())
         }
         TypeSpec::Bool => {
-            text.parse::<bool>()
-                .map_err(|_| format!("expected `true` or `false`, got `{text}`"))?;
+            text.parse::<bool>().map_err(|_| {
+                if secret {
+                    "expected `true` or `false`".to_owned()
+                } else {
+                    format!("expected `true` or `false`, got `{text}`")
+                }
+            })?;
             Ok(())
         }
         _ => Ok(()),
@@ -671,11 +898,4 @@ fn path_present(tree: &Table, path: &[String]) -> bool {
         }
     }
     table.contains_key(last)
-}
-
-fn unwrap_secret(mut ty: &TypeSpec) -> &TypeSpec {
-    while let TypeSpec::Secret(inner) = ty {
-        ty = inner;
-    }
-    ty
 }

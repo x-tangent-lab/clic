@@ -1,6 +1,6 @@
 [package]
 name = "clic"
-version = "1.0.0-dev"
+version = "1.0.0"
 edition = "2024"
 publish = false
 description = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework driven by a single typed Rust structure."
@@ -9,7 +9,7 @@ description = "Unified CLI, environment variable, multi-format config file, and 
 members = [".", "derive"]
 
 [workspace.dependencies]
-clic-derive = { path = "derive", version = "1.0.0-dev" }
+clic-derive = { path = "derive", version = "1.0.0" }
 saphyr = { version = "0.4.1", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false }
@@ -36,3 +36,11 @@ clic-derive = { workspace = true, optional = true }
 saphyr = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 toml = { workspace = true, features = ["parse", "std"], optional = true }
+
+[[example]]
+name = "demo"
+required-features = ["derive", "toml", "json"]
+
+[[example]]
+name = "custom_format"
+required-features = ["derive"]

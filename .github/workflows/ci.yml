@@ -39,10 +39,19 @@ jobs:
           cargo clippy --workspace --locked --all-targets -- --deny warnings
           cargo clippy --workspace --locked --all-features --all-targets -- --deny warnings
           cargo clippy --workspace --locked --no-default-features --all-targets -- --deny warnings
+          cargo clippy --workspace --locked --no-default-features --features json --all-targets -- --deny warnings
+          cargo clippy --workspace --locked --no-default-features --features derive --all-targets -- --deny warnings
+          cargo clippy --workspace --locked --no-default-features --features yaml --all-targets -- --deny warnings
+          cargo clippy --workspace --locked --no-default-features --features serde --all-targets -- --deny warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
       - name: Run the tests
         run: |
           cargo test --workspace --locked
           cargo test --workspace --locked --all-features
+          cargo test --examples --locked --all-features
           cargo test --workspace --locked --no-default-features
+          cargo test --workspace --locked --no-default-features --features json
+          cargo test --workspace --locked --no-default-features --features derive
+          cargo test --workspace --locked --no-default-features --features yaml
+          cargo test --workspace --locked --no-default-features --features serde

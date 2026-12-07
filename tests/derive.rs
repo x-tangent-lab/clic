@@ -1,5 +1,5 @@
 //! Integration tests for `#[derive(Clic)]`, the `Clic` orchestration
-//! pipeline, nested subcommands, value enums, validation, and `meta_prefix`.
+//! pipeline, nested subcommands, value enums, validation, `meta(...)`, and `overrides`.
 
 #![cfg(feature = "derive")]
 
@@ -8,7 +8,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clic::{Clic, Color, ErrorKind, LogLevel, Outcome, ParseOptions, Secret, Verbosity};
+#[cfg(all(feature = "toml", feature = "json"))]
+use clic::LogLevel;
+use clic::{Clic, Color, ErrorKind, Outcome, ParseOptions, Secret, Verbosity};
 
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -463,20 +465,21 @@ struct OuterWithNestedInteractive {
 }
 
 #[derive(Debug, PartialEq, Clic)]
-#[clic(name = "prefixed", meta_prefix)]
+#[clic(name = "prefixed", meta(prefix))]
 struct PrefixedInteractiveCli {
-    /// User's own `--interactive` flag enabled via `meta_prefix` (`--clic-interactive`).
+    /// User's own `--interactive` flag enabled via `meta(prefix)` (`--clic-interactive`).
     interactive: bool,
 }
 
 #[derive(Debug, PartialEq, Clic)]
-#[clic(name = "custom", meta_prefix = "my")]
+#[clic(name = "custom", meta(prefix = "my"))]
 struct CustomPrefixCli {
     interactive: bool,
     #[clic(default = "a")]
     label: String,
 }
 
+#[cfg(feature = "toml")]
 #[derive(Debug, PartialEq, Clic)]
 #[clic(name = "cfgonly")]
 struct ConfigOnlyInteractiveCli {
@@ -485,7 +488,7 @@ struct ConfigOnlyInteractiveCli {
 }
 
 #[derive(Debug, PartialEq, Clic)]
-#[clic(name = "nointer", no_interactive)]
+#[clic(name = "nointer", meta(interactive = false))]
 struct OptOutInteractiveCli {
     interactive: bool,
 }
@@ -503,18 +506,19 @@ fn derive_meta_prefix_and_collision_resolutions() {
     };
     assert!(parsed.value.session.interactive);
 
-    // 2. Default `#[clic(meta_prefix)]` frees `--interactive` and moves built-in to `--clic-interactive`.
-    let prefixed = PrefixedInteractiveCli::parse_from(
-        ["--interactive", "--clic-no-interactive"],
-        Vec::<(&str, &str)>::new(),
-    )
-    .unwrap();
+    // 2. Default `#[clic(meta(prefix))]` frees `--interactive` and moves built-in flags under `--clic-*`.
+    #[cfg(feature = "interactive")]
+    let prefixed_args = ["--interactive", "--clic-no-interactive"];
+    #[cfg(not(feature = "interactive"))]
+    let prefixed_args = ["--interactive"];
+    let prefixed =
+        PrefixedInteractiveCli::parse_from(prefixed_args, Vec::<(&str, &str)>::new()).unwrap();
     let Outcome::Run(parsed) = prefixed else {
         panic!("expected Run");
     };
     assert!(parsed.value.interactive);
 
-    // 3. Custom `#[clic(meta_prefix = "my")]` moves `--unset` to `--my-unset`.
+    // 3. Custom `#[clic(meta(prefix = "my"))]` moves `--unset` to `--my-unset`.
     let custom = CustomPrefixCli::parse_from(
         [
             "--interactive",
@@ -532,7 +536,7 @@ fn derive_meta_prefix_and_collision_resolutions() {
     assert!(parsed.value.interactive);
     assert_eq!(parsed.value.label, "a");
 
-    // 4. `config_only` field named `interactive` works without `meta_prefix`.
+    // 4. `config_only` field named `interactive` works without `meta(prefix)`.
     #[cfg(feature = "toml")]
     {
         let dir = temp_dir("cfgonly");
@@ -550,7 +554,7 @@ fn derive_meta_prefix_and_collision_resolutions() {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // 5. `#[clic(no_interactive)]` opts out of built-in and lets user claim `--interactive`.
+    // 5. `#[clic(meta(interactive = false))]` opts out of built-in and lets user claim `--interactive`.
     let optout =
         OptOutInteractiveCli::parse_from(["--interactive"], Vec::<(&str, &str)>::new()).unwrap();
     let Outcome::Run(parsed) = optout else {
@@ -601,4 +605,744 @@ fn derive_value_enums_cover_unit_newtype_struct_and_suggestions() {
     let bad = EnumApp::parse_from(["--mode", "fsat"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(bad.kind(), ErrorKind::Deserialize);
     assert!(bad.to_string().contains("did you mean `fast`"), "{bad}");
+}
+
+/// Nested struct with `#[clic(about = "...")]` and a field named `help` must
+/// not trigger false root built-in collision errors.
+#[derive(Debug, PartialEq, Clic)]
+#[clic(about = "Defaulted server settings")]
+struct AllDefaultedNet {
+    #[clic(default = "127.0.0.1")]
+    host: String,
+    #[clic(default = 8080)]
+    port: u16,
+    #[clic(default = false)]
+    help: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct FirstPos {
+    #[clic(positional)]
+    first: String,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum NestedDb {
+    Migrate {
+        #[clic(default = false)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum RootCmd {
+    Db {
+        #[clic(subcommand)]
+        action: NestedDb,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(
+    name = "edgeapp",
+    meta(short_help = false, unset = false, config = false),
+    env_prefix = "EDGE_"
+)]
+struct EdgeCli {
+    /// Freed `-h` short flag via `meta(short_help = false)`.
+    #[clic(short = 'h', default = "localhost")]
+    host: String,
+    /// Freed `--unset` flag via `meta(unset = false)`.
+    unset: bool,
+    /// Freed `EDGE_CONFIG` env var via `meta(config = false)`.
+    #[clic(default = "none")]
+    config: String,
+    /// `#[clic(count)]` implicitly defaults to 0 without explicit `default = 0`.
+    #[clic(short = 'v', count)]
+    verbose: u8,
+    /// Bitshift expression in `default` followed by another attribute.
+    #[clic(default = 1 << 20, short = 'b')]
+    buf_size: u64,
+    /// Raw Rust keyword identifier.
+    #[clic(default = "plain")]
+    r#type: String,
+    /// Omitted all-defaulted nested struct materializes its `#[clic(default = ...)]` fields.
+    net: AllDefaultedNet,
+    /// `config_only` + `no_env` combination enforced recursively into nested maps.
+    #[clic(config_only, no_env, default)]
+    internal_map: BTreeMap<String, String>,
+    /// `Option<Vec<String>>` supports repeatable flags.
+    tags: Option<Vec<String>>,
+    /// Flattened positional appears BEFORE own positional in declaration order.
+    #[clic(flatten)]
+    first_pos: FirstPos,
+    #[clic(positional)]
+    second: String,
+    #[clic(subcommand)]
+    cmd: Option<RootCmd>,
+}
+
+#[test]
+fn derive_edge_cases_cover_count_no_short_help_all_defaulted_nested_and_source_rules() {
+    // 1. Freed `-h`, `--unset`, `EDGE_CONFIG`, implicit count=0, `1 << 20`,
+    //    all-defaulted nested struct, raw ident, `Option<Vec<T>>`, flattened positional order,
+    //    and positional-before-subcommand + nested subcommand dotted override!
+    let Outcome::Run(parsed) = EdgeCli::parse_from(
+        [
+            "-h",
+            "0.0.0.0",
+            "--unset",
+            "--type",
+            "json",
+            "--tags",
+            "alpha",
+            "--tags",
+            "beta",
+            "one",
+            "two",
+            "db",
+            "--migrate.dry-run=true",
+            "migrate",
+        ],
+        [("EDGE_CONFIG", "from-env")],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.host, "0.0.0.0");
+    assert!(parsed.value.unset);
+    assert_eq!(parsed.value.config, "from-env");
+    assert_eq!(parsed.value.verbose, 0);
+    assert_eq!(parsed.value.buf_size, 1 << 20);
+    assert_eq!(parsed.value.r#type, "json");
+    assert_eq!(
+        parsed.value.net,
+        AllDefaultedNet {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            help: false,
+        }
+    );
+    assert_eq!(parsed.value.tags, Some(vec!["alpha".into(), "beta".into()]));
+    assert_eq!(parsed.value.first_pos.first, "one");
+    assert_eq!(parsed.value.second, "two");
+    assert_eq!(
+        parsed.value.cmd,
+        Some(RootCmd::Db {
+            action: NestedDb::Migrate { dry_run: true }
+        })
+    );
+
+    // 2. `Secret<T>` rejected on CLI does NOT leak the secret value in stderr text.
+    let secret_err = AppCli::parse_from(
+        ["--token=TOP_SECRET_12345", "status"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(!secret_err.contains("TOP_SECRET_12345"), "{secret_err}");
+
+    // 3. `#[clic(config_only)]` on a nested struct rejects CLI overrides of its children
+    //    even when a config file creates the parent table.
+    #[cfg(feature = "toml")]
+    {
+        #[derive(Debug, PartialEq, Clic)]
+        #[clic(name = "cfgonly")]
+        struct CfgOnlyCli {
+            #[clic(config_only)]
+            net: AllDefaultedNet,
+        }
+
+        let dir = temp_dir("cfgonly-nested");
+        fs::write(dir.join("base.toml"), "[net]\nport = 9000\n").unwrap();
+        let err = CfgOnlyCli::parse_with(
+            ["-c", "base.toml", "--net.host=evil"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 4. Default values are validated against declarative `min`/`max`/`non_empty` constraints.
+    #[allow(dead_code)]
+    #[derive(Debug, Clic)]
+    #[clic(name = "baddef")]
+    struct BadDefault {
+        #[clic(default = 0, min = 1)]
+        workers: u16,
+    }
+    let err = BadDefault::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(
+    name = "renamed",
+    version = "2.0.0",
+    discover(local),
+    meta(
+        prefix = "my",
+        help = "usage",
+        version = "ver",
+        config = "cfg",
+        unset = "clear",
+        interactive = "ask",
+        print_config = "dump",
+        print_default_config = "init",
+        completions = "gen",
+    )
+)]
+struct RenamedMetaCli {
+    /// User fields claiming the original default built-in flag names.
+    #[clic(default = "none")]
+    help: String,
+    #[clic(default = "none")]
+    version: String,
+    #[clic(default = "none")]
+    config: String,
+    #[clic(default = "none")]
+    unset: String,
+    interactive: bool,
+    #[clic(default = "default-label")]
+    label: String,
+}
+
+#[test]
+fn derive_meta_renames_prefix_precedence_and_help_completions() {
+    // 1. Original names bind to user fields while renamed built-ins (`--clear`, `--my-no-config`, `--no-ask`) work.
+    let Outcome::Run(parsed) = RenamedMetaCli::parse_from(
+        [
+            "--help",
+            "user-help",
+            "--version",
+            "user-ver",
+            "--config",
+            "user-cfg",
+            "--unset",
+            "user-unset",
+            "--interactive",
+            "--label",
+            "temp",
+            "--clear",
+            "label",
+            "--my-no-config",
+            "--no-ask",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.help, "user-help");
+    assert_eq!(parsed.value.version, "user-ver");
+    assert_eq!(parsed.value.config, "user-cfg");
+    assert_eq!(parsed.value.unset, "user-unset");
+    assert!(parsed.value.interactive);
+    assert_eq!(parsed.value.label, "default-label");
+
+    // 2. Renamed `--ver`, `--usage`, `--dump`, `--init`, and `--gen` work and render new names.
+    let Outcome::Exit { stdout: ver, .. } =
+        RenamedMetaCli::parse_from(["--ver"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected version Exit");
+    };
+    assert_eq!(ver, "renamed 2.0.0\n");
+
+    let Outcome::Exit { stdout: help, .. } =
+        RenamedMetaCli::parse_from(["--usage"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    for expected in [
+        "-h, --usage",
+        "-V, --ver",
+        "-c, --cfg <file>",
+        "--my-no-config",
+        "--clear <path>",
+        "--ask",
+        "--no-ask",
+        "--dump [toml|json]",
+        "--init [toml|json]",
+    ] {
+        assert!(help.contains(expected), "missing `{expected}` in:\n{help}");
+    }
+
+    let Outcome::Exit { stdout: dump, .. } =
+        RenamedMetaCli::parse_from(["--dump", "--label", "live"], Vec::<(&str, &str)>::new())
+            .unwrap()
+    else {
+        panic!("expected dump Exit");
+    };
+    assert!(dump.contains("label = \"live\""), "{dump}");
+
+    let Outcome::Exit { stdout: init, .. } =
+        RenamedMetaCli::parse_from(["--init"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected init Exit");
+    };
+    assert!(init.contains("label = \"default-label\""), "{init}");
+
+    #[cfg(feature = "completions")]
+    for shell in ["bash", "zsh", "fish"] {
+        let Outcome::Exit { stdout: comp, .. } =
+            RenamedMetaCli::parse_from(["--gen", shell], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected completions Exit for {shell}");
+        };
+        for expected in [
+            "usage",
+            "ver",
+            "cfg",
+            "my-no-config",
+            "clear",
+            "ask",
+            "no-ask",
+            "dump",
+            "init",
+            "gen",
+        ] {
+            assert!(
+                comp.contains(expected),
+                "{shell} missing `{expected}`:\n{comp}"
+            );
+        }
+    }
+
+    // 3. `print_config = false` disables both print-config and print-default-config,
+    //    while explicit `print_default_config = "init"` keeps `--init`.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "pc", meta(print_config = false, print_default_config = "init"))]
+    struct PrintSplit {
+        print_config: bool,
+    }
+    let Outcome::Run(p) =
+        PrintSplit::parse_from(["--print-config"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert!(p.value.print_config);
+    let Outcome::Exit { stdout, .. } =
+        PrintSplit::parse_from(["--init"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(stdout.contains("print_config = false"), "{stdout}");
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct BareRoute {
+    #[clic(default = "127.0.0.1:80")]
+    target: String,
+    tls: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum BareCmd {
+    /// Run workers
+    Run {
+        #[clic(default = 2)]
+        workers: u16,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "bareapp", version = "1.0.0", overrides = "bare")]
+struct BareApp {
+    /// Listening port
+    #[clic(short = 'p', default = 8080)]
+    port: u16,
+    /// User fields that would otherwise collide with built-in flags
+    unset: Option<String>,
+    help: bool,
+    config: Option<String>,
+    interactive: bool,
+    /// Repeatable tags
+    #[clic(default)]
+    tags: Vec<String>,
+    /// Named routes
+    #[clic(default)]
+    routes: BTreeMap<String, BareRoute>,
+    /// Secret allowed via CLI (must still redact in provenance)
+    #[clic(allow_cli)]
+    secret_key: Option<Secret<String>>,
+    /// Positional target
+    #[clic(positional)]
+    target: Option<String>,
+    #[clic(subcommand)]
+    cmd: Option<BareCmd>,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "bothapp", overrides = "both")]
+struct BothApp {
+    #[clic(short = 'p', default = 8080)]
+    port: u16,
+    #[clic(default)]
+    routes: BTreeMap<String, BareRoute>,
+    #[clic(positional, default)]
+    extra: Vec<String>,
+}
+
+#[test]
+fn derive_overrides_bare_and_both_syntaxes() {
+    // 1. Bare mode: user fields `unset`/`help`/`config`/`interactive` coexist with `--unset`/`--help`/`--config`.
+    let Outcome::Run(parsed) = BareApp::parse_from(
+        [
+            "port=9000",
+            "unset=user-val",
+            "help=true",
+            "config=user-cfg",
+            "interactive=true",
+            "tags=one",
+            "tags=two",
+            "routes.web.tls=true",
+            "routes.\"api.v1\".target=10.0.0.1:443",
+            "secret_key=SUPER_SECRET",
+            "https://example.com/?a=1",
+            "--unset",
+            "config",
+            "run",
+            "workers=6",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.port, 9000);
+    assert_eq!(parsed.value.unset.as_deref(), Some("user-val"));
+    assert!(parsed.value.help);
+    assert_eq!(parsed.value.config, None);
+    assert!(parsed.value.interactive);
+    assert_eq!(parsed.value.tags, ["one", "two"]);
+    assert!(parsed.value.routes["web"].tls);
+    assert_eq!(parsed.value.routes["api.v1"].target, "10.0.0.1:443");
+    assert_eq!(
+        parsed
+            .value
+            .secret_key
+            .as_ref()
+            .map(|s| s.expose().as_str()),
+        Some("SUPER_SECRET")
+    );
+    assert_eq!(
+        parsed.value.target.as_deref(),
+        Some("https://example.com/?a=1")
+    );
+    assert_eq!(parsed.value.cmd, Some(BareCmd::Run { workers: 6 }));
+
+    // 2. Bare mode: `--` allows passing literal `key=value` as a positional; `--print-config` redacts secret.
+    let Outcome::Run(after_dd) =
+        BareApp::parse_from(["--", "port=literal-pos"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(after_dd.value.port, 8080);
+    assert_eq!(after_dd.value.target.as_deref(), Some("port=literal-pos"));
+
+    let Outcome::Exit {
+        stdout: printed, ..
+    } = BareApp::parse_from(
+        ["secret_key=TOP_SECRET_BARE", "port=9001", "--print-config"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(
+        printed.contains("port = 9001  # from cli port=9001"),
+        "{printed}"
+    );
+    assert!(printed.contains("secret_key = \"<redacted>\""), "{printed}");
+    assert!(!printed.contains("TOP_SECRET_BARE"), "{printed}");
+
+    // 3. Bare mode rejects `--port` (with helpful hint), `-p`, and unknown bare `prot=80` (with suggestion).
+    let flag_err = BareApp::parse_from(["--port", "80"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(flag_err.kind(), ErrorKind::Usage);
+    assert!(flag_err.to_string().contains("port=<value>"), "{flag_err}");
+    let short_err = BareApp::parse_from(["-p", "80"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(short_err.kind(), ErrorKind::Usage);
+    let typo_err = BareApp::parse_from(["prot=80"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(typo_err.kind(), ErrorKind::Usage);
+    assert!(
+        typo_err.to_string().contains("did you mean `port`"),
+        "{typo_err}"
+    );
+
+    // 4. Bare mode `--help` and completions render `key=<type>` / `key=` instead of `--user-flag`.
+    let Outcome::Exit { stdout: help, .. } =
+        BareApp::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    assert!(
+        help.contains("Usage: bareapp [OPTIONS] [KEY=VALUE]..."),
+        "{help}"
+    );
+    assert!(help.contains("Options (key=value):"), "{help}");
+    assert!(help.contains("port=<u16>"), "{help}");
+    assert!(help.contains("help=<bool>"), "{help}");
+    assert!(!help.contains("--port"), "{help}");
+    assert!(!help.contains("--no-help"), "{help}");
+
+    #[cfg(feature = "completions")]
+    {
+        let Outcome::Exit { stdout: bash, .. } =
+            BareApp::parse_from(["--completions", "bash"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected bash Exit");
+        };
+        assert!(bash.contains("port="), "{bash}");
+        assert!(!bash.contains("--port"), "{bash}");
+        assert!(bash.contains("--unset"), "{bash}");
+
+        let Outcome::Exit { stdout: fish, .. } =
+            BareApp::parse_from(["--completions", "fish"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected fish Exit");
+        };
+        assert!(fish.contains("port="), "{fish}");
+        assert!(!fish.contains("-l port"), "{fish}");
+    }
+
+    // 5. `overrides = "both"` accepts both POSIX flags and bare `key=value`,
+    //    falling through unknown `foo=bar` to open positional slots.
+    let Outcome::Run(both) = BothApp::parse_from(
+        [
+            "--port",
+            "3000",
+            "routes.web.tls=true",
+            "foo=bar",
+            "baz=qux",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(both.value.port, 3000);
+    assert!(both.value.routes["web"].tls);
+    assert_eq!(both.value.extra, ["foo=bar", "baz=qux"]);
+
+    // In `both` mode with no positional slot, unknown `prot=80` suggests `port`.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "bothnopos", overrides = "both")]
+    struct BothNoPos {
+        #[clic(default = 8080)]
+        port: u16,
+    }
+    let err = BothNoPos::parse_from(["prot=80"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage);
+    assert!(err.to_string().contains("did you mean `port`"), "{err}");
+}
+
+fn check_even_u16(n: &u16) -> Result<(), String> {
+    if n.is_multiple_of(2) {
+        Ok(())
+    } else {
+        Err(format!("{n} must be even"))
+    }
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct ValidatedTarget {
+    #[clic(non_empty)]
+    host: String,
+    #[clic(min = 1, max = 65535)]
+    port: u16,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+struct FlattenedAuth {
+    token: Option<String>,
+    #[clic(requires = "token")]
+    refresh: bool,
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum ValidatedMode {
+    Fast,
+    Custom(ValidatedTarget),
+    Detail {
+        #[clic(min = 2, max = 16, validate = check_even_u16)]
+        workers: u16,
+    },
+}
+
+#[derive(Debug, PartialEq, Clic)]
+enum ValidatedCmd {
+    Status,
+    Serve {
+        #[clic(min = 1, max = 65535)]
+        port: u16,
+        #[clic(non_empty)]
+        routes: BTreeMap<String, ValidatedTarget>,
+    },
+    Inspect(ValidatedTarget),
+}
+
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "direct")]
+struct DirectCli {
+    #[clic(min = 100)]
+    pin: Secret<u32>,
+    #[clic(conflicts_with = "beta")]
+    alpha: Option<String>,
+    beta: Option<String>,
+    #[clic(conflicts_with = "token")]
+    anonymous: bool,
+    #[clic(flatten)]
+    auth: FlattenedAuth,
+    mode: ValidatedMode,
+    extra: Vec<ValidatedTarget>,
+    pair: (ValidatedTarget, u8),
+    #[clic(subcommand)]
+    cmd: Option<ValidatedCmd>,
+}
+
+#[test]
+fn direct_rust_instantiation_validate_checks_constraints_validators_relations_and_nesting() {
+    // 1. Valid directly instantiated struct passes cleanly.
+    let valid = DirectCli {
+        pin: Secret::new(4242),
+        alpha: Some("a".into()),
+        beta: None,
+        anonymous: false,
+        auth: FlattenedAuth {
+            token: Some("tok".into()),
+            refresh: true,
+        },
+        mode: ValidatedMode::Detail { workers: 4 },
+        extra: vec![ValidatedTarget {
+            host: "127.0.0.1".into(),
+            port: 8080,
+        }],
+        pair: (
+            ValidatedTarget {
+                host: "localhost".into(),
+                port: 80,
+            },
+            1,
+        ),
+        cmd: Some(ValidatedCmd::Serve {
+            port: 443,
+            routes: [(
+                "web".into(),
+                ValidatedTarget {
+                    host: "10.0.0.1".into(),
+                    port: 8443,
+                },
+            )]
+            .into(),
+        }),
+    };
+    assert!(valid.validate().is_ok());
+
+    // 2. Invalid directly instantiated struct collects ALL violations across root,
+    //    secrets (redacted!), cross-field relations (including flattened fields),
+    //    value enum variants, Vec, Tuple, BTreeMap, and Subcommand scopes.
+    let invalid = DirectCli {
+        pin: Secret::new(42), // fails min = 100, must NOT leak "42"
+        alpha: Some("a".into()),
+        beta: Some("b".into()), // conflicts with alpha
+        anonymous: true,        // conflicts with flattened auth.token
+        auth: FlattenedAuth {
+            token: Some("tok".into()),
+            refresh: false,
+        },
+        mode: ValidatedMode::Detail { workers: 17 }, // fails max = 16 AND must be even
+        extra: vec![ValidatedTarget {
+            host: String::new(), // fails non_empty at extra.0.host
+            port: 80,
+        }],
+        pair: (
+            ValidatedTarget {
+                host: "ok".into(),
+                port: 0, // fails min = 1 at pair.0.port
+            },
+            0,
+        ),
+        cmd: Some(ValidatedCmd::Serve {
+            port: 0, // fails min = 1 at serve.port
+            routes: [(
+                "web".into(),
+                ValidatedTarget {
+                    host: String::new(), // fails non_empty at serve.routes.web.host
+                    port: 0,             // fails min = 1 at serve.routes.web.port
+                },
+            )]
+            .into(),
+        }),
+    };
+    let err = invalid.validate().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
+    let rendered = err.to_string();
+    assert!(
+        !rendered.contains("42"),
+        "secret value leaked in validate(): {rendered}"
+    );
+    assert!(
+        !rendered.contains("default:"),
+        "direct validate() must not claim `default:` origin: {rendered}"
+    );
+    for expected in [
+        "`pin`: value must be at least 100",
+        "`alpha`: `alpha` cannot be used together with `beta`",
+        "`anonymous`: `anonymous` cannot be used together with `token`",
+        "`mode.detail.workers`: value 17 must be at most 16",
+        "`mode.detail.workers`: 17 must be even",
+        "`extra.0.host`: value must not be empty",
+        "`pair.0.port`: value 0 must be at least 1",
+        "`serve.port`: value 0 must be at least 1",
+        "`serve.routes.web.host`: value must not be empty",
+        "`serve.routes.web.port`: value 0 must be at least 1",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+
+    // 3. Flattened `requires` check and newtype subcommand + value-enum validation.
+    let req_fail = DirectCli {
+        pin: Secret::new(100),
+        alpha: None,
+        beta: None,
+        anonymous: false,
+        auth: FlattenedAuth {
+            token: None,
+            refresh: true, // requires `token`
+        },
+        mode: ValidatedMode::Custom(ValidatedTarget {
+            host: String::new(),
+            port: 80,
+        }),
+        extra: Vec::new(),
+        pair: (
+            ValidatedTarget {
+                host: "ok".into(),
+                port: 80,
+            },
+            0,
+        ),
+        cmd: Some(ValidatedCmd::Inspect(ValidatedTarget {
+            host: "ok".into(),
+            port: 0,
+        })),
+    };
+    let err = req_fail.validate().unwrap_err();
+    let rendered = err.to_string();
+    for expected in [
+        "`refresh`: `refresh` requires `token` to be set",
+        "`mode.custom.host`: value must not be empty",
+        "`inspect.port`: value 0 must be at least 1",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
 }

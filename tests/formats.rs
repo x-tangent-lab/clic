@@ -238,8 +238,8 @@ fn inline_value_parser_handles_toml_fallback_and_rejects_table_lists() {
 fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
     use std::ffi::OsString;
 
+    use clic::__private::schema::{CommandSpec, Discover, EnvPrefix, MetaConfig, OverrideSyntax};
     use clic::format::discover_files_in;
-    use clic::schema::{CommandSpec, Discover, EnvPrefix, MetaConfig};
 
     let dir = TempDir::new("discover");
     let sys = dir.0.join("etc");
@@ -267,6 +267,7 @@ fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
         },
         config_name: None,
         interactive: false,
+        overrides: OverrideSyntax::Flag,
         meta: MetaConfig::DEFAULT,
         fields: &[],
         subcommands: &[],
@@ -303,4 +304,152 @@ fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
             .unwrap()
             .is_empty()
     );
+
+    // XDG Base Directory Spec: relative `XDG_CONFIG_HOME` must be ignored in
+    // favor of `$HOME/.config`.
+    let home = dir.0.join("home");
+    let home_cfg = dir.write("home/.config/myapp/config.toml", "layer = 'home'\n");
+    let user_only = CommandSpec {
+        discover: Discover {
+            system: false,
+            user: true,
+            walk_up: false,
+            local: false,
+        },
+        ..spec
+    };
+    let rel_xdg = discover_files_in(
+        &user_only,
+        &registry,
+        &sub,
+        |k| match k {
+            "XDG_CONFIG_HOME" => Some(OsString::from("relative/path")),
+            "HOME" => Some(OsString::from(&home)),
+            _ => None,
+        },
+        &sys,
+    )
+    .unwrap();
+    assert_eq!(rel_xdg, vec![home_cfg]);
+}
+
+#[test]
+fn json_and_yaml_unicode_escape_and_depth_edge_cases() {
+    #[cfg(feature = "json")]
+    {
+        use clic::format::json::JsonFormat;
+
+        // Multi-byte UTF-8 inside `\uXXXX` window must return Syntax error, never panic.
+        let origin_utf8 = Origin::file(
+            "utf8.json",
+            PathBuf::from("/cfg"),
+            "{\"a\": \"\\u000é\"}".into(),
+        );
+        let err = JsonFormat
+            .parse(&origin_utf8, "{\"a\": \"\\u000é\"}")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Syntax);
+
+        // Leading `+` inside `\uXXXX` must be rejected per RFC 8259.
+        let origin_plus = Origin::file(
+            "plus.json",
+            PathBuf::from("/cfg"),
+            "{\"a\": \"\\u+041\"}".into(),
+        );
+        let err = JsonFormat
+            .parse(&origin_plus, "{\"a\": \"\\u+041\"}")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Syntax);
+
+        // Lone low surrogate rejected; valid surrogate pair decodes to emoji.
+        let origin_lo = Origin::file(
+            "lo.json",
+            PathBuf::from("/cfg"),
+            "{\"a\": \"\\uDC00\"}".into(),
+        );
+        assert_eq!(
+            JsonFormat
+                .parse(&origin_lo, "{\"a\": \"\\uDC00\"}")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Syntax
+        );
+
+        let origin_ok = Origin::file(
+            "emoji.json",
+            PathBuf::from("/cfg"),
+            "{\"face\": \"\\uD83D\\uDE00\", \"line\": \"ok\"}\r\n".into(),
+        );
+        let tbl = JsonFormat
+            .parse(
+                &origin_ok,
+                "{\"face\": \"\\uD83D\\uDE00\", \"line\": \"ok\"}\r\n",
+            )
+            .unwrap();
+        assert_eq!(tbl["face"].node, Node::Scalar(Scalar::String("😀".into())));
+
+        // Direct `json::parse_inline_value` when compiled with `--no-default-features --features json`.
+        #[cfg(not(feature = "toml"))]
+        {
+            use clic::format::json;
+            let cli = Origin::cli("--x", PathBuf::from("/work"));
+            assert_eq!(
+                json::parse_inline_value("true", &cli).unwrap(),
+                Node::typed("true")
+            );
+            assert_eq!(
+                json::parse_inline_value("\"hi\"", &cli).unwrap(),
+                Node::Scalar(Scalar::String("hi".into()))
+            );
+            assert!(matches!(
+                json::parse_inline_value("[1, \"a\"]", &cli).unwrap(),
+                Node::List(_)
+            ));
+            assert!(matches!(
+                json::parse_inline_value("{\"a\": 1}", &cli).unwrap(),
+                Node::Table(_)
+            ));
+            assert!(matches!(
+                json::parse_inline_value("[1, 2] extra", &cli).unwrap(),
+                Node::Typed {
+                    parse_error: Some(_),
+                    ..
+                }
+            ));
+            assert!(matches!(
+                json::parse_inline_value("[1, 2", &cli).unwrap(),
+                Node::Typed {
+                    parse_error: Some(_),
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[cfg(feature = "yaml")]
+    {
+        use clic::format::yaml::YamlFormat;
+
+        // Multi-byte UTF-8 before a YAML syntax error must not panic or misreport line numbers.
+        let src = "greeting: \"héllo 🌍\"\nbad: [1, 2\n";
+        let origin = Origin::file("utf8.yaml", PathBuf::from("/cfg"), src.into());
+        let err = YamlFormat.parse(&origin, src).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Syntax);
+        let rendered = err.to_string();
+        assert!(rendered.contains("utf8.yaml"), "{rendered}");
+
+        // Deeply nested YAML exceeds recursion guard cleanly instead of overflowing stack.
+        let mut deep = String::new();
+        for _ in 0..140 {
+            deep.push_str("{a: ");
+        }
+        deep.push('1');
+        for _ in 0..140 {
+            deep.push('}');
+        }
+        let origin = Origin::file("deep.yaml", PathBuf::from("/cfg"), deep.clone());
+        let err = YamlFormat.parse(&origin, &deep).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Syntax);
+        assert!(err.to_string().contains("depth"), "{err}");
+    }
 }

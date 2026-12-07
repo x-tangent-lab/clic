@@ -1,13 +1,35 @@
 //! Opt-in standard CLI option packs: [`Verbosity`] / [`LogLevel`], [`Color`],
 //! and [`Format`].
+//!
+//! Embed any pack in a `#[derive(Clic)]` struct either via `#[clic(flatten)]`
+//! (lifting its flags directly into the command) or as a regular field:
+//!
+//! - [`Verbosity`] adds `-v`/`--verbose` (repeatable: `-v` = `Info`, `-vv` =
+//!   `Debug`, `-vvv` = `Trace`), `-q`/`--quiet` (`Quiet`), and
+//!   `verbosity = "quiet"|"error"|"warn"|"info"|"debug"|"trace"` (default
+//!   `Warn`), resolving to [`LogLevel`].
+//! - [`Color`] adds `--color auto|always|never` (default `auto`) and computes
+//!   terminal color enablement while honoring `NO_COLOR`, `CLICOLOR_FORCE`,
+//!   `CLICOLOR=0`, and `TERM=dumb`.
+//! - [`Format`] adds `--format text|json` (default `text`).
+//!
+//! ```rust
+//! use std::ffi::OsString;
+//! use clic::Color;
+//!
+//! // `Color::Auto` enables colors on a TTY unless `NO_COLOR` is set.
+//! assert!(Color::Auto.use_color_with(true, |_| None));
+//! assert!(!Color::Auto.use_color_with(true, |k| (k == "NO_COLOR").then(|| OsString::from("1"))));
+//! assert!(Color::Auto.use_color_with(false, |k| (k == "CLICOLOR_FORCE").then(|| OsString::from("1"))));
+//! ```
 
 use std::env;
 use std::ffi::OsString;
 
-use crate::error::{ErrorKind, suggest};
+use crate::error::ErrorKind;
 use crate::schema::{EnvBinding, FieldSpec, PromptMode, SourceRule, TypeSpec, VariantSpec};
-use crate::tree::{Entry, Node, Scalar, Table};
-use crate::value::{Flatten, ReadCtx, Value};
+use crate::tree::{Entry, Node, SourceKind, Table};
+use crate::value::{Flatten, ReadCtx, Value, check_unknown_keys, read_unit_enum};
 
 /// Standard verbosity / log level ordered from silent (`Quiet`) to most
 /// detailed (`Trace`).
@@ -24,6 +46,7 @@ pub enum LogLevel {
 
 impl LogLevel {
     /// Static variant descriptors for schema rendering and completions.
+    #[doc(hidden)]
     pub const VARIANTS: &'static [VariantSpec] = &[
         VariantSpec {
             name: "quiet",
@@ -90,8 +113,11 @@ impl Value for LogLevel {
     }
 }
 
-/// Standard verbosity option pack combining `-v`/`--verbose` (repeatable),
-/// `-q`/`--quiet`, and `verbosity = "quiet"|"error"|"warn"|"info"|"debug"|"trace"`.
+/// Standard verbosity option pack combining `-v`/`--verbose` (repeatable:
+/// `-v` -> [`LogLevel::Info`], `-vv` -> [`LogLevel::Debug`], `-vvv`+ ->
+/// [`LogLevel::Trace`]), `-q`/`--quiet` ([`LogLevel::Quiet`]), and
+/// `verbosity = "quiet"|"error"|"warn"|"info"|"debug"|"trace"` (default
+/// [`LogLevel::Warn`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Verbosity {
     pub level: LogLevel,
@@ -99,12 +125,13 @@ pub struct Verbosity {
 
 impl Verbosity {
     /// Flattened schema fields contributed when embedded via `#[clic(flatten)]`.
+    #[doc(hidden)]
     pub const FIELDS: &'static [FieldSpec] = &[
         FieldSpec {
             name: "verbose",
             long: "verbose",
             short: Some('v'),
-            doc: "Increase output verbosity (repeatable: -v, -vv, -vvv)",
+            doc: "Increase output verbosity (repeatable: -v info, -vv debug, -vvv trace)",
             type_spec: TypeSpec::Integer("u8"),
             required: false,
             default_display: Some("0"),
@@ -120,6 +147,7 @@ impl Verbosity {
             constraints: &[],
             conflicts_with: &["quiet"],
             requires: &[],
+            validator: None,
         },
         FieldSpec {
             name: "quiet",
@@ -141,6 +169,7 @@ impl Verbosity {
             constraints: &[],
             conflicts_with: &["verbose"],
             requires: &[],
+            validator: None,
         },
         FieldSpec {
             name: "verbosity",
@@ -162,6 +191,7 @@ impl Verbosity {
             constraints: &[],
             conflicts_with: &[],
             requires: &[],
+            validator: None,
         },
     ];
 
@@ -172,14 +202,19 @@ impl Verbosity {
 
     /// Reads flattened `verbose`, `quiet`, and `verbosity` fields from `table`.
     pub fn read_flattened(table: &Table, ctx: &mut ReadCtx) -> Option<Self> {
-        ctx.check_relations(table, "verbose", &["quiet"], &[]);
         let mut ok = true;
 
-        let explicit = if let Some(entry) = table.get("verbosity") {
+        let verbosity_entry = table.get("verbosity");
+        let explicit = if let Some(entry) = verbosity_entry {
             ctx.push("verbosity");
-            let val = LogLevel::read(entry, ctx);
+            let src_ok = ctx.check_source(entry, SourceRule::Any);
+            let val = if src_ok {
+                LogLevel::read(entry, ctx)
+            } else {
+                None
+            };
             ctx.pop();
-            if val.is_none() {
+            if !src_ok || val.is_none() {
                 ok = false;
             }
             val
@@ -187,11 +222,13 @@ impl Verbosity {
             None
         };
 
-        let quiet = if let Some(entry) = table.get("quiet") {
+        let quiet_entry = table.get("quiet");
+        let quiet = if let Some(entry) = quiet_entry {
             ctx.push("quiet");
-            let val = bool::read(entry, ctx);
+            let src_ok = ctx.check_source(entry, SourceRule::Any);
+            let val = if src_ok { bool::read(entry, ctx) } else { None };
             ctx.pop();
-            if val.is_none() {
+            if !src_ok || val.is_none() {
                 ok = false;
             }
             val.unwrap_or(false)
@@ -199,11 +236,13 @@ impl Verbosity {
             false
         };
 
-        let verbose = if let Some(entry) = table.get("verbose") {
+        let verbose_entry = table.get("verbose");
+        let verbose = if let Some(entry) = verbose_entry {
             ctx.push("verbose");
-            let val = u8::read(entry, ctx);
+            let src_ok = ctx.check_source(entry, SourceRule::CliOnly);
+            let val = if src_ok { u8::read(entry, ctx) } else { None };
             ctx.pop();
-            if val.is_none() {
+            if !src_ok || val.is_none() {
                 ok = false;
             }
             val.unwrap_or(0)
@@ -211,22 +250,65 @@ impl Verbosity {
             0
         };
 
+        if verbose > 0 && quiet {
+            if let Some(entry) = verbose_entry {
+                ctx.push("verbose");
+                ctx.error(
+                    entry,
+                    ErrorKind::Validation,
+                    "`verbose` cannot be used together with `quiet`",
+                );
+                ctx.pop();
+            }
+            ok = false;
+        }
+
         if !ok {
             return None;
         }
 
-        let level = if quiet {
-            LogLevel::Quiet
-        } else if verbose > 0 {
-            match verbose {
+        // Resolve precedence across layers (Prompt > Cli > Env > File > Default),
+        // breaking ties within the same layer by quiet > verbose > verbosity.
+        let mut best: Option<((u8, u8), LogLevel)> = None;
+        if let (Some(level), Some(entry)) = (explicit, verbosity_entry) {
+            let key = (source_rank(entry.from.kind), 0);
+            if best.is_none_or(|(k, _)| key > k) {
+                best = Some((key, level));
+            }
+        }
+        if verbose > 0
+            && let Some(entry) = verbose_entry
+        {
+            let level = match verbose {
                 1 => LogLevel::Info,
                 2 => LogLevel::Debug,
                 _ => LogLevel::Trace,
+            };
+            let key = (source_rank(entry.from.kind), 1);
+            if best.is_none_or(|(k, _)| key > k) {
+                best = Some((key, level));
             }
-        } else {
-            explicit.unwrap_or(LogLevel::Warn)
-        };
-        Some(Self { level })
+        }
+        if quiet && let Some(entry) = quiet_entry {
+            let key = (source_rank(entry.from.kind), 2);
+            if best.is_none_or(|(k, _)| key > k) {
+                best = Some((key, LogLevel::Quiet));
+            }
+        }
+
+        Some(Self {
+            level: best.map_or(LogLevel::Warn, |(_, level)| level),
+        })
+    }
+}
+
+fn source_rank(kind: SourceKind) -> u8 {
+    match kind {
+        SourceKind::Default => 0,
+        SourceKind::File => 1,
+        SourceKind::Env => 2,
+        SourceKind::Cli => 3,
+        SourceKind::Prompt => 4,
     }
 }
 
@@ -241,7 +323,10 @@ impl Value for Verbosity {
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
-            Node::Table(table) => Self::read_flattened(table, ctx),
+            Node::Table(table) => {
+                check_unknown_keys(table, Self::FIELDS, &[], ctx);
+                Self::read_flattened(table, ctx)
+            }
             _ => LogLevel::read(entry, ctx).map(|level| Self { level }),
         }
     }
@@ -257,6 +342,15 @@ impl Flatten for Verbosity {
     ) -> Option<Self> {
         Self::read_flattened(table, ctx)
     }
+
+    fn flattened_field_active(&self, name: &str) -> Option<bool> {
+        match name {
+            "quiet" => Some(self.level == LogLevel::Quiet),
+            "verbose" => Some(self.level > LogLevel::Warn),
+            "verbosity" => Some(true),
+            _ => None,
+        }
+    }
 }
 
 /// Standard terminal color preference (`auto`, `always`, `never`) honoring
@@ -271,6 +365,7 @@ pub enum Color {
 
 impl Color {
     /// Static variant descriptors for schema rendering and completions.
+    #[doc(hidden)]
     pub const VARIANTS: &'static [VariantSpec] = &[
         VariantSpec {
             name: "auto",
@@ -310,6 +405,7 @@ impl Color {
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     }];
 
     /// Canonical string name.
@@ -322,7 +418,8 @@ impl Color {
     }
 
     /// Whether ANSI colors should be emitted given `is_terminal`, checking the
-    /// process environment for `NO_COLOR` and `CLICOLOR_FORCE`.
+    /// process environment for `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR=0`, and
+    /// `TERM=dumb`.
     pub fn use_color(self, is_terminal: bool) -> bool {
         self.use_color_with(is_terminal, |k| env::var_os(k))
     }
@@ -342,6 +439,12 @@ impl Color {
                 }
                 if env_lookup("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0") {
                     return true;
+                }
+                if env_lookup("CLICOLOR").is_some_and(|v| v == "0") {
+                    return false;
+                }
+                if env_lookup("TERM").is_some_and(|v| v == "dumb") {
+                    return false;
                 }
                 is_terminal
             }
@@ -383,12 +486,20 @@ impl Flatten for Color {
         match table.get("color") {
             Some(entry) => {
                 ctx.push("color");
-                let out = Self::read(entry, ctx);
+                let out = if ctx.check_source(entry, SourceRule::Any) {
+                    Self::read(entry, ctx)
+                } else {
+                    None
+                };
                 ctx.pop();
                 out
             }
             None => Some(Self::Auto),
         }
+    }
+
+    fn flattened_field_active(&self, name: &str) -> Option<bool> {
+        (name == "color").then_some(true)
     }
 }
 
@@ -402,6 +513,7 @@ pub enum Format {
 
 impl Format {
     /// Static variant descriptors for schema rendering and completions.
+    #[doc(hidden)]
     pub const VARIANTS: &'static [VariantSpec] = &[
         VariantSpec {
             name: "text",
@@ -436,6 +548,7 @@ impl Format {
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
+        validator: None,
     }];
 
     /// Canonical string name.
@@ -486,93 +599,19 @@ impl Flatten for Format {
         match table.get("format") {
             Some(entry) => {
                 ctx.push("format");
-                let out = Self::read(entry, ctx);
+                let out = if ctx.check_source(entry, SourceRule::Any) {
+                    Self::read(entry, ctx)
+                } else {
+                    None
+                };
                 ctx.pop();
                 out
             }
             None => Some(Self::Text),
         }
     }
-}
 
-/// Shared unit-enum reader accepting a kebab-case string or a single-key empty
-/// table, attaching nearest-match suggestions on unknown variants.
-pub(crate) fn read_unit_enum<T>(
-    entry: &Entry,
-    expected: &str,
-    variants: &[VariantSpec],
-    parse: impl Fn(&str) -> Option<T>,
-    ctx: &mut ReadCtx,
-) -> Option<T> {
-    let names: Vec<&str> = variants.iter().map(|v| v.name).collect();
-    let unknown = |raw: &str, target: &Entry, ctx: &mut ReadCtx| {
-        let mut msg = format!(
-            "unknown {expected} `{raw}`, expected one of {}",
-            quoted_list(&names)
-        );
-        if let Some(hint) = suggest(raw, names.iter().copied()) {
-            msg.push_str(&format!("; did you mean `{hint}`?"));
-        }
-        ctx.error(target, ErrorKind::Deserialize, msg);
-    };
-
-    match &entry.node {
-        Node::Scalar(Scalar::String(raw)) | Node::Typed { value: raw, .. } => match parse(raw) {
-            Some(v) => Some(v),
-            None => {
-                unknown(raw, entry, ctx);
-                None
-            }
-        },
-        Node::Table(table) if table.len() == 1 => {
-            let (variant, payload) = table.iter().next().unwrap();
-            let Some(val) = parse(variant) else {
-                unknown(variant, payload, ctx);
-                return None;
-            };
-            match &payload.node {
-                Node::Table(inner) if inner.is_empty() => Some(val),
-                Node::Table(_) => {
-                    ctx.push(variant.clone());
-                    ctx.error(payload, ErrorKind::Deserialize, "expected empty table");
-                    ctx.pop();
-                    None
-                }
-                other => {
-                    ctx.push(variant.clone());
-                    ctx.error(
-                        payload,
-                        ErrorKind::Deserialize,
-                        format!("invalid type: {}, expected unit variant", other.type_name()),
-                    );
-                    ctx.pop();
-                    None
-                }
-            }
-        }
-        Node::Table(_) => {
-            ctx.error(
-                entry,
-                ErrorKind::Deserialize,
-                "a table that holds one key was expected",
-            );
-            None
-        }
-        other => {
-            ctx.error(
-                entry,
-                ErrorKind::Deserialize,
-                format!("invalid type: {}, expected {expected}", other.type_name()),
-            );
-            None
-        }
+    fn flattened_field_active(&self, name: &str) -> Option<bool> {
+        (name == "format").then_some(true)
     }
-}
-
-fn quoted_list(items: &[&str]) -> String {
-    items
-        .iter()
-        .map(|s| format!("`{s}`"))
-        .collect::<Vec<_>>()
-        .join(", ")
 }

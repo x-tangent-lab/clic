@@ -1,21 +1,384 @@
 # clic
 
-Unified CLI, environment variable, multi-format config file, and interactive prompt framework driven by a single typed Rust structure.
+`clic` is a Rust framework for defining a command-line interface and gathering all of its input parameters—from **multi-format config files (TOML, JSON, optional YAML, or pluggable formats), environment variables, CLI arguments, and optional TTY-safe interactive prompts**—in a single `#[derive(Clic)]` Rust structure.
 
-See [SPEC.md](SPEC.md) for the `1.0` design specification (currently in active milestone implementation).
+## Scope
 
-## Example
+- **One schema (`#[derive(Clic)]`):** root options, nested structs, `BTreeMap` named collections, value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, and doc comments live in one typed Rust structure (with zero `serde` dependency by default).
+- **Format-agnostic merge with provenance:** every source writes into one origin-tracked tree (`file:line`, `env VAR`, `cli ...`, `prompt`, `default`). Type checks, defaults, and cross-field constraints run once on the merged result and collect all errors together.
+- **Built-in standard CLI features:** `--help`, `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` (with provenance and secret redaction), `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, configurable `#[clic(meta(...))]` prefixing/renaming/opt-out, optional `#[clic(overrides = "bare" | "both")]` key=value syntax, and standardized `clic::exit` codes.
+
+**Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts.
+
+| Rust field | Config key | CLI flag | Env var (prefix `APP`) |
+|---|---|---|---|
+| `read_timeout` | `read_timeout` | `--read-timeout` | `APP_READ_TIMEOUT` |
+| `server.port` | `server.port` | `--server.port` | `APP_SERVER__PORT` |
+| `routes["api"].target` | `routes.api.target` | `--routes.api.target` | `APP_ROUTES__API__TARGET` |
+
+## Quick start
+
+```rust,no_run
+use clic::Clic;
+
+/// Minimal HTTP echo service.
+#[derive(Debug, Clic)]
+#[clic(name = "echo", version)]
+struct Args {
+    /// Listening port
+    #[clic(short = 'p', default = 8080, min = 1, max = 65535)]
+    port: u16,
+    /// Greeting message
+    #[clic(default = "hello")]
+    message: String,
+}
+
+fn main() {
+    // Reads config files, `ECHO_*` env vars, and CLI flags; handles `--help`,
+    // `--version`, `--print-config`, `--print-default-config`, and `--completions`.
+    let args = Args::parse();
+    println!("listening on :{} ({})", args.port, args.message);
+}
+```
+
+## Examples
+
+### Unified config files, environment variables, CLI overrides, subcommands, and option packs
 
 ```rust
 use std::collections::BTreeMap;
+use clic::{Clic, Color, LogLevel, Outcome, ParseOptions, Secret, Verbosity};
 
-// Order named entries explicitly with `clic::ordered`.
-let steps: BTreeMap<String, u8> = [("wave".into(), 1), ("bow".into(), 2)].into();
-let ordered = clic::ordered(steps, Some(vec!["wave".into(), "bow".into()])).unwrap();
-assert_eq!(ordered, [1, 2]);
+// Nested table type used inside a named `BTreeMap`.
+#[derive(Debug, PartialEq, Clic)]
+struct Route {
+    target: String,
+    tls: bool,
+}
 
-// Nearest-match suggestions and standardized exit codes.
-assert_eq!(clic::suggest("litsen", ["listen", "port"]), Some("listen"));
-assert_eq!(clic::exit::USAGE, 2);
-assert_eq!(clic::exit::signaled(9), 137);
+// Subcommand enum: variant names become kebab-case CLI subcommands and snake_case config sections.
+#[derive(Debug, PartialEq, Clic)]
+enum Command {
+    /// Run the server
+    Serve {
+        /// Port to bind (`min`/`max` declarative bounds + short flag + default)
+        #[clic(short = 'p', default = 8080, min = 1, max = 65535)]
+        port: u16,
+        /// Named routes merged recursively across config, env, and dotted CLI flags
+        #[clic(default)]
+        routes: BTreeMap<String, Route>,
+        /// Explicit route order for `clic::ordered`
+        order: Option<Vec<String>>,
+    },
+    /// Check status (unit subcommand)
+    Status,
+}
+
+/// Example service CLI.
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "svc", version = "1.0.0")]
+struct Cli {
+    // Standard opt-in option packs via `#[clic(flatten)]`.
+    #[clic(flatten)]
+    verbosity: Verbosity,
+    #[clic(flatten)]
+    color: Color,
+    // Secrets are refused via CLI by default and redacted in `Debug` and `--print-config`.
+    #[clic(env = "API_TOKEN")]
+    token: Secret<String>,
+    #[clic(subcommand)]
+    cmd: Command,
+}
+
+let dir = std::env::temp_dir().join(format!("clic-doc-1-{}", std::process::id()));
+std::fs::create_dir_all(&dir).unwrap();
+let base = dir.join("base.toml");
+std::fs::write(
+    &base,
+    "[serve]\nport = 7000\norder = [\"api\", \"web\"]\n\
+     [serve.routes.web]\ntarget = \"127.0.0.1:80\"\n\
+     [serve.routes.old]\ntarget = \"127.0.0.1:1\"\n",
+)
+.unwrap();
+
+// Pure, testable parsing combining TOML config, env vars, dotted CLI overrides, and `--unset`.
+let Outcome::Run(parsed) = Cli::parse_with(
+    [
+        "-c", base.to_str().unwrap(),
+        "-vv",
+        "--color", "always",
+        "serve",
+        "--routes.web.tls=true",
+        "--unset", "routes.old",
+    ],
+    [
+        ("API_TOKEN", "top-secret"),
+        ("SVC_SERVE__ROUTES__API__TARGET", "127.0.0.1:9000"),
+        // Unknown prefixed env vars emit warnings with nearest-match suggestions by default.
+        ("SVC_SERVE__PROT", "9999"),
+    ],
+    ParseOptions::new().with_cwd(&dir),
+)
+.unwrap() else {
+    panic!("expected Run");
+};
+
+assert_eq!(parsed.warnings.len(), 1);
+assert_eq!(parsed.value.verbosity.level(), LogLevel::Debug);
+assert_eq!(parsed.value.color, Color::Always);
+assert_eq!(parsed.value.token.expose(), "top-secret");
+assert_eq!(format!("{:?}", parsed.value.token), "\"<redacted>\"");
+
+let Command::Serve { port, routes, order } = parsed.value.cmd else {
+    panic!("expected Serve");
+};
+assert_eq!(port, 7000);
+// Explicit ordering over a merged `BTreeMap`.
+let ordered = clic::ordered(routes, order).unwrap();
+assert_eq!(ordered[0].target, "127.0.0.1:9000");
+assert!(ordered[1].tls);
+
+let _ = std::fs::remove_dir_all(&dir);
 ```
+
+In a real binary, `fn main()` just calls `let cli = Cli::parse();` (or `Cli::parse_details()`). Calling the compiled `svc` binary from a shell produces:
+
+```text
+$ svc --help
+svc 1.0.0
+Example service CLI.
+
+Usage: svc [OPTIONS] <COMMAND>
+
+Commands:
+  serve       Run the server
+  status      Check status (unit subcommand)
+
+Options:
+  -v, --verbose                 Increase output verbosity (repeatable: -v info, -vv debug, -vvv trace) [default: 0]
+  -q, --quiet                   Suppress normal output [default: false; env: SVC_QUIET; --no-quiet]
+      --verbosity <enum>        Explicit log level (quiet, error, warn, info, debug, trace) [default: warn; env: SVC_VERBOSITY; possible values: quiet, error, warn, info, debug, trace]
+      --color <enum>            When to colorize output (auto, always, never) [default: auto; env: SVC_COLOR; possible values: auto, always, never]
+      token <secret>            [required; env: API_TOKEN; config/env/prompt only]
+
+Built-in options:
+  -h, --help                    Print help
+  -V, --version                 Print version
+  -c, --config <file>           Load an explicit configuration file (repeatable)
+      --unset <path>            Remove an inherited configuration key
+      --interactive             Prompt interactively for missing values on a terminal
+      --no-interactive          Disable interactive prompting
+      --print-config [toml|json]  Print effective configuration with provenance
+      --print-default-config [toml|json]  Print generated default configuration template
+      --completions <bash|zsh|fish>  Emit shell completion script
+```
+
+```text
+$ svc --print-default-config
+# Default configuration template for svc
+# Suppress normal output
+quiet = false  # env: SVC_QUIET
+# Explicit log level (quiet, error, warn, info, debug, trace)
+verbosity = "warn"  # env: SVC_VERBOSITY
+# When to colorize output (auto, always, never)
+color = "auto"  # env: SVC_COLOR
+# token = <secret>  # required, env: API_TOKEN
+
+# Run the server
+[serve]
+# Port to bind (`min`/`max` declarative bounds + short flag + default)
+port = 8080  # env: SVC_SERVE__PORT
+# Named routes merged recursively across config, env, and dotted CLI flags
+routes = {}  # env: SVC_SERVE__ROUTES
+# Explicit route order for `clic::ordered`
+# order = <list>  # optional, env: SVC_SERVE__ORDER
+
+# Check status (unit subcommand)
+[status]
+```
+
+```text
+$ API_TOKEN=top-secret SVC_SERVE__ROUTES__API__TARGET=127.0.0.1:9000 \
+  svc -c base.toml -vv --color always --print-config serve \
+      --routes.web.tls=true --unset routes.old
+# Config files loaded (lowest -> highest precedence):
+#   - base.toml
+# Active subcommand: serve
+verbose = 2  # from cli -v
+quiet = false  # default
+verbosity = "warn"  # default
+color = "always"  # from cli --color always
+token = "<redacted>"  # from env API_TOKEN
+
+[serve]
+port = 7000  # from base.toml:2
+order = ["api", "web"]  # from base.toml:3
+
+[serve.routes.api]
+target = "127.0.0.1:9000"  # from env SVC_SERVE__ROUTES__API__TARGET
+
+[serve.routes.web]
+target = "127.0.0.1:80"  # from base.toml:5
+tls = true  # from cli --routes.web.tls=true
+```
+
+```text
+$ svc serve --prot 80
+error: `--prot`: unknown option `--prot`; did you mean `--port`?
+# exit code: 2 (`clic::exit::USAGE`)
+```
+
+### Interactive prompting, custom validation, and multi-error collection
+
+```rust
+use std::collections::VecDeque;
+use std::io;
+use clic::{Clic, Outcome, ParseOptions, Prompter, Secret};
+
+fn must_be_even(n: &u16) -> Result<(), String> {
+    if n.is_multiple_of(2) { Ok(()) } else { Err(format!("{n} must be even")) }
+}
+
+/// Interactive wizard with validation and secret prompting.
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "wiz", interactive)]
+struct Wizard {
+    /// Worker count (`min`/`max` + custom validator)
+    #[clic(min = 2, max = 16, validate = must_be_even)]
+    workers: u16,
+    /// Access secret (prompted with echo disabled on a terminal)
+    secret: Secret<String>,
+    /// Mutually exclusive options (`conflicts_with`)
+    #[clic(conflicts_with = "beta")]
+    alpha: Option<String>,
+    beta: Option<String>,
+}
+
+// Injectable `Prompter` enables deterministic tests and custom TUIs.
+struct MockPrompter(VecDeque<String>);
+impl Prompter for MockPrompter {
+    fn is_interactive(&self) -> bool { true }
+    fn prompt_line(&mut self, _: &str) -> io::Result<Option<String>> { Ok(self.0.pop_front()) }
+}
+
+// Out-of-range input (`99`) is rejected and re-prompted before materialization.
+let Outcome::Run(parsed) = Wizard::parse_with(
+    Vec::<&str>::new(),
+    Vec::<(&str, &str)>::new(),
+    ParseOptions::new().with_prompter(MockPrompter(
+        ["99", "4", "s3cr3t"].into_iter().map(str::to_owned).collect(),
+    )),
+)
+.unwrap() else {
+    panic!("expected Run");
+};
+assert_eq!(parsed.value.workers, 4);
+assert_eq!(parsed.value.secret.expose(), "s3cr3t");
+
+// Under `CI=true` (or non-TTY), prompting is skipped and all errors are collected together.
+let err = Wizard::parse_from(["--workers", "17", "--alpha", "a", "--beta", "b"], [("CI", "true")])
+    .unwrap_err();
+assert!(err.issues().len() >= 3);
+```
+
+On an interactive terminal, prompts go to `stderr` (with echo disabled for secrets), invalid entries re-prompt immediately, and under `CI=true` all errors are collected together:
+
+```text
+$ wiz
+Worker count (`min`/`max` + custom validator): 99
+  ! value 99 must be at most 16
+Worker count (`min`/`max` + custom validator): 4
+Access secret (prompted with echo disabled on a terminal):
+
+$ CI=true wiz --workers 17 --alpha a --beta b
+error: `--workers 17`: `workers`: value 17 must be at most 16
+`--workers 17`: `workers`: 17 must be even
+`secret`: missing field `secret`
+`--alpha a`: `alpha`: `alpha` cannot be used together with `beta`
+# exit code: 1 (`clic::exit::ERROR`)
+```
+
+### Collision-free `meta(...)` customization, `overrides = "bare"`, and `--print-config`
+
+```rust
+use clic::{Clic, Outcome, Secret, exit};
+
+// `meta(prefix, unset = "clear")` moves clic's flags under `--clic-*` and renames `--unset`,
+// freeing `--interactive` and `--unset` for user fields.
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "tool", version = "1.0.0", meta(prefix, unset = "clear"))]
+struct Tool {
+    /// User-defined `--interactive` flag
+    interactive: bool,
+    /// User-defined `--unset` field
+    unset: Option<String>,
+    /// Redacted automatically in `--clic-print-config`
+    #[clic(env = "TOOL_KEY")]
+    key: Secret<String>,
+}
+
+let Outcome::Exit { stdout, code } = Tool::parse_from(
+    ["--interactive", "--unset", "draft", "--clic-print-config"],
+    [("TOOL_KEY", "raw-secret")],
+)
+.unwrap() else {
+    panic!("expected Exit");
+};
+assert_eq!(code, exit::OK);
+assert!(stdout.contains("interactive = true  # from cli --interactive"));
+assert!(stdout.contains("unset = \"draft\"  # from cli --unset draft"));
+assert!(stdout.contains("key = \"<redacted>\"  # from env TOOL_KEY"));
+assert!(!stdout.contains("raw-secret"));
+
+// Or use `overrides = "bare"` so `--...` belongs exclusively to built-in meta-flags
+// while user fields use bare `key=value` / `section.key=value` assignments.
+#[derive(Debug, PartialEq, Clic)]
+#[clic(name = "kv", overrides = "bare")]
+struct BareTool {
+    #[clic(default = 8080)]
+    port: u16,
+    unset: Option<String>,
+}
+
+let Outcome::Run(parsed) =
+    BareTool::parse_from(["port=9000", "unset=foo"], Vec::<(&str, &str)>::new()).unwrap()
+else {
+    panic!("expected Run");
+};
+assert_eq!(parsed.value.port, 9000);
+assert_eq!(parsed.value.unset.as_deref(), Some("foo"));
+```
+
+From the shell, `--interactive` and `--unset` bind to user fields while `clic`'s own flags live under `--clic-*` (or, with `overrides = "bare"`, `--unset` remains a meta-flag while `unset=foo` assigns the user field):
+
+```text
+$ TOOL_KEY=raw-secret tool --interactive --unset draft --clic-print-config
+# Config files loaded: (none)
+interactive = true  # from cli --interactive
+unset = "draft"  # from cli --unset draft
+key = "<redacted>"  # from env TOOL_KEY
+
+$ kv --unset port port=9000 unset=foo
+```
+
+## Features
+
+| Feature | Default | Purpose |
+|---|---|---|
+| `derive` | On | `#[derive(Clic)]` zero-dependency procedural macro |
+| `toml` | On | `.toml` config files and inline TOML values |
+| `json` | On | `.json` config files via built-in zero-dependency parser with line spans |
+| `interactive` | On | `TerminalPrompter` (TTY-only, `stderr` prompts, no-echo secrets) |
+| `completions` | On | `--completions <bash\|zsh\|fish>` shell completion scripts |
+| `yaml` | Off | `.yaml` / `.yml` config files via `saphyr` |
+| `serde` | Off | `clic::Serde<T>` adapter for `serde::Deserialize` types |
+
+## Documentation & Runnable Examples
+
+- Build and open the full API and attribute reference (see the `#[derive(Clic)]` derive macro page for the complete container/field/variant attribute reference):
+  `cargo doc --all-features --no-deps --open`
+- Run the interactive CLI demos from a terminal:
+  `cargo run --example demo -- --help`
+  `cargo run --example custom_format -- --help`
+- Run all integration tests, doc examples, and example tests:
+  `cargo test --workspace --all-features && cargo test --examples --all-features`

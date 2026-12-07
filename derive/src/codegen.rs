@@ -5,37 +5,36 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::parse::{
-    BoundNum, ContainerAttrs, DefaultAttr, DeriveError, EnumItem, EnvPrefixAttr, FieldDef,
-    FieldEnvAttr, FieldPromptAttr, FieldSourceAttr, StructItem, VariantDef, VariantKind,
-    strip_raw_ident, to_kebab_case, tokens_to_string,
+    BoundNum, DefaultAttr, DeriveError, EnumItem, EnvPrefixAttr, FieldDef, FieldEnvAttr,
+    FieldPromptAttr, FieldSourceAttr, MetaAttrs, MetaFlagAttr, OverrideSyntaxAttr, StructItem,
+    VariantDef, VariantKind, strip_raw_ident, to_kebab_case, tokens_to_string,
 };
 
 pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     validate_fields(
         &item.fields,
-        item.attrs.has_root_attr.then_some(&item.attrs),
+        item.attrs.overrides != OverrideSyntaxAttr::Bare,
     )?;
 
-    let regular: Vec<&FieldDef> = item
-        .fields
-        .iter()
-        .filter(|f| !f.attrs.flatten && !f.attrs.subcommand)
-        .collect();
-    let flattened: Vec<&FieldDef> = item.fields.iter().filter(|f| f.attrs.flatten).collect();
     let subcommand = item.fields.iter().find(|f| f.attrs.subcommand);
 
     let ident = &item.ident;
     let mut out = String::new();
     writeln!(out, "const _: () = {{").unwrap();
 
-    emit_fields_const(&mut out, "__FIELDS", &regular, &flattened);
+    emit_fields_const(&mut out, "__FIELDS", &item.fields);
+    writeln!(
+        out,
+        "    const _: () = ::clic::__private::schema::assert_valid_positionals(__FIELDS);"
+    )
+    .unwrap();
 
     // Subcommand metadata constants.
     if let Some(sub) = subcommand {
         let sub_ty = tokens_to_string(&sub.ty);
         writeln!(
             out,
-            "    const __SUBS: &'static [::clic::schema::SubcommandSpec] = <{sub_ty} as ::clic::SubcommandField>::SUBCOMMANDS;"
+            "    const __SUBS: &'static [::clic::__private::schema::SubcommandSpec] = <{sub_ty} as ::clic::SubcommandField>::SUBCOMMANDS;"
         )
         .unwrap();
         writeln!(
@@ -51,7 +50,7 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     } else {
         writeln!(
             out,
-            "    const __SUBS: &'static [::clic::schema::SubcommandSpec] = &[];"
+            "    const __SUBS: &'static [::clic::__private::schema::SubcommandSpec] = &[];"
         )
         .unwrap();
         writeln!(out, "    const __SUB_REQ: bool = false;").unwrap();
@@ -63,7 +62,7 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
         writeln!(out, "    impl ::clic::Flatten for {ident} {{").unwrap();
         writeln!(
             out,
-            "        const FIELDS: &'static [::clic::schema::FieldSpec] = __FIELDS;"
+            "        const FIELDS: &'static [::clic::__private::schema::FieldSpec] = __FIELDS;"
         )
         .unwrap();
         writeln!(
@@ -73,30 +72,58 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
         .unwrap();
         emit_read_fields_body(&mut out, "Self", &item.fields, false);
         writeln!(out, "        }}").unwrap();
+        writeln!(
+            out,
+            "        fn validate_flattened(&self, __ctx: &mut ::clic::value::ReadCtx) {{\n            <Self as ::clic::Value>::validate_into(self, __ctx);\n        }}"
+        )
+        .unwrap();
+        emit_flattened_field_active(&mut out, &item.fields);
         writeln!(out, "    }}").unwrap();
+    }
+
+    // A nested struct whose fields are all optional or defaulted can be omitted
+    // from config/env/CLI and materialized from its field defaults.
+    if subcommand.is_none() {
+        writeln!(
+            out,
+            "    const __ALL_DEFAULTED: bool = {{\n        let mut __all = true;\n        let mut __i = 0usize;\n        while __i < __FIELDS.len() {{\n            if __FIELDS[__i].required {{\n                __all = false;\n                break;\n            }}\n            __i += 1;\n        }}\n        __all\n    }};"
+        )
+        .unwrap();
+    } else {
+        writeln!(out, "    const __ALL_DEFAULTED: bool = false;").unwrap();
     }
 
     // `impl Value` for every struct (both nested tables and subcommand scopes).
     writeln!(out, "    impl ::clic::Value for {ident} {{").unwrap();
     writeln!(
         out,
-        "        const TYPE_SPEC: ::clic::schema::TypeSpec = ::clic::schema::TypeSpec::Struct(__FIELDS);"
+        "        const TYPE_SPEC: ::clic::__private::schema::TypeSpec = ::clic::__private::schema::TypeSpec::Struct(__FIELDS);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        const HAS_IMPLICIT_DEFAULT: bool = __ALL_DEFAULTED;"
     )
     .unwrap();
     writeln!(out, "        const IS_SCOPE: bool = true;").unwrap();
     writeln!(
         out,
-        "        const SCOPE_FIELDS: &'static [::clic::schema::FieldSpec] = __FIELDS;"
+        "        const SCOPE_FIELDS: &'static [::clic::__private::schema::FieldSpec] = __FIELDS;"
     )
     .unwrap();
     writeln!(
         out,
-        "        const SCOPE_SUBCOMMANDS: &'static [::clic::schema::SubcommandSpec] = __SUBS;"
+        "        const SCOPE_SUBCOMMANDS: &'static [::clic::__private::schema::SubcommandSpec] = __SUBS;"
     )
     .unwrap();
     writeln!(
         out,
         "        const SCOPE_SUBCOMMAND_REQUIRED: bool = __SUB_REQ;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        fn implicit_default() -> ::core::option::Option<Self> {{\n            if !Self::HAS_IMPLICIT_DEFAULT {{\n                return ::core::option::Option::None;\n            }}\n            let __empty = ::clic::tree::Table::new();\n            let mut __ctx = ::clic::value::ReadCtx::new();\n            let __out = Self::read_scope(&__empty, &[], ::core::option::Option::None, &mut __ctx);\n            if __ctx.finish().is_ok() {{\n                __out\n            }} else {{\n                ::core::option::Option::None\n            }}\n        }}"
     )
     .unwrap();
     writeln!(
@@ -130,6 +157,13 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     .unwrap();
     emit_read_fields_body(&mut out, "Self", &item.fields, subcommand.is_some());
     writeln!(out, "        }}").unwrap();
+    writeln!(
+        out,
+        "        fn validate_into(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
+    )
+    .unwrap();
+    emit_validate_fields_body(&mut out, &item.fields, true, "            ");
+    writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
     // `impl Clic` for every struct (compile-time `assert_valid_spec` fires when
@@ -138,7 +172,7 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     let name_expr = match &item.attrs.name {
         Some(explicit) => rust_str(explicit),
         None => format!(
-            "match ::core::option_env!(\"CARGO_PKG_NAME\") {{ ::core::option::Option::Some(n) if !n.is_empty() => n, _ => {} }}",
+            "match ::core::option_env!(\"CARGO_BIN_NAME\") {{ ::core::option::Option::Some(n) if !n.is_empty() => n, _ => match ::core::option_env!(\"CARGO_PKG_NAME\") {{ ::core::option::Option::Some(n) if !n.is_empty() => n, _ => {} }} }}",
             rust_str(&fallback_name)
         ),
     };
@@ -153,25 +187,32 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     };
     let about_str = item.attrs.about.as_deref().unwrap_or(&item.doc);
     let env_prefix_expr = match &item.attrs.env_prefix {
-        EnvPrefixAttr::Auto => "::clic::schema::EnvPrefix::Auto".to_owned(),
+        EnvPrefixAttr::Auto => "::clic::__private::schema::EnvPrefix::Auto".to_owned(),
         EnvPrefixAttr::Custom(p) => {
-            format!("::clic::schema::EnvPrefix::Custom({})", rust_str(p))
+            format!(
+                "::clic::__private::schema::EnvPrefix::Custom({})",
+                rust_str(p)
+            )
         }
-        EnvPrefixAttr::Disabled => "::clic::schema::EnvPrefix::Disabled".to_owned(),
+        EnvPrefixAttr::Disabled => "::clic::__private::schema::EnvPrefix::Disabled".to_owned(),
     };
     let config_name_expr = opt_str(item.attrs.config_name.as_deref());
-    let meta_prefix_expr = opt_str(item.attrs.meta_prefix.as_deref());
-    let config_flag_expr = if item.attrs.no_config_flag {
-        "::core::option::Option::None".to_owned()
-    } else {
-        opt_str(item.attrs.config_flag.as_deref())
+    let overrides_expr = match item.attrs.overrides {
+        OverrideSyntaxAttr::Flag => "::clic::__private::schema::OverrideSyntax::Flag",
+        OverrideSyntaxAttr::Bare => "::clic::__private::schema::OverrideSyntax::Bare",
+        OverrideSyntaxAttr::Both => "::clic::__private::schema::OverrideSyntax::Both",
     };
+    let meta_expr = emit_meta_config_expr(&item.attrs.meta, item.attrs.interactive);
 
     writeln!(out, "    impl ::clic::Clic for {ident} {{").unwrap();
-    writeln!(out, "        const SPEC: ::clic::schema::CommandSpec = {{").unwrap();
     writeln!(
         out,
-        "            const __RAW: ::clic::schema::CommandSpec = ::clic::schema::CommandSpec {{"
+        "        const SPEC: ::clic::__private::schema::CommandSpec = {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "            const __RAW: ::clic::__private::schema::CommandSpec = ::clic::__private::schema::CommandSpec {{"
     )
     .unwrap();
     writeln!(out, "                name: {name_expr},").unwrap();
@@ -186,7 +227,7 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     .unwrap();
     writeln!(
         out,
-        "                discover: ::clic::schema::Discover {{ system: {}, user: {}, walk_up: {}, local: {} }},",
+        "                discover: ::clic::__private::schema::Discover {{ system: {}, user: {}, walk_up: {}, local: {} }},",
         item.attrs.discover.system,
         item.attrs.discover.user,
         item.attrs.discover.walk_up,
@@ -200,16 +241,8 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
         item.attrs.interactive
     )
     .unwrap();
-    writeln!(
-        out,
-        "                meta: ::clic::schema::MetaConfig {{\n                    prefix: {meta_prefix_expr},\n                    config_flag: {config_flag_expr},\n                    short_config: {},\n                    short_version: {},\n                    print_config: {},\n                    completions: {},\n                    interactive: {},\n                }},",
-        item.attrs.short_config,
-        item.attrs.short_version,
-        item.attrs.print_config,
-        item.attrs.completions,
-        item.attrs.meta_interactive
-    )
-    .unwrap();
+    writeln!(out, "                overrides: {overrides_expr},").unwrap();
+    writeln!(out, "                meta: {meta_expr},").unwrap();
     writeln!(out, "                fields: __FIELDS,").unwrap();
     writeln!(out, "                subcommands: __SUBS,").unwrap();
     writeln!(out, "                subcommand_required: __SUB_REQ,").unwrap();
@@ -221,7 +254,7 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     .unwrap();
     writeln!(
         out,
-        "            ::clic::schema::assert_valid_spec(&__RAW);"
+        "            ::clic::__private::schema::assert_valid_spec(&__RAW);"
     )
     .unwrap();
     writeln!(out, "            __RAW").unwrap();
@@ -232,6 +265,14 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     )
     .unwrap();
     writeln!(out, "    }}").unwrap();
+    if item.attrs.has_root_attr {
+        // Force compile-time `assert_valid_spec` immediately on root commands.
+        writeln!(
+            out,
+            "    const _: ::clic::__private::schema::CommandSpec = <{ident} as ::clic::Clic>::SPEC;"
+        )
+        .unwrap();
+    }
     writeln!(out, "}};").unwrap();
 
     Ok(out)
@@ -255,7 +296,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
             ));
         }
         if let VariantKind::Struct(fields) = &v.kind {
-            validate_fields(fields, None)?;
+            validate_fields(fields, true)?;
         }
     }
 
@@ -267,22 +308,22 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
     // Per-variant field / subcommand metadata constants for struct variants.
     for (i, v) in item.variants.iter().enumerate() {
         if let VariantKind::Struct(fields) = &v.kind {
-            let regular: Vec<&FieldDef> = fields
-                .iter()
-                .filter(|f| !f.attrs.flatten && !f.attrs.subcommand)
-                .collect();
-            let flattened: Vec<&FieldDef> = fields.iter().filter(|f| f.attrs.flatten).collect();
-            emit_fields_const(&mut out, &format!("__V{i}_FIELDS"), &regular, &flattened);
+            emit_fields_const(&mut out, &format!("__V{i}_FIELDS"), fields);
             writeln!(
                 out,
-                "    const __V{i}_STRUCT_SPEC: ::clic::schema::TypeSpec = ::clic::schema::TypeSpec::Struct(__V{i}_FIELDS);"
+                "    const _: () = ::clic::__private::schema::assert_valid_positionals(__V{i}_FIELDS);"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "    const __V{i}_STRUCT_SPEC: ::clic::__private::schema::TypeSpec = ::clic::__private::schema::TypeSpec::Struct(__V{i}_FIELDS);"
             )
             .unwrap();
             if let Some(sub) = fields.iter().find(|f| f.attrs.subcommand) {
                 let sub_ty = tokens_to_string(&sub.ty);
                 writeln!(
                     out,
-                    "    const __V{i}_SUBS: &'static [::clic::schema::SubcommandSpec] = <{sub_ty} as ::clic::SubcommandField>::SUBCOMMANDS;"
+                    "    const __V{i}_SUBS: &'static [::clic::__private::schema::SubcommandSpec] = <{sub_ty} as ::clic::SubcommandField>::SUBCOMMANDS;"
                 )
                 .unwrap();
                 writeln!(
@@ -298,7 +339,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
             } else {
                 writeln!(
                     out,
-                    "    const __V{i}_SUBS: &'static [::clic::schema::SubcommandSpec] = &[];"
+                    "    const __V{i}_SUBS: &'static [::clic::__private::schema::SubcommandSpec] = &[];"
                 )
                 .unwrap();
                 writeln!(out, "    const __V{i}_SUB_REQ: bool = false;").unwrap();
@@ -310,7 +351,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
     // `VariantSpec` slice for value-enum usage.
     writeln!(
         out,
-        "    const __VARIANTS: &'static [::clic::schema::VariantSpec] = &["
+        "    const __VARIANTS: &'static [::clic::__private::schema::VariantSpec] = &["
     )
     .unwrap();
     for (i, v) in item.variants.iter().enumerate() {
@@ -324,7 +365,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
         };
         writeln!(
             out,
-            "        ::clic::schema::VariantSpec {{ name: {}, doc: {}, payload: {payload_expr} }},",
+            "        ::clic::__private::schema::VariantSpec {{ name: {}, doc: {}, payload: {payload_expr} }},",
             rust_str(&v.cli_name),
             rust_str(&v.doc)
         )
@@ -335,7 +376,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
     // `SubcommandSpec` slice for subcommand usage.
     writeln!(
         out,
-        "    const __SUBCOMMANDS: &'static [::clic::schema::SubcommandSpec] = &["
+        "    const __SUBCOMMANDS: &'static [::clic::__private::schema::SubcommandSpec] = &["
     )
     .unwrap();
     for (i, v) in item.variants.iter().enumerate() {
@@ -357,7 +398,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
         };
         writeln!(
             out,
-            "        ::clic::schema::SubcommandSpec {{\n            name: {},\n            config_key: {},\n            about: {},\n            fields: {fields_expr},\n            subcommands: {subs_expr},\n            subcommand_required: {req_expr},\n        }},",
+            "        ::clic::__private::schema::SubcommandSpec {{\n            name: {},\n            config_key: {},\n            about: {},\n            fields: {fields_expr},\n            subcommands: {subs_expr},\n            subcommand_required: {req_expr},\n        }},",
             rust_str(&v.cli_name),
             rust_str(&v.config_key),
             rust_str(&v.doc)
@@ -392,7 +433,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
     writeln!(out, "    impl ::clic::Value for {ident} {{").unwrap();
     writeln!(
         out,
-        "        const TYPE_SPEC: ::clic::schema::TypeSpec = ::clic::schema::TypeSpec::Enum(__VARIANTS);"
+        "        const TYPE_SPEC: ::clic::__private::schema::TypeSpec = ::clic::__private::schema::TypeSpec::Enum(__VARIANTS);"
     )
     .unwrap();
     writeln!(
@@ -413,13 +454,20 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
     writeln!(out, "                _ => ::core::option::Option::None,").unwrap();
     writeln!(out, "            }}").unwrap();
     writeln!(out, "        }}").unwrap();
+    writeln!(
+        out,
+        "        fn validate_into(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
+    )
+    .unwrap();
+    emit_enum_validate_body(&mut out, &item.variants, false);
+    writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
     // `impl Subcommand` for the enum.
     writeln!(out, "    impl ::clic::Subcommand for {ident} {{").unwrap();
     writeln!(
         out,
-        "        const SUBCOMMANDS: &'static [::clic::schema::SubcommandSpec] = __SUBCOMMANDS;"
+        "        const SUBCOMMANDS: &'static [::clic::__private::schema::SubcommandSpec] = __SUBCOMMANDS;"
     )
     .unwrap();
     writeln!(
@@ -453,10 +501,21 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
     for (i, v) in item.variants.iter().enumerate() {
         emit_subcommand_variant_arm(&mut out, i, v);
     }
-    writeln!(out, "                _ => ::core::option::Option::None,").unwrap();
+    writeln!(
+        out,
+        "                _ => {{\n                    __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Usage, ::std::format!(\"unknown subcommand `{{__head}}`\")).with_path(__ctx.path().to_vec()));\n                    ::core::option::Option::None\n                }}"
+    )
+    .unwrap();
     writeln!(out, "            }};").unwrap();
     writeln!(out, "            __ctx.pop();").unwrap();
     writeln!(out, "            __res").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(
+        out,
+        "        fn validate_subcommand(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
+    )
+    .unwrap();
+    emit_enum_validate_body(&mut out, &item.variants, true);
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
@@ -575,78 +634,87 @@ fn emit_subcommand_variant_arm(out: &mut String, idx: usize, v: &VariantDef) {
     }
 }
 
-fn emit_fields_const(
-    out: &mut String,
-    const_name: &str,
-    regular: &[&FieldDef],
-    flattened: &[&FieldDef],
-) {
-    writeln!(
-        out,
-        "    const {const_name}_OWN: &'static [::clic::schema::FieldSpec] = &["
-    )
-    .unwrap();
-    for field in regular {
-        emit_field_spec(out, field);
-    }
-    writeln!(out, "    ];").unwrap();
+fn emit_fields_const(out: &mut String, const_name: &str, fields: &[FieldDef]) {
+    let has_flattened = fields.iter().any(|f| f.attrs.flatten);
 
-    if flattened.is_empty() {
+    if !has_flattened {
         writeln!(
             out,
-            "    const {const_name}: &'static [::clic::schema::FieldSpec] = {const_name}_OWN;"
+            "    const {const_name}: &'static [::clic::__private::schema::FieldSpec] = &["
         )
         .unwrap();
+        for field in fields {
+            if !field.attrs.subcommand {
+                emit_field_spec(out, field, "        ", ",");
+            }
+        }
+        writeln!(out, "    ];").unwrap();
         return;
     }
 
-    let mut len_parts = vec![format!("{const_name}_OWN.len()")];
-    for f in flattened {
-        let ty_s = tokens_to_string(&f.ty);
-        len_parts.push(format!("<{ty_s} as ::clic::Flatten>::FIELDS.len()"));
+    let mut len_parts: Vec<String> = Vec::new();
+    let mut regular_count = 0usize;
+    for f in fields {
+        if f.attrs.subcommand {
+            continue;
+        }
+        if f.attrs.flatten {
+            let ty_s = tokens_to_string(&f.ty);
+            len_parts.push(format!("<{ty_s} as ::clic::Flatten>::FIELDS.len()"));
+        } else {
+            regular_count += 1;
+        }
+    }
+    if regular_count > 0 || len_parts.is_empty() {
+        len_parts.insert(0, format!("{regular_count}usize"));
     }
     let total_expr = len_parts.join(" + ");
+
     writeln!(
         out,
-        "    const {const_name}_ARR: [::clic::schema::FieldSpec; {total_expr}] = {{"
+        "    const {const_name}_ARR: [::clic::__private::schema::FieldSpec; {total_expr}] = {{"
     )
     .unwrap();
     writeln!(
         out,
-        "        let mut __arr = [::clic::schema::FieldSpec::PLACEHOLDER; {total_expr}];"
+        "        let mut __arr = [::clic::__private::schema::FieldSpec::PLACEHOLDER; {total_expr}];"
     )
     .unwrap();
     writeln!(out, "        let mut __idx = 0usize;").unwrap();
-    writeln!(out, "        let mut __i = 0usize;").unwrap();
-    writeln!(out, "        while __i < {const_name}_OWN.len() {{").unwrap();
-    writeln!(out, "            __arr[__idx] = {const_name}_OWN[__i];").unwrap();
-    writeln!(out, "            __idx += 1;").unwrap();
-    writeln!(out, "            __i += 1;").unwrap();
-    writeln!(out, "        }}").unwrap();
-    for f in flattened {
-        let ty_s = tokens_to_string(&f.ty);
-        writeln!(
-            out,
-            "        let __flat = <{ty_s} as ::clic::Flatten>::FIELDS;"
-        )
-        .unwrap();
-        writeln!(out, "        let mut __j = 0usize;").unwrap();
-        writeln!(out, "        while __j < __flat.len() {{").unwrap();
-        writeln!(out, "            __arr[__idx] = __flat[__j];").unwrap();
-        writeln!(out, "            __idx += 1;").unwrap();
-        writeln!(out, "            __j += 1;").unwrap();
-        writeln!(out, "        }}").unwrap();
+    for field in fields {
+        if field.attrs.subcommand {
+            continue;
+        }
+        if field.attrs.flatten {
+            let ty_s = tokens_to_string(&field.ty);
+            writeln!(
+                out,
+                "        let __flat = <{ty_s} as ::clic::Flatten>::FIELDS;"
+            )
+            .unwrap();
+            writeln!(out, "        let mut __j = 0usize;").unwrap();
+            writeln!(out, "        while __j < __flat.len() {{").unwrap();
+            writeln!(out, "            __arr[__idx] = __flat[__j];").unwrap();
+            writeln!(out, "            __idx += 1;").unwrap();
+            writeln!(out, "            __j += 1;").unwrap();
+            writeln!(out, "        }}").unwrap();
+        } else {
+            write!(out, "        __arr[__idx] = ").unwrap();
+            emit_field_spec(out, field, "        ", ";");
+            writeln!(out, "        __idx += 1;").unwrap();
+        }
     }
+    writeln!(out, "        let _ = __idx;").unwrap();
     writeln!(out, "        __arr").unwrap();
     writeln!(out, "    }};").unwrap();
     writeln!(
         out,
-        "    const {const_name}: &'static [::clic::schema::FieldSpec] = &{const_name}_ARR;"
+        "    const {const_name}: &'static [::clic::__private::schema::FieldSpec] = &{const_name}_ARR;"
     )
     .unwrap();
 }
 
-fn emit_field_spec(out: &mut String, field: &FieldDef) {
+fn emit_field_spec(out: &mut String, field: &FieldDef, indent: &str, suffix: &str) {
     let ty_s = tokens_to_string(&field.ty);
     let long = field_long(field);
     let short_expr = match field.attrs.short {
@@ -654,10 +722,12 @@ fn emit_field_spec(out: &mut String, field: &FieldDef) {
         None => "::core::option::Option::None".to_owned(),
     };
     let required_expr = match field.attrs.default {
+        DefaultAttr::None if field.attrs.count => "false".to_owned(),
         DefaultAttr::None => format!("!<{ty_s} as ::clic::Value>::HAS_IMPLICIT_DEFAULT"),
         DefaultAttr::TraitDefault | DefaultAttr::Expr { .. } => "false".to_owned(),
     };
     let default_display_expr = match &field.attrs.default {
+        DefaultAttr::None if field.attrs.count => "::core::option::Option::Some(\"0\")".to_owned(),
         DefaultAttr::None => format!("<{ty_s} as ::clic::Value>::IMPLICIT_DEFAULT_DISPLAY"),
         DefaultAttr::TraitDefault => format!(
             "match <{ty_s} as ::clic::Value>::IMPLICIT_DEFAULT_DISPLAY {{ ::core::option::Option::Some(d) => ::core::option::Option::Some(d), ::core::option::Option::None => ::core::option::Option::Some(\"default\") }}"
@@ -666,59 +736,131 @@ fn emit_field_spec(out: &mut String, field: &FieldDef) {
             format!("::core::option::Option::Some({})", rust_str(display))
         }
     };
-    let variadic = field.attrs.positional && field.is_vec;
+    let variadic_expr = if field.attrs.positional {
+        format!("<{ty_s} as ::clic::Value>::TYPE_SPEC.is_list()")
+    } else {
+        "false".to_owned()
+    };
     let env_expr = match &field.attrs.env {
-        FieldEnvAttr::Default => "::clic::schema::EnvBinding::Default".to_owned(),
+        FieldEnvAttr::Default => "::clic::__private::schema::EnvBinding::Default".to_owned(),
         FieldEnvAttr::Custom(name) => {
-            format!("::clic::schema::EnvBinding::Custom({})", rust_str(name))
+            format!(
+                "::clic::__private::schema::EnvBinding::Custom({})",
+                rust_str(name)
+            )
         }
-        FieldEnvAttr::Disabled => "::clic::schema::EnvBinding::Disabled".to_owned(),
+        FieldEnvAttr::Disabled => "::clic::__private::schema::EnvBinding::Disabled".to_owned(),
     };
     let source_expr = source_rule_expr(field.attrs.source);
     let prompt_expr = match &field.attrs.prompt {
-        FieldPromptAttr::Inherit => "::clic::schema::PromptMode::Inherit".to_owned(),
+        FieldPromptAttr::Inherit => "::clic::__private::schema::PromptMode::Inherit".to_owned(),
         FieldPromptAttr::Always(None) => {
-            "::clic::schema::PromptMode::Always(::core::option::Option::None)".to_owned()
+            "::clic::__private::schema::PromptMode::Always(::core::option::Option::None)".to_owned()
         }
         FieldPromptAttr::Always(Some(label)) => format!(
-            "::clic::schema::PromptMode::Always(::core::option::Option::Some({}))",
+            "::clic::__private::schema::PromptMode::Always(::core::option::Option::Some({}))",
             rust_str(label)
         ),
-        FieldPromptAttr::Never => "::clic::schema::PromptMode::Never".to_owned(),
+        FieldPromptAttr::Never => "::clic::__private::schema::PromptMode::Never".to_owned(),
     };
+    let has_constraints =
+        field.attrs.min.is_some() || field.attrs.max.is_some() || field.attrs.non_empty;
     let constraints_expr = constraints_slice_expr(field);
     let conflicts_expr = str_slice_expr(&field.attrs.conflicts_with);
     let requires_expr = str_slice_expr(&field.attrs.requires);
+    let validator_expr =
+        emit_field_validator_expr(&ty_s, field, has_constraints, &constraints_expr);
 
-    writeln!(out, "        ::clic::schema::FieldSpec {{").unwrap();
-    writeln!(out, "            name: {},", rust_str(&field.key)).unwrap();
-    writeln!(out, "            long: {},", rust_str(&long)).unwrap();
-    writeln!(out, "            short: {short_expr},").unwrap();
-    writeln!(out, "            doc: {},", rust_str(&field.doc)).unwrap();
+    writeln!(out, "::clic::__private::schema::FieldSpec {{").unwrap();
+    writeln!(out, "{indent}    name: {},", rust_str(&field.key)).unwrap();
+    writeln!(out, "{indent}    long: {},", rust_str(&long)).unwrap();
+    writeln!(out, "{indent}    short: {short_expr},").unwrap();
+    writeln!(out, "{indent}    doc: {},", rust_str(&field.doc)).unwrap();
     writeln!(
         out,
-        "            type_spec: <{ty_s} as ::clic::Value>::TYPE_SPEC,"
+        "{indent}    type_spec: <{ty_s} as ::clic::Value>::TYPE_SPEC,"
     )
     .unwrap();
-    writeln!(out, "            required: {required_expr},").unwrap();
-    writeln!(out, "            default_display: {default_display_expr},").unwrap();
-    writeln!(out, "            positional: {},", field.attrs.positional).unwrap();
-    writeln!(out, "            variadic: {variadic},").unwrap();
-    writeln!(out, "            countable: {},", field.attrs.count).unwrap();
-    writeln!(out, "            env: {env_expr},").unwrap();
-    writeln!(out, "            source: {source_expr},").unwrap();
-    writeln!(out, "            prompt: {prompt_expr},").unwrap();
+    writeln!(out, "{indent}    required: {required_expr},").unwrap();
+    writeln!(out, "{indent}    default_display: {default_display_expr},").unwrap();
+    writeln!(out, "{indent}    positional: {},", field.attrs.positional).unwrap();
+    writeln!(out, "{indent}    variadic: {variadic_expr},").unwrap();
+    writeln!(out, "{indent}    countable: {},", field.attrs.count).unwrap();
+    writeln!(out, "{indent}    env: {env_expr},").unwrap();
+    writeln!(out, "{indent}    source: {source_expr},").unwrap();
+    writeln!(out, "{indent}    prompt: {prompt_expr},").unwrap();
     writeln!(
         out,
-        "            secret: <{ty_s} as ::clic::Value>::IS_SECRET,"
+        "{indent}    secret: <{ty_s} as ::clic::Value>::IS_SECRET,"
     )
     .unwrap();
-    writeln!(out, "            allow_cli: {},", field.attrs.allow_cli).unwrap();
-    writeln!(out, "            hidden: {},", field.attrs.hidden).unwrap();
-    writeln!(out, "            constraints: {constraints_expr},").unwrap();
-    writeln!(out, "            conflicts_with: {conflicts_expr},").unwrap();
-    writeln!(out, "            requires: {requires_expr},").unwrap();
-    writeln!(out, "        }},").unwrap();
+    writeln!(out, "{indent}    allow_cli: {},", field.attrs.allow_cli).unwrap();
+    writeln!(out, "{indent}    hidden: {},", field.attrs.hidden).unwrap();
+    writeln!(out, "{indent}    constraints: {constraints_expr},").unwrap();
+    writeln!(out, "{indent}    conflicts_with: {conflicts_expr},").unwrap();
+    writeln!(out, "{indent}    requires: {requires_expr},").unwrap();
+    writeln!(out, "{indent}    validator: {validator_expr},").unwrap();
+    writeln!(out, "{indent}}}{suffix}").unwrap();
+}
+
+fn emit_field_validator_expr(
+    ty_s: &str,
+    field: &FieldDef,
+    has_constraints: bool,
+    constraints_expr: &str,
+) -> String {
+    let mut body = String::new();
+    writeln!(body, "{{").unwrap();
+    writeln!(
+        body,
+        "                fn __validate(__entry: &::clic::tree::Entry) -> ::core::result::Result<(), ::std::string::String> {{"
+    )
+    .unwrap();
+    writeln!(
+        body,
+        "                    let mut __ctx = ::clic::value::ReadCtx::new();"
+    )
+    .unwrap();
+    writeln!(
+        body,
+        "                    let __val = __ctx.with_secret(<{ty_s} as ::clic::Value>::IS_SECRET, |__c| <{ty_s} as ::clic::Value>::read(__entry, __c));"
+    )
+    .unwrap();
+    if has_constraints || field.attrs.validate.is_some() {
+        writeln!(
+            body,
+            "                    if let ::core::option::Option::Some(__v) = &__val {{"
+        )
+        .unwrap();
+        if has_constraints {
+            writeln!(
+                body,
+                "                        let _ = ::clic::CheckConstraints::check_constraints(__v, __entry, {constraints_expr}, &mut __ctx);"
+            )
+            .unwrap();
+        }
+        if let Some(validate_path) = &field.attrs.validate {
+            let vpath = tokens_to_string(validate_path);
+            writeln!(
+                body,
+                "                        if let ::core::result::Result::Err(__msg) = ({vpath})(__v) {{\n                            __ctx.error(__entry, ::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg));\n                        }}"
+            )
+            .unwrap();
+        }
+        writeln!(body, "                    }}").unwrap();
+    }
+    writeln!(
+        body,
+        "                    match __ctx.finish() {{\n                        ::core::result::Result::Ok(()) if __val.is_some() => ::core::result::Result::Ok(()),\n                        ::core::result::Result::Err(__err) => ::core::result::Result::Err(__err.issues().first().map_or_else(|| ::std::string::ToString::to_string(&__err), |__i| ::std::string::ToString::to_string(__i.message()))),\n                        ::core::result::Result::Ok(()) => ::core::result::Result::Err(::std::string::String::from(\"invalid value\")),\n                    }}"
+    )
+    .unwrap();
+    writeln!(body, "                }}").unwrap();
+    write!(
+        body,
+        "                ::core::option::Option::Some(__validate)\n            }}"
+    )
+    .unwrap();
+    body
 }
 
 fn emit_read_fields_body(
@@ -740,7 +882,7 @@ fn emit_read_fields_body(
         if !f.attrs.conflicts_with.is_empty() || !f.attrs.requires.is_empty() {
             writeln!(
                 out,
-                "            __ctx.check_relations(__table, {}, {}, {});",
+                "            if !__ctx.check_relations(__table, {}, {}, {}) {{ __ok = false; }}",
                 rust_str(&f.key),
                 str_slice_expr(&f.attrs.conflicts_with),
                 str_slice_expr(&f.attrs.requires)
@@ -794,19 +936,18 @@ fn emit_read_fields_body(
             "                    let __src_ok = __ctx.check_source(__entry, {source_expr});"
         )
         .unwrap();
-        if f.attrs.allow_cli {
-            writeln!(
-                out,
-                "                    let __val = __ctx.with_allow_cli_secret(true, |__c| <{ty_s} as ::clic::Value>::read(__entry, __c));"
+        let read_expr = if f.attrs.allow_cli {
+            format!(
+                "__c.with_allow_cli_secret(true, |__c| <{ty_s} as ::clic::Value>::read(__entry, __c))"
             )
-            .unwrap();
         } else {
-            writeln!(
-                out,
-                "                    let __val = <{ty_s} as ::clic::Value>::read(__entry, __ctx);"
-            )
-            .unwrap();
-        }
+            format!("<{ty_s} as ::clic::Value>::read(__entry, __c)")
+        };
+        writeln!(
+            out,
+            "                    let __val = if __src_ok {{\n                        __ctx.with_source_rule({source_expr}, |__c| __c.with_secret(<{ty_s} as ::clic::Value>::IS_SECRET, |__c| {read_expr}))\n                    }} else {{\n                        ::core::option::Option::None\n                    }};"
+        )
+        .unwrap();
         writeln!(out, "                    match __val {{").unwrap();
         writeln!(
             out,
@@ -821,7 +962,7 @@ fn emit_read_fields_body(
         if has_constraints {
             writeln!(
                 out,
-                "                            if !::clic::CheckConstraints::check_constraints(&__v, __entry, {constraints_expr}, __ctx) {{ __field_ok = false; }}"
+                "                            if !__ctx.with_secret(<{ty_s} as ::clic::Value>::IS_SECRET, |__c| ::clic::CheckConstraints::check_constraints(&__v, __entry, {constraints_expr}, __c)) {{ __field_ok = false; }}"
             )
             .unwrap();
         }
@@ -829,7 +970,7 @@ fn emit_read_fields_body(
             let vpath = tokens_to_string(validate_path);
             writeln!(
                 out,
-                "                            if let ::core::result::Result::Err(__msg) = ({vpath})(&__v) {{\n                                __ctx.error(__entry, ::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg));\n                                __field_ok = false;\n                            }}"
+                "                            if let ::core::result::Result::Err(__msg) = ({vpath})(&__v) {{\n                                __ctx.with_secret(<{ty_s} as ::clic::Value>::IS_SECRET, |__c| __c.error(__entry, ::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)));\n                                __field_ok = false;\n                            }}"
             )
             .unwrap();
         }
@@ -863,7 +1004,7 @@ fn emit_read_fields_body(
                 } else {
                     writeln!(out, "                    let __v: {ty_s} = ({expr_s});").unwrap();
                 }
-                emit_default_validate(out, f);
+                emit_default_validate(out, f, has_constraints, &constraints_expr);
             }
             DefaultAttr::TraitDefault => {
                 writeln!(
@@ -871,7 +1012,15 @@ fn emit_read_fields_body(
                     "                    let __v: {ty_s} = ::core::default::Default::default();"
                 )
                 .unwrap();
-                emit_default_validate(out, f);
+                emit_default_validate(out, f, has_constraints, &constraints_expr);
+            }
+            DefaultAttr::None if f.attrs.count => {
+                writeln!(
+                    out,
+                    "                    let __v: {ty_s} = ::core::default::Default::default();"
+                )
+                .unwrap();
+                emit_default_validate(out, f, has_constraints, &constraints_expr);
             }
             DefaultAttr::None => {
                 writeln!(
@@ -884,7 +1033,7 @@ fn emit_read_fields_body(
                     "                        ::core::option::Option::Some(__v) => {{"
                 )
                 .unwrap();
-                emit_default_validate(out, f);
+                emit_default_validate(out, f, has_constraints, &constraints_expr);
                 writeln!(out, "                        }}").unwrap();
                 writeln!(
                     out,
@@ -923,25 +1072,363 @@ fn emit_read_fields_body(
     writeln!(out, "            }})").unwrap();
 }
 
-fn emit_default_validate(out: &mut String, f: &FieldDef) {
+fn emit_default_validate(
+    out: &mut String,
+    f: &FieldDef,
+    has_constraints: bool,
+    constraints_expr: &str,
+) {
+    if !has_constraints && f.attrs.validate.is_none() {
+        writeln!(out, "                    ::core::option::Option::Some(__v)").unwrap();
+        return;
+    }
+    writeln!(out, "                    let mut __def_ok = true;").unwrap();
+    if has_constraints {
+        writeln!(
+            out,
+            "                    if !__ctx.check_default_constraints(&__v, {constraints_expr}) {{ __def_ok = false; }}"
+        )
+        .unwrap();
+    }
     if let Some(validate_path) = &f.attrs.validate {
         let vpath = tokens_to_string(validate_path);
         writeln!(
             out,
-            "                    if let ::core::result::Result::Err(__msg) = ({vpath})(&__v) {{\n                        __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__ctx.path().to_vec()));\n                        ::core::option::Option::None\n                    }} else {{\n                        ::core::option::Option::Some(__v)\n                    }}"
+            "                    if let ::core::result::Result::Err(__msg) = ({vpath})(&__v) {{\n                        __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__ctx.path().to_vec()));\n                        __def_ok = false;\n                    }}"
         )
         .unwrap();
-    } else {
-        writeln!(out, "                    ::core::option::Option::Some(__v)").unwrap();
+    }
+    writeln!(
+        out,
+        "                    if __def_ok {{ ::core::option::Option::Some(__v) }} else {{ ::core::option::Option::None }}"
+    )
+    .unwrap();
+}
+
+fn emit_flattened_field_active(out: &mut String, fields: &[FieldDef]) {
+    let regular: Vec<&FieldDef> = fields
+        .iter()
+        .filter(|f| !f.attrs.flatten && !f.attrs.subcommand)
+        .collect();
+    let flattened: Vec<&FieldDef> = fields.iter().filter(|f| f.attrs.flatten).collect();
+
+    writeln!(
+        out,
+        "        fn flattened_field_active(&self, __name: &str) -> ::core::option::Option<bool> {{"
+    )
+    .unwrap();
+    if regular.is_empty() && flattened.is_empty() {
+        writeln!(out, "            let _ = __name;").unwrap();
+        writeln!(out, "            ::core::option::Option::None").unwrap();
+        writeln!(out, "        }}").unwrap();
+        return;
+    }
+    if !regular.is_empty() {
+        writeln!(out, "            match __name {{").unwrap();
+        for f in &regular {
+            let ty_s = tokens_to_string(&f.ty);
+            writeln!(
+                out,
+                "                {} => return ::core::option::Option::Some(<{ty_s} as ::clic::Value>::is_active(&self.{})),",
+                rust_str(&f.key),
+                f.ident
+            )
+            .unwrap();
+        }
+        writeln!(out, "                _ => {{}}").unwrap();
+        writeln!(out, "            }}").unwrap();
+    }
+    for f in &flattened {
+        let ty_s = tokens_to_string(&f.ty);
+        writeln!(
+            out,
+            "            if let ::core::option::Option::Some(__active) = <{ty_s} as ::clic::Flatten>::flattened_field_active(&self.{}, __name) {{\n                return ::core::option::Option::Some(__active);\n            }}",
+            f.ident
+        )
+        .unwrap();
+    }
+    writeln!(out, "            ::core::option::Option::None").unwrap();
+    writeln!(out, "        }}").unwrap();
+}
+
+fn emit_validate_fields_body(out: &mut String, fields: &[FieldDef], use_self: bool, indent: &str) {
+    if fields.is_empty() {
+        writeln!(out, "{indent}let _ = __ctx;").unwrap();
+        return;
+    }
+
+    let ref_expr = |i: usize, f: &FieldDef| -> String {
+        if use_self {
+            format!("&self.{}", f.ident)
+        } else {
+            format!("__f{i}")
+        }
+    };
+
+    let has_relations = fields
+        .iter()
+        .any(|f| !f.attrs.conflicts_with.is_empty() || !f.attrs.requires.is_empty());
+    if has_relations {
+        let regular: Vec<(usize, &FieldDef)> = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !f.attrs.flatten && !f.attrs.subcommand)
+            .collect();
+        let flattened: Vec<(usize, &FieldDef)> = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.attrs.flatten)
+            .collect();
+
+        writeln!(out, "{indent}let __is_active = |__name: &str| -> bool {{").unwrap();
+        if !regular.is_empty() {
+            writeln!(out, "{indent}    match __name {{").unwrap();
+            for &(i, f) in &regular {
+                let ty_s = tokens_to_string(&f.ty);
+                let r = ref_expr(i, f);
+                writeln!(
+                    out,
+                    "{indent}        {} => return <{ty_s} as ::clic::Value>::is_active({r}),",
+                    rust_str(&f.key)
+                )
+                .unwrap();
+            }
+            writeln!(out, "{indent}        _ => {{}}").unwrap();
+            writeln!(out, "{indent}    }}").unwrap();
+        }
+        for &(i, f) in &flattened {
+            let ty_s = tokens_to_string(&f.ty);
+            let r = ref_expr(i, f);
+            writeln!(
+                out,
+                "{indent}    if let ::core::option::Option::Some(__active) = <{ty_s} as ::clic::Flatten>::flattened_field_active({r}, __name) {{\n{indent}        return __active;\n{indent}    }}"
+            )
+            .unwrap();
+        }
+        writeln!(out, "{indent}    false").unwrap();
+        writeln!(out, "{indent}}};").unwrap();
+
+        for f in fields {
+            if !f.attrs.conflicts_with.is_empty() || !f.attrs.requires.is_empty() {
+                writeln!(
+                    out,
+                    "{indent}__ctx.check_value_relations({}, {}, {}, __is_active);",
+                    rust_str(&f.key),
+                    str_slice_expr(&f.attrs.conflicts_with),
+                    str_slice_expr(&f.attrs.requires),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    for (i, f) in fields.iter().enumerate() {
+        let ty_s = tokens_to_string(&f.ty);
+        let r = ref_expr(i, f);
+        if f.attrs.flatten {
+            writeln!(
+                out,
+                "{indent}<{ty_s} as ::clic::Flatten>::validate_flattened({r}, __ctx);"
+            )
+            .unwrap();
+            continue;
+        }
+        if f.attrs.subcommand {
+            writeln!(
+                out,
+                "{indent}<{ty_s} as ::clic::SubcommandField>::validate_subcommand_field({r}, __ctx);"
+            )
+            .unwrap();
+            continue;
+        }
+
+        let key_lit = rust_str(&f.key);
+        let has_constraints = f.attrs.min.is_some() || f.attrs.max.is_some() || f.attrs.non_empty;
+        let constraints_expr = constraints_slice_expr(f);
+
+        writeln!(out, "{indent}__ctx.push({key_lit});").unwrap();
+        writeln!(
+            out,
+            "{indent}__ctx.with_secret(<{ty_s} as ::clic::Value>::IS_SECRET, |__c| {{"
+        )
+        .unwrap();
+        if has_constraints {
+            writeln!(
+                out,
+                "{indent}    let _ = __c.check_value_constraints({r}, {constraints_expr});"
+            )
+            .unwrap();
+        }
+        if let Some(validate_path) = &f.attrs.validate {
+            let vpath = tokens_to_string(validate_path);
+            writeln!(
+                out,
+                "{indent}    if let ::core::result::Result::Err(__msg) = ({vpath})({r}) {{\n{indent}        __c.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__c.path().to_vec()));\n{indent}    }}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            out,
+            "{indent}    <{ty_s} as ::clic::Value>::validate_into({r}, __c);"
+        )
+        .unwrap();
+        writeln!(out, "{indent}}});").unwrap();
+        writeln!(out, "{indent}__ctx.pop();").unwrap();
     }
 }
 
-fn validate_fields(
-    fields: &[FieldDef],
-    root_attrs: Option<&ContainerAttrs>,
-) -> Result<(), DeriveError> {
+fn emit_enum_validate_body(out: &mut String, variants: &[VariantDef], use_config_key: bool) {
+    let has_payload = variants
+        .iter()
+        .any(|v| !matches!(v.kind, VariantKind::Unit));
+    if !has_payload {
+        writeln!(out, "            let _ = __ctx;").unwrap();
+        return;
+    }
+    let has_unit = variants.iter().any(|v| matches!(v.kind, VariantKind::Unit));
+    writeln!(out, "            match self {{").unwrap();
+    for v in variants {
+        let v_ident = &v.ident;
+        let seg = rust_str(if use_config_key {
+            &v.config_key
+        } else {
+            &v.cli_name
+        });
+        match &v.kind {
+            VariantKind::Unit => {}
+            VariantKind::Newtype(ty) => {
+                let ty_s = tokens_to_string(ty);
+                writeln!(
+                    out,
+                    "                Self::{v_ident}(__p) => {{\n                    __ctx.push({seg});\n                    <{ty_s} as ::clic::Value>::validate_into(__p, __ctx);\n                    __ctx.pop();\n                }}"
+                )
+                .unwrap();
+            }
+            VariantKind::Struct(fields) => {
+                if fields.is_empty() {
+                    writeln!(out, "                Self::{v_ident} {{}} => {{}}").unwrap();
+                } else {
+                    let bindings: Vec<String> = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| format!("{}: __f{i}", f.ident))
+                        .collect();
+                    writeln!(
+                        out,
+                        "                Self::{v_ident} {{ {} }} => {{",
+                        bindings.join(", ")
+                    )
+                    .unwrap();
+                    writeln!(out, "                    __ctx.push({seg});").unwrap();
+                    emit_validate_fields_body(out, fields, false, "                    ");
+                    writeln!(out, "                    __ctx.pop();").unwrap();
+                    writeln!(out, "                }}").unwrap();
+                }
+            }
+        }
+    }
+    if has_unit {
+        writeln!(out, "                _ => {{}}").unwrap();
+    }
+    writeln!(out, "            }}").unwrap();
+}
+
+fn emit_meta_config_expr(meta: &MetaAttrs, root_interactive: bool) -> String {
+    let prefixed = |base: &str| match &meta.prefix {
+        Some(pfx) => format!("{pfx}-{base}"),
+        None => base.to_owned(),
+    };
+    let resolve_opt = |attr: &MetaFlagAttr, default_name: String| -> String {
+        match attr {
+            MetaFlagAttr::Renamed(s) => format!("::core::option::Option::Some({})", rust_str(s)),
+            MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+            MetaFlagAttr::Default => {
+                format!("::core::option::Option::Some({})", rust_str(&default_name))
+            }
+        }
+    };
+    let resolve_gated = |attr: &MetaFlagAttr,
+                         default_name: String,
+                         gate: &str,
+                         force_on: bool|
+     -> String {
+        match attr {
+            MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+            MetaFlagAttr::Renamed(s) if force_on => {
+                format!("::core::option::Option::Some({})", rust_str(s))
+            }
+            MetaFlagAttr::Renamed(s) => format!(
+                "if ::clic::__private::schema::MetaConfig::DEFAULT.{gate}.is_some() {{ ::core::option::Option::Some({}) }} else {{ ::core::option::Option::None }}",
+                rust_str(s)
+            ),
+            MetaFlagAttr::Default if force_on => {
+                format!("::core::option::Option::Some({})", rust_str(&default_name))
+            }
+            MetaFlagAttr::Default => format!(
+                "if ::clic::__private::schema::MetaConfig::DEFAULT.{gate}.is_some() {{ ::core::option::Option::Some({}) }} else {{ ::core::option::Option::None }}",
+                rust_str(&default_name)
+            ),
+        }
+    };
+
+    let help = rust_str(meta.help.as_deref().unwrap_or("help"));
+    let version = rust_str(meta.version.as_deref().unwrap_or("version"));
+    let config = resolve_opt(&meta.config, "config".to_owned());
+    let no_config = resolve_opt(&meta.no_config, prefixed("no-config"));
+    let unset = resolve_opt(&meta.unset, prefixed("unset"));
+    let interactive = resolve_gated(
+        &meta.interactive,
+        prefixed("interactive"),
+        "interactive",
+        root_interactive || matches!(meta.interactive, MetaFlagAttr::Renamed(_)),
+    );
+    let no_interactive = match &meta.no_interactive {
+        MetaFlagAttr::Renamed(s) => format!("::core::option::Option::Some({})", rust_str(s)),
+        MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+        MetaFlagAttr::Default => match &meta.interactive {
+            MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+            MetaFlagAttr::Renamed(i) => format!(
+                "::core::option::Option::Some({})",
+                rust_str(&format!("no-{i}"))
+            ),
+            MetaFlagAttr::Default => resolve_gated(
+                &MetaFlagAttr::Default,
+                prefixed("no-interactive"),
+                "no_interactive",
+                root_interactive,
+            ),
+        },
+    };
+    let print_config = resolve_opt(&meta.print_config, prefixed("print-config"));
+    let print_default_config = match &meta.print_default_config {
+        MetaFlagAttr::Renamed(s) => format!("::core::option::Option::Some({})", rust_str(s)),
+        MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+        MetaFlagAttr::Default => {
+            if meta.print_config == MetaFlagAttr::Disabled {
+                "::core::option::Option::None".to_owned()
+            } else {
+                format!(
+                    "::core::option::Option::Some({})",
+                    rust_str(&prefixed("print-default-config"))
+                )
+            }
+        }
+    };
+    let completions = resolve_gated(
+        &meta.completions,
+        prefixed("completions"),
+        "completions",
+        false,
+    );
+
+    format!(
+        "::clic::__private::schema::MetaConfig {{\n                    help: {help},\n                    short_help: {},\n                    version: {version},\n                    short_version: {},\n                    config: {config},\n                    short_config: {},\n                    no_config: {no_config},\n                    unset: {unset},\n                    interactive: {interactive},\n                    no_interactive: {no_interactive},\n                    print_config: {print_config},\n                    print_default_config: {print_default_config},\n                    completions: {completions},\n                }}",
+        meta.short_help, meta.short_version, meta.short_config,
+    )
+}
+
+fn validate_fields(fields: &[FieldDef], accepts_flags: bool) -> Result<(), DeriveError> {
     let mut subcommand_count = 0usize;
-    let mut variadic_seen = false;
     let mut seen_longs = BTreeSet::new();
     let mut seen_shorts = BTreeSet::new();
 
@@ -991,15 +1478,6 @@ fn validate_fields(
                     "`#[clic(positional)]` cannot be combined with `short` or `long`",
                 ));
             }
-            if variadic_seen {
-                return Err(DeriveError::new(
-                    f.span,
-                    "positional argument cannot follow a variadic `Vec<T>` positional",
-                ));
-            }
-            if f.is_vec {
-                variadic_seen = true;
-            }
             continue;
         }
 
@@ -1019,89 +1497,13 @@ fn validate_fields(
                 format!("duplicate CLI option `--{long}`"),
             ));
         }
-        if let Some((short, sp)) = f.attrs.short
+        if accepts_flags
+            && let Some((short, sp)) = f.attrs.short
             && !seen_shorts.insert(short)
         {
             return Err(DeriveError::new(
                 sp,
                 format!("duplicate short flag `-{short}`"),
-            ));
-        }
-
-        // Immediate span-accurate built-in collision diagnostics when root
-        // command attributes are declared on this struct.
-        if let Some(root) = root_attrs {
-            check_root_builtin_collision(f, &long, long_span, root)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn check_root_builtin_collision(
-    field: &FieldDef,
-    long: &str,
-    long_span: proc_macro::Span,
-    root: &ContainerAttrs,
-) -> Result<(), DeriveError> {
-    let has_version = !matches!(root.version, crate::parse::VersionAttr::None);
-    let prefix = root.meta_prefix.as_deref();
-    let meta_flag = |base: &str| match prefix {
-        Some(p) => format!("{p}-{base}"),
-        None => base.to_owned(),
-    };
-
-    let mut builtins = vec![
-        "help".to_owned(),
-        meta_flag("no-config"),
-        meta_flag("unset"),
-    ];
-    if has_version {
-        builtins.push("version".to_owned());
-    }
-    if !root.no_config_flag
-        && let Some(cfg) = &root.config_flag
-    {
-        builtins.push(cfg.clone());
-    }
-    if root.meta_interactive {
-        builtins.push(meta_flag("interactive"));
-        builtins.push(meta_flag("no-interactive"));
-    }
-    if root.print_config {
-        builtins.push(meta_flag("print-config"));
-        builtins.push(meta_flag("print-default-config"));
-    }
-    if root.completions {
-        builtins.push(meta_flag("completions"));
-    }
-
-    if builtins.iter().any(|b| b == long) {
-        return Err(DeriveError::new(
-            long_span,
-            format!(
-                "field `{}` (`--{long}`) collides with built-in `--{long}`; resolve by enabling \
-                 `#[clic(meta_prefix)]`, renaming with `#[clic(long = \"...\")]`, marking \
-                 `#[clic(config_only)]`, or disabling that built-in",
-                field.key
-            ),
-        ));
-    }
-
-    if let Some((short, sp)) = field.attrs.short {
-        let collides = short == 'h'
-            || (short == 'V' && has_version && root.short_version)
-            || (short == 'c'
-                && !root.no_config_flag
-                && root.config_flag.is_some()
-                && root.short_config);
-        if collides {
-            return Err(DeriveError::new(
-                sp,
-                format!(
-                    "short flag `-{short}` on `{}` collides with built-in `-{short}`",
-                    field.key
-                ),
             ));
         }
     }
@@ -1121,13 +1523,13 @@ fn field_long(field: &FieldDef) -> String {
 
 fn source_rule_expr(rule: FieldSourceAttr) -> &'static str {
     match rule {
-        FieldSourceAttr::Any => "::clic::schema::SourceRule::Any",
-        FieldSourceAttr::CliOnly => "::clic::schema::SourceRule::CliOnly",
-        FieldSourceAttr::ConfigOnly => "::clic::schema::SourceRule::ConfigOnly",
-        FieldSourceAttr::EnvOnly => "::clic::schema::SourceRule::EnvOnly",
-        FieldSourceAttr::NoCli => "::clic::schema::SourceRule::NoCli",
-        FieldSourceAttr::NoEnv => "::clic::schema::SourceRule::NoEnv",
-        FieldSourceAttr::NoConfig => "::clic::schema::SourceRule::NoConfig",
+        FieldSourceAttr::Any => "::clic::__private::schema::SourceRule::Any",
+        FieldSourceAttr::CliOnly => "::clic::__private::schema::SourceRule::CliOnly",
+        FieldSourceAttr::ConfigOnly => "::clic::__private::schema::SourceRule::ConfigOnly",
+        FieldSourceAttr::EnvOnly => "::clic::__private::schema::SourceRule::EnvOnly",
+        FieldSourceAttr::NoCli => "::clic::__private::schema::SourceRule::NoCli",
+        FieldSourceAttr::NoEnv => "::clic::__private::schema::SourceRule::NoEnv",
+        FieldSourceAttr::NoConfig => "::clic::__private::schema::SourceRule::NoConfig",
     }
 }
 
@@ -1135,22 +1537,26 @@ fn constraints_slice_expr(field: &FieldDef) -> String {
     let mut parts = Vec::new();
     if let Some(min) = &field.attrs.min {
         match min {
-            BoundNum::Int(v) => parts.push(format!("::clic::schema::Constraint::MinI128({v}i128)")),
-            BoundNum::Float(v) => {
-                parts.push(format!("::clic::schema::Constraint::MinF64({v:?}f64)"))
-            }
+            BoundNum::Int(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::MinI128({v}i128)"
+            )),
+            BoundNum::Float(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::MinF64({v:?}f64)"
+            )),
         }
     }
     if let Some(max) = &field.attrs.max {
         match max {
-            BoundNum::Int(v) => parts.push(format!("::clic::schema::Constraint::MaxI128({v}i128)")),
-            BoundNum::Float(v) => {
-                parts.push(format!("::clic::schema::Constraint::MaxF64({v:?}f64)"))
-            }
+            BoundNum::Int(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::MaxI128({v}i128)"
+            )),
+            BoundNum::Float(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::MaxF64({v:?}f64)"
+            )),
         }
     }
     if field.attrs.non_empty {
-        parts.push("::clic::schema::Constraint::NonEmpty".to_owned());
+        parts.push("::clic::__private::schema::Constraint::NonEmpty".to_owned());
     }
     format!("&[{}]", parts.join(", "))
 }

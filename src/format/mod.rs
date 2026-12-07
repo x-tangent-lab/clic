@@ -1,5 +1,57 @@
 //! Config file format registry, pluggable [`ConfigFormat`] trait, inline
 //! structured value parsing, and opt-in config file auto-discovery.
+//!
+//! # Supported formats
+//!
+//! - **TOML** (`.toml`, feature `toml`, enabled by default) — exact key/value
+//!   line spans (`file.toml:line`).
+//! - **JSON** (`.json`, feature `json`, enabled by default) — built-in
+//!   zero-dependency RFC 8259 parser with exact line spans; `null` unsets an
+//!   inherited key from lower layers.
+//! - **YAML** (`.yaml` / `.yml`, feature `yaml`, opt-in) — YAML 1.2 with
+//!   anchors/aliases and `null` unsetting.
+//! - **Custom formats** — implement [`ConfigFormat`] and register it on a
+//!   [`FormatRegistry`] or [`crate::ParseOptions::with_format`].
+//!
+//! # Auto-discovery
+//!
+//! Opt in via `#[clic(discover(system, user, walk_up, local))]`. Missing files
+//! are skipped silently; if two enabled formats share the same stem in the same
+//! directory (for example `app.toml` and `app.json`), discovery fails
+//! explicitly rather than guessing.
+//!
+//! # Custom format example
+//!
+//! ```rust
+//! use std::rc::Rc;
+//! use clic::tree::{Entry, Node, Origin, Scalar, Table};
+//! use clic::{ConfigFormat, Error, FormatRegistry};
+//!
+//! struct KvFormat;
+//!
+//! impl ConfigFormat for KvFormat {
+//!     fn extensions(&self) -> &[&str] {
+//!         &["kv"]
+//!     }
+//!
+//!     fn parse(&self, origin: &Rc<Origin>, text: &str) -> Result<Table, Error> {
+//!         let mut table = Table::new();
+//!         for line in text.lines().filter(|l| !l.trim().is_empty()) {
+//!             if let Some((k, v)) = line.split_once('=') {
+//!                 table.insert(
+//!                     k.trim().to_owned(),
+//!                     Entry::new(Node::Scalar(Scalar::String(v.trim().to_owned())), Rc::clone(origin), None),
+//!                 );
+//!             }
+//!         }
+//!         Ok(table)
+//!     }
+//! }
+//!
+//! let mut registry = FormatRegistry::defaults();
+//! registry.register(Box::new(KvFormat));
+//! assert!(registry.for_extension("kv").is_some());
+//! ```
 
 #[cfg(feature = "json")]
 pub mod json;
@@ -10,13 +62,13 @@ pub mod yaml;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fs;
 use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
-use std::{env, fs};
 
 use crate::error::{Error, ErrorKind, Issue};
 use crate::schema::CommandSpec;
-use crate::tree::{Node, Origin, Table, validate_no_table_in_list};
+use crate::tree::{Node, Origin, Table, validate_no_table_in_list, validate_node_no_table_in_list};
 
 /// A pluggable parser for a configuration file format (such as TOML, JSON,
 /// YAML, or a user-defined format).
@@ -62,12 +114,12 @@ impl FormatRegistry {
         self.formats.push(format);
     }
 
-    /// All registered file extensions in registration order (deduplicated).
+    /// All registered file extensions in registration order (case-insensitively deduplicated).
     pub fn extensions(&self) -> Vec<&str> {
-        let mut out = Vec::new();
+        let mut out: Vec<&str> = Vec::new();
         for format in &self.formats {
             for ext in format.extensions() {
-                if !out.contains(ext) {
+                if !out.iter().any(|seen| seen.eq_ignore_ascii_case(ext)) {
                     out.push(*ext);
                 }
             }
@@ -126,6 +178,7 @@ impl FormatRegistry {
 /// Parses an inline CLI or environment value that may be written as structured
 /// syntax (`{...}`, `[...]`, `"..."`, `'...'`). Falls back to [`Node::Typed`]
 /// (retaining any syntax error for table/list/enum targets) when parsing fails.
+#[doc(hidden)]
 pub fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Error> {
     let node = {
         #[cfg(feature = "toml")]
@@ -141,53 +194,8 @@ pub fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Erro
             Node::typed(value)
         }
     };
-    reject_inline_table_in_list(&node, origin)?;
+    validate_node_no_table_in_list(&node, origin)?;
     Ok(node)
-}
-
-fn reject_inline_table_in_list(node: &Node, origin: &Rc<Origin>) -> Result<(), Error> {
-    if !matches!(node, Node::Table(_) | Node::List(_)) {
-        return Ok(());
-    }
-    let mut wrapper = Table::new();
-    wrapper.insert(
-        String::new(),
-        crate::tree::Entry::new(node.clone(), Rc::clone(origin), None),
-    );
-    if let Err(err) = validate_no_table_in_list(&wrapper) {
-        let issues = err
-            .issues()
-            .iter()
-            .map(|issue| {
-                let mut trimmed = issue.path().to_vec();
-                if trimmed.first().is_some_and(String::is_empty) {
-                    trimmed.remove(0);
-                }
-                let mut rebuilt = Issue::new(issue.kind(), issue.message()).with_path(trimmed);
-                if let Some(org) = issue.origin() {
-                    rebuilt = rebuilt.with_origin(org);
-                }
-                rebuilt
-            })
-            .collect();
-        return Err(Error::from_issues(issues).unwrap());
-    }
-    Ok(())
-}
-
-/// Discovers config files for `spec` using the process environment and `/etc`.
-pub fn discover_files(
-    spec: &CommandSpec,
-    registry: &FormatRegistry,
-    cwd: &Path,
-) -> Result<Vec<PathBuf>, Error> {
-    discover_files_in(
-        spec,
-        registry,
-        cwd,
-        |key| env::var_os(key),
-        Path::new("/etc"),
-    )
 }
 
 /// Pure, testable config file auto-discovery in exact precedence order
@@ -195,6 +203,7 @@ pub fn discover_files(
 ///
 /// Missing files are skipped; if multiple registered extensions exist for the
 /// same stem in one directory, returns an error rather than guessing.
+#[doc(hidden)]
 pub fn discover_files_in(
     spec: &CommandSpec,
     registry: &FormatRegistry,
@@ -227,13 +236,26 @@ pub fn discover_files_in(
         push_unique(path);
     }
 
-    // 2. User (XDG): `$XDG_CONFIG_HOME/<name>/config.<ext>` or `$HOME/.config/<name>/config.<ext>`
+    // 2. User (XDG on Unix, APPDATA / USERPROFILE fallback on Windows):
+    //    `$XDG_CONFIG_HOME/<name>/config.<ext>` (must be absolute per XDG spec)
+    //    or `$HOME/.config/<name>/config.<ext>`.
     if discover.user {
         let user_dir = env_lookup("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .or_else(|| {
                 env_lookup("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| PathBuf::from(home).join(".config"))
+            })
+            .or_else(|| {
+                env_lookup("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                env_lookup("USERPROFILE")
                     .filter(|v| !v.is_empty())
                     .map(|home| PathBuf::from(home).join(".config"))
             });
