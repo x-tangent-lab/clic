@@ -936,3 +936,42 @@ def test_python_parity_exit_codes_defaults_flatten_and_base_exception() -> None:
 
     with pytest.raises(AbortValidation, match="stop now"):
         BoomApp(n=2).validate()
+
+
+def test_python_helper_methods_and_parse_options(tmp_path: pathlib.Path) -> None:
+    # `Secret.into_inner`, `Path.as_path`, `Written.resolve`
+    sec = Secret("tok")
+    assert sec.into_inner() == "tok"
+    p = Path(tmp_path / "sub")
+    assert p.as_path() == tmp_path / "sub"
+    w = Written(text="rel.txt", folder=tmp_path)
+    assert w.resolve() == tmp_path / "rel.txt"
+
+    # `ParseOptions.with_system_config_dir` + `ParseOptions.with_mock_prompts`
+    sys_dir = tmp_path / "etc"
+    (sys_dir / "helperapp").mkdir(parents=True)
+    (sys_dir / "helperapp" / "config.toml").write_text('host = "sys.local"\n', encoding="utf-8")
+
+    @clic.command(name="helperapp", discover=("system",), interactive=True)
+    @dataclass
+    class HelperCli:
+        user: str
+        host: str = "default"
+
+    opts = (
+        ParseOptions()
+        .with_cwd(tmp_path)
+        .with_system_config_dir(sys_dir)
+        .with_mock_prompts(["alice"])
+    )
+    out = HelperCli.parse_from([], {}, options=opts)
+    assert isinstance(out, Run)
+    assert out.value == HelperCli(user="alice", host="sys.local")
+
+    # `Issue.__str__` formats field, message, and hint cleanly.
+    with pytest.raises(ClicError) as err:
+        HelperCli.parse_from(["--hsot", "x"], {})
+    assert err.value.issues
+    formatted = str(err.value.issues[0])
+    assert "unknown" in formatted
+    assert "--host" in formatted

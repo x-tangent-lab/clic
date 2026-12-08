@@ -641,34 +641,6 @@ mod terminal {
     }
 }
 
-/// Runs interactive prompting for missing fields (and missing required
-/// subcommands) when prompting is active and permitted by TTY / `CI` /
-/// `--no-interactive` rules.
-#[doc(hidden)]
-pub fn prompt_missing(
-    spec: &CommandSpec,
-    active_subcommands: &mut Vec<String>,
-    tree: &mut Table,
-    prompter: &mut dyn Prompter,
-    cli_interactive: Option<bool>,
-    env_vars: &[(OsString, OsString)],
-    cwd: &Path,
-) -> Result<(), Error> {
-    prompt_missing_with_hook(
-        spec,
-        active_subcommands,
-        tree,
-        PromptRun {
-            prompter,
-            cli_interactive,
-            env_vars,
-            cwd,
-        },
-        |_, _| Ok(()),
-        &mut |_, _| Ok(()),
-    )
-}
-
 /// Dynamic field validator hook invoked during interactive prompting.
 type FieldValidator<'a> = dyn FnMut(&[String], &Entry) -> Result<(), String> + 'a;
 
@@ -691,11 +663,12 @@ struct PromptSession<'a> {
     validate_field: &'a mut FieldValidator<'a>,
 }
 
-/// Like [`prompt_missing`], invoking `on_subcommand_selected` whenever
-/// interactive prompting selects a subcommand that was not given on the CLI so
-/// the caller can load that subcommand's environment bindings before prompting
-/// its missing fields, and `validate_field` for dynamic host-language field
-/// validators.
+/// Runs interactive prompting for missing fields (and missing required
+/// subcommands) when prompting is active and permitted by TTY / `CI` /
+/// `--no-interactive` rules, invoking `on_subcommand_selected` whenever
+/// prompting selects a subcommand so the caller can load its environment
+/// bindings before prompting its missing fields, and `validate_field` for
+/// dynamic host-language field validators.
 pub(crate) fn prompt_missing_with_hook<F>(
     spec: &CommandSpec,
     active_subcommands: &mut Vec<String>,

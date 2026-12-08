@@ -462,7 +462,7 @@ class Issue:
     path: tuple[str, ...] = ()
     line: str | None = None
 
-    def format_display(self) -> str:
+    def __str__(self) -> str:
         parts: list[str] = []
         if self.origin:
             parts.append(f"{self.origin}:")

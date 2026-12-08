@@ -831,7 +831,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
     //    escaped Fish quotes/backslashes, and hidden `!allow_cli` secrets.
     #[cfg(feature = "completions")]
     {
-        #[allow(dead_code)]
         #[derive(Debug, Clic)]
         enum DbSub {
             /// Run schema migrations (path: C:\db's)
@@ -840,7 +839,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
                 dry_run: bool,
             },
         }
-        #[allow(dead_code)]
         #[derive(Debug, Clic)]
         enum TopSub {
             /// Database tools
@@ -849,7 +847,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
                 sub: DbSub,
             },
         }
-        #[allow(dead_code)]
         #[derive(Debug, Clic)]
         #[clic(name = "my.tool")]
         struct DeepCli {
@@ -1958,6 +1955,464 @@ fn print_config_sanitizes_control_chars_and_handles_extreme_and_non_finite_float
         assert_eq!(err.kind(), ErrorKind::Operation, "{raw}: {err}");
         assert!(err.to_string().contains("non-finite"), "{err}");
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(
+    feature = "toml",
+    feature = "json",
+    feature = "interactive",
+    feature = "completions"
+))]
+#[test]
+fn readme_shell_transcripts_match_actual_output() {
+    use clic::{Color, Verbosity};
+
+    // Exact structs from `README.md`.
+    #[derive(Debug, PartialEq, Clic)]
+    struct Route {
+        target: String,
+        tls: bool,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Command {
+        /// Run the server
+        Serve {
+            /// Port to bind (`min`/`max` declarative bounds + short flag + default)
+            #[clic(short = 'p', default = 8080, min = 1, max = 65535)]
+            port: u16,
+            /// Named routes merged recursively across config, env, and dotted CLI flags
+            #[clic(default)]
+            routes: BTreeMap<String, Route>,
+            /// Explicit route order for `clic::ordered`
+            order: Option<Vec<String>>,
+        },
+        /// Check status (unit subcommand)
+        Status,
+    }
+
+    /// Example service CLI.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "svc", version = "1.0.0")]
+    struct Cli {
+        #[clic(flatten)]
+        verbosity: Verbosity,
+        #[clic(flatten)]
+        color: Color,
+        #[clic(env = "API_TOKEN")]
+        token: Secret<String>,
+        #[clic(subcommand)]
+        cmd: Command,
+    }
+
+    fn must_be_even(n: &u16) -> Result<(), String> {
+        if n.is_multiple_of(2) {
+            Ok(())
+        } else {
+            Err(format!("{n} must be even"))
+        }
+    }
+
+    /// Interactive wizard with validation and secret prompting.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "wiz", interactive)]
+    struct Wizard {
+        /// Worker count (`min`/`max` + custom validator)
+        #[clic(min = 2, max = 16, validate = must_be_even)]
+        workers: u16,
+        /// Access secret (prompted with echo disabled on a terminal)
+        secret: Secret<String>,
+        /// Mutually exclusive options (`conflicts_with`)
+        #[clic(conflicts_with = "beta")]
+        alpha: Option<String>,
+        beta: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "tool", version = "1.0.0", meta(prefix, unset = "clear"))]
+    struct Tool {
+        /// User-defined `--interactive` flag
+        interactive: bool,
+        /// User-defined `--unset` field
+        unset: Option<String>,
+        /// Redacted automatically in `--clic-print-config`
+        #[clic(env = "TOOL_KEY")]
+        key: Secret<String>,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "kv", overrides = "bare")]
+    struct BareTool {
+        #[clic(default = 8080)]
+        port: u16,
+        unset: Option<String>,
+    }
+
+    // Parse all ```text fenced blocks from README.md.
+    let readme = include_str!("../README.md");
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut rest = readme;
+    while let Some(start) = rest.find("```text\n") {
+        let after = &rest[start + "```text\n".len()..];
+        let end = after.find("\n```").expect("unclosed ```text block");
+        blocks.push(&after[..end]);
+        rest = &after[end + "\n```".len()..];
+    }
+    assert_eq!(blocks.len(), 6, "expected 6 ```text blocks in README.md");
+
+    // Block 0: `$ svc --help`
+    let Outcome::Exit { stdout: help, code } =
+        Cli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    assert_eq!(code, exit::OK);
+    let expected_help = blocks[0]
+        .strip_prefix("$ svc --help\n")
+        .expect("block 0 header");
+    assert_eq!(
+        help.trim_end_matches('\n'),
+        expected_help,
+        "block 0 (--help)"
+    );
+
+    // Block 1: `$ svc --print-default-config`
+    let Outcome::Exit { stdout: tpl, code } =
+        Cli::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected print-default-config Exit");
+    };
+    assert_eq!(code, exit::OK);
+    let expected_tpl = blocks[1]
+        .strip_prefix("$ svc --print-default-config\n")
+        .expect("block 1 header");
+    assert_eq!(
+        tpl.trim_end_matches('\n'),
+        expected_tpl,
+        "block 1 (--print-default-config)"
+    );
+
+    // Block 2: `$ ... svc -c base.toml -vv --color always --print-config serve ...`
+    let dir = temp_dir("readme-svc");
+    let base = dir.join("base.toml");
+    fs::write(
+        &base,
+        "[serve]\nport = 7000\norder = [\"api\", \"web\"]\n\
+         [serve.routes.web]\ntarget = \"127.0.0.1:80\"\n\
+         [serve.routes.old]\ntarget = \"127.0.0.1:1\"\n",
+    )
+    .unwrap();
+    let Outcome::Exit { stdout: pc, code } = Cli::parse_with(
+        [
+            "-c",
+            "base.toml",
+            "-vv",
+            "--color",
+            "always",
+            "--print-config",
+            "serve",
+            "--routes.web.tls=true",
+            "--unset",
+            "routes.old",
+        ],
+        [
+            ("API_TOKEN", "top-secret"),
+            ("SVC_SERVE__ROUTES__API__TARGET", "127.0.0.1:9000"),
+        ],
+        ParseOptions::new().with_cwd(&dir),
+    )
+    .unwrap() else {
+        panic!("expected print-config Exit");
+    };
+    assert_eq!(code, exit::OK);
+    let norm_pc = pc.replace(&format!("{}/", dir.display()), "");
+    let expected_pc = blocks[2]
+        .split_once("--unset routes.old\n")
+        .expect("block 2 header")
+        .1;
+    assert_eq!(
+        norm_pc.trim_end_matches('\n'),
+        expected_pc,
+        "block 2 (--print-config)"
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // Block 3: `$ svc serve --prot 80`
+    let err = Cli::parse_from(["serve", "--prot", "80"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(err.exit_code(), exit::USAGE);
+    let actual_typo = format!(
+        "error: {err}\n# exit code: {} (`clic::exit::USAGE`)",
+        err.exit_code()
+    );
+    let expected_typo = blocks[3]
+        .strip_prefix("$ svc serve --prot 80\n")
+        .expect("block 3 header");
+    assert_eq!(actual_typo, expected_typo, "block 3 (typo)");
+
+    // Block 4: interactive `$ wiz` transcript + `$ CI=true wiz --workers 17 --alpha a --beta b`
+    let (wiz_mock, wiz_log) = MockPrompter::new([Some("99"), Some("4"), Some("s3cr3t")]);
+    let Outcome::Run(wiz_parsed) = Wizard::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(wiz_mock),
+    )
+    .unwrap() else {
+        panic!("expected wiz Run");
+    };
+    assert_eq!(wiz_parsed.value.workers, 4);
+    assert_eq!(wiz_parsed.value.secret.expose(), "s3cr3t");
+    {
+        let log = wiz_log.lock().unwrap();
+        let interactive_block = blocks[4]
+            .split_once("\n\n$ CI=true")
+            .expect("block 4 interactive section")
+            .0
+            .strip_prefix("$ wiz\n")
+            .expect("block 4 wiz header");
+        let expected_interactive = format!(
+            "{}99\n  ! {}\n{}4\n{}",
+            log.prompts[0].0,
+            log.errors[0],
+            log.prompts[1].0,
+            log.prompts[2].0.trim_end(),
+        );
+        assert_eq!(
+            interactive_block, expected_interactive,
+            "block 4 (interactive wiz)"
+        );
+        assert!(log.prompts[2].1, "secret prompt must disable echo");
+    }
+
+    let wiz_err = Wizard::parse_from(
+        ["--workers", "17", "--alpha", "a", "--beta", "b"],
+        [("CI", "true")],
+    )
+    .unwrap_err();
+    assert_eq!(wiz_err.exit_code(), exit::ERROR);
+    let actual_wiz = format!(
+        "error: {wiz_err}\n# exit code: {} (`clic::exit::ERROR`)",
+        wiz_err.exit_code()
+    );
+    let expected_wiz = blocks[4]
+        .split_once("$ CI=true wiz --workers 17 --alpha a --beta b\n")
+        .expect("block 4 CI header")
+        .1;
+    assert_eq!(actual_wiz, expected_wiz, "block 4 (CI wiz)");
+
+    // Block 5: `tool --interactive --unset draft --clic-print-config` + `kv ...`
+    let Outcome::Exit {
+        stdout: tool_pc,
+        code,
+    } = Tool::parse_from(
+        ["--interactive", "--unset", "draft", "--clic-print-config"],
+        [("TOOL_KEY", "raw-secret")],
+    )
+    .unwrap()
+    else {
+        panic!("expected tool Exit");
+    };
+    assert_eq!(code, exit::OK);
+    let (tool_part, kv_part) = blocks[5]
+        .split_once("\n\n$ kv ")
+        .expect("block 5 kv command");
+    let expected_tool = tool_part
+        .strip_prefix(
+            "$ TOOL_KEY=raw-secret tool --interactive --unset draft --clic-print-config\n",
+        )
+        .expect("block 5 tool header");
+    assert_eq!(
+        tool_pc.trim_end_matches('\n'),
+        expected_tool,
+        "block 5 (tool)"
+    );
+
+    let kv_args: Vec<&str> = kv_part.lines().next().unwrap().split_whitespace().collect();
+    let Outcome::Run(kv_parsed) =
+        BareTool::parse_from(kv_args, Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected kv Run");
+    };
+    assert_eq!(kv_parsed.value.port, 8080);
+    assert_eq!(kv_parsed.value.unset.as_deref(), Some("foo"));
+}
+
+#[cfg(all(feature = "toml", feature = "json"))]
+#[test]
+fn print_config_roundtrip_property_across_generated_matrix() {
+    #[derive(Debug, Clone, PartialEq, Clic)]
+    enum Mode {
+        Fast,
+        SafeMode,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Clic)]
+    struct Nested {
+        #[clic(default = "nested-default")]
+        label: String,
+        #[clic(default = 42)]
+        limit: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Clic)]
+    #[clic(name = "rtprop")]
+    struct MatrixApp {
+        #[clic(flatten)]
+        verbosity: clic::Verbosity,
+        #[clic(flatten)]
+        color: clic::Color,
+        #[clic(default = "base")]
+        text: String,
+        #[clic(default = 0)]
+        signed: i64,
+        #[clic(default = 0)]
+        unsigned: u64,
+        #[clic(default = 0.0)]
+        ratio: f64,
+        enabled: bool,
+        #[clic(default = Mode::Fast)]
+        mode: Mode,
+        note: Option<String>,
+        #[clic(default)]
+        tags: Vec<String>,
+        #[clic(default)]
+        labels: BTreeMap<String, String>,
+        nested: Nested,
+    }
+
+    let texts = [
+        "",
+        "plain",
+        "with \"quotes\" and \\backslash\\",
+        "ctrl\x07\x08\x1b[32m\x7f\r\n\tend # not-a-comment",
+        "café 🚀 日本語",
+        "   leading and trailing   ",
+    ];
+    let signeds = [0i64, -1, 42, i64::MIN, i64::MAX, -9_007_199_254_740_993];
+    let unsigneds = [
+        0u64,
+        1,
+        65535,
+        i64::MAX as u64,
+        9_007_199_254_740_992,
+        123456,
+    ];
+    let ratios = [
+        "0.0",
+        "1.5",
+        "-0.0000125",
+        "1e100",
+        "-1e300",
+        "1.7976931348623157e308",
+    ];
+    let verbosities: &[&[&str]] = &[
+        &[],
+        &["-q"],
+        &["-v"],
+        &["-vv"],
+        &["-vvv"],
+        &["--verbosity", "error"],
+    ];
+    let colors = ["auto", "always", "never"];
+    let modes = ["fast", "safe-mode"];
+    let map_keys = ["simple", "a.b", "k\"quote", "with space"];
+
+    let dir = temp_dir("print-prop");
+
+    // Sweep 24 deterministic combinations covering every scalar, escape, control char,
+    // numeric extreme, list, map key, optional, enum, nested struct, color, and verbosity flag.
+    for i in 0..24usize {
+        let mut args: Vec<String> = Vec::new();
+        for &vf in verbosities[i % verbosities.len()] {
+            args.push(vf.to_owned());
+        }
+        args.push("--color".into());
+        args.push(colors[i % colors.len()].into());
+        args.push(format!("--text={}", texts[i % texts.len()]));
+        args.push(format!("--signed={}", signeds[i % signeds.len()]));
+        args.push(format!("--unsigned={}", unsigneds[i % unsigneds.len()]));
+        args.push(format!("--ratio={}", ratios[i % ratios.len()]));
+        if i % 2 == 1 {
+            args.push("--enabled".into());
+        }
+        args.push("--mode".into());
+        args.push(modes[i % modes.len()].into());
+        if i % 3 != 0 {
+            args.push(format!("--note={}", texts[(i + 2) % texts.len()]));
+        }
+        if i % 2 == 0 {
+            args.push(format!("--tags={}", texts[(i + 1) % texts.len()]));
+            args.push(format!("--tags={}", texts[(i + 3) % texts.len()]));
+        }
+        let mk = map_keys[i % map_keys.len()];
+        let escaped_key = mk.replace('\\', "\\\\").replace('"', "\\\"");
+        args.push(format!(
+            "--labels.\"{escaped_key}\"={}",
+            texts[(i + 4) % texts.len()]
+        ));
+        args.push(format!("--nested.label={}", texts[(i + 5) % texts.len()]));
+        args.push(format!("--nested.limit={}", (i as u32) * 100 + 7));
+
+        let Outcome::Run(expected) =
+            MatrixApp::parse_from(args.iter().map(String::as_str), Vec::<(&str, &str)>::new())
+                .unwrap_or_else(|e| panic!("case {i} baseline parse failed: {e}"))
+        else {
+            panic!("case {i}: expected Run");
+        };
+
+        for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
+            let mut print_args = args.clone();
+            print_args.push("--print-config".into());
+            print_args.push(fmt.into());
+            let Outcome::Exit { stdout, code } = MatrixApp::parse_from(
+                print_args.iter().map(String::as_str),
+                Vec::<(&str, &str)>::new(),
+            )
+            .unwrap_or_else(|e| panic!("case {i} --print-config {fmt} failed: {e}")) else {
+                panic!("case {i}: expected Exit for {fmt}");
+            };
+            assert_eq!(code, exit::OK);
+
+            let path = dir.join(format!("case_{i}.{ext}"));
+            fs::write(&path, &stdout).unwrap();
+            let Outcome::Run(reloaded) =
+                MatrixApp::parse_from(["-c", path.to_str().unwrap()], Vec::<(&str, &str)>::new())
+                    .unwrap_or_else(|e| {
+                        panic!("case {i} reload {fmt} failed:\n{stdout}\nerr: {e}")
+                    })
+            else {
+                panic!("case {i}: expected Run reloading {fmt}");
+            };
+            assert_eq!(
+                reloaded.value, expected.value,
+                "round-trip mismatch on case {i} ({fmt}):\n{stdout}"
+            );
+        }
+    }
+
+    // Also verify `u64::MAX` (above TOML's signed i64 range) round-trips cleanly via JSON.
+    let u64_max = u64::MAX.to_string();
+    let Outcome::Exit {
+        stdout: json_u64, ..
+    } = MatrixApp::parse_from(
+        ["--unsigned", u64_max.as_str(), "--print-config", "json"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap()
+    else {
+        panic!("expected JSON print-config exit");
+    };
+    let u64_path = dir.join("u64_max.json");
+    fs::write(&u64_path, &json_u64).unwrap();
+    let Outcome::Run(reloaded_u64) = MatrixApp::parse_from(
+        ["-c", u64_path.to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(reloaded_u64.value.unsigned, u64::MAX);
 
     let _ = fs::remove_dir_all(&dir);
 }

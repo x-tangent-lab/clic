@@ -583,11 +583,6 @@ impl ReadCtx {
         ok
     }
 
-    /// Whether any issues have been collected so far.
-    pub fn has_errors(&self) -> bool {
-        !self.issues.is_empty()
-    }
-
     /// Converts collected issues into `Err(Error)`, or `Ok(())` if none occurred.
     pub fn finish(self) -> Result<(), Error> {
         match Error::from_issues(self.issues) {
@@ -1003,7 +998,6 @@ fn entry_is_active(entry: &Entry) -> bool {
 /// Extracts a [`Table`] from `entry`, reporting `Syntax` for malformed inline
 /// `{...}` values and `Deserialize` for other non-table nodes.
 #[doc(hidden)]
-#[doc(hidden)]
 pub fn expect_table<'a>(entry: &'a Entry, ctx: &mut ReadCtx) -> Option<&'a Table> {
     match &entry.node {
         Node::Table(table) => Some(table),
@@ -1028,7 +1022,6 @@ pub fn expect_table<'a>(entry: &'a Entry, ctx: &mut ReadCtx) -> Option<&'a Table
 /// Verifies every key in `table` belongs to `fields` or `subcommands`,
 /// silently ignoring sibling subcommand sections and recording unknown keys
 /// with nearest-match suggestions.
-#[doc(hidden)]
 #[doc(hidden)]
 pub fn check_unknown_keys(
     table: &Table,
@@ -1060,7 +1053,6 @@ pub fn check_unknown_keys(
 
 /// Extracts the variant name and optional payload entry for a `#[derive(Clic)]`
 /// value enum (accepting either `"variant"` or `{ variant = payload }`).
-#[doc(hidden)]
 #[doc(hidden)]
 pub fn extract_enum_variant<'a>(
     entry: &'a Entry,
@@ -1207,7 +1199,6 @@ fn unknown_variant_error(
 
 /// Validates that a unit enum variant carries either no payload or an empty
 /// table (`{ variant = {} }`).
-#[doc(hidden)]
 #[doc(hidden)]
 pub fn check_unit_variant_payload(
     entry: &Entry,
