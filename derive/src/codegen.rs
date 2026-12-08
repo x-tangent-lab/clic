@@ -1825,13 +1825,23 @@ fn emit_flattened_field_active(out: &mut CodeBuf, fields: &[FieldDef]) {
         for f in &regular {
             out.with_span(f.span, |out| {
                 let ty_s = out.splice(&f.ty);
-                writeln!(
-                    out,
-                    "                {} => return ::core::option::Option::Some(<{ty_s} as ::clic::Value>::is_active(&self.{})),",
-                    rust_str(&f.key),
-                    f.ident
-                )
-                .unwrap();
+                if f.attrs.count {
+                    writeln!(
+                        out,
+                        "                {} => return ::core::option::Option::Some(self.{} != ::core::default::Default::default()),",
+                        rust_str(&f.key),
+                        f.ident
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "                {} => return ::core::option::Option::Some(<{ty_s} as ::clic::Value>::is_active(&self.{})),",
+                        rust_str(&f.key),
+                        f.ident
+                    )
+                    .unwrap();
+                }
             });
         }
         writeln!(out, "                _ => {{}}").unwrap();
@@ -1888,12 +1898,21 @@ fn emit_validate_fields_body(out: &mut CodeBuf, fields: &[FieldDef], use_self: b
                 out.with_span(f.span, |out| {
                     let ty_s = out.splice(&f.ty);
                     let r = ref_expr(i, f);
-                    writeln!(
-                        out,
-                        "{indent}        {} => return <{ty_s} as ::clic::Value>::is_active({r}),",
-                        rust_str(&f.key)
-                    )
-                    .unwrap();
+                    if f.attrs.count {
+                        writeln!(
+                            out,
+                            "{indent}        {} => return *{r} != ::core::default::Default::default(),",
+                            rust_str(&f.key)
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            out,
+                            "{indent}        {} => return <{ty_s} as ::clic::Value>::is_active({r}),",
+                            rust_str(&f.key)
+                        )
+                        .unwrap();
+                    }
                 });
             }
             writeln!(out, "{indent}        _ => {{}}").unwrap();

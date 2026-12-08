@@ -2079,6 +2079,39 @@ fn main() {}
             5,
             "`min` must not exceed `max`",
         ),
+        (
+            "bad_conflicts_with_defaulted",
+            r#"use clic::Clic;
+#[derive(Clic)]
+#[clic(name = "app")]
+struct App {
+    #[clic(conflicts_with = "b")]
+    a: Option<String>,
+    #[clic(default = "x")]
+    b: String,
+}
+fn main() {}
+"#,
+            0,
+            2,
+            "`conflicts_with` cannot target a field with an active default",
+        ),
+        (
+            "bad_duplicate_env",
+            r#"use clic::Clic;
+#[derive(Clic)]
+#[clic(name = "app")]
+struct App {
+    port: u16,
+    #[clic(env = "APP_PORT")]
+    other: u16,
+}
+fn main() {}
+"#,
+            0,
+            2,
+            "duplicate environment variable binding",
+        ),
     ];
 
     let bin_dir = src_dir.join("bin");
