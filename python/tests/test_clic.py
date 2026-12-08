@@ -740,3 +740,28 @@ def test_kebab_case_matches_shared_corpus() -> None:
         assert to_kebab_case(actual) == actual
         count += 1
     assert count >= 10
+
+
+def test_process_parse_survives_non_utf8_env_var() -> None:
+    script = (
+        "from dataclasses import dataclass\n"
+        "import clic\n"
+        "@clic.command(name='echo')\n"
+        "@dataclass\n"
+        "class Echo:\n"
+        "    msg: str = 'default'\n"
+        "args = Echo.parse()\n"
+        "print(args.msg)\n"
+    )
+    env = dict(os.environb)
+    env[b"UNRELATED_BINARY"] = b"\xff\xfe"
+    env[b"ECHO_MSG"] = b"ok-utf8"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ok-utf8"
