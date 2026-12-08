@@ -6,6 +6,8 @@ mod codegen;
 #[path = "../../src/kebab.rs"]
 mod kebab;
 mod parse;
+#[path = "../../src/remap_pattern.rs"]
+mod remap_pattern;
 
 use proc_macro::TokenStream;
 

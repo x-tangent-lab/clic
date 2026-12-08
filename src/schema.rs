@@ -369,11 +369,7 @@ impl RemapSpec {
     };
 }
 
-/// Maximum number of distinct `{1}`..=`{8}` capture placeholders per remap rule.
-pub const MAX_REMAP_CAPTURES: usize = 8;
-
-/// Maximum number of dot-separated segments per remap pattern.
-pub const MAX_REMAP_SEGS: usize = 16;
+pub use crate::remap_pattern::{MAX_REMAP_CAPTURES, MAX_REMAP_SEGS};
 
 /// Default placeholder string used when redacting [`crate::Secret`] values in
 /// `--print-config`, `--print-default-config`, and `--help`, and rejected if

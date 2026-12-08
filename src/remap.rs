@@ -14,7 +14,9 @@ use crate::schema::{
     RemapSegment, RemapSpec, SubcommandSpec, TypeSpec, has_builtin_negated, str_eq,
     str_eq_no_prefix,
 };
-use crate::tree::{SourceKind, format_path, parse_key_path};
+use crate::tree::{SourceKind, format_path};
+
+pub use crate::remap_pattern::OwnedRemapSeg;
 
 /// One segment of a statically expanded remap alias or canonical path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,184 +184,9 @@ pub fn parse_remap_pattern_owned(
     raw: &str,
     label: &str,
 ) -> Result<(Vec<OwnedRemapSeg>, bool), Error> {
-    if raw.is_empty() {
-        return Err(Error::from_issue(Issue::new(
-            ErrorKind::Usage,
-            format!("remap `{label}` must not be empty"),
-        )));
-    }
-    let mut segs = Vec::new();
-    let mut used_star = false;
-    let mut used_numbered = false;
-    let mut star_idx: u8 = 0;
-
-    let mut rest = raw;
-    loop {
-        if rest.is_empty() {
-            return Err(Error::from_issue(Issue::new(
-                ErrorKind::Usage,
-                format!("remap `{label}` contains an empty path segment in `{raw}`"),
-            )));
-        }
-        let (seg_str, quoted, after) = if rest.starts_with('"') || rest.starts_with('\'') {
-            let end_idx = find_quoted_end(rest).ok_or_else(|| {
-                Error::from_issue(Issue::new(
-                    ErrorKind::Usage,
-                    format!("unterminated quote in remap `{label}`: `{raw}`"),
-                ))
-            })?;
-            let Some((mut parsed, trailing)) = parse_key_path(&rest[..end_idx]) else {
-                return Err(Error::from_issue(Issue::new(
-                    ErrorKind::Usage,
-                    format!("invalid quoted segment in remap `{label}`: `{raw}`"),
-                )));
-            };
-            if parsed.len() != 1 || !trailing.is_empty() {
-                return Err(Error::from_issue(Issue::new(
-                    ErrorKind::Usage,
-                    format!("invalid quoted segment in remap `{label}`: `{raw}`"),
-                )));
-            }
-            (parsed.remove(0), true, &rest[end_idx..])
-        } else {
-            let end = rest.find('.').unwrap_or(rest.len());
-            (rest[..end].to_owned(), false, &rest[end..])
-        };
-
-        if seg_str.is_empty() {
-            return Err(Error::from_issue(Issue::new(
-                ErrorKind::Usage,
-                format!("remap `{label}` contains an empty path segment in `{raw}`"),
-            )));
-        }
-
-        if !quoted {
-            if seg_str == "*" {
-                if used_numbered {
-                    return Err(Error::from_issue(Issue::new(
-                        ErrorKind::Usage,
-                        format!("remap `{label}` cannot mix `*` and `{{n}}` captures"),
-                    )));
-                }
-                used_star = true;
-                star_idx = star_idx.saturating_add(1);
-                if usize::from(star_idx) > MAX_REMAP_CAPTURES {
-                    return Err(Error::from_issue(Issue::new(
-                        ErrorKind::Usage,
-                        format!("remap `{label}` supports at most {MAX_REMAP_CAPTURES} captures"),
-                    )));
-                }
-                segs.push(OwnedRemapSeg::Capture(star_idx));
-            } else if seg_str.starts_with('{') && seg_str.ends_with('}') {
-                if used_star {
-                    return Err(Error::from_issue(Issue::new(
-                        ErrorKind::Usage,
-                        format!("remap `{label}` cannot mix `*` and `{{n}}` captures"),
-                    )));
-                }
-                let inner = &seg_str[1..seg_str.len() - 1];
-                let idx: u8 = inner.parse().map_err(|_| {
-                    Error::from_issue(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "invalid capture `{seg_str}` in remap `{label}` (expected `{{1}}`..=`{{{MAX_REMAP_CAPTURES}}}`)"
-                        ),
-                    ))
-                })?;
-                if idx == 0 || usize::from(idx) > MAX_REMAP_CAPTURES {
-                    return Err(Error::from_issue(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "capture `{{{idx}}}` in remap `{label}` out of range (expected `1..={MAX_REMAP_CAPTURES}`)"
-                        ),
-                    )));
-                }
-                used_numbered = true;
-                segs.push(OwnedRemapSeg::Capture(idx));
-            } else {
-                if seg_str.contains('{') || seg_str.contains('}') || seg_str.contains('*') {
-                    return Err(Error::from_issue(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "capture placeholders in remap `{label}` must occupy a whole segment (`*` or `{{1}}`), found `{seg_str}`"
-                        ),
-                    )));
-                }
-                if seg_str.starts_with('-')
-                    || seg_str.contains('=')
-                    || seg_str.chars().any(char::is_whitespace)
-                {
-                    return Err(Error::from_issue(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "remap `{label}` segment `{seg_str}` must not start with `-` or contain `=` or whitespace"
-                        ),
-                    )));
-                }
-                segs.push(OwnedRemapSeg::Literal(seg_str));
-            }
-        } else {
-            if seg_str.starts_with('-')
-                || seg_str.contains('=')
-                || seg_str.chars().any(char::is_whitespace)
-            {
-                return Err(Error::from_issue(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "remap `{label}` segment `{seg_str}` must not start with `-` or contain `=` or whitespace"
-                    ),
-                )));
-            }
-            segs.push(OwnedRemapSeg::Literal(seg_str));
-        }
-
-        if segs.len() > MAX_REMAP_SEGS {
-            return Err(Error::from_issue(Issue::new(
-                ErrorKind::Usage,
-                format!("remap `{label}` exceeds maximum depth of {MAX_REMAP_SEGS} segments"),
-            )));
-        }
-
-        match after.strip_prefix('.') {
-            Some(more) => rest = more,
-            None if after.is_empty() => break,
-            None => {
-                return Err(Error::from_issue(Issue::new(
-                    ErrorKind::Usage,
-                    format!("unexpected characters `{after}` in remap `{label}`: `{raw}`"),
-                )));
-            }
-        }
-    }
-
-    Ok((segs, used_star))
-}
-
-/// Owned counterpart of [`RemapSegment`] produced by [`parse_remap_pattern_owned`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OwnedRemapSeg {
-    Literal(String),
-    Capture(u8),
-}
-
-fn find_quoted_end(input: &str) -> Option<usize> {
-    let mut chars = input.char_indices();
-    let (_, quote) = chars.next()?;
-    let mut escaped = false;
-    for (idx, ch) in chars {
-        if quote == '"' && escaped {
-            escaped = false;
-            continue;
-        }
-        if quote == '"' && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == quote {
-            return Some(idx + ch.len_utf8());
-        }
-    }
-    None
+    let is_target = label.contains("to");
+    crate::remap_pattern::parse_remap_pattern(raw, label, is_target)
+        .map_err(|msg| Error::from_issue(Issue::new(ErrorKind::Usage, msg)))
 }
 
 // ---------------------------------------------------------------------------

@@ -137,11 +137,7 @@ impl Default for MetaAttrs {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RemapSegAttr {
-    Literal(String),
-    Capture(u8),
-}
+pub use crate::remap_pattern::OwnedRemapSeg as RemapSegAttr;
 
 pub struct RemapAttr {
     pub from: Vec<RemapSegAttr>,
@@ -1343,9 +1339,6 @@ fn set_layer_disable(
     Ok(())
 }
 
-const MAX_REMAP_SEGS: usize = 16;
-const MAX_REMAP_CAPTURES: usize = 8;
-
 fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveError> {
     let Some(TokenTree::Group(inner)) = cur.next() else {
         return Err(DeriveError::new(
@@ -1435,58 +1428,13 @@ fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveErr
         }
     }
 
-    let from = parse_remap_pattern(&from_raw, inner.span(), false)?;
-    let to = parse_remap_pattern(&to_raw, inner.span(), true)?;
+    let (from, _) = crate::remap_pattern::parse_remap_pattern(&from_raw, "from", false)
+        .map_err(|msg| DeriveError::new(inner.span(), msg))?;
+    let (to, _) = crate::remap_pattern::parse_remap_pattern(&to_raw, "to", true)
+        .map_err(|msg| DeriveError::new(inner.span(), msg))?;
 
-    // Verify 1..=k capture bijection between `from` and `to`.
-    let mut from_caps = [0u8; MAX_REMAP_CAPTURES];
-    let mut to_caps = [0u8; MAX_REMAP_CAPTURES];
-    let mut max_cap = 0usize;
-    for seg in &from {
-        if let RemapSegAttr::Capture(n) = *seg {
-            let idx = (n - 1) as usize;
-            if from_caps[idx] > 0 {
-                return Err(DeriveError::new(
-                    inner.span(),
-                    format!("duplicate capture `{{{n}}}` in remap source `{from_raw}`"),
-                ));
-            }
-            from_caps[idx] = 1;
-            if n as usize > max_cap {
-                max_cap = n as usize;
-            }
-        }
-    }
-    for seg in &to {
-        if let RemapSegAttr::Capture(n) = *seg {
-            let idx = (n - 1) as usize;
-            if to_caps[idx] > 0 {
-                return Err(DeriveError::new(
-                    inner.span(),
-                    format!("duplicate capture `{{{n}}}` in remap target `{to_raw}`"),
-                ));
-            }
-            to_caps[idx] = 1;
-            if n as usize > max_cap {
-                max_cap = n as usize;
-            }
-        }
-    }
-    for i in 0..max_cap {
-        let num = i + 1;
-        if from_caps[i] == 0 {
-            return Err(DeriveError::new(
-                inner.span(),
-                format!("remap capture `{{{num}}}` is missing from source `{from_raw}`"),
-            ));
-        }
-        if to_caps[i] == 0 {
-            return Err(DeriveError::new(
-                inner.span(),
-                format!("remap capture `{{{num}}}` is missing from target `{to_raw}`"),
-            ));
-        }
-    }
+    crate::remap_pattern::validate_remap_pair(&from, &to, &from_raw, &to_raw)
+        .map_err(|msg| DeriveError::new(inner.span(), msg))?;
 
     if let Some((_, sp)) = short
         && (to.len() != 1 || !matches!(to[0], RemapSegAttr::Literal(_)))
@@ -1497,209 +1445,12 @@ fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveErr
         ));
     }
 
-    if from.len() == to.len()
-        && from.iter().zip(to.iter()).all(|(a, b)| match (a, b) {
-            (RemapSegAttr::Capture(x), RemapSegAttr::Capture(y)) => x == y,
-            (RemapSegAttr::Literal(x), RemapSegAttr::Literal(y)) => {
-                x.replace('_', "-") == y.replace('_', "-")
-            }
-            _ => false,
-        })
-    {
-        return Err(DeriveError::new(
-            inner.span(),
-            format!("remap `{from_raw}` => `{to_raw}` maps a path onto itself"),
-        ));
-    }
-
     Ok(RemapAttr {
         from,
         to,
         short,
         exclusive,
     })
-}
-
-fn parse_remap_pattern(
-    raw: &str,
-    span: Span,
-    is_target: bool,
-) -> Result<Vec<RemapSegAttr>, DeriveError> {
-    if raw.is_empty() {
-        return Err(DeriveError::new(
-            span,
-            "remap path pattern must not be empty",
-        ));
-    }
-    let mut segs = Vec::new();
-    let mut used_star = false;
-    let mut used_numbered = false;
-    let mut next_star: u8 = 1;
-
-    let bytes = raw.as_bytes();
-    let mut pos = 0usize;
-    loop {
-        if pos >= bytes.len() {
-            return Err(DeriveError::new(
-                span,
-                format!("remap pattern `{raw}` has an empty segment"),
-            ));
-        }
-        let seg = if bytes[pos] == b'"' {
-            pos += 1;
-            let mut lit = String::new();
-            let mut closed = false;
-            while pos < bytes.len() {
-                let b = bytes[pos];
-                if b == b'\\' {
-                    pos += 1;
-                    if pos >= bytes.len() {
-                        return Err(DeriveError::new(
-                            span,
-                            format!("unterminated escape in remap pattern `{raw}`"),
-                        ));
-                    }
-                    let esc = bytes[pos] as char;
-                    match esc {
-                        '"' | '\\' => lit.push(esc),
-                        other => {
-                            return Err(DeriveError::new(
-                                span,
-                                format!("unsupported escape `\\{other}` in remap pattern `{raw}`"),
-                            ));
-                        }
-                    }
-                    pos += 1;
-                } else if b == b'"' {
-                    pos += 1;
-                    closed = true;
-                    break;
-                } else {
-                    let ch = raw[pos..].chars().next().unwrap();
-                    lit.push(ch);
-                    pos += ch.len_utf8();
-                }
-            }
-            if !closed {
-                return Err(DeriveError::new(
-                    span,
-                    format!("unterminated quoted segment in remap pattern `{raw}`"),
-                ));
-            }
-            if lit.is_empty() {
-                return Err(DeriveError::new(
-                    span,
-                    format!("remap pattern `{raw}` has an empty quoted segment"),
-                ));
-            }
-            if pos < bytes.len() && bytes[pos] != b'.' {
-                return Err(DeriveError::new(
-                    span,
-                    format!("expected `.` after quoted segment in remap pattern `{raw}`"),
-                ));
-            }
-            RemapSegAttr::Literal(lit)
-        } else {
-            let start = pos;
-            while pos < bytes.len() && bytes[pos] != b'.' {
-                pos += 1;
-            }
-            let part = &raw[start..pos];
-            if part.is_empty() {
-                return Err(DeriveError::new(
-                    span,
-                    format!("remap pattern `{raw}` has an empty segment"),
-                ));
-            }
-            if part == "*" {
-                used_star = true;
-                if next_star as usize > MAX_REMAP_CAPTURES {
-                    return Err(DeriveError::new(
-                        span,
-                        format!(
-                            "remap pattern `{raw}` exceeds maximum of {MAX_REMAP_CAPTURES} captures"
-                        ),
-                    ));
-                }
-                let id = next_star;
-                next_star += 1;
-                RemapSegAttr::Capture(id)
-            } else if let Some(inner) = part.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                used_numbered = true;
-                let Ok(num) = inner.parse::<u8>() else {
-                    return Err(DeriveError::new(
-                        span,
-                        format!(
-                            "invalid capture placeholder `{part}` in remap pattern `{raw}` (expected `{{1}}`..=`{{{MAX_REMAP_CAPTURES}}}`)"
-                        ),
-                    ));
-                };
-                if num == 0 || num as usize > MAX_REMAP_CAPTURES {
-                    return Err(DeriveError::new(
-                        span,
-                        format!(
-                            "capture placeholder `{part}` out of range (expected `{{1}}`..=`{{{MAX_REMAP_CAPTURES}}}`)"
-                        ),
-                    ));
-                }
-                RemapSegAttr::Capture(num)
-            } else {
-                if part.contains('*') || part.contains('{') || part.contains('}') {
-                    return Err(DeriveError::new(
-                        span,
-                        format!(
-                            "wildcards `*` and `{{N}}` must occupy a full segment in remap pattern `{raw}`"
-                        ),
-                    ));
-                }
-                if part.contains('=') || part.chars().any(char::is_whitespace) {
-                    return Err(DeriveError::new(
-                        span,
-                        format!(
-                            "unquoted segment `{part}` in remap pattern `{raw}` must not contain `=` or whitespace"
-                        ),
-                    ));
-                }
-                RemapSegAttr::Literal(part.to_owned())
-            }
-        };
-
-        if is_target
-            && segs.is_empty()
-            && let RemapSegAttr::Literal(ref lit) = seg
-            && (lit.starts_with('-') || lit.contains('=') || lit.chars().any(char::is_whitespace))
-        {
-            return Err(DeriveError::new(
-                span,
-                format!(
-                    "remap alias root `{lit}` must not start with `-` or contain `=` or whitespace"
-                ),
-            ));
-        }
-
-        segs.push(seg);
-        if segs.len() > MAX_REMAP_SEGS {
-            return Err(DeriveError::new(
-                span,
-                format!("remap pattern `{raw}` exceeds maximum of {MAX_REMAP_SEGS} segments"),
-            ));
-        }
-
-        if pos == bytes.len() {
-            break;
-        }
-        // Consume `.` separator.
-        pos += 1;
-    }
-
-    if used_star && used_numbered {
-        return Err(DeriveError::new(
-            span,
-            format!("remap pattern `{raw}` cannot mix `*` and numbered `{{N}}` captures"),
-        ));
-    }
-
-    Ok(segs)
 }
 
 fn collect_type_tokens(cur: &mut Cursor) -> Vec<TokenTree> {

@@ -22,6 +22,7 @@ mod kebab;
 pub mod packs;
 pub mod prompt;
 mod remap;
+mod remap_pattern;
 mod render;
 pub mod run;
 mod schema;
