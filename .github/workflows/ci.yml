@@ -37,8 +37,12 @@ jobs:
           import tomllib
           ws = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
           py = tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"]
-          lock = next(p["version"] for p in tomllib.load(open("python/uv.lock", "rb"))["package"] if p["name"] == "clic")
-          assert ws == py == lock, f"version mismatch: Cargo.toml={ws}, pyproject.toml={py}, uv.lock={lock}"
+          py_lock = next(p["version"] for p in tomllib.load(open("python/uv.lock", "rb"))["package"] if p["name"] == "clic")
+          mojo = tomllib.load(open("mojo/pyproject.toml", "rb"))["project"]["version"]
+          mojo_lock = next(p["version"] for p in tomllib.load(open("mojo/uv.lock", "rb"))["package"] if p["name"] == "clic-mojo")
+          assert ws == py == py_lock == mojo == mojo_lock, (
+              f"version mismatch: Cargo.toml={ws}, python={py}/{py_lock}, mojo={mojo}/{mojo_lock}"
+          )
           '
 
       - name: Check the format
@@ -77,9 +81,7 @@ jobs:
           uv venv /tmp/clic-wheel-venv
           uv pip install --python /tmp/clic-wheel-venv/bin/python /tmp/clic-wheels/clic-*.whl
           (cd /tmp && env -u CLIC_FFI_LIB /tmp/clic-wheel-venv/bin/python -c "from dataclasses import dataclass; import clic; C = clic.command(name='w')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '9']).value.n == 9")
-          uv venv /tmp/clic-mojo-venv
-          uv pip install --python /tmp/clic-mojo-venv/bin/python mojo-compiler==1.2.0
-          CLIC_FFI_LIB="$PWD/target/debug/libclic_ffi.so" PATH="/tmp/clic-mojo-venv/bin:$PATH" mojo -I mojo mojo/tests/test_clic.mojo
+          CLIC_FFI_LIB="$PWD/target/debug/libclic_ffi.so" uv run --project mojo --frozen mojo -I mojo mojo/tests/test_clic.mojo
 
   macos:
     name: macOS

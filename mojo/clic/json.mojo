@@ -7,9 +7,10 @@ struct _JsonNode(Copyable, Defaultable, Deinitable):
     """Flat arena node inside [`JsonDoc`]; avoids recursive struct definitions.
     """
 
-    var kind: Int  # 0=null, 1=bool, 2=int, 3=float, 4=string, 5=array, 6=object
+    var kind: Int  # 0=null, 1=bool, 2=int, 3=float, 4=string, 5=array, 6=object, 7=uint64
     var bool_val: Bool
     var int_val: Int64
+    var uint_val: UInt64
     var float_val: Float64
     var str_val: String
     var children: List[Int]
@@ -19,6 +20,7 @@ struct _JsonNode(Copyable, Defaultable, Deinitable):
         self.kind = 0
         self.bool_val = False
         self.int_val = 0
+        self.uint_val = 0
         self.float_val = 0.0
         self.str_val = String()
         self.children = List[Int]()
@@ -53,11 +55,20 @@ struct JsonDoc(Copyable, Defaultable, Deinitable):
             return self.nodes[idx].int_val
         raise Error("expected JSON int")
 
+    def as_uint(self, idx: Int) raises -> UInt64:
+        if self.nodes[idx].kind == 7:
+            return self.nodes[idx].uint_val
+        if self.nodes[idx].kind == 2 and self.nodes[idx].int_val >= 0:
+            return UInt64(self.nodes[idx].int_val)
+        raise Error("expected unsigned JSON int")
+
     def as_float(self, idx: Int) raises -> Float64:
         if self.nodes[idx].kind == 3:
             return self.nodes[idx].float_val
         if self.nodes[idx].kind == 2:
             return Float64(self.nodes[idx].int_val)
+        if self.nodes[idx].kind == 7:
+            return Float64(self.nodes[idx].uint_val)
         raise Error("expected JSON float")
 
     def as_string(self, idx: Int) raises -> String:
@@ -318,9 +329,30 @@ struct _JsonParser:
         if is_float:
             node.kind = 3
             node.float_val = atof(raw)
-        else:
+        elif Int(b[start]) == ord("-"):
             node.kind = 2
             node.int_val = Int64(atol(raw))
+        else:
+            var acc: UInt64 = 0
+            var overflow = False
+            var max_div10: UInt64 = 1844674407370955161
+            var max_rem: UInt64 = 5
+            for j in range(start, self.pos):
+                var d = UInt64(Int(b[j]) - ord("0"))
+                if acc > max_div10 or (acc == max_div10 and d > max_rem):
+                    overflow = True
+                    break
+                acc = acc * 10 + d
+            if overflow:
+                node.kind = 3
+                node.float_val = atof(raw)
+            elif acc <= UInt64(9223372036854775807):
+                node.kind = 2
+                node.int_val = Int64(acc)
+                node.uint_val = acc
+            else:
+                node.kind = 7
+                node.uint_val = acc
         return self.doc._push(node^)
 
     def _parse_array(mut self) raises -> Int:

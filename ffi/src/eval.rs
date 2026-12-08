@@ -98,7 +98,21 @@ fn materialize_scope_inner(
                 kind,
                 source,
                 opt_in_config,
+                default_value,
             } => {
+                let pack_absent = match kind {
+                    PackKind::Verbosity => {
+                        !table.contains_key("verbose")
+                            && !table.contains_key("quiet")
+                            && !table.contains_key("verbosity")
+                    }
+                    PackKind::Color => !table.contains_key("color"),
+                    PackKind::Format => !table.contains_key("format"),
+                };
+                if pack_absent && let Some(custom_def) = default_value {
+                    out.push((field_name.clone(), JsonVal::String(custom_def.clone())));
+                    continue;
+                }
                 let read_pack = |ctx: &mut ReadCtx| match kind {
                     PackKind::Verbosity => Verbosity::read_flattened(table, ctx)
                         .map(|v| JsonVal::String(v.level.as_str().to_owned())),

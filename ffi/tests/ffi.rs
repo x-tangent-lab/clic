@@ -695,3 +695,150 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
+    // 1. Repeatedly compiling rejected schemas must drop their arenas cleanly.
+    for i in 0..120 {
+        let bad = parse_json(&run_json(&format!(
+            r#"{{
+                "schema": {{
+                    "name": "bad-{i}",
+                    "fields": [
+                        {{ "name": "a", "type": {{ "kind": "int", "bits": "u16" }} }},
+                        {{ "name": "b", "long": "a", "type": {{ "kind": "int", "bits": "u16" }} }}
+                    ]
+                }},
+                "args": [],
+                "env": []
+            }}"#
+        )));
+        assert_eq!(str_field(&bad, "status"), "error");
+        assert_eq!(str_field(&bad, "kind"), "usage");
+    }
+
+    // 2. Compiling >64 distinct valid schemas exercises bounded cache eviction and
+    //    subsequent re-compilation of evicted schemas cleanly.
+    for i in 0..100 {
+        let ok = parse_json(&run_json(&format!(
+            r#"{{
+                "schema": {{
+                    "name": "evict-{i}",
+                    "fields": [
+                        {{ "name": "port", "type": {{ "kind": "int", "bits": "u16" }}, "has_default": true, "default_value": {port} }}
+                    ]
+                }},
+                "args": [],
+                "env": []
+            }}"#,
+            port = 1000 + i
+        )));
+        assert_eq!(str_field(&ok, "status"), "run");
+    }
+    let recompiled = parse_json(&run_json(
+        r#"{
+            "schema": {
+                "name": "evict-0",
+                "fields": [
+                    { "name": "port", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": 1000 }
+                ]
+            },
+            "args": ["--port", "2025"],
+            "env": []
+        }"#,
+    ));
+    assert_eq!(str_field(&recompiled, "status"), "run");
+    let Node::Table(vals) = &recompiled["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(vals["port"].node, Node::Scalar(Scalar::Int(2025)));
+
+    // 3. A validator callback returning an empty response must fail closed.
+    unsafe extern "C" fn silent_validator(
+        _user_data: *mut std::ffi::c_void,
+        _req_ptr: *const std::ffi::c_char,
+        _write_res: ClicWriteResult,
+        _rust_ctx: *mut std::ffi::c_void,
+    ) {
+        // Deliberately write nothing (simulating a host callback crash / BaseException).
+    }
+
+    let hooks = clic_ffi::ClicHooks {
+        user_data: std::ptr::null_mut(),
+        prompt_cb: None,
+        format_cb: None,
+        validate_cb: Some(silent_validator),
+    };
+    let req = CString::new(
+        r#"{
+            "schema": {
+                "name": "silent-val",
+                "fields": [
+                    { "name": "n", "type": { "kind": "int", "bits": "i64" }, "validator": "v0" }
+                ]
+            },
+            "args": ["--n", "42"],
+            "env": []
+        }"#,
+    )
+    .unwrap();
+    let ptr = unsafe { clic_ffi::clic_run_with_hooks(req.as_ptr(), &hooks) };
+    let out = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+    unsafe { clic_ffi::clic_free(ptr) };
+    let resp = parse_json(&out);
+    assert_eq!(str_field(&resp, "status"), "error");
+    assert_eq!(str_field(&resp, "kind"), "validation");
+    assert!(str_field(&resp, "message").contains("no response"), "{out}");
+
+    // 4. Custom pack defaults, per-field `default_no_cli`, and strict default type checks.
+    let pack_def_resp = parse_json(&run_json(
+        r#"{
+            "schema": {
+                "name": "packdef",
+                "fields": [
+                    { "name": "verbosity", "pack": "verbosity", "default_value": "debug" },
+                    { "name": "color", "pack": "color", "default_value": "always" },
+                    { "name": "fmt", "pack": "format", "default_value": "json" },
+                    { "name": "hidden_cli", "type": { "kind": "string" }, "has_default": true, "default_value": "ok", "default_no_cli": true }
+                ]
+            },
+            "args": [],
+            "env": []
+        }"#,
+    ));
+    assert_eq!(str_field(&pack_def_resp, "status"), "run");
+    let Node::Table(pvals) = &pack_def_resp["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(str_field(pvals, "verbosity"), "debug");
+    assert_eq!(str_field(pvals, "color"), "always");
+    assert_eq!(str_field(pvals, "fmt"), "json");
+    assert_eq!(str_field(pvals, "hidden_cli"), "ok");
+
+    let no_cli_err = parse_json(&run_json(
+        r#"{
+            "schema": {
+                "name": "packdef",
+                "fields": [
+                    { "name": "hidden_cli", "type": { "kind": "string" }, "has_default": true, "default_value": "ok", "default_no_cli": true }
+                ]
+            },
+            "args": ["--hidden-cli", "nope"],
+            "env": []
+        }"#,
+    ));
+    assert_eq!(str_field(&no_cli_err, "status"), "error");
+    assert_eq!(str_field(&no_cli_err, "kind"), "usage");
+
+    for bad_def in [
+        r#"{ "name": "p", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": "8080" }"#,
+        r#"{ "name": "p", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": 70000 }"#,
+        r#"{ "name": "s", "type": { "kind": "string" }, "has_default": true, "default_value": null }"#,
+    ] {
+        let err = parse_json(&run_json(&format!(
+            r#"{{ "schema": {{ "name": "baddef", "fields": [{bad_def}] }}, "args": [], "env": [] }}"#
+        )));
+        assert_eq!(str_field(&err, "status"), "error", "{bad_def}");
+        assert_eq!(str_field(&err, "kind"), "usage", "{bad_def}");
+    }
+}

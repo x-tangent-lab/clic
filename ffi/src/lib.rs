@@ -278,7 +278,7 @@ fn call_host_validator(hooks: Option<ClicHooks>, id: &str, val: &JsonVal) -> Res
     ]);
     let raw = invoke_callback(cb, h.user_data, &req);
     if raw.is_empty() {
-        return Ok(());
+        return Err("validator callback returned no response".to_owned());
     }
     let origin = Origin::file("", PathBuf::new(), String::new());
     let table = JsonFormat
@@ -340,11 +340,15 @@ fn run_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<JsonVa
                     "custom_format requires at least one extension",
                 ));
             }
+            let mut ext_arena = schema::SchemaArena::new();
+            let ext_refs: Vec<&'static str> = exts.iter().map(|s| ext_arena.alloc_str(s)).collect();
+            let extensions = ext_arena.alloc_slice(ext_refs);
             options = options.with_format(FfiFormat {
                 id,
-                extensions: intern_extensions(exts),
+                extensions,
                 cb: format_cb,
                 user_data,
+                _arena: ext_arena,
             });
         }
     }
@@ -708,34 +712,13 @@ impl Prompter for FfiPrompter {
 }
 
 #[cfg(feature = "json")]
-fn intern_extensions(exts: Vec<String>) -> &'static [&'static str] {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, &'static [&'static str]>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(&slice) = guard.get(&exts)
-    {
-        return slice;
-    }
-    let leaked_strs: Vec<&'static str> = exts
-        .iter()
-        .map(|s| -> &'static str { Box::leak(s.clone().into_boxed_str()) })
-        .collect();
-    let slice: &'static [&'static str] = Box::leak(leaked_strs.into_boxed_slice());
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(exts, slice);
-    }
-    slice
-}
-
-#[cfg(feature = "json")]
 struct FfiFormat {
     id: String,
     extensions: &'static [&'static str],
     cb: ClicCallback,
     user_data: *mut c_void,
+    // Must stay last so `extensions` is never accessed after `_arena` drops.
+    _arena: schema::SchemaArena,
 }
 
 // SAFETY: `FfiFormat` lives exclusively inside the synchronous `run_json_inner`

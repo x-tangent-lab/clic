@@ -17,17 +17,17 @@ comptime EXIT_FAILED: Int = 125
 
 
 def exit_exited(code: Int) -> Int:
-    """Clamps an application exit code to `0..=255` (matching `clic::exit::exited`).
+    """Clamps an application exit code to `0..=255`; out-of-range codes return `255` (matching `clic::exit::exited`).
     """
-    if code < 0:
-        return 0
-    if code > 255:
+    if code < 0 or code > 255:
         return 255
     return code
 
 
 def exit_signaled(signal: Int) -> Int:
-    """Computes POSIX signal exit code `128 + signal`, clamped to `0..=255`."""
+    """Computes POSIX signal exit code `128 + signal`; non-positive or overflowing signals return `255`."""
+    if signal <= 0:
+        return 255
     return exit_exited(128 + signal)
 
 
@@ -1937,7 +1937,14 @@ struct Flatten[S: Copyable & Deinitable & Defaultable](
     ) -> String:
         var items = List[String]()
         collect_scope_fields_json[Self.S](items, validators)
-        return _join(items, ",")
+        var joined = _join(items, ",")
+        comptime if conforms_to(Self.S, ClicSubcommand):
+            var info = Self.S.clic_subcommand()
+            if info.no_cli or info.no_config or info.no_env:
+                return _inject_default_no_flags(
+                    joined, info.no_cli, info.no_config, info.no_env
+                )
+        return joined
 
     @staticmethod
     def _clic_subcommands_json(mut validators: _ValidatorRegistry) -> String:
@@ -1963,6 +1970,53 @@ struct Flatten[S: Copyable & Deinitable & Defaultable](
         mut active_subs: List[String],
     ):
         encode_struct_entries(self.value, entries, active_subs)
+
+
+def _inject_default_no_flags(
+    js: String, no_cli: Bool, no_config: Bool, no_env: Bool
+) -> String:
+    var extra = String()
+    if no_cli:
+        extra += ',"default_no_cli":true'
+    if no_config:
+        extra += ',"default_no_config":true'
+    if no_env:
+        extra += ',"default_no_env":true'
+    if extra.byte_length() == 0:
+        return js
+    var extra_bytes = extra.as_bytes()
+    var bytes = js.as_bytes()
+    var out = List[UInt8]()
+    var depth = 0
+    var in_str = False
+    var escaped = False
+    for i in range(len(bytes)):
+        var b = bytes[i]
+        var c = Int(b)
+        if in_str:
+            out.append(b)
+            if escaped:
+                escaped = False
+            elif c == ord("\\"):
+                escaped = True
+            elif c == ord('"'):
+                in_str = False
+        else:
+            if c == ord('"'):
+                in_str = True
+                out.append(b)
+            elif c == ord("{"):
+                depth += 1
+                out.append(b)
+            elif c == ord("}"):
+                if depth == 1:
+                    for j in range(len(extra_bytes)):
+                        out.append(extra_bytes[j])
+                depth -= 1
+                out.append(b)
+            else:
+                out.append(b)
+    return String(unsafe_from_utf8=Span(out))
 
 
 struct Subcommand[
@@ -2279,7 +2333,7 @@ def decode_value[T: AnyType](mut dst: T, doc: JsonDoc, idx: Int) raises:
     elif T == UInt32:
         p.unsafe_bitcast[UInt32]()[] = UInt32(doc.as_int(idx))
     elif T == UInt64:
-        p.unsafe_bitcast[UInt64]()[] = UInt64(doc.as_int(idx))
+        p.unsafe_bitcast[UInt64]()[] = doc.as_uint(idx)
     elif T == Float32:
         p.unsafe_bitcast[Float32]()[] = Float32(doc.as_float(idx))
     elif T == Float64:
