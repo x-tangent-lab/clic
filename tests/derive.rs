@@ -766,7 +766,6 @@ fn derive_edge_cases_cover_count_no_short_help_all_defaulted_nested_and_source_r
     }
 
     // 4. Default values are validated against declarative `min`/`max`/`non_empty` constraints.
-    #[allow(dead_code)]
     #[derive(Debug, Clic)]
     #[clic(name = "baddef")]
     struct BadDefault {

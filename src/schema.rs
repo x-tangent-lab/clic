@@ -794,11 +794,6 @@ impl SourceRule {
         }
     }
 
-    /// Whether the field is exposed as a CLI option or positional.
-    pub const fn exposes_on_cli(self) -> bool {
-        self.allows(SourceKind::Cli)
-    }
-
     /// Human-readable description of what this rule requires.
     pub const fn requirement(self) -> &'static str {
         match self.flags() {

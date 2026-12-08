@@ -831,7 +831,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
     //    escaped Fish quotes/backslashes, and hidden `!allow_cli` secrets.
     #[cfg(feature = "completions")]
     {
-        #[allow(dead_code)]
         #[derive(Debug, Clic)]
         enum DbSub {
             /// Run schema migrations (path: C:\db's)
@@ -840,7 +839,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
                 dry_run: bool,
             },
         }
-        #[allow(dead_code)]
         #[derive(Debug, Clic)]
         enum TopSub {
             /// Database tools
@@ -849,7 +847,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
                 sub: DbSub,
             },
         }
-        #[allow(dead_code)]
         #[derive(Debug, Clic)]
         #[clic(name = "my.tool")]
         struct DeepCli {

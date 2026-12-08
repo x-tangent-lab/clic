@@ -1779,7 +1779,6 @@ fn kebab_case_matches_shared_corpus_and_invariants() {
     #[cfg(feature = "derive")]
     {
         #[derive(clic::Clic)]
-        #[allow(dead_code)]
         enum ParityEnum {
             HTTPServer,
             ParseJSON2YAML,
