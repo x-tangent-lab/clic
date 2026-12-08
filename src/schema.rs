@@ -434,6 +434,12 @@ impl CommandSpec {
         scope_accepts_config(self.fields, self.subcommands, true)
     }
 
+    /// Whether any field in this command (root, nested types, or subcommands)
+    /// holds a [`Secret`](crate::Secret).
+    pub const fn has_secrets(&self) -> bool {
+        scope_has_secrets(self.fields, self.subcommands)
+    }
+
     /// Whether root-level automatic environment binding defaults to disabled.
     pub const fn root_no_env(&self) -> bool {
         self.no_env || matches!(self.env_prefix, EnvPrefix::Disabled)
@@ -1484,6 +1490,57 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
             }
         }
         i += 1;
+    }
+}
+
+const fn scope_has_secrets(fields: &[FieldSpec], subcommands: &[SubcommandSpec]) -> bool {
+    let mut i = 0;
+    while i < fields.len() {
+        if fields[i].secret || type_has_secret(&fields[i].type_spec) {
+            return true;
+        }
+        i += 1;
+    }
+    let mut s = 0;
+    while s < subcommands.len() {
+        if scope_has_secrets(subcommands[s].fields, subcommands[s].subcommands) {
+            return true;
+        }
+        s += 1;
+    }
+    false
+}
+
+const fn type_has_secret(ty: &TypeSpec) -> bool {
+    match ty {
+        TypeSpec::Secret(_) => true,
+        TypeSpec::Optional(inner) | TypeSpec::List(inner) | TypeSpec::Map(inner) => {
+            type_has_secret(inner)
+        }
+        TypeSpec::Tuple(elems) => {
+            let mut i = 0;
+            while i < elems.len() {
+                if type_has_secret(&elems[i]) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        TypeSpec::Struct(fields) => scope_has_secrets(fields, &[]),
+        TypeSpec::Enum(variants) => {
+            let mut i = 0;
+            while i < variants.len() {
+                if let Some(payload) = variants[i].payload
+                    && type_has_secret(payload)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        _ => false,
     }
 }
 

@@ -1495,3 +1495,113 @@ run_case("secret_ok", b"Password", True, b"s3cr3t!pass\n", forbid_bytes=b"s3cr3t
         String::from_utf8_lossy(&output.stderr),
     );
 }
+
+#[test]
+fn config_error_snippets_never_leak_same_line_or_syntax_secrets() {
+    #[derive(Debug, Clic)]
+    struct Db {
+        password: Secret<String>,
+        port: u16,
+    }
+
+    #[derive(Debug, Clic)]
+    #[clic(name = "sec-err")]
+    struct SecApp {
+        db: Db,
+        #[clic(default = 80)]
+        other_port: u16,
+    }
+
+    let dir = temp_dir("sec-snippets");
+
+    // 1. TOML inline table: sibling error on same line as secret must not echo the secret,
+    //    while a non-secret line error in the same file still keeps its snippet.
+    let toml_inline = dir.join("inline.toml");
+    fs::write(
+        &toml_inline,
+        "db = { password = \"hunter2\", port = 99999 }\nother_port = 99999\n",
+    )
+    .unwrap();
+    let err = SecApp::parse_from(
+        ["-c", toml_inline.to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    let rendered = err.to_string();
+    assert!(!rendered.contains("hunter2"), "secret leaked:\n{rendered}");
+    assert!(rendered.contains("inline.toml:1"), "{rendered}");
+    assert!(rendered.contains("2 | other_port = 99999"), "{rendered}");
+
+    // 2. Single-line JSON: sibling error on same line as secret must not echo the secret.
+    let json_inline = dir.join("inline.json");
+    fs::write(
+        &json_inline,
+        "{\"db\":{\"password\":\"hunter2\",\"port\":99999}}\n",
+    )
+    .unwrap();
+    let err_json = SecApp::parse_from(
+        ["-c", json_inline.to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    let rendered_json = err_json.to_string();
+    assert!(
+        !rendered_json.contains("hunter2"),
+        "secret leaked:\n{rendered_json}"
+    );
+    assert!(rendered_json.contains("inline.json:1"), "{rendered_json}");
+
+    // 3. Syntax errors on secret lines in TOML and JSON must not echo the secret.
+    let toml_syn = dir.join("syn.toml");
+    fs::write(&toml_syn, "db = { password = \"hunter2\", port = ]\n").unwrap();
+    let err_syn_toml = SecApp::parse_from(
+        ["-c", toml_syn.to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    let rendered_syn_toml = err_syn_toml.to_string();
+    assert!(
+        !rendered_syn_toml.contains("hunter2"),
+        "secret leaked:\n{rendered_syn_toml}"
+    );
+    assert!(
+        rendered_syn_toml.contains("syn.toml:1"),
+        "{rendered_syn_toml}"
+    );
+
+    let json_syn = dir.join("syn.json");
+    fs::write(&json_syn, "{\"db\":{\"password\":\"hunter2\",\"port\":}}\n").unwrap();
+    let err_syn_json = SecApp::parse_from(
+        ["-c", json_syn.to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    let rendered_syn_json = err_syn_json.to_string();
+    assert!(
+        !rendered_syn_json.contains("hunter2"),
+        "secret leaked:\n{rendered_syn_json}"
+    );
+    assert!(
+        rendered_syn_json.contains("syn.json:1"),
+        "{rendered_syn_json}"
+    );
+
+    #[cfg(feature = "yaml")]
+    {
+        let yaml_inline = dir.join("inline.yaml");
+        fs::write(&yaml_inline, "db: { password: \"hunter2\", port: 99999 }\n").unwrap();
+        let err_yaml = SecApp::parse_from(
+            ["-c", yaml_inline.to_str().unwrap()],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap_err();
+        let rendered_yaml = err_yaml.to_string();
+        assert!(
+            !rendered_yaml.contains("hunter2"),
+            "secret leaked:\n{rendered_yaml}"
+        );
+        assert!(rendered_yaml.contains("inline.yaml:1"), "{rendered_yaml}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

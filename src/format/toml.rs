@@ -19,10 +19,12 @@ impl ConfigFormat for TomlFormat {
 
     fn parse(&self, origin: &Rc<Origin>, text: &str) -> Result<Table, Error> {
         let parsed = DeTable::parse(text).map_err(|error| {
-            Error::from_issue(
-                Issue::new(ErrorKind::Syntax, error.to_string().trim_end())
-                    .with_origin(origin.name.clone()),
-            )
+            let mut issue =
+                Issue::new(ErrorKind::Syntax, error.message()).with_origin(origin.name.clone());
+            if let Some(line) = error.span().and_then(|sp| origin.line(sp.start)) {
+                issue = issue.with_line(line);
+            }
+            Error::from_issue(issue)
         })?;
         convert_table(parsed.get_ref(), origin, true)
     }

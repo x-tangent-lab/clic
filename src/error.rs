@@ -187,6 +187,23 @@ impl Error {
         &self.issues
     }
 
+    /// Removes raw source-line snippets from all issues while preserving
+    /// `file:line` provenance in each issue's origin.
+    pub(crate) fn strip_line_snippets(mut self) -> Self {
+        for issue in &mut self.issues {
+            if let Some(line) = issue.line.take()
+                && let Some((num_str, _)) = line.split_once(" | ")
+                && let Ok(num) = num_str.trim().parse::<usize>()
+                && let Some(origin) = &mut issue.origin
+                && !origin.ends_with(&format!(":{num}"))
+            {
+                origin.push(':');
+                origin.push_str(&num.to_string());
+            }
+        }
+        self
+    }
+
     /// Standardized process exit code for this error, computed deterministically
     /// across all collected issues (`Cancelled` = `130`, any `Usage` = `2`,
     /// otherwise `ERROR` = `1`).

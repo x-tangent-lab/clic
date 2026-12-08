@@ -1,14 +1,16 @@
 //! Format-agnostic origin-tracked tree for merging config files, environment
 //! variables, CLI arguments, and interactive prompts.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
 use std::collections::btree_map::Entry as MapEntry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::error::{Error, ErrorKind, Issue};
+use crate::schema::{CommandSpec, FieldSpec, SubcommandSpec, TypeSpec};
 
 /// Keys and entries of a merged table.
 pub type Table = BTreeMap<String, Entry>;
@@ -43,6 +45,9 @@ pub struct Origin {
     pub text: Option<String>,
     /// Precomputed byte offsets of each 1-based line start in `text`.
     line_starts: Vec<usize>,
+    /// 1-based line numbers containing at least one secret value whose raw
+    /// source line must not be echoed in diagnostics.
+    secret_lines: RefCell<BTreeSet<usize>>,
 }
 
 impl Origin {
@@ -60,6 +65,7 @@ impl Origin {
             folder: Some(folder),
             text: Some(text),
             line_starts,
+            secret_lines: RefCell::new(BTreeSet::new()),
         })
     }
 
@@ -71,6 +77,7 @@ impl Origin {
             folder: Some(cwd),
             text: None,
             line_starts: Vec::new(),
+            secret_lines: RefCell::new(BTreeSet::new()),
         })
     }
 
@@ -82,6 +89,7 @@ impl Origin {
             folder: Some(cwd),
             text: None,
             line_starts: Vec::new(),
+            secret_lines: RefCell::new(BTreeSet::new()),
         })
     }
 
@@ -93,6 +101,7 @@ impl Origin {
             folder: Some(cwd),
             text: None,
             line_starts: Vec::new(),
+            secret_lines: RefCell::new(BTreeSet::new()),
         })
     }
 
@@ -105,6 +114,7 @@ impl Origin {
             folder: None,
             text: None,
             line_starts: Vec::new(),
+            secret_lines: RefCell::new(BTreeSet::new()),
         })
     }
 
@@ -117,7 +127,16 @@ impl Origin {
             folder: None,
             text: None,
             line_starts: Vec::new(),
+            secret_lines: RefCell::new(BTreeSet::new()),
         })
+    }
+
+    pub(crate) fn mark_secret_line(&self, line: usize) {
+        self.secret_lines.borrow_mut().insert(line);
+    }
+
+    pub(crate) fn is_secret_line(&self, line: usize) -> bool {
+        self.secret_lines.borrow().contains(&line)
     }
 
     /// Byte offset of the start of a 1-based line number inside [`Self::text`].
@@ -223,15 +242,115 @@ impl Entry {
         if !origin_label.is_empty() {
             issue = issue.with_origin(origin_label);
         }
-        if !is_secret && let Some(line) = self.at.and_then(|at| self.from.line(at)) {
+        let line_num = self.at.and_then(|at| self.from.line_number(at));
+        let suppress_snippet =
+            is_secret || line_num.is_some_and(|num| self.from.is_secret_line(num));
+        if !suppress_snippet && let Some(line) = self.at.and_then(|at| self.from.line(at)) {
             issue = issue.with_line(line);
-        } else if is_secret
+        } else if suppress_snippet
             && self.from.kind == SourceKind::File
-            && let Some(num) = self.at.and_then(|at| self.from.line_number(at))
+            && let Some(num) = line_num
         {
             issue = issue.with_origin(format!("{}:{num}", self.from.name));
         }
         issue
+    }
+}
+
+/// Marks every source line in `table` that belongs to a secret field in `spec`
+/// so sibling errors on the same line never echo secret values in snippets.
+pub(crate) fn mark_secret_lines(table: &Table, spec: &CommandSpec) {
+    mark_scope_secret_lines(table, spec.fields, spec.subcommands);
+}
+
+fn mark_scope_secret_lines(table: &Table, fields: &[FieldSpec], subcommands: &[SubcommandSpec]) {
+    for field in fields {
+        if let Some(entry) = table.get(field.name) {
+            if field.secret || field.type_spec.is_secret() {
+                mark_entry_secret_lines(entry);
+            } else {
+                mark_type_secret_lines(entry, &field.type_spec);
+            }
+        }
+    }
+    for sub in subcommands {
+        if let Some(entry) = table.get(sub.config_key)
+            && let Node::Table(sub_table) = &entry.node
+        {
+            mark_scope_secret_lines(sub_table, sub.fields, sub.subcommands);
+        }
+    }
+}
+
+fn mark_type_secret_lines(entry: &Entry, ty: &TypeSpec) {
+    match ty {
+        TypeSpec::Secret(_) => mark_entry_secret_lines(entry),
+        TypeSpec::Optional(inner) => mark_type_secret_lines(entry, inner),
+        TypeSpec::Struct(fields) => {
+            if let Node::Table(map) = &entry.node {
+                mark_scope_secret_lines(map, fields, &[]);
+            }
+        }
+        TypeSpec::Map(val_ty) => {
+            if let Node::Table(map) = &entry.node {
+                for item in map.values() {
+                    mark_type_secret_lines(item, val_ty);
+                }
+            }
+        }
+        TypeSpec::List(elem_ty) => {
+            if let Node::List(items) = &entry.node {
+                for item in items {
+                    mark_type_secret_lines(item, elem_ty);
+                }
+            }
+        }
+        TypeSpec::Tuple(elems) => {
+            if let Node::List(items) = &entry.node {
+                for (item, elem_ty) in items.iter().zip(elems.iter()) {
+                    mark_type_secret_lines(item, elem_ty);
+                }
+            }
+        }
+        TypeSpec::Enum(variants) => {
+            if let Node::Table(map) = &entry.node {
+                for (k, v) in map {
+                    if let Some(var) = variants.iter().find(|var| var.name == k)
+                        && let Some(payload) = var.payload
+                    {
+                        mark_type_secret_lines(v, payload);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mark_entry_secret_lines(entry: &Entry) {
+    if let Some(num) = entry.at.and_then(|at| entry.from.line_number(at)) {
+        entry.from.mark_secret_line(num);
+        if let Node::Scalar(Scalar::String(s)) = &entry.node {
+            let newlines = s.bytes().filter(|&b| b == b'\n').count();
+            if newlines > 0 {
+                for l in num..=num.saturating_add(newlines + 2) {
+                    entry.from.mark_secret_line(l);
+                }
+            }
+        }
+    }
+    match &entry.node {
+        Node::Table(map) => {
+            for child in map.values() {
+                mark_entry_secret_lines(child);
+            }
+        }
+        Node::List(items) => {
+            for child in items {
+                mark_entry_secret_lines(child);
+            }
+        }
+        _ => {}
     }
 }
 
