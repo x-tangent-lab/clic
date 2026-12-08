@@ -6,10 +6,11 @@ use std::fmt::{self, Write as _};
 
 use proc_macro::{Group, Span, TokenStream, TokenTree};
 
+use crate::kebab::to_kebab_case;
 use crate::parse::{
     BoundNum, DefaultAttr, DeriveError, EnumItem, EnvPrefixAttr, FieldDef, FieldEnvAttr,
     FieldPromptAttr, MetaAttrs, MetaFlagAttr, OverrideSyntaxAttr, RemapAttr, RemapSegAttr,
-    StructItem, VariantDef, VariantKind, strip_raw_ident, to_kebab_case,
+    StructItem, VariantDef, VariantKind, strip_raw_ident,
 };
 
 const SPLICE_PREFIX: &str = "__clic_derive_splice_";

@@ -27,19 +27,35 @@ from .types import (
 ValidatorMap = dict[str, tuple["TypePlan", Callable[[Any], Any]]]
 
 
+def _is_ascii_upper(ch: str) -> bool:
+    return "A" <= ch <= "Z"
+
+
+def _is_ascii_lower(ch: str) -> bool:
+    return "a" <= ch <= "z"
+
+
+def _is_ascii_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
+
+
 def to_kebab_case(name: str) -> str:
-    """Converts `PascalCase` or `snake_case` to `kebab-case` (matching `clic-derive`)."""
+    """Converts `PascalCase` or `snake_case` to `kebab-case` (matching `clic`)."""
     out: list[str] = []
     for i, ch in enumerate(name):
         if ch == "_":
             out.append("-")
-        elif ch.isupper():
+        elif _is_ascii_upper(ch):
             if i > 0:
                 prev = name[i - 1]
-                next_lower = i + 1 < len(name) and name[i + 1].islower()
-                if prev.islower() or prev.isdigit() or (prev.isupper() and next_lower):
+                next_lower = i + 1 < len(name) and _is_ascii_lower(name[i + 1])
+                if (
+                    _is_ascii_lower(prev)
+                    or _is_ascii_digit(prev)
+                    or (_is_ascii_upper(prev) and next_lower)
+                ):
                     out.append("-")
-            out.append(ch.lower())
+            out.append(chr(ord(ch) + 32))
         else:
             out.append(ch)
     return "".join(out)

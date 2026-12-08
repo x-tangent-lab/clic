@@ -39,11 +39,11 @@ def to_kebab_case(raw: String) -> String:
     for i in range(len(bytes)):
         if Int(bytes[i]) == ord("."):
             start = i + 1
-    var out = String()
+    var out = List[UInt8]()
     for i in range(start, len(bytes)):
         var b = Int(bytes[i])
         if b == ord("_"):
-            out += "-"
+            out.append(UInt8(ord("-")))
         elif b >= ord("A") and b <= ord("Z"):
             if i > start:
                 var prev = Int(bytes[i - 1])
@@ -55,22 +55,22 @@ def to_kebab_case(raw: String) -> String:
                 var prev_digit = prev >= ord("0") and prev <= ord("9")
                 var prev_upper = prev >= ord("A") and prev <= ord("Z")
                 if prev_lower or prev_digit or (prev_upper and next_lower):
-                    out += "-"
-            out += chr(b + 32)
+                    out.append(UInt8(ord("-")))
+            out.append(UInt8(b + 32))
         else:
-            out += chr(b)
-    return out
+            out.append(bytes[i])
+    return String(unsafe_from_utf8=Span(out))
 
 
 def to_config_key(cli_name: String) -> String:
-    var out = String()
+    var out = List[UInt8]()
     var bytes = cli_name.as_bytes()
     for i in range(len(bytes)):
         if Int(bytes[i]) == ord("-"):
-            out += "_"
+            out.append(UInt8(ord("_")))
         else:
-            out += chr(Int(bytes[i]))
-    return out
+            out.append(bytes[i])
+    return String(unsafe_from_utf8=Span(out))
 
 
 def _join(items: List[String], sep: String) -> String:

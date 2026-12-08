@@ -1,0 +1,14 @@
+Serve	serve
+DbMigrate	db-migrate
+HTTPServer	http-server
+ParseJSON2YAML	parse-json2-yaml
+V2Api	v2-api
+read_timeout	read-timeout
+API	api
+IOError	io-error
+aB	a-b
+A1B	a1-b
+ÉcoleServe	École-serve
+ÉServe	Éserve
+ServeÉ	serveÉ
+café_bar	café-bar

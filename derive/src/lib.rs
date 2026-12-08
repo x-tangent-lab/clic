@@ -3,6 +3,8 @@
 //! readers for `clic`.
 
 mod codegen;
+#[path = "../../src/kebab.rs"]
+mod kebab;
 mod parse;
 
 use proc_macro::TokenStream;

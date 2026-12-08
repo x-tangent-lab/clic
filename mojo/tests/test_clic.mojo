@@ -1052,6 +1052,24 @@ def test_source_controls_and_remaps() raises:
     assert_true("redacted" in bad_red.err.message)
 
 
+def test_kebab_case_matches_shared_corpus() raises:
+    var corpus = OsPath("tests/kebab_cases.tsv").read_text()
+    var count = 0
+    for line_slice in corpus.split("\n"):
+        var line = String(line_slice)
+        if "\t" not in line:
+            continue
+        var parts = line.split("\t")
+        var raw = String(parts[0])
+        var expected = String(parts[1])
+        var actual = clic.to_kebab_case(raw)
+        assert_equal(actual, expected)
+        assert_equal(clic.to_kebab_case(actual), actual)
+        count += 1
+    assert_true(count >= 10)
+    assert_equal(clic.to_kebab_case("mod.pkg.ÉcoleServe"), "École-serve")
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -1061,4 +1079,5 @@ def main() raises:
     test_nested_subcommands_yaml_and_schema_collision_checks()
     test_process_entrypoint_and_readme_example()
     test_source_controls_and_remaps()
-    print("all 8 full-parity mojo clic test suites passed")
+    test_kebab_case_matches_shared_corpus()
+    print("all 9 full-parity mojo clic test suites passed")
