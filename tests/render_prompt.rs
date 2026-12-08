@@ -1395,8 +1395,17 @@ def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None)
             os.setsid()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
+        # Keep the PTY session leader alive until ECHO is checked after child
+        # exit: macOS revokes `slave` fds as soon as the session leader exits.
+        wrapper = (
+            "import signal, subprocess, sys, termios; "
+            "signal.signal(signal.SIGINT, lambda *_: None); "
+            "rc = subprocess.call(sys.argv[1:]); "
+            "echo = bool(termios.tcgetattr(0)[3] & termios.ECHO); "
+            "sys.exit(99 if not echo else rc)"
+        )
         proc = subprocess.Popen(
-            [exe, "--exact", test_name, "--nocapture"],
+            [sys.executable, "-c", wrapper, exe, "--exact", test_name, "--nocapture"],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -1456,8 +1465,7 @@ def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None)
             except OSError:
                 break
 
-        echo_after = bool(termios.tcgetattr(slave)[3] & termios.ECHO)
-        if not echo_after:
+        if proc.returncode == 99:
             raise AssertionError(f"{mode}: terminal ECHO was left disabled after exit!")
         if proc.returncode != 0:
             raise AssertionError(f"{mode}: expected exit 0, got {proc.returncode}; output={bytes(buf)!r}")
