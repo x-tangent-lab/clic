@@ -152,6 +152,7 @@ mod terminal {
     #[cfg(any(
         all(
             target_os = "linux",
+            any(target_env = "gnu", target_env = "musl"),
             any(
                 target_arch = "x86_64",
                 target_arch = "aarch64",
@@ -546,6 +547,7 @@ mod terminal {
     #[cfg(any(
         all(
             target_os = "linux",
+            any(target_env = "gnu", target_env = "musl"),
             any(
                 target_arch = "x86_64",
                 target_arch = "aarch64",
@@ -565,6 +567,7 @@ mod terminal {
         not(any(
             all(
                 target_os = "linux",
+                any(target_env = "gnu", target_env = "musl"),
                 any(
                     target_arch = "x86_64",
                     target_arch = "aarch64",
