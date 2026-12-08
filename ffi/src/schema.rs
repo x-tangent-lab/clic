@@ -1,8 +1,8 @@
 //! Compiles JSON command schemas into validated, cached [`CommandSpec`]
 //! descriptors and dynamic evaluation plans shared across `clic-ffi` bindings.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use clic::__private::remap::{OwnedRemapSeg, parse_remap_pattern_owned};
 use clic::__private::schema::{
@@ -20,6 +20,99 @@ use crate::json_out::JsonVal;
 pub struct CompiledCommand {
     pub spec: CommandSpec,
     pub root: ScopePlan,
+    // Must stay last: Rust drops fields in declaration order, so `spec` and
+    // `root` drop before `_arena` frees their backing allocations.
+    _arena: SchemaArena,
+}
+
+/// Owns all heap-allocated slices and strings referenced by a compiled
+/// [`CommandSpec`] and [`ScopePlan`] via raw pointers so moving the arena never
+/// invalidates shared references, and dropping frees every allocation cleanly.
+pub(crate) struct SchemaArena {
+    drops: Vec<ArenaChunk>,
+}
+
+struct ArenaChunk {
+    ptr: *mut (),
+    len: usize,
+    drop_fn: unsafe fn(*mut (), usize),
+}
+
+// SAFETY: Every allocation stored in `SchemaArena` is immutable once handed out
+// and owns plain data (`str`, `FieldSpec`, `TypeSpec`, etc.) that is `Send + Sync`.
+unsafe impl Send for SchemaArena {}
+unsafe impl Sync for SchemaArena {}
+
+impl SchemaArena {
+    pub(crate) fn new() -> Self {
+        Self { drops: Vec::new() }
+    }
+
+    pub(crate) fn alloc_str(&mut self, s: &str) -> &'static str {
+        if s.is_empty() {
+            return "";
+        }
+        let boxed: Box<str> = s.to_owned().into_boxed_str();
+        let len = boxed.len();
+        let raw = Box::into_raw(boxed) as *mut u8;
+        unsafe fn drop_str(ptr: *mut (), len: usize) {
+            let slice = std::ptr::slice_from_raw_parts_mut(ptr as *mut u8, len) as *mut str;
+            // SAFETY: `ptr` and `len` came directly from `Box::<str>::into_raw`.
+            drop(unsafe { Box::from_raw(slice) });
+        }
+        self.drops.push(ArenaChunk {
+            ptr: raw as *mut (),
+            len,
+            drop_fn: drop_str,
+        });
+        // SAFETY: `raw..raw+len` remains valid and immutable until `SchemaArena::drop`.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(raw, len)) }
+    }
+
+    pub(crate) fn alloc_box<T: Send + Sync + 'static>(&mut self, val: T) -> &'static T {
+        let raw = Box::into_raw(Box::new(val));
+        unsafe fn drop_box<T>(ptr: *mut (), _len: usize) {
+            // SAFETY: `ptr` came directly from `Box::<T>::into_raw`.
+            drop(unsafe { Box::from_raw(ptr as *mut T) });
+        }
+        self.drops.push(ArenaChunk {
+            ptr: raw as *mut (),
+            len: 0,
+            drop_fn: drop_box::<T>,
+        });
+        // SAFETY: `raw` remains valid and immutable until `SchemaArena::drop`.
+        unsafe { &*raw }
+    }
+
+    pub(crate) fn alloc_slice<T: Send + Sync + 'static>(&mut self, vals: Vec<T>) -> &'static [T] {
+        if vals.is_empty() {
+            return &[];
+        }
+        let boxed: Box<[T]> = vals.into_boxed_slice();
+        let len = boxed.len();
+        let raw = Box::into_raw(boxed) as *mut T;
+        unsafe fn drop_slice<T>(ptr: *mut (), len: usize) {
+            let slice = std::ptr::slice_from_raw_parts_mut(ptr as *mut T, len);
+            // SAFETY: `ptr` and `len` came directly from `Box::<[T]>::into_raw`.
+            drop(unsafe { Box::from_raw(slice) });
+        }
+        self.drops.push(ArenaChunk {
+            ptr: raw as *mut (),
+            len,
+            drop_fn: drop_slice::<T>,
+        });
+        // SAFETY: `raw..raw+len` remains valid and immutable until `SchemaArena::drop`.
+        unsafe { std::slice::from_raw_parts(raw, len) }
+    }
+}
+
+impl Drop for SchemaArena {
+    fn drop(&mut self) {
+        for chunk in self.drops.drain(..).rev() {
+            // SAFETY: Each chunk was produced by `Box::into_raw` with its matching `drop_fn`.
+            unsafe { (chunk.drop_fn)(chunk.ptr, chunk.len) };
+        }
+    }
 }
 
 /// Evaluation plan for one struct or subcommand scope.
@@ -234,48 +327,87 @@ impl TypePlan {
     }
 }
 
-/// Compiles `schema_table` into a cached, validated [`CompiledCommand`].
-pub fn compile_cached(schema_table: &Table) -> Result<&'static CompiledCommand, Error> {
+const MAX_CACHED_SCHEMAS: usize = 64;
+
+struct BoundedSchemaCache {
+    map: HashMap<String, Arc<CompiledCommand>>,
+    order: VecDeque<String>,
+}
+
+impl BoundedSchemaCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<CompiledCommand>> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, compiled: Arc<CompiledCommand>) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = compiled;
+            return;
+        }
+        while self.map.len() >= MAX_CACHED_SCHEMAS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, compiled);
+    }
+}
+
+/// Compiles `schema_table` into a validated [`CompiledCommand`] stored in a
+/// bounded cache, freeing all arena allocations immediately on rejection or
+/// cache eviction.
+pub fn compile_cached(schema_table: &Table) -> Result<Arc<CompiledCommand>, Error> {
     let cache_key = node_to_json(&Node::Table(schema_table.clone())).to_json_string();
-    let cache = SCHEMA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = SCHEMA_CACHE.get_or_init(|| Mutex::new(BoundedSchemaCache::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(&compiled) = guard.get(&cache_key)
+        && let Some(compiled) = guard.get(&cache_key)
     {
         return Ok(compiled);
     }
 
     let compiled = compile_command(schema_table)?;
     validate_command_spec(&compiled.spec)?;
-    let leaked: &'static CompiledCommand = Box::leak(Box::new(compiled));
+    let shared = Arc::new(compiled);
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(cache_key, leaked);
+        guard.insert(cache_key, Arc::clone(&shared));
     }
-    Ok(leaked)
+    Ok(shared)
 }
 
-static SCHEMA_CACHE: OnceLock<Mutex<HashMap<String, &'static CompiledCommand>>> = OnceLock::new();
+static SCHEMA_CACHE: OnceLock<Mutex<BoundedSchemaCache>> = OnceLock::new();
 
 fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
+    let mut arena = SchemaArena::new();
     let name = req_str(table, "name")?;
     if name.is_empty() {
         return Err(schema_err("command `name` must not be empty"));
     }
-    let version = opt_str(table, "version")?.map(leak_str);
-    let about = leak_str(opt_str(table, "about")?.unwrap_or(""));
-    let env_prefix = parse_env_prefix(table.get("env_prefix"))?;
+    let version = opt_str(table, "version")?.map(|s| arena.alloc_str(s));
+    let about = arena.alloc_str(opt_str(table, "about")?.unwrap_or(""));
+    let env_prefix = parse_env_prefix(table.get("env_prefix"), &mut arena)?;
     let strict_env = opt_bool(table, "strict_env")?.unwrap_or(false);
     let discover = parse_discover(table.get("discover"))?;
-    let config_name = opt_str(table, "config_name")?.map(leak_str);
+    let config_name = opt_str(table, "config_name")?.map(|s| arena.alloc_str(s));
     let interactive = opt_bool(table, "interactive")?.unwrap_or(false);
     let overrides = parse_overrides(opt_str(table, "overrides")?)?;
-    let meta = parse_meta(table.get("meta"), interactive)?;
+    let meta = parse_meta(table.get("meta"), interactive, &mut arena)?;
     let redacted = opt_str(table, "redacted")?
-        .map(leak_str)
+        .map(|s| arena.alloc_str(s))
         .unwrap_or(DEFAULT_REDACTED);
-    let root = parse_scope(table, matches!(env_prefix, EnvPrefix::Disabled))?;
+    let root = parse_scope(table, matches!(env_prefix, EnvPrefix::Disabled), &mut arena)?;
 
     let raw_spec = CommandSpec {
-        name: leak_str(name),
+        name: arena.alloc_str(name),
         version,
         about,
         env_prefix,
@@ -296,14 +428,23 @@ fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
     };
     let spec = finalize_spec(raw_spec);
 
-    Ok(CompiledCommand { spec, root })
+    Ok(CompiledCommand {
+        spec,
+        root,
+        _arena: arena,
+    })
 }
 
-fn parse_scope(table: &Table, implicit_no_env: bool) -> Result<ScopePlan, Error> {
+fn parse_scope(
+    table: &Table,
+    implicit_no_env: bool,
+    arena: &mut SchemaArena,
+) -> Result<ScopePlan, Error> {
     let scope_no_cli = opt_bool(table, "no_cli")?.unwrap_or(false);
     let scope_no_config = opt_bool(table, "no_config")?.unwrap_or(false);
     let scope_no_env = opt_bool(table, "no_env")?.unwrap_or(false) || implicit_no_env;
-    let remaps_spec = leak_slice(parse_remaps(table.get("remaps"))?);
+    let remaps = parse_remaps(table.get("remaps"), arena)?;
+    let remaps_spec = arena.alloc_slice(remaps);
 
     let mut items = Vec::new();
     let mut field_specs = Vec::new();
@@ -362,7 +503,7 @@ fn parse_scope(table: &Table, implicit_no_env: bool) -> Result<ScopePlan, Error>
                 });
             } else {
                 let (plan, spec) =
-                    parse_field(ftable, (scope_no_cli, scope_no_config, scope_no_env))?;
+                    parse_field(ftable, (scope_no_cli, scope_no_config, scope_no_env), arena)?;
                 field_specs.push(spec);
                 items.push(ScopeItem::Field(Box::new(plan)));
             }
@@ -375,15 +516,15 @@ fn parse_scope(table: &Table, implicit_no_env: bool) -> Result<ScopePlan, Error>
         let list = expect_list(subs_entry, "subcommands")?;
         for sub_entry in list {
             let stable = expect_object(sub_entry, "subcommand")?;
-            let sub_name = leak_str(req_str(stable, "name")?);
-            let config_key = leak_str(
+            let sub_name = arena.alloc_str(req_str(stable, "name")?);
+            let config_key = arena.alloc_str(
                 opt_str(stable, "config_key")?
                     .map(str::to_owned)
                     .unwrap_or_else(|| sub_name.replace('-', "_"))
                     .as_str(),
             );
-            let about = leak_str(opt_str(stable, "about")?.unwrap_or(""));
-            let scope = parse_scope(stable, false)?;
+            let about = arena.alloc_str(opt_str(stable, "about")?.unwrap_or(""));
+            let scope = parse_scope(stable, false, arena)?;
             sub_specs.push(SubcommandSpec {
                 name: sub_name,
                 config_key,
@@ -408,9 +549,9 @@ fn parse_scope(table: &Table, implicit_no_env: bool) -> Result<ScopePlan, Error>
 
     Ok(ScopePlan {
         items,
-        fields_spec: leak_slice(field_specs),
+        fields_spec: arena.alloc_slice(field_specs),
         subcommands,
-        subcommands_spec: leak_slice(sub_specs),
+        subcommands_spec: arena.alloc_slice(sub_specs),
         subcommand_required,
         no_cli: scope_no_cli,
         no_config: scope_no_config,
@@ -422,9 +563,10 @@ fn parse_scope(table: &Table, implicit_no_env: bool) -> Result<ScopePlan, Error>
 fn parse_field(
     table: &Table,
     scope_defaults: (bool, bool, bool),
+    arena: &mut SchemaArena,
 ) -> Result<(FieldPlan, FieldSpec), Error> {
     let (scope_no_cli, scope_no_config, scope_no_env) = scope_defaults;
-    let name = leak_str(req_str(table, "name")?);
+    let name = arena.alloc_str(req_str(table, "name")?);
     let positional = opt_bool(table, "positional")?.unwrap_or(false);
     let long = if positional {
         ""
@@ -432,9 +574,9 @@ fn parse_field(
         match opt_str(table, "long")? {
             Some(explicit) => {
                 validate_flag_name(explicit, "long")?;
-                leak_str(explicit)
+                arena.alloc_str(explicit)
             }
-            None => leak_str(&name.replace('_', "-")),
+            None => arena.alloc_str(&name.replace('_', "-")),
         }
     };
     let short = match opt_str(table, "short")? {
@@ -451,12 +593,12 @@ fn parse_field(
         }
         None => None,
     };
-    let doc = leak_str(opt_str(table, "doc")?.unwrap_or(""));
+    let doc = arena.alloc_str(opt_str(table, "doc")?.unwrap_or(""));
 
     let ty_entry = table
         .get("type")
         .ok_or_else(|| schema_err(format!("field `{name}` missing `type`")))?;
-    let (ty, type_spec) = parse_type(ty_entry)?;
+    let (ty, type_spec) = parse_type(ty_entry, arena)?;
 
     let countable = opt_bool(table, "countable")?.unwrap_or(false);
     let has_default = opt_bool(table, "has_default")?.unwrap_or(false);
@@ -470,13 +612,13 @@ fn parse_field(
     };
 
     let default_display = match opt_str(table, "default_display")? {
-        Some(d) => Some(leak_str(d)),
+        Some(d) => Some(arena.alloc_str(d)),
         None if countable => Some("0"),
         None if matches!(ty, TypePlan::Struct(_)) => None,
         None if has_default => default_value
             .as_ref()
             .and_then(format_json_default_display)
-            .map(|s| leak_str(&s)),
+            .map(|s| arena.alloc_str(&s)),
         None => match &ty {
             TypePlan::Bool => Some("false"),
             TypePlan::Verbosity => Some("warn"),
@@ -489,16 +631,18 @@ fn parse_field(
     let required = opt_bool(table, "required")?
         .unwrap_or(!(has_default || countable || ty.has_implicit_default()));
     let variadic = opt_bool(table, "variadic")?.unwrap_or(positional && ty.is_list());
-    let env = parse_field_env(table.get("env"))?;
+    let env = parse_field_env(table.get("env"), arena)?;
     let source = parse_source_rule(table.get("source"))?;
-    let prompt = parse_prompt_mode(table.get("prompt"))?;
+    let prompt = parse_prompt_mode(table.get("prompt"), arena)?;
     let secret = opt_bool(table, "secret")?.unwrap_or(false) || ty.is_secret();
     let allow_cli = opt_bool(table, "allow_cli")?.unwrap_or(false);
     let hidden = opt_bool(table, "hidden")?.unwrap_or(false);
-    let constraints = leak_slice(parse_constraints(table.get("constraints"))?);
-    let conflicts_with = leak_slice(parse_str_list(table.get("conflicts_with"))?);
-    let requires = leak_slice(parse_str_list(table.get("requires"))?);
-    let validator_id = opt_str(table, "validator")?.map(leak_str);
+    let constraints = arena.alloc_slice(parse_constraints(table.get("constraints"))?);
+    let conflicts = parse_str_list(table.get("conflicts_with"), arena)?;
+    let conflicts_with = arena.alloc_slice(conflicts);
+    let reqs = parse_str_list(table.get("requires"), arena)?;
+    let requires = arena.alloc_slice(reqs);
+    let validator_id = opt_str(table, "validator")?.map(|s| arena.alloc_str(s));
 
     let opt_in_cli = parse_opt_in(table, "cli", "opt_in_cli")?
         || source == SourceRule::CliOnly
@@ -562,7 +706,7 @@ fn parse_field(
     Ok((plan, spec))
 }
 
-fn parse_type(entry: &Entry) -> Result<(TypePlan, TypeSpec), Error> {
+fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeSpec), Error> {
     let table = expect_object(entry, "type")?;
     let kind = req_str(table, "kind")?;
     match kind {
@@ -604,38 +748,41 @@ fn parse_type(entry: &Entry) -> Result<(TypePlan, TypeSpec), Error> {
             let inner = table
                 .get("inner")
                 .ok_or_else(|| schema_err("`optional` type requires `inner`"))?;
-            let (plan, spec) = parse_type(inner)?;
+            let (plan, spec) = parse_type(inner, arena)?;
             Ok((
                 TypePlan::Optional(Box::new(plan)),
-                TypeSpec::Optional(leak_box(spec)),
+                TypeSpec::Optional(arena.alloc_box(spec)),
             ))
         }
         "secret" => {
             let inner = table
                 .get("inner")
                 .ok_or_else(|| schema_err("`secret` type requires `inner`"))?;
-            let (plan, spec) = parse_type(inner)?;
+            let (plan, spec) = parse_type(inner, arena)?;
             Ok((
                 TypePlan::Secret(Box::new(plan)),
-                TypeSpec::Secret(leak_box(spec)),
+                TypeSpec::Secret(arena.alloc_box(spec)),
             ))
         }
         "list" => {
             let inner = table
                 .get("inner")
                 .ok_or_else(|| schema_err("`list` type requires `inner`"))?;
-            let (plan, spec) = parse_type(inner)?;
+            let (plan, spec) = parse_type(inner, arena)?;
             Ok((
                 TypePlan::List(Box::new(plan)),
-                TypeSpec::List(leak_box(spec)),
+                TypeSpec::List(arena.alloc_box(spec)),
             ))
         }
         "map" => {
             let inner = table
                 .get("inner")
                 .ok_or_else(|| schema_err("`map` type requires `inner`"))?;
-            let (plan, spec) = parse_type(inner)?;
-            Ok((TypePlan::Map(Box::new(plan)), TypeSpec::Map(leak_box(spec))))
+            let (plan, spec) = parse_type(inner, arena)?;
+            Ok((
+                TypePlan::Map(Box::new(plan)),
+                TypeSpec::Map(arena.alloc_box(spec)),
+            ))
         }
         "tuple" => {
             let elems_entry = table
@@ -645,11 +792,14 @@ fn parse_type(entry: &Entry) -> Result<(TypePlan, TypeSpec), Error> {
             let mut plans = Vec::with_capacity(list.len());
             let mut specs = Vec::with_capacity(list.len());
             for elem in list {
-                let (p, s) = parse_type(elem)?;
+                let (p, s) = parse_type(elem, arena)?;
                 plans.push(p);
                 specs.push(s);
             }
-            Ok((TypePlan::Tuple(plans), TypeSpec::Tuple(leak_slice(specs))))
+            Ok((
+                TypePlan::Tuple(plans),
+                TypeSpec::Tuple(arena.alloc_slice(specs)),
+            ))
         }
         "enum" => {
             let vars_entry = table
@@ -660,8 +810,8 @@ fn parse_type(entry: &Entry) -> Result<(TypePlan, TypeSpec), Error> {
             let mut specs = Vec::with_capacity(list.len());
             for v in list {
                 let vtable = expect_object(v, "variant")?;
-                let vname = leak_str(req_str(vtable, "name")?);
-                let vdoc = leak_str(opt_str(vtable, "doc")?.unwrap_or(""));
+                let vname = arena.alloc_str(req_str(vtable, "name")?);
+                let vdoc = arena.alloc_str(opt_str(vtable, "doc")?.unwrap_or(""));
                 let (payload_plan, payload_spec) = match vtable.get("payload") {
                     None
                     | Some(Entry {
@@ -669,8 +819,8 @@ fn parse_type(entry: &Entry) -> Result<(TypePlan, TypeSpec), Error> {
                         ..
                     }) => (None, None),
                     Some(p) => {
-                        let (pp, ps) = parse_type(p)?;
-                        (Some(pp), Some(leak_box(ps)))
+                        let (pp, ps) = parse_type(p, arena)?;
+                        (Some(pp), Some(arena.alloc_box(ps)))
                     }
                 };
                 plans.push(VariantPlan {
@@ -683,17 +833,17 @@ fn parse_type(entry: &Entry) -> Result<(TypePlan, TypeSpec), Error> {
                     payload: payload_spec,
                 });
             }
-            let leaked = leak_slice(specs);
+            let allocated = arena.alloc_slice(specs);
             Ok((
                 TypePlan::Enum {
                     variants: plans,
-                    spec: leaked,
+                    spec: allocated,
                 },
-                TypeSpec::Enum(leaked),
+                TypeSpec::Enum(allocated),
             ))
         }
         "struct" => {
-            let scope = parse_scope(table, false)?;
+            let scope = parse_scope(table, false, arena)?;
             let fields_spec = scope.fields_spec;
             Ok((TypePlan::Struct(scope), TypeSpec::Struct(fields_spec)))
         }
@@ -701,7 +851,7 @@ fn parse_type(entry: &Entry) -> Result<(TypePlan, TypeSpec), Error> {
     }
 }
 
-fn parse_env_prefix(entry: Option<&Entry>) -> Result<EnvPrefix, Error> {
+fn parse_env_prefix(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<EnvPrefix, Error> {
     let Some(entry) = entry else {
         return Ok(EnvPrefix::Auto);
     };
@@ -717,7 +867,7 @@ fn parse_env_prefix(entry: Option<&Entry>) -> Result<EnvPrefix, Error> {
             if val.is_empty() {
                 return Err(schema_err("`env_prefix` custom value must not be empty"));
             }
-            Ok(EnvPrefix::Custom(leak_str(val)))
+            Ok(EnvPrefix::Custom(arena.alloc_str(val)))
         }
         other => Err(schema_err(format!("unknown `env_prefix` mode `{other}`"))),
     }
@@ -773,7 +923,11 @@ fn parse_meta_flag(table: &Table, key: &str) -> Result<MetaFlagSpec, Error> {
     }
 }
 
-fn parse_meta(entry: Option<&Entry>, root_interactive: bool) -> Result<MetaConfig, Error> {
+fn parse_meta(
+    entry: Option<&Entry>,
+    root_interactive: bool,
+    arena: &mut SchemaArena,
+) -> Result<MetaConfig, Error> {
     let empty = Table::new();
     let table = match entry {
         None
@@ -809,10 +963,10 @@ fn parse_meta(entry: Option<&Entry>, root_interactive: bool) -> Result<MetaConfi
         _ => return Err(schema_err("`meta.prefix` must be a string or boolean")),
     };
 
-    let prefixed = |base: &str| -> &'static str {
+    let prefixed = |base: &'static str, arena: &mut SchemaArena| -> &'static str {
         match &prefix {
-            Some(p) => leak_str(&format!("{p}-{base}")),
-            None => leak_str(base),
+            Some(p) => arena.alloc_str(&format!("{p}-{base}")),
+            None => base,
         }
     };
 
@@ -835,7 +989,7 @@ fn parse_meta(entry: Option<&Entry>, root_interactive: bool) -> Result<MetaConfi
             ..
         }) => {
             validate_flag_name(s, "meta.help")?;
-            leak_str(s)
+            arena.alloc_str(s)
         }
         _ => return Err(schema_err("`meta.help` must be a flag name string")),
     };
@@ -858,7 +1012,7 @@ fn parse_meta(entry: Option<&Entry>, root_interactive: bool) -> Result<MetaConfi
             ..
         }) => {
             validate_flag_name(s, "meta.version")?;
-            leak_str(s)
+            arena.alloc_str(s)
         }
         _ => return Err(schema_err("`meta.version` must be a flag name string")),
     };
@@ -870,27 +1024,27 @@ fn parse_meta(entry: Option<&Entry>, root_interactive: bool) -> Result<MetaConfi
     let config = match parse_meta_flag(table, "config")? {
         MetaFlagSpec::Default => Some("config"),
         MetaFlagSpec::Disabled => None,
-        MetaFlagSpec::Renamed(s) => Some(leak_str(&s)),
+        MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(&s)),
     };
     let no_config = match parse_meta_flag(table, "no_config")? {
-        MetaFlagSpec::Default => Some(prefixed("no-config")),
+        MetaFlagSpec::Default => Some(prefixed("no-config", arena)),
         MetaFlagSpec::Disabled => None,
-        MetaFlagSpec::Renamed(s) => Some(leak_str(&s)),
+        MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(&s)),
     };
     let unset = match parse_meta_flag(table, "unset")? {
-        MetaFlagSpec::Default => Some(prefixed("unset")),
+        MetaFlagSpec::Default => Some(prefixed("unset", arena)),
         MetaFlagSpec::Disabled => None,
-        MetaFlagSpec::Renamed(s) => Some(leak_str(&s)),
+        MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(&s)),
     };
 
     let interactive_spec = parse_meta_flag(table, "interactive")?;
     let no_interactive_spec = parse_meta_flag(table, "no_interactive")?;
     let interactive = match &interactive_spec {
         MetaFlagSpec::Disabled => None,
-        MetaFlagSpec::Renamed(s) => Some(leak_str(s)),
+        MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(s)),
         MetaFlagSpec::Default => {
             if root_interactive || MetaConfig::DEFAULT.interactive.is_some() {
-                Some(prefixed("interactive"))
+                Some(prefixed("interactive", arena))
             } else {
                 None
             }
@@ -898,13 +1052,13 @@ fn parse_meta(entry: Option<&Entry>, root_interactive: bool) -> Result<MetaConfi
     };
     let no_interactive = match &no_interactive_spec {
         MetaFlagSpec::Disabled => None,
-        MetaFlagSpec::Renamed(s) => Some(leak_str(s)),
+        MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(s)),
         MetaFlagSpec::Default => match &interactive_spec {
             MetaFlagSpec::Disabled => None,
-            MetaFlagSpec::Renamed(i) => Some(leak_str(&format!("no-{i}"))),
+            MetaFlagSpec::Renamed(i) => Some(arena.alloc_str(&format!("no-{i}"))),
             MetaFlagSpec::Default => {
                 if root_interactive || MetaConfig::DEFAULT.no_interactive.is_some() {
-                    Some(prefixed("no-interactive"))
+                    Some(prefixed("no-interactive", arena))
                 } else {
                     None
                 }
@@ -916,24 +1070,24 @@ fn parse_meta(entry: Option<&Entry>, root_interactive: bool) -> Result<MetaConfi
     let print_default_spec = parse_meta_flag(table, "print_default_config")?;
     let print_config = match &print_config_spec {
         MetaFlagSpec::Disabled => None,
-        MetaFlagSpec::Renamed(s) => Some(leak_str(s)),
-        MetaFlagSpec::Default => Some(prefixed("print-config")),
+        MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(s)),
+        MetaFlagSpec::Default => Some(prefixed("print-config", arena)),
     };
     let print_default_config = match &print_default_spec {
         MetaFlagSpec::Disabled => None,
-        MetaFlagSpec::Renamed(s) => Some(leak_str(s)),
+        MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(s)),
         MetaFlagSpec::Default => match &print_config_spec {
             MetaFlagSpec::Disabled => None,
-            _ => Some(prefixed("print-default-config")),
+            _ => Some(prefixed("print-default-config", arena)),
         },
     };
 
     let completions = match parse_meta_flag(table, "completions")? {
         MetaFlagSpec::Disabled => None,
-        MetaFlagSpec::Renamed(s) => MetaConfig::DEFAULT.completions.map(|_| leak_str(&s)),
+        MetaFlagSpec::Renamed(s) => MetaConfig::DEFAULT.completions.map(|_| arena.alloc_str(&s)),
         MetaFlagSpec::Default => MetaConfig::DEFAULT
             .completions
-            .map(|_| prefixed("completions")),
+            .map(|_| prefixed("completions", arena)),
     };
 
     Ok(MetaConfig {
@@ -953,7 +1107,7 @@ fn parse_meta(entry: Option<&Entry>, root_interactive: bool) -> Result<MetaConfi
     })
 }
 
-fn parse_field_env(entry: Option<&Entry>) -> Result<EnvBinding, Error> {
+fn parse_field_env(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<EnvBinding, Error> {
     let Some(entry) = entry else {
         return Ok(EnvBinding::Default);
     };
@@ -969,7 +1123,7 @@ fn parse_field_env(entry: Option<&Entry>) -> Result<EnvBinding, Error> {
             if val.is_empty() {
                 return Err(schema_err("`env` custom name must not be empty"));
             }
-            Ok(EnvBinding::Custom(leak_str(val)))
+            Ok(EnvBinding::Custom(arena.alloc_str(val)))
         }
         other => Err(schema_err(format!("unknown `env` mode `{other}`"))),
     }
@@ -979,7 +1133,7 @@ fn parse_opt_in(table: &Table, primary: &str, alias: &str) -> Result<bool, Error
     Ok(opt_bool(table, primary)?.unwrap_or(false) || opt_bool(table, alias)?.unwrap_or(false))
 }
 
-fn parse_remaps(entry: Option<&Entry>) -> Result<Vec<RemapSpec>, Error> {
+fn parse_remaps(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<Vec<RemapSpec>, Error> {
     let Some(entry) = entry else {
         return Ok(Vec::new());
     };
@@ -1013,20 +1167,20 @@ fn parse_remaps(entry: Option<&Entry>) -> Result<Vec<RemapSpec>, Error> {
         let from_segs: Vec<RemapSegment> = from_owned
             .into_iter()
             .map(|seg| match seg {
-                OwnedRemapSeg::Literal(s) => RemapSegment::Literal(leak_str(&s)),
+                OwnedRemapSeg::Literal(s) => RemapSegment::Literal(arena.alloc_str(&s)),
                 OwnedRemapSeg::Capture(n) => RemapSegment::Capture(n),
             })
             .collect();
         let to_segs: Vec<RemapSegment> = to_owned
             .into_iter()
             .map(|seg| match seg {
-                OwnedRemapSeg::Literal(s) => RemapSegment::Literal(leak_str(&s)),
+                OwnedRemapSeg::Literal(s) => RemapSegment::Literal(arena.alloc_str(&s)),
                 OwnedRemapSeg::Capture(n) => RemapSegment::Capture(n),
             })
             .collect();
         out.push(RemapSpec {
-            from: leak_slice(from_segs),
-            to: leak_slice(to_segs),
+            from: arena.alloc_slice(from_segs),
+            to: arena.alloc_slice(to_segs),
             short,
             exclusive,
         });
@@ -1064,7 +1218,7 @@ fn parse_source_rule(entry: Option<&Entry>) -> Result<SourceRule, Error> {
     }
 }
 
-fn parse_prompt_mode(entry: Option<&Entry>) -> Result<PromptMode, Error> {
+fn parse_prompt_mode(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<PromptMode, Error> {
     let Some(entry) = entry else {
         return Ok(PromptMode::Inherit);
     };
@@ -1075,7 +1229,9 @@ fn parse_prompt_mode(entry: Option<&Entry>) -> Result<PromptMode, Error> {
     match req_str(table, "mode")? {
         "inherit" => Ok(PromptMode::Inherit),
         "never" => Ok(PromptMode::Never),
-        "always" => Ok(PromptMode::Always(opt_str(table, "label")?.map(leak_str))),
+        "always" => Ok(PromptMode::Always(
+            opt_str(table, "label")?.map(|s| arena.alloc_str(s)),
+        )),
         other => Err(schema_err(format!("unknown `prompt` mode `{other}`"))),
     }
 }
@@ -1103,7 +1259,10 @@ fn parse_constraints(entry: Option<&Entry>) -> Result<Vec<Constraint>, Error> {
     Ok(out)
 }
 
-fn parse_str_list(entry: Option<&Entry>) -> Result<Vec<&'static str>, Error> {
+fn parse_str_list(
+    entry: Option<&Entry>,
+    arena: &mut SchemaArena,
+) -> Result<Vec<&'static str>, Error> {
     let Some(entry) = entry else {
         return Ok(Vec::new());
     };
@@ -1114,7 +1273,7 @@ fn parse_str_list(entry: Option<&Entry>) -> Result<Vec<&'static str>, Error> {
     let mut out = Vec::with_capacity(list.len());
     for item in list {
         match &item.node {
-            Node::Scalar(Scalar::String(s)) => out.push(leak_str(s)),
+            Node::Scalar(Scalar::String(s)) => out.push(arena.alloc_str(s)),
             _ => return Err(schema_err("expected string inside string list")),
         }
     }
@@ -1254,16 +1413,4 @@ fn req_f64(table: &Table, key: &str) -> Result<f64, Error> {
 
 pub fn schema_err(message: impl Into<String>) -> Error {
     Error::from_issue(Issue::new(ErrorKind::Usage, message))
-}
-
-fn leak_str(s: &str) -> &'static str {
-    Box::leak(s.to_owned().into_boxed_str())
-}
-
-fn leak_box<T>(val: T) -> &'static T {
-    Box::leak(Box::new(val))
-}
-
-fn leak_slice<T>(vals: Vec<T>) -> &'static [T] {
-    Box::leak(vals.into_boxed_slice())
 }
