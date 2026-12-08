@@ -2111,6 +2111,186 @@ fn main() {}
             2,
             "duplicate environment variable binding",
         ),
+        (
+            "bad_requires_defaulted",
+            r#"use clic::Clic;
+#[derive(Clic)]
+#[clic(name = "app")]
+struct App {
+    #[clic(requires = "b")]
+    a: Option<String>,
+    #[clic(default = "x")]
+    b: String,
+}
+fn main() {}
+"#,
+            0,
+            2,
+            "`requires` cannot target a field with an active default",
+        ),
+        (
+            "bad_generic_struct",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App<T> {
+    x: T,
+}
+fn main() {}
+"#,
+            2,
+            3,
+            "does not support generic",
+        ),
+        (
+            "bad_tuple_struct",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App(u16);
+fn main() {}
+"#,
+            2,
+            3,
+            "requires a struct with named fields",
+        ),
+        (
+            "bad_unknown_container_attr",
+            r#"use clic::Clic;
+#[derive(Clic)]
+#[clic(bogus)]
+struct App {
+    x: u16,
+}
+fn main() {}
+"#,
+            2,
+            3,
+            "unknown container attribute",
+        ),
+        (
+            "bad_unknown_field_attr",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    #[clic(bogus)]
+    x: u16,
+}
+fn main() {}
+"#,
+            2,
+            4,
+            "unknown field attribute",
+        ),
+        (
+            "bad_overrides_value",
+            r#"use clic::Clic;
+#[derive(Clic)]
+#[clic(overrides = "weird")]
+struct App {
+    x: u16,
+}
+fn main() {}
+"#,
+            2,
+            3,
+            "unknown `overrides` value",
+        ),
+        (
+            "bad_meta_help_false",
+            r#"use clic::Clic;
+#[derive(Clic)]
+#[clic(meta(help = false))]
+struct App {
+    x: u16,
+}
+fn main() {}
+"#,
+            2,
+            3,
+            "`help` cannot be disabled",
+        ),
+        (
+            "bad_source_conflict",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    #[clic(cli_only, no_cli)]
+    x: u16,
+}
+fn main() {}
+"#,
+            2,
+            4,
+            "conflicting source",
+        ),
+        (
+            "bad_remap_missing_arrow",
+            r#"use clic::Clic;
+#[derive(Clic)]
+#[clic(remap("a.b" "c"))]
+struct App {
+    x: u16,
+}
+fn main() {}
+"#,
+            2,
+            3,
+            "expected `=>`",
+        ),
+        (
+            "bad_remap_short_on_dotted",
+            r#"use clic::Clic;
+#[derive(Clic)]
+#[clic(remap("a.b" => "x.y", short = 'x'))]
+struct App {
+    x: u16,
+}
+fn main() {}
+"#,
+            2,
+            3,
+            "single static segment",
+        ),
+        (
+            "bad_short_non_alnum",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    #[clic(short = '-')]
+    x: u16,
+}
+fn main() {}
+"#,
+            2,
+            4,
+            "must be an ASCII letter or digit",
+        ),
+        (
+            "bad_enum_discriminant",
+            r#"use clic::Clic;
+#[derive(Clic)]
+enum Mode {
+    Fast = 1,
+}
+fn main() {}
+"#,
+            2,
+            4,
+            "explicit enum discriminants",
+        ),
+        (
+            "bad_discover_unknown",
+            r#"use clic::Clic;
+#[derive(Clic)]
+#[clic(discover(bogus))]
+struct App {
+    x: u16,
+}
+fn main() {}
+"#,
+            2,
+            3,
+            "unknown discovery layer",
+        ),
     ];
 
     let bin_dir = src_dir.join("bin");

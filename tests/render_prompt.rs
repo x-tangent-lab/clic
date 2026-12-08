@@ -2237,3 +2237,182 @@ fn readme_shell_transcripts_match_actual_output() {
     assert_eq!(kv_parsed.value.port, 8080);
     assert_eq!(kv_parsed.value.unset.as_deref(), Some("foo"));
 }
+
+#[cfg(all(feature = "toml", feature = "json"))]
+#[test]
+fn print_config_roundtrip_property_across_generated_matrix() {
+    #[derive(Debug, Clone, PartialEq, Clic)]
+    enum Mode {
+        Fast,
+        SafeMode,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Clic)]
+    struct Nested {
+        #[clic(default = "nested-default")]
+        label: String,
+        #[clic(default = 42)]
+        limit: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Clic)]
+    #[clic(name = "rtprop")]
+    struct MatrixApp {
+        #[clic(flatten)]
+        verbosity: clic::Verbosity,
+        #[clic(flatten)]
+        color: clic::Color,
+        #[clic(default = "base")]
+        text: String,
+        #[clic(default = 0)]
+        signed: i64,
+        #[clic(default = 0)]
+        unsigned: u64,
+        #[clic(default = 0.0)]
+        ratio: f64,
+        enabled: bool,
+        #[clic(default = Mode::Fast)]
+        mode: Mode,
+        note: Option<String>,
+        #[clic(default)]
+        tags: Vec<String>,
+        #[clic(default)]
+        labels: BTreeMap<String, String>,
+        nested: Nested,
+    }
+
+    let texts = [
+        "",
+        "plain",
+        "with \"quotes\" and \\backslash\\",
+        "ctrl\x07\x08\x1b[32m\x7f\r\n\tend # not-a-comment",
+        "café 🚀 日本語",
+        "   leading and trailing   ",
+    ];
+    let signeds = [0i64, -1, 42, i64::MIN, i64::MAX, -9_007_199_254_740_993];
+    let unsigneds = [
+        0u64,
+        1,
+        65535,
+        i64::MAX as u64,
+        9_007_199_254_740_992,
+        123456,
+    ];
+    let ratios = [
+        "0.0",
+        "1.5",
+        "-0.0000125",
+        "1e100",
+        "-1e300",
+        "1.7976931348623157e308",
+    ];
+    let verbosities: &[&[&str]] = &[
+        &[],
+        &["-q"],
+        &["-v"],
+        &["-vv"],
+        &["-vvv"],
+        &["--verbosity", "error"],
+    ];
+    let colors = ["auto", "always", "never"];
+    let modes = ["fast", "safe-mode"];
+    let map_keys = ["simple", "a.b", "k\"quote", "with space"];
+
+    let dir = temp_dir("print-prop");
+
+    // Sweep 24 deterministic combinations covering every scalar, escape, control char,
+    // numeric extreme, list, map key, optional, enum, nested struct, color, and verbosity flag.
+    for i in 0..24usize {
+        let mut args: Vec<String> = Vec::new();
+        for &vf in verbosities[i % verbosities.len()] {
+            args.push(vf.to_owned());
+        }
+        args.push("--color".into());
+        args.push(colors[i % colors.len()].into());
+        args.push(format!("--text={}", texts[i % texts.len()]));
+        args.push(format!("--signed={}", signeds[i % signeds.len()]));
+        args.push(format!("--unsigned={}", unsigneds[i % unsigneds.len()]));
+        args.push(format!("--ratio={}", ratios[i % ratios.len()]));
+        if i % 2 == 1 {
+            args.push("--enabled".into());
+        }
+        args.push("--mode".into());
+        args.push(modes[i % modes.len()].into());
+        if i % 3 != 0 {
+            args.push(format!("--note={}", texts[(i + 2) % texts.len()]));
+        }
+        if i % 2 == 0 {
+            args.push(format!("--tags={}", texts[(i + 1) % texts.len()]));
+            args.push(format!("--tags={}", texts[(i + 3) % texts.len()]));
+        }
+        let mk = map_keys[i % map_keys.len()];
+        let escaped_key = mk.replace('\\', "\\\\").replace('"', "\\\"");
+        args.push(format!(
+            "--labels.\"{escaped_key}\"={}",
+            texts[(i + 4) % texts.len()]
+        ));
+        args.push(format!("--nested.label={}", texts[(i + 5) % texts.len()]));
+        args.push(format!("--nested.limit={}", (i as u32) * 100 + 7));
+
+        let Outcome::Run(expected) =
+            MatrixApp::parse_from(args.iter().map(String::as_str), Vec::<(&str, &str)>::new())
+                .unwrap_or_else(|e| panic!("case {i} baseline parse failed: {e}"))
+        else {
+            panic!("case {i}: expected Run");
+        };
+
+        for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
+            let mut print_args = args.clone();
+            print_args.push("--print-config".into());
+            print_args.push(fmt.into());
+            let Outcome::Exit { stdout, code } = MatrixApp::parse_from(
+                print_args.iter().map(String::as_str),
+                Vec::<(&str, &str)>::new(),
+            )
+            .unwrap_or_else(|e| panic!("case {i} --print-config {fmt} failed: {e}")) else {
+                panic!("case {i}: expected Exit for {fmt}");
+            };
+            assert_eq!(code, exit::OK);
+
+            let path = dir.join(format!("case_{i}.{ext}"));
+            fs::write(&path, &stdout).unwrap();
+            let Outcome::Run(reloaded) =
+                MatrixApp::parse_from(["-c", path.to_str().unwrap()], Vec::<(&str, &str)>::new())
+                    .unwrap_or_else(|e| {
+                        panic!("case {i} reload {fmt} failed:\n{stdout}\nerr: {e}")
+                    })
+            else {
+                panic!("case {i}: expected Run reloading {fmt}");
+            };
+            assert_eq!(
+                reloaded.value, expected.value,
+                "round-trip mismatch on case {i} ({fmt}):\n{stdout}"
+            );
+        }
+    }
+
+    // Also verify `u64::MAX` (above TOML's signed i64 range) round-trips cleanly via JSON.
+    let u64_max = u64::MAX.to_string();
+    let Outcome::Exit {
+        stdout: json_u64, ..
+    } = MatrixApp::parse_from(
+        ["--unsigned", u64_max.as_str(), "--print-config", "json"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap()
+    else {
+        panic!("expected JSON print-config exit");
+    };
+    let u64_path = dir.join("u64_max.json");
+    fs::write(&u64_path, &json_u64).unwrap();
+    let Outcome::Run(reloaded_u64) = MatrixApp::parse_from(
+        ["-c", u64_path.to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(reloaded_u64.value.unsigned, u64::MAX);
+
+    let _ = fs::remove_dir_all(&dir);
+}

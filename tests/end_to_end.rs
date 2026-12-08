@@ -311,6 +311,85 @@ route_order = ["web", "api"]
         "{stdout}"
     );
 
+    // Pin every adjacent precedence boundary directly on the same fixture:
+    // local (4000) < GATEWAY_CONFIG (5000) < -c (6000) < env var (7000) < CLI flag (8000).
+    let parse_port = |root_args: &[&str], sub_args: &[&str], extra_env: &[(&str, OsString)]| {
+        let mut env: Vec<(OsString, OsString)> = vec![
+            ("XDG_CONFIG_HOME".into(), xdg_home.clone().into_os_string()),
+            ("GATEWAY_SIGNING_KEY".into(), "boundary-secret".into()),
+        ];
+        env.extend(
+            extra_env
+                .iter()
+                .map(|(k, v)| (OsString::from(*k), v.clone())),
+        );
+        let mut argv: Vec<&str> = root_args.to_vec();
+        argv.push("proxy");
+        argv.extend_from_slice(sub_args);
+        let Outcome::Run(res) = GatewayCli::parse_with(
+            argv,
+            env,
+            ParseOptions::new()
+                .with_cwd(&project)
+                .with_system_config_dir(&sys_etc),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        let Action::Proxy { port, .. } = res.value.action else {
+            panic!("expected Proxy");
+        };
+        (port, res.files)
+    };
+
+    // Local beats walk-up (3000), user (2000), and system (1000).
+    let (p_local, files_local) = parse_port(&[], &[], &[]);
+    assert_eq!(p_local, 4000);
+    assert_eq!(files_local.len(), 4, "{files_local:?}");
+
+    // `GATEWAY_CONFIG` beats local (4000).
+    let (p_env_cfg, files_env_cfg) = parse_port(
+        &[],
+        &[],
+        &[("GATEWAY_CONFIG", env_cfg.clone().into_os_string())],
+    );
+    assert_eq!(p_env_cfg, 5000);
+    assert_eq!(files_env_cfg.len(), 5, "{files_env_cfg:?}");
+    assert_eq!(files_env_cfg.last().unwrap(), &env_cfg);
+
+    // Explicit `-c` beats `GATEWAY_CONFIG` (5000) and loads strictly after it.
+    let (p_cli_cfg, files_cli_cfg) = parse_port(
+        &["-c", cli_cfg.to_str().unwrap()],
+        &[],
+        &[("GATEWAY_CONFIG", env_cfg.clone().into_os_string())],
+    );
+    assert_eq!(p_cli_cfg, 6000);
+    assert_eq!(files_cli_cfg.len(), 6, "{files_cli_cfg:?}");
+    assert_eq!(&files_cli_cfg[4], &env_cfg);
+    assert_eq!(&files_cli_cfg[5], &cli_cfg);
+
+    // Env variable beats explicit `-c` (6000).
+    let (p_env_var, _) = parse_port(
+        &["-c", cli_cfg.to_str().unwrap()],
+        &[],
+        &[
+            ("GATEWAY_CONFIG", env_cfg.clone().into_os_string()),
+            ("GATEWAY_PROXY__PORT", OsString::from("7000")),
+        ],
+    );
+    assert_eq!(p_env_var, 7000);
+
+    // Explicit CLI flag beats env variable (7000).
+    let (p_cli_flag, _) = parse_port(
+        &["-c", cli_cfg.to_str().unwrap()],
+        &["-p", "8000"],
+        &[
+            ("GATEWAY_CONFIG", env_cfg.clone().into_os_string()),
+            ("GATEWAY_PROXY__PORT", OsString::from("7000")),
+        ],
+    );
+    assert_eq!(p_cli_flag, 8000);
+
     let _ = fs::remove_dir_all(&root);
 }
 

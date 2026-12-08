@@ -10,7 +10,7 @@ use std::str::FromStr;
 use clic::__private::schema::{
     CommandSpec, Constraint, DEFAULT_REDACTED, Discover, EnvBinding, EnvPrefix, FieldSpec,
     MetaConfig, OverrideSyntax, PromptMode, RemapSegment, RemapSpec, SourceRule, SubcommandSpec,
-    TypeSpec, assert_valid_spec, validate_command_spec,
+    TypeSpec, VariantSpec, assert_valid_spec, validate_command_spec,
 };
 use clic::tree::{
     Entry, Node, Origin, Scalar, Table, format_path, lay, parse_key_path, set_at, unset_at,
@@ -1719,17 +1719,984 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         name: "a",
                         long: "a",
                         type_spec: TypeSpec::String,
-                        env: clic::__private::schema::EnvBinding::Custom("SHARED_VAR"),
+                        env: EnvBinding::Custom("SHARED_VAR"),
                         ..FieldSpec::PLACEHOLDER
                     },
                     FieldSpec {
                         name: "b",
                         long: "b",
                         type_spec: TypeSpec::String,
-                        env: clic::__private::schema::EnvBinding::Custom("SHARED_VAR"),
+                        env: EnvBinding::Custom("SHARED_VAR"),
                         ..FieldSpec::PLACEHOLDER
                     },
                 ],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate built-in meta-flag name",
+            false,
+            CommandSpec {
+                meta: MetaConfig {
+                    config: Some("unset"),
+                    ..MetaConfig::DEFAULT
+                },
+                ..base
+            },
+        ),
+        (
+            "invalid positional following variadic positional",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "files",
+                        positional: true,
+                        variadic: true,
+                        type_spec: TypeSpec::List(&TypeSpec::String),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "tail",
+                        positional: true,
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid max on string field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "s",
+                    long: "s",
+                    type_spec: TypeSpec::String,
+                    constraints: &[Constraint::MaxI128(3)],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid float max on integer field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "n",
+                    long: "n",
+                    type_spec: TypeSpec::Integer("i32"),
+                    constraints: &[Constraint::MaxF64(9.5)],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid NaN min bound on float field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "x",
+                    long: "x",
+                    type_spec: TypeSpec::Float("f64"),
+                    constraints: &[Constraint::MinF64(f64::NAN)],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid NaN max bound on float field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "x",
+                    long: "x",
+                    type_spec: TypeSpec::Float("f64"),
+                    constraints: &[Constraint::MaxF64(f64::NAN)],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid float min exceeding float max",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "x",
+                    long: "x",
+                    type_spec: TypeSpec::Float("f64"),
+                    constraints: &[Constraint::MinF64(5.5), Constraint::MaxF64(2.5)],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid nested struct field constraint",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "nested",
+                    long: "nested",
+                    type_spec: TypeSpec::Struct(&[FieldSpec {
+                        name: "bad",
+                        long: "bad",
+                        type_spec: TypeSpec::Bool,
+                        constraints: &[Constraint::NonEmpty],
+                        ..FieldSpec::PLACEHOLDER
+                    }]),
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate field/config key name",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "port",
+                        long: "port-a",
+                        type_spec: TypeSpec::Integer("u16"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "port",
+                        long: "port-b",
+                        type_spec: TypeSpec::Integer("u16"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid field name colliding with subcommand config key",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "serve",
+                    long: "serve-flag",
+                    type_spec: TypeSpec::String,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                subcommands: &[SubcommandSpec {
+                    name: "serve",
+                    config_key: "serve",
+                    about: "",
+                    no_cli: false,
+                    no_config: false,
+                    no_env: false,
+                    remaps: &[],
+                    fields: &[],
+                    subcommands: &[],
+                    subcommand_required: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid conflicts_with placed on defaulted field",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "a",
+                        long: "a",
+                        type_spec: TypeSpec::String,
+                        required: false,
+                        default_display: Some("x"),
+                        conflicts_with: &["b"],
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "b",
+                        long: "b",
+                        type_spec: TypeSpec::Optional(&TypeSpec::String),
+                        required: false,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid conflicts_with referencing unknown field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "a",
+                    long: "a",
+                    type_spec: TypeSpec::Optional(&TypeSpec::String),
+                    conflicts_with: &["missing"],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid requires referencing unknown field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "a",
+                    long: "a",
+                    type_spec: TypeSpec::Optional(&TypeSpec::String),
+                    requires: &["missing"],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid requires targeting defaulted field",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "a",
+                        long: "a",
+                        type_spec: TypeSpec::Optional(&TypeSpec::String),
+                        requires: &["b"],
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "b",
+                        long: "b",
+                        type_spec: TypeSpec::String,
+                        required: false,
+                        default_display: Some("fallback"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "valid conflicts_with and requires on Option and non-defaulted bool",
+            true,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "a",
+                        long: "a",
+                        type_spec: TypeSpec::Optional(&TypeSpec::String),
+                        conflicts_with: &["b"],
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "b",
+                        long: "b",
+                        type_spec: TypeSpec::Bool,
+                        requires: &["c"],
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "c",
+                        long: "c",
+                        type_spec: TypeSpec::Optional(&TypeSpec::String),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid CLI long flag colliding with built-in meta-flag",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "cfg",
+                    long: "config",
+                    type_spec: TypeSpec::String,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid boolean --no-<flag> colliding with built-in --no-tls",
+            false,
+            CommandSpec {
+                discover: Discover {
+                    local: true,
+                    ..Discover::NONE
+                },
+                meta: MetaConfig {
+                    no_config: Some("no-tls"),
+                    ..MetaConfig::DEFAULT
+                },
+                fields: &[FieldSpec {
+                    name: "tls",
+                    long: "tls",
+                    type_spec: TypeSpec::Bool,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid subcommand option shadowing global option",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "port",
+                    long: "port",
+                    type_spec: TypeSpec::Integer("u16"),
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                subcommands: &[SubcommandSpec {
+                    name: "serve",
+                    config_key: "serve",
+                    about: "",
+                    no_cli: false,
+                    no_config: false,
+                    no_env: false,
+                    remaps: &[],
+                    fields: SUB_FIELDS,
+                    subcommands: &[],
+                    subcommand_required: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate CLI long flag in scope",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "first",
+                        long: "same",
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "second",
+                        long: "same",
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid boolean --no-<flag> colliding with another CLI flag",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "tls",
+                        long: "tls",
+                        type_spec: TypeSpec::Bool,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "no_tls",
+                        long: "no-tls",
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid short flag colliding with built-in -h",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "host",
+                    long: "host",
+                    short: Some('h'),
+                    type_spec: TypeSpec::String,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid subcommand short flag shadowing global short flag",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "global_p",
+                    long: "global-p",
+                    short: Some('p'),
+                    type_spec: TypeSpec::String,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                subcommands: &[SubcommandSpec {
+                    name: "serve",
+                    config_key: "serve",
+                    about: "",
+                    no_cli: false,
+                    no_config: false,
+                    no_env: false,
+                    remaps: &[],
+                    fields: SUB_FIELDS,
+                    subcommands: &[],
+                    subcommand_required: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate CLI short flag in scope",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "alpha",
+                        long: "alpha",
+                        short: Some('a'),
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "alias",
+                        long: "alias",
+                        short: Some('a'),
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate subcommand name",
+            false,
+            CommandSpec {
+                subcommands: &[
+                    SubcommandSpec {
+                        name: "run",
+                        config_key: "run",
+                        about: "",
+                        no_cli: false,
+                        no_config: false,
+                        no_env: false,
+                        remaps: &[],
+                        fields: &[],
+                        subcommands: &[],
+                        subcommand_required: false,
+                    },
+                    SubcommandSpec {
+                        name: "run",
+                        config_key: "run",
+                        about: "",
+                        no_cli: false,
+                        no_config: false,
+                        no_env: false,
+                        remaps: &[],
+                        fields: &[],
+                        subcommands: &[],
+                        subcommand_required: false,
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate env binding across root and subcommand",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "token",
+                    long: "token",
+                    type_spec: TypeSpec::String,
+                    env: EnvBinding::Custom("SHARED_TOKEN"),
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                subcommands: &[SubcommandSpec {
+                    name: "serve",
+                    config_key: "serve",
+                    about: "",
+                    no_cli: false,
+                    no_config: false,
+                    no_env: false,
+                    remaps: &[],
+                    fields: &[FieldSpec {
+                        name: "sub_token",
+                        long: "sub-token",
+                        type_spec: TypeSpec::String,
+                        env: EnvBinding::Custom("SHARED_TOKEN"),
+                        ..FieldSpec::PLACEHOLDER
+                    }],
+                    subcommands: &[],
+                    subcommand_required: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap with empty from path",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[],
+                    to: &[RemapSegment::Literal("x")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap targeting unknown field",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[RemapSegment::Literal("does_not_exist")],
+                    to: &[RemapSegment::Literal("x")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap descending through scalar field",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                        RemapSegment::Literal("deep"),
+                    ],
+                    to: &[RemapSegment::Literal("deep")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap targeting positional field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "input",
+                    positional: true,
+                    type_spec: TypeSpec::String,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                remaps: &[RemapSpec {
+                    from: &[RemapSegment::Literal("input")],
+                    to: &[RemapSegment::Literal("in")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap capture matching zero CLI fields",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "hidden_box",
+                    long: "hidden-box",
+                    type_spec: INNER_NO_CLI_STRUCT,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("hidden_box"),
+                        RemapSegment::Capture(1),
+                    ],
+                    to: &[RemapSegment::Literal("x"), RemapSegment::Capture(1)],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap alias colliding with built-in meta-flag",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                    ],
+                    to: &[RemapSegment::Literal("config")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap short flag colliding with built-in -h",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                    ],
+                    to: &[RemapSegment::Literal("host")],
+                    short: Some('h'),
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap short flag colliding with existing CLI field short",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: OTHER_OK_STRUCT,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "port",
+                        long: "port",
+                        short: Some('p'),
+                        type_spec: TypeSpec::Integer("u16"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                    ],
+                    to: &[RemapSegment::Literal("host")],
+                    short: Some('p'),
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid boolean remap --no-<flag> colliding with existing CLI option",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "inner",
+                        long: "inner",
+                        type_spec: INNER_BOOL_STRUCT,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "no_tls",
+                        long: "no-tls",
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                remaps: &[RemapSpec {
+                    from: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
+                    to: &[RemapSegment::Literal("tls")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap alias colliding with existing boolean --no-<flag>",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: OTHER_OK_STRUCT,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "tls",
+                        long: "tls",
+                        type_spec: TypeSpec::Bool,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                    ],
+                    to: &[RemapSegment::Literal("no-tls")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap alias colliding with existing CLI option",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                    ],
+                    to: &[RemapSegment::Literal("inner")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap alias colliding with subcommand name",
+            false,
+            CommandSpec {
+                subcommands: &[SubcommandSpec {
+                    name: "serve",
+                    config_key: "serve",
+                    about: "",
+                    no_cli: false,
+                    no_config: false,
+                    no_env: false,
+                    remaps: &[],
+                    fields: SUB_FIELDS,
+                    subcommands: &[],
+                    subcommand_required: false,
+                }],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                    ],
+                    to: &[RemapSegment::Literal("serve")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap descending under existing leaf option",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: OTHER_OK_STRUCT,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "port",
+                        long: "port",
+                        type_spec: TypeSpec::Integer("u16"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                    ],
+                    to: &[RemapSegment::Literal("port"), RemapSegment::Literal("sub")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap descending literally into existing BTreeMap",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                    ],
+                    to: &[
+                        RemapSegment::Literal("forwards"),
+                        RemapSegment::Literal("extra"),
+                    ],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid subcommand remap colliding with root field",
+            false,
+            CommandSpec {
+                subcommands: &[SubcommandSpec {
+                    name: "serve",
+                    config_key: "serve",
+                    about: "",
+                    no_cli: false,
+                    no_config: false,
+                    no_env: false,
+                    remaps: &[RemapSpec {
+                        from: &[RemapSegment::Literal("port")],
+                        to: &[RemapSegment::Literal("other")],
+                        short: None,
+                        exclusive: false,
+                    }],
+                    fields: SUB_FIELDS,
+                    subcommands: &[],
+                    subcommand_required: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid boolean remap --no-<flag> colliding with sibling remap",
+            false,
+            CommandSpec {
+                remaps: &[
+                    RemapSpec {
+                        from: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
+                        to: &[RemapSegment::Literal("tls")],
+                        short: None,
+                        exclusive: false,
+                    },
+                    RemapSpec {
+                        from: &[
+                            RemapSegment::Literal("other"),
+                            RemapSegment::Literal("host"),
+                        ],
+                        to: &[RemapSegment::Literal("no-tls")],
+                        short: None,
+                        exclusive: false,
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid dynamic remap sibling colliding with static remap sibling",
+            false,
+            CommandSpec {
+                remaps: &[
+                    RemapSpec {
+                        from: &[RemapSegment::Literal("forwards"), RemapSegment::Capture(1)],
+                        to: &[RemapSegment::Literal("f"), RemapSegment::Capture(1)],
+                        short: None,
+                        exclusive: false,
+                    },
+                    RemapSpec {
+                        from: &[
+                            RemapSegment::Literal("other"),
+                            RemapSegment::Literal("host"),
+                        ],
+                        to: &[RemapSegment::Literal("f"), RemapSegment::Literal("host")],
+                        short: None,
+                        exclusive: false,
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate remap alias",
+            false,
+            CommandSpec {
+                remaps: &[
+                    RemapSpec {
+                        from: &[
+                            RemapSegment::Literal("other"),
+                            RemapSegment::Literal("host"),
+                        ],
+                        to: &[RemapSegment::Literal("dup")],
+                        short: None,
+                        exclusive: false,
+                    },
+                    RemapSpec {
+                        from: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
+                        to: &[RemapSegment::Literal("dup")],
+                        short: None,
+                        exclusive: false,
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid remap descending under unit-only enum",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: OTHER_OK_STRUCT,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "mode",
+                        long: "mode",
+                        type_spec: TypeSpec::Enum(&[VariantSpec {
+                            name: "fast",
+                            doc: "",
+                            payload: None,
+                        }]),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                    ],
+                    to: &[RemapSegment::Literal("mode"), RemapSegment::Literal("sub")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap alias colliding with payload enum variant",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: OTHER_OK_STRUCT,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "target",
+                        long: "target",
+                        type_spec: TypeSpec::Enum(&[VariantSpec {
+                            name: "ssh",
+                            doc: "",
+                            payload: Some(&OTHER_OK_STRUCT),
+                        }]),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Literal("host"),
+                    ],
+                    to: &[
+                        RemapSegment::Literal("target"),
+                        RemapSegment::Literal("ssh"),
+                    ],
+                    short: None,
+                    exclusive: false,
+                }],
                 ..base
             },
         ),
