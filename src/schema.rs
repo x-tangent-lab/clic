@@ -54,7 +54,7 @@ pub struct Discover {
     pub system: bool,
     /// `$XDG_CONFIG_HOME/<name>/config.<ext>` (fallback `~/.config/<name>/config.<ext>`)
     pub user: bool,
-    /// Ancestor directories from filesystem root down to cwd.
+    /// Ancestor directories down to cwd, stopping at filesystem (`st_dev`) or owner (`st_uid`) boundaries.
     pub walk_up: bool,
     /// `./<config_name>.<ext>` in the working directory.
     pub local: bool,

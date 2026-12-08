@@ -12,7 +12,8 @@
 //!    - `system`: `/etc/<name>/config.<ext>`
 //!    - `user`: `$XDG_CONFIG_HOME/<name>/config.<ext>` (fallback
 //!      `~/.config/<name>/config.<ext>`)
-//!    - `walk_up`: parent directories from root down to `cwd`
+//!    - `walk_up`: ancestor directories down to `cwd`, stopping at filesystem
+//!      (`st_dev`) or owner (`st_uid`) boundaries
 //!    - `local`: `./<config_name>.<ext>`
 //! 3. Explicit config files: `<PREFIX>_CONFIG` environment variable
 //!    (`:`-separated path-list), then `-c` / `--config` CLI flags in order
