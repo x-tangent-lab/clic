@@ -1647,9 +1647,7 @@ struct OtherNs {
 struct RemapCli {
     #[clic(default)]
     forwards: BTreeMap<String, ForwardRule>,
-    #[clic(default)]
     other: OtherNs,
-    #[clic(default)]
     nested: RemapNested,
 }
 
@@ -1701,7 +1699,6 @@ enum SubRemapCmd {
 struct BareRemapCli {
     #[clic(default)]
     forwards: BTreeMap<String, ForwardRule>,
-    #[clic(default)]
     other: OtherNs,
 }
 

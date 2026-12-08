@@ -137,7 +137,9 @@ use std::path::PathBuf;
 ///   defaults to `0`).
 /// - `default` / `default = <expr>` — Fallback value when omitted (`bool`,
 ///   `Option<T>`, all-defaulted nested structs, [`Verbosity`], [`Color`], and
-///   [`Format`] have implicit defaults automatically).
+///   [`Format`] have implicit defaults automatically). Disallowed on nested
+///   `#[derive(Clic)]` struct fields: place defaults on the nested struct's own
+///   fields, or wrap in `Option<T>` for optional groups with required fields.
 /// - `cli` / `config` / `env` / `env = "VAR"` — Per-field opt-ins overriding an
 ///   enclosing `no_cli`, `no_config`, or `no_env`, or explicit custom env var.
 /// - `prompt` / `prompt = "Label"` / `no_prompt` — Per-field interactive prompt
@@ -378,7 +380,6 @@ use std::path::PathBuf;
 /// #[derive(Clic)]
 /// #[clic(name = "bad", remap("forwards.{1}.{2}" => "other.{2}.{1}"))]
 /// struct Bad {
-///     #[clic(default)]
 ///     other: Other,
 ///     #[clic(default)]
 ///     forwards: BTreeMap<String, Fwd>,
@@ -401,7 +402,6 @@ use std::path::PathBuf;
 /// #[derive(Clic)]
 /// #[clic(name = "bad", remap("forwards.*" => "other.*"))]
 /// struct Bad {
-///     #[clic(default)]
 ///     other: Other,
 ///     #[clic(default)]
 ///     forwards: BTreeMap<String, String>,
@@ -443,7 +443,6 @@ use std::path::PathBuf;
 /// #[derive(Clic)]
 /// #[clic(name = "bad", remap("inner.secret_port" => "port"))]
 /// struct Bad {
-///     #[clic(default)]
 ///     inner: Inner,
 /// }
 /// ```
@@ -467,6 +466,42 @@ use std::path::PathBuf;
 /// struct Bad {
 ///     #[clic(default)]
 ///     forwards: BTreeMap<String, Fwd>,
+/// }
+/// ```
+///
+/// Nested `#[derive(Clic)]` struct fields cannot carry `#[clic(default)]` or
+/// `#[clic(default = ...)]`; defaults belong on the nested struct's own fields
+/// (or use `Option<T>` for optional groups with required fields):
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Default, Clic)]
+/// struct Inner {
+///     #[clic(default = 8080)]
+///     port: u16,
+/// }
+///
+/// #[derive(Clic)]
+/// struct Bad {
+///     #[clic(default)]
+///     inner: Inner,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Default, Clic)]
+/// struct Inner {
+///     #[clic(default = 8080)]
+///     port: u16,
+/// }
+///
+/// #[derive(Clic)]
+/// struct Bad {
+///     #[clic(default = Inner { port: 9000 })]
+///     inner: Inner,
 /// }
 /// ```
 #[cfg(feature = "derive")]

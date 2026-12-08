@@ -26,6 +26,7 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     writeln!(out, "const _: () = {{").unwrap();
 
     emit_fields_const(&mut out, "__FIELDS", &item.fields, scope_defaults);
+    emit_default_checks(&mut out, &item.fields);
     emit_remaps_const(&mut out, "__REMAPS", &item.attrs.remaps);
     writeln!(
         out,
@@ -397,6 +398,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<String, DeriveError> {
                     fields,
                     (v.no_cli, v.no_config, v.no_env),
                 );
+                emit_default_checks(&mut out, fields);
                 emit_remaps_const(&mut out, &format!("__V{i}_REMAPS"), &v.remaps);
                 writeln!(
                     out,
@@ -766,6 +768,23 @@ fn emit_subcommand_variant_arm(out: &mut String, idx: usize, v: &VariantDef) {
             }
             writeln!(out, "                }}").unwrap();
         }
+    }
+}
+
+fn emit_default_checks(out: &mut String, fields: &[FieldDef]) {
+    for field in fields {
+        if field.attrs.subcommand
+            || field.attrs.flatten
+            || matches!(field.attrs.default, DefaultAttr::None)
+        {
+            continue;
+        }
+        let ty_s = tokens_to_string(&field.ty);
+        writeln!(
+            out,
+            "    const _: () = if <{ty_s} as ::clic::Value>::IS_SCOPE || ::core::matches!(<{ty_s} as ::clic::Value>::TYPE_SPEC.unwrap_secret(), ::clic::__private::schema::TypeSpec::Struct(_)) {{\n        ::core::panic!(\"clic: `#[clic(default)]` and `#[clic(default = ...)]` are not allowed on nested #[derive(Clic)] struct fields; define defaults on the nested struct's own fields (all-defaulted nested structs are optional automatically) or wrap the field in `Option<...>`\");\n    }};"
+        )
+        .unwrap();
     }
 }
 
