@@ -1069,6 +1069,18 @@ def test_kebab_case_matches_shared_corpus() raises:
     assert_true(count >= 10)
     assert_equal(clic.to_kebab_case("mod.pkg.ÉcoleServe"), "École-serve")
 
+    # Non-ASCII strings must survive JSON encoding across CLI and env.
+    var u_args = List[String]()
+    u_args.append("--unset")
+    u_args.append("café-日本語")
+    u_args.append("status")
+    var u_env = Dict[String, String]()
+    u_env["API_TOKEN"] = "sëcret-🔑"
+    var u_res = clic.parse_from[ServiceCli](u_args, u_env)
+    assert_true(u_res.is_run())
+    assert_equal(u_res.value.unset.value(), "café-日本語")
+    assert_equal(u_res.value.token.value.expose(), "sëcret-🔑")
+
 
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
