@@ -1128,8 +1128,12 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
         }) else {
             panic!("expected Run on {fmt} reload");
         };
-        // Config-loadable fields match identically; CLI/env-only fields reset to defaults.
-        assert_eq!(reloaded.value.verbosity.level(), clic::LogLevel::Warn);
+        // Config-loadable fields (including resolved verbosity) match identically;
+        // CLI/env-only fields reset to defaults.
+        assert_eq!(
+            reloaded.value.verbosity.level(),
+            original.value.verbosity.level()
+        );
         assert_eq!(reloaded.value.cli_only_opt, None);
         assert_eq!(reloaded.value.env_only_opt, None);
         assert_eq!(reloaded.value.cli_group.ephemeral, None);
@@ -1690,5 +1694,270 @@ fn evaluated_default_expressions_render_values_in_help_templates_and_print_confi
         };
         assert_eq!(reloaded.value, expected.value, "mismatch for {flag} {fmt}");
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "toml", feature = "json"))]
+#[test]
+fn print_config_preserves_verbosity_flags_with_provenance_and_roundtrips() {
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "vapp")]
+    struct VApp {
+        #[clic(flatten)]
+        verbosity: clic::Verbosity,
+    }
+
+    let dir = temp_dir("verbosity-print");
+    for (flag, expected_str, expected_level) in [
+        ("-v", "info", clic::LogLevel::Info),
+        ("-vv", "debug", clic::LogLevel::Debug),
+        ("-vvv", "trace", clic::LogLevel::Trace),
+        ("-q", "quiet", clic::LogLevel::Quiet),
+    ] {
+        for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
+            let Outcome::Exit { stdout, .. } =
+                VApp::parse_from([flag, "--print-config", fmt], Vec::<(&str, &str)>::new())
+                    .unwrap()
+            else {
+                panic!("expected print-config exit");
+            };
+            assert!(
+                stdout.contains(expected_str),
+                "{flag} {fmt} missing `{expected_str}`:\n{stdout}"
+            );
+            if fmt == "toml" {
+                let expected_prov = if flag == "-q" { "-q" } else { "-v" };
+                assert!(
+                    stdout.contains(&format!(
+                        "verbosity = \"{expected_str}\"  # from cli {expected_prov}"
+                    )),
+                    "{flag} toml:\n{stdout}"
+                );
+            }
+            let file = dir.join(format!("{expected_str}.{ext}"));
+            fs::write(&file, &stdout).unwrap();
+            let Outcome::Run(reloaded) =
+                VApp::parse_from(["-c", file.to_str().unwrap()], Vec::<(&str, &str)>::new())
+                    .unwrap()
+            else {
+                panic!("expected Run");
+            };
+            assert_eq!(
+                reloaded.value.verbosity.level(),
+                expected_level,
+                "{flag} {fmt}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "unpromptable", interactive)]
+    struct TupleApp {
+        name: String,
+        token: Secret<String>,
+        coords: (i32, i32),
+    }
+
+    // 1. Missing required tuple fails before issuing a single prompt (secret never asked).
+    let (mock, log) = MockPrompter::new([Some("alice"), Some("super-secret")]);
+    let err = TupleApp::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Deserialize);
+    assert!(err.to_string().contains("coords"), "{err}");
+    assert!(
+        log.lock().unwrap().prompts.is_empty(),
+        "must not prompt when an unpromptable required field is missing: {:?}",
+        log.lock().unwrap().prompts
+    );
+
+    // 2. Providing the unpromptable tuple lets interactive prompting complete normally.
+    #[cfg(any(feature = "toml", feature = "json"))]
+    {
+        let (mock, log) = MockPrompter::new([Some("alice"), Some("super-secret")]);
+        let Outcome::Run(parsed) = TupleApp::parse_with(
+            ["--coords", "[10, 20]"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_prompter(mock),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(parsed.value.name, "alice");
+        assert_eq!(parsed.value.token.expose(), "super-secret");
+        assert_eq!(parsed.value.coords, (10, 20));
+        assert_eq!(log.lock().unwrap().prompts.len(), 2);
+    }
+
+    // 3. Required `no_prompt` or `Map` field missing also fails with 0 prompts.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "no-prompt-req", interactive)]
+    struct BlockedReqApp {
+        name: String,
+        #[clic(no_prompt)]
+        non_interactive_id: String,
+        labels: BTreeMap<String, String>,
+    }
+
+    let (mock, log) = MockPrompter::new([Some("alice")]);
+    let err = BlockedReqApp::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Deserialize);
+    let msg = err.to_string();
+    assert!(msg.contains("non_interactive_id"), "{msg}");
+    assert!(msg.contains("labels"), "{msg}");
+    assert!(log.lock().unwrap().prompts.is_empty());
+
+    // 4. Interactive subcommand selection stops before prompting subcommand fields
+    //    if the chosen subcommand has an unpromptable required field.
+    #[derive(Debug, PartialEq, Clic)]
+    enum SubCmd {
+        Deploy { target: String, pair: (u16, u16) },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "sub-unprompt", interactive)]
+    struct SubUnpromptApp {
+        #[clic(subcommand)]
+        cmd: SubCmd,
+    }
+
+    let (mock, log) = MockPrompter::new([Some("deploy"), Some("prod")]);
+    let err = SubUnpromptApp::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Deserialize);
+    assert!(err.to_string().contains("pair"), "{err}");
+    // Only the subcommand choice prompt ran; `target` was never prompted.
+    let log_guard = log.lock().unwrap();
+    assert_eq!(
+        log_guard.prompts.len(),
+        1,
+        "expected only subcommand prompt: {:?}",
+        log_guard.prompts
+    );
+    assert!(
+        log_guard.prompts[0].0.contains("Command"),
+        "{:?}",
+        log_guard.prompts
+    );
+}
+
+#[cfg(all(feature = "toml", feature = "json"))]
+#[test]
+fn print_config_sanitizes_control_chars_and_handles_extreme_and_non_finite_floats() {
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "reload-edge")]
+    struct EdgeApp {
+        #[clic(default = "ok")]
+        text: String,
+        #[clic(default = 0.0)]
+        val: f64,
+    }
+
+    let dir = temp_dir("print-edge");
+
+    // 1. Control characters in CLI values (including NUL-free ESC, BEL, BS, DEL, CR, LF)
+    //    must produce valid TOML comments and reload identically.
+    let weird = "line1\x07\x08\x1b[31m\x7f\r\nline2\tok";
+    let flag = format!("--text={weird}");
+    let Outcome::Exit { stdout, .. } = EdgeApp::parse_from(
+        [flag.as_str(), "--print-config", "toml"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected print-config exit");
+    };
+    let toml_file = dir.join("ctrl.toml");
+    fs::write(&toml_file, &stdout).unwrap();
+    let Outcome::Run(reloaded) = EdgeApp::parse_from(
+        ["-c", toml_file.to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(reloaded.value.text, weird);
+
+    // 2. Extreme finite floats (including 1e300, f64::MAX, f64::MIN_POSITIVE) round-trip
+    //    through both JSON and TOML `--print-config`.
+    for raw in [
+        "1e300",
+        "-1e300",
+        "1.7976931348623157e308",
+        "2.2250738585072014e-308",
+        "0.0",
+    ] {
+        let expected: f64 = raw.parse().unwrap();
+        for (fmt, ext) in [("json", "json"), ("toml", "toml")] {
+            let Outcome::Exit { stdout, .. } = EdgeApp::parse_from(
+                ["--val", raw, "--print-config", fmt],
+                Vec::<(&str, &str)>::new(),
+            )
+            .unwrap() else {
+                panic!("expected print-config exit");
+            };
+            let file = dir.join(format!("float-{fmt}.{ext}"));
+            fs::write(&file, &stdout).unwrap();
+            let Outcome::Run(reloaded) =
+                EdgeApp::parse_from(["-c", file.to_str().unwrap()], Vec::<(&str, &str)>::new())
+                    .unwrap()
+            else {
+                panic!("expected Run");
+            };
+            assert_eq!(reloaded.value.val, expected, "{raw} via {fmt}:\n{stdout}");
+        }
+    }
+
+    // 3. Non-finite floats (`inf`, `-inf`, `NaN`) round-trip through TOML, and fail
+    //    explicitly with `ErrorKind::Operation` when rendered as JSON (never `null`).
+    for raw in ["inf", "-inf", "NaN"] {
+        let Outcome::Exit { stdout, .. } = EdgeApp::parse_from(
+            ["--val", raw, "--print-config", "toml"],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected TOML print-config exit");
+        };
+        let toml_path = dir.join("nonfinite.toml");
+        fs::write(&toml_path, &stdout).unwrap();
+        let Outcome::Run(reloaded) = EdgeApp::parse_from(
+            ["-c", toml_path.to_str().unwrap()],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        if raw == "NaN" {
+            assert!(reloaded.value.val.is_nan(), "{stdout}");
+        } else if raw == "inf" {
+            assert!(reloaded.value.val.is_infinite() && reloaded.value.val.is_sign_positive());
+        } else {
+            assert!(reloaded.value.val.is_infinite() && reloaded.value.val.is_sign_negative());
+        }
+
+        let err = EdgeApp::parse_from(
+            ["--val", raw, "--print-config", "json"],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Operation, "{raw}: {err}");
+        assert!(err.to_string().contains("non-finite"), "{err}");
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

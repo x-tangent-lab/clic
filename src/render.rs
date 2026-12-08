@@ -777,7 +777,7 @@ pub fn render_print_config(
             } else {
                 out.push_str("# Config files loaded (lowest -> highest precedence):\n");
                 for path in loaded_files {
-                    let display = sanitize_comment_line(&path.display().to_string());
+                    let display = crate::tree::sanitize_comment(&path.display().to_string());
                     let _ = writeln!(out, "#   - {display}");
                 }
             }
@@ -789,7 +789,7 @@ pub fn render_print_config(
         }
         OutputFormat::Json => {
             let mut out = String::new();
-            emit_json_table(&mut out, &resolved, 0);
+            emit_json_table(&mut out, &resolved, 0)?;
             out.push('\n');
             Ok(out)
         }
@@ -831,7 +831,7 @@ pub fn render_print_default_config(
                 spec.redacted,
             );
             let mut out = String::new();
-            emit_json_table(&mut out, &table, 0);
+            emit_json_table(&mut out, &table, 0)?;
             out.push('\n');
             Ok(out)
         }
@@ -927,6 +927,8 @@ fn build_scope_view(
 ) -> Vec<(String, RenderedEntry)> {
     let mut items = Vec::new();
     let mut emitted = std::collections::BTreeSet::new();
+    let has_verbosity_pack = fields.iter().any(|f| f.name == "verbose" && f.countable)
+        && fields.iter().any(|f| f.name == "verbosity");
 
     // 1. Declared fields allowed in config files (omitting CLI-only / env-only /
     //    no_config fields so generated configs can be loaded back with `-c`).
@@ -936,6 +938,20 @@ fn build_scope_view(
             continue;
         }
         let allows = field.allows_config_in(scope_no_config);
+        if has_verbosity_pack
+            && allows
+            && field.name == "verbosity"
+            && let Some((level, winner)) = crate::packs::resolve_verbosity_for_render(table)
+        {
+            items.push((
+                field.name.to_owned(),
+                RenderedEntry {
+                    node: RenderedNode::Value(RenderedValue::String(level.as_str().to_owned())),
+                    provenance: winner.from.provenance(winner.at, false),
+                },
+            ));
+            continue;
+        }
         if let Some(entry) = table.get(field.name) {
             if !allows {
                 if let (TypeSpec::Struct(nested), Node::Table(map)) =
@@ -1374,15 +1390,6 @@ fn normalize_enum_default(display: &str, variants: &[crate::schema::VariantSpec]
     display.to_owned()
 }
 
-fn sanitize_comment_line(raw: &str) -> String {
-    if !raw.contains(['\n', '\r']) {
-        return raw.to_owned();
-    }
-    raw.chars()
-        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
-        .collect()
-}
-
 fn emit_toml_table(out: &mut String, path: &[String], entries: &[(String, RenderedEntry)]) {
     // Emit leaf keys first (required by TOML before sub-table headers).
     let mut sub_tables: Vec<(&str, &[(String, RenderedEntry)])> = Vec::new();
@@ -1461,7 +1468,7 @@ fn emit_default_toml_scope(
         }
         if !field.doc.is_empty() {
             for line in field.doc.lines() {
-                let _ = writeln!(out, "# {}", sanitize_comment_line(line));
+                let _ = writeln!(out, "# {}", crate::tree::sanitize_comment(line));
             }
         }
         let k = format_toml_key(field.name);
@@ -1484,7 +1491,7 @@ fn emit_default_toml_scope(
             && !(field.type_spec.is_optional() && def == "default")
         {
             let ty = field.type_spec.label();
-            let clean_def = sanitize_comment_line(def);
+            let clean_def = crate::tree::sanitize_comment(def);
             match env_hint {
                 Some(env) => {
                     let _ = writeln!(out, "# {k} = <{ty}>  # default: {clean_def}, env: {env}");
@@ -1517,7 +1524,7 @@ fn emit_default_toml_scope(
         out.push('\n');
         if !field.doc.is_empty() {
             for line in field.doc.lines() {
-                let _ = writeln!(out, "# {}", sanitize_comment_line(line));
+                let _ = writeln!(out, "# {}", crate::tree::sanitize_comment(line));
             }
         }
         let hdr_pfx = if child_commented { "# " } else { "" };
@@ -1555,7 +1562,7 @@ fn emit_default_toml_scope(
         out.push('\n');
         if !sub.about.is_empty() {
             for line in sub.about.lines() {
-                let _ = writeln!(out, "# {}", sanitize_comment_line(line));
+                let _ = writeln!(out, "# {}", crate::tree::sanitize_comment(line));
             }
         }
         let _ = writeln!(out, "[{}]", format_path(next.iter().map(String::as_str)));
@@ -1654,10 +1661,14 @@ fn default_env_hint(
     }
 }
 
-fn emit_json_table(out: &mut String, entries: &[(String, RenderedEntry)], indent: usize) {
+fn emit_json_table(
+    out: &mut String,
+    entries: &[(String, RenderedEntry)],
+    indent: usize,
+) -> Result<(), Error> {
     if entries.is_empty() {
         out.push_str("{}");
-        return;
+        return Ok(());
     }
     out.push_str("{\n");
     let child_indent = indent + 2;
@@ -1666,9 +1677,9 @@ fn emit_json_table(out: &mut String, entries: &[(String, RenderedEntry)], indent
         push_quoted_string(out, key);
         out.push_str(": ");
         match &entry.node {
-            RenderedNode::Table(children) => emit_json_table(out, children, child_indent),
-            RenderedNode::List(items) => emit_json_list(out, items),
-            RenderedNode::Value(val) => emit_json_value(out, val),
+            RenderedNode::Table(children) => emit_json_table(out, children, child_indent)?,
+            RenderedNode::List(items) => emit_json_list(out, items)?,
+            RenderedNode::Value(val) => emit_json_value(out, val)?,
         }
         if i + 1 < entries.len() {
             out.push(',');
@@ -1677,20 +1688,22 @@ fn emit_json_table(out: &mut String, entries: &[(String, RenderedEntry)], indent
     }
     push_indent(out, indent);
     out.push('}');
+    Ok(())
 }
 
-fn emit_json_list(out: &mut String, items: &[RenderedValue]) {
+fn emit_json_list(out: &mut String, items: &[RenderedValue]) -> Result<(), Error> {
     out.push('[');
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        emit_json_value(out, item);
+        emit_json_value(out, item)?;
     }
     out.push(']');
+    Ok(())
 }
 
-fn emit_json_value(out: &mut String, value: &RenderedValue) {
+fn emit_json_value(out: &mut String, value: &RenderedValue) -> Result<(), Error> {
     match value {
         RenderedValue::String(s) => push_quoted_string(out, s),
         RenderedValue::Int(v) => {
@@ -1700,12 +1713,32 @@ fn emit_json_value(out: &mut String, value: &RenderedValue) {
             let _ = write!(out, "{v}");
         }
         RenderedValue::Float(v) if v.is_finite() => {
-            let _ = write!(out, "{v}");
+            out.push_str(&format_finite_float(*v));
         }
-        RenderedValue::Float(_) | RenderedValue::Null => out.push_str("null"),
+        RenderedValue::Float(v) => {
+            return Err(Error::from_issue(Issue::new(
+                ErrorKind::Operation,
+                format!("cannot render non-finite float `{v}` as JSON"),
+            )));
+        }
+        RenderedValue::Null => out.push_str("null"),
         RenderedValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        RenderedValue::List(items) => emit_json_list(out, items),
+        RenderedValue::List(items) => emit_json_list(out, items)?,
         RenderedValue::EmptyTable => out.push_str("{}"),
+    }
+    Ok(())
+}
+
+fn format_finite_float(v: f64) -> String {
+    if v != 0.0 && (v.abs() >= 1e16 || v.abs() < 1e-4) {
+        format!("{v:e}")
+    } else {
+        let s = v.to_string();
+        if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+            format!("{s}.0")
+        } else {
+            s
+        }
     }
 }
 
@@ -1743,12 +1776,7 @@ fn format_toml_value(value: &RenderedValue) -> String {
                     "inf".to_owned()
                 }
             } else {
-                let s = v.to_string();
-                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                    format!("{s}.0")
-                } else {
-                    s
-                }
+                format_finite_float(*v)
             }
         }
         RenderedValue::Bool(b) => if *b { "true" } else { "false" }.to_owned(),

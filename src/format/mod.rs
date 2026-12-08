@@ -63,6 +63,7 @@ pub mod yaml;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
 
@@ -258,12 +259,13 @@ pub fn discover_files_in(
 
     let stem = spec.config_stem();
 
-    // 3. Walk-up: ancestor directories from top down to cwd's parent (or cwd if `local` is off).
+    // 3. Walk-up: ancestor directories from top down to cwd's parent (or cwd if `local` is off),
+    //    stopping at filesystem (`st_dev`) or owner-UID (`st_uid`) boundaries.
     if discover.walk_up {
         let abs_cwd = path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let mut ancestors: Vec<&Path> = abs_cwd.ancestors().collect();
-        ancestors.reverse();
-        for dir in ancestors {
+        for dir in walk_up_ancestors(&abs_cwd, |p| {
+            fs::metadata(p).ok().map(|m| (m.dev(), m.uid()))
+        }) {
             if dir == abs_cwd && discover.local {
                 continue;
             }
@@ -311,5 +313,72 @@ fn find_single(dir: &Path, stem: &str, extensions: &[&str]) -> Result<Option<Pat
                 ),
             )))
         }
+    }
+}
+
+/// Returns ancestor directories of `abs_cwd` ordered top-down (outermost to
+/// `abs_cwd`), stopping as soon as an ancestor lives on a different filesystem
+/// (`st_dev`) or is owned by a different user (`st_uid`) than `abs_cwd`.
+fn walk_up_ancestors(
+    abs_cwd: &Path,
+    mut dir_identity: impl FnMut(&Path) -> Option<(u64, u32)>,
+) -> Vec<&Path> {
+    let Some(base) = dir_identity(abs_cwd) else {
+        return Vec::new();
+    };
+    let mut ancestors = Vec::new();
+    for dir in abs_cwd.ancestors() {
+        if dir != abs_cwd && dir_identity(dir) != Some(base) {
+            break;
+        }
+        ancestors.push(dir);
+    }
+    ancestors.reverse();
+    ancestors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::walk_up_ancestors;
+    use std::path::Path;
+
+    #[test]
+    fn walk_up_stops_at_dev_uid_and_missing_boundaries() {
+        let cwd = Path::new("/home/alice/work/repo/sub");
+
+        // Stops at UID change (`/home` owned by root).
+        let uid_bounded = walk_up_ancestors(cwd, |p| match p.to_str()? {
+            "/home/alice/work/repo/sub"
+            | "/home/alice/work/repo"
+            | "/home/alice/work"
+            | "/home/alice" => Some((1, 1000)),
+            "/home" | "/" => Some((1, 0)),
+            _ => None,
+        });
+        assert_eq!(
+            uid_bounded,
+            vec![
+                Path::new("/home/alice"),
+                Path::new("/home/alice/work"),
+                Path::new("/home/alice/work/repo"),
+                Path::new("/home/alice/work/repo/sub"),
+            ]
+        );
+
+        // Stops at filesystem device boundary (`/home/alice/work` on another mount).
+        let dev_bounded = walk_up_ancestors(cwd, |p| match p.to_str()? {
+            "/home/alice/work/repo/sub" | "/home/alice/work/repo" => Some((2, 1000)),
+            _ => Some((1, 1000)),
+        });
+        assert_eq!(
+            dev_bounded,
+            vec![
+                Path::new("/home/alice/work/repo"),
+                Path::new("/home/alice/work/repo/sub"),
+            ]
+        );
+
+        // Missing cwd yields no ancestors.
+        assert!(walk_up_ancestors(cwd, |_| None).is_empty());
     }
 }

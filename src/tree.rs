@@ -193,16 +193,26 @@ impl Origin {
     }
 }
 
-fn sanitize_comment(raw: &str) -> String {
-    if !raw.contains(['\n', '\r']) {
+/// Replaces control characters forbidden in TOML comments (`U+0000..=U+0008`,
+/// `U+000A..=U+001F`, `U+007F`) so rendered comment lines stay valid single-line
+/// TOML comments.
+pub(crate) fn sanitize_comment(raw: &str) -> String {
+    let is_forbidden =
+        |c: char| matches!(c, '\u{0000}'..='\u{0008}' | '\u{000A}'..='\u{001F}' | '\u{007F}');
+    if !raw.chars().any(is_forbidden) {
         return raw.to_owned();
     }
-    raw.chars()
-        .map(|c| match c {
-            '\n' | '\r' => ' ',
-            other => other,
-        })
-        .collect()
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\n' | '\r' => out.push(' '),
+            c if is_forbidden(c) => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// One value in the merged tree together with its origin and optional byte offset.
@@ -470,6 +480,10 @@ pub fn push_quoted_string(out: &mut String, text: &str) {
     out.push('"');
 }
 
+/// Maximum nesting depth permitted in configuration trees and dotted key paths,
+/// guarding against stack overflow on deeply nested inputs.
+pub(crate) const MAX_TREE_DEPTH: usize = 128;
+
 /// Parses a non-empty dotted key path from the start of `input`, returning the
 /// segments and whatever text follows them. Double-quoted segments unescape
 /// `\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, and `\uXXXX`.
@@ -493,6 +507,9 @@ pub fn parse_key_path(input: &str) -> Option<(Vec<String>, &str)> {
             }
         };
         keys.push(key);
+        if keys.len() > MAX_TREE_DEPTH {
+            return None;
+        }
         match after.strip_prefix('.') {
             Some(more) => rest = more,
             None => return Some((keys, after)),
@@ -590,6 +607,13 @@ pub fn lay(under: &mut Table, over: Table) {
 /// creating missing intermediate tables.
 #[doc(hidden)]
 pub fn set_at(root: &mut Table, path: &[String], mut entry: Entry) -> Result<(), Issue> {
+    if path.len() > MAX_TREE_DEPTH {
+        return Err(entry.issue(
+            ErrorKind::Operation,
+            Vec::new(),
+            format!("key path exceeds maximum nesting depth of {MAX_TREE_DEPTH}"),
+        ));
+    }
     let Some((last, around)) = path.split_last() else {
         return Ok(());
     };

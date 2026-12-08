@@ -1663,6 +1663,76 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                 ..base
             },
         ),
+        (
+            "invalid conflicts_with targeting defaulted non-optional field",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "a",
+                        long: "a",
+                        type_spec: TypeSpec::Optional(&TypeSpec::String),
+                        required: false,
+                        conflicts_with: &["b"],
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "b",
+                        long: "b",
+                        type_spec: TypeSpec::String,
+                        required: false,
+                        default_display: Some("fallback"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate custom and automatic env var binding",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "port",
+                        long: "port",
+                        type_spec: TypeSpec::Integer("u16"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: TypeSpec::Integer("u16"),
+                        env: clic::__private::schema::EnvBinding::Custom("MATRIX_PORT"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate custom env vars",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "a",
+                        long: "a",
+                        type_spec: TypeSpec::String,
+                        env: clic::__private::schema::EnvBinding::Custom("SHARED_VAR"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "b",
+                        long: "b",
+                        type_spec: TypeSpec::String,
+                        env: clic::__private::schema::EnvBinding::Custom("SHARED_VAR"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
     ];
 
     for (label, expected_valid, spec) in cases {

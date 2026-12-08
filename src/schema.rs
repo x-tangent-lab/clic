@@ -54,7 +54,7 @@ pub struct Discover {
     pub system: bool,
     /// `$XDG_CONFIG_HOME/<name>/config.<ext>` (fallback `~/.config/<name>/config.<ext>`)
     pub user: bool,
-    /// Ancestor directories from filesystem root down to cwd.
+    /// Ancestor directories down to cwd, stopping at filesystem (`st_dev`) or owner (`st_uid`) boundaries.
     pub walk_up: bool,
     /// `./<config_name>.<ext>` in the working directory.
     pub local: bool,
@@ -1367,6 +1367,7 @@ pub const fn assert_valid_spec(spec: &CommandSpec) {
     };
     const_check_scope(&root_ctx);
     const_check_scope_remaps(&root_ctx);
+    const_check_env_collisions(spec);
     let root_chain = ScopeChain::Cons {
         fields: spec.fields,
         subcommands: spec.subcommands,
@@ -1514,18 +1515,37 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
             s += 1;
         }
 
-        // Validate `conflicts_with` and `requires` target existing fields in this scope.
+        // Validate `conflicts_with` and `requires` target existing fields in this scope
+        // and never involve non-optional defaulted fields whose presence differs between
+        // parsing and direct `validate()`.
+        if (!field.conflicts_with.is_empty() || !field.requires.is_empty())
+            && field_has_active_default(field)
+        {
+            panic!(
+                "clic: `conflicts_with`/`requires` cannot be placed on a field with an active default value (use `Option<T>` or `bool` without `default = true`)"
+            );
+        }
         let mut c = 0;
         while c < field.conflicts_with.len() {
-            if !scope_has_field_name(fields, field.conflicts_with[c]) {
+            let Some(target) = scope_find_field(fields, field.conflicts_with[c]) else {
                 panic!("clic: `conflicts_with` references an unknown field in this scope");
+            };
+            if field_has_active_default(target) {
+                panic!(
+                    "clic: `conflicts_with` cannot target a field with an active default value (use `Option<T>` or `bool` without `default = true`)"
+                );
             }
             c += 1;
         }
         let mut r = 0;
         while r < field.requires.len() {
-            if !scope_has_field_name(fields, field.requires[r]) {
+            let Some(target) = scope_find_field(fields, field.requires[r]) else {
                 panic!("clic: `requires` references an unknown field in this scope");
+            };
+            if field_has_active_default(target) {
+                panic!(
+                    "clic: `requires` cannot target a field with an active default value (use `Option<T>` or `bool` without `default = true`)"
+                );
             }
             r += 1;
         }
@@ -1633,7 +1653,7 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
 const fn scope_has_secrets(fields: &[FieldSpec], subcommands: &[SubcommandSpec]) -> bool {
     let mut i = 0;
     while i < fields.len() {
-        if fields[i].secret || type_has_secret(&fields[i].type_spec) {
+        if fields[i].secret || fields[i].type_spec.contains_secret() {
             return true;
         }
         i += 1;
@@ -1648,48 +1668,245 @@ const fn scope_has_secrets(fields: &[FieldSpec], subcommands: &[SubcommandSpec])
     false
 }
 
-const fn type_has_secret(ty: &TypeSpec) -> bool {
-    match ty {
-        TypeSpec::Secret(_) => true,
-        TypeSpec::Optional(inner) | TypeSpec::List(inner) | TypeSpec::Map(inner) => {
-            type_has_secret(inner)
-        }
-        TypeSpec::Tuple(elems) => {
-            let mut i = 0;
-            while i < elems.len() {
-                if type_has_secret(&elems[i]) {
-                    return true;
-                }
-                i += 1;
-            }
-            false
-        }
-        TypeSpec::Struct(fields) => scope_has_secrets(fields, &[]),
-        TypeSpec::Enum(variants) => {
-            let mut i = 0;
-            while i < variants.len() {
-                if let Some(payload) = variants[i].payload
-                    && type_has_secret(payload)
-                {
-                    return true;
-                }
-                i += 1;
-            }
-            false
-        }
-        _ => false,
+const fn field_has_active_default(field: &FieldSpec) -> bool {
+    if field.required || field.countable {
+        return false;
     }
+    if field.type_spec.unwrap_secret().is_optional() {
+        return match field.default_display {
+            None => false,
+            Some(d) => !str_eq(d, "default") && !str_eq(d, "None"),
+        };
+    }
+    if field.type_spec.is_bool() {
+        return match field.default_display {
+            None => false,
+            Some(d) => !str_eq(d, "false") && !str_eq(d, "default"),
+        };
+    }
+    true
 }
 
-const fn scope_has_field_name(fields: &[FieldSpec], name: &str) -> bool {
+const fn scope_find_field<'a>(fields: &'a [FieldSpec], name: &str) -> Option<&'a FieldSpec> {
     let mut i = 0;
     while i < fields.len() {
         if str_eq(fields[i].name, name) {
-            return true;
+            return Some(&fields[i]);
         }
         i += 1;
     }
-    false
+    None
+}
+
+#[derive(Clone, Copy)]
+struct EnvBuf {
+    bytes: [u8; 160],
+    len: usize,
+}
+
+impl EnvBuf {
+    const EMPTY: Self = Self {
+        bytes: [0; 160],
+        len: 0,
+    };
+
+    const fn push_byte(mut self, b: u8) -> Self {
+        if self.len < self.bytes.len() {
+            self.bytes[self.len] = b;
+            self.len += 1;
+        }
+        self
+    }
+
+    const fn push_raw(mut self, s: &str) -> Self {
+        let raw = s.as_bytes();
+        let mut i = 0;
+        while i < raw.len() {
+            self = self.push_byte(raw[i]);
+            i += 1;
+        }
+        self
+    }
+
+    const fn push_prefix_upper(mut self, s: &str) -> Self {
+        let raw = s.as_bytes();
+        let mut i = 0;
+        while i < raw.len() {
+            let b = raw[i];
+            let out = if b == b'-' {
+                b'_'
+            } else {
+                b.to_ascii_uppercase()
+            };
+            self = self.push_byte(out);
+            i += 1;
+        }
+        self
+    }
+
+    const fn push_ascii_upper(mut self, s: &str) -> Self {
+        let raw = s.as_bytes();
+        let mut i = 0;
+        while i < raw.len() {
+            self = self.push_byte(raw[i].to_ascii_uppercase());
+            i += 1;
+        }
+        self
+    }
+
+    const fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.len {
+            if self.bytes[i] != other.bytes[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EnvSet {
+    items: [EnvBuf; 128],
+    len: usize,
+}
+
+impl EnvSet {
+    const EMPTY: Self = Self {
+        items: [EnvBuf::EMPTY; 128],
+        len: 0,
+    };
+
+    const fn insert(&mut self, buf: EnvBuf) -> bool {
+        let mut i = 0;
+        while i < self.len {
+            if self.items[i].eq(&buf) {
+                return false;
+            }
+            i += 1;
+        }
+        if self.len < self.items.len() {
+            self.items[self.len] = buf;
+            self.len += 1;
+        }
+        true
+    }
+}
+
+const fn const_active_env_prefix(spec: &CommandSpec) -> Option<EnvBuf> {
+    if spec.root_no_env() && !spec.has_default_env_opt_in() {
+        return None;
+    }
+    match spec.env_prefix {
+        EnvPrefix::Custom(p) => {
+            let raw = p.as_bytes();
+            let mut end = raw.len();
+            while end > 0 && raw[end - 1] == b'_' {
+                end -= 1;
+            }
+            if end == 0 {
+                return None;
+            }
+            let mut buf = EnvBuf::EMPTY;
+            let mut i = 0;
+            while i < end {
+                buf = buf.push_byte(raw[i]);
+                i += 1;
+            }
+            Some(buf)
+        }
+        EnvPrefix::Auto | EnvPrefix::Disabled => {
+            if spec.name.is_empty() {
+                return None;
+            }
+            Some(EnvBuf::EMPTY.push_prefix_upper(spec.name))
+        }
+    }
+}
+
+const fn const_check_env_collisions(spec: &CommandSpec) {
+    let prefix = const_active_env_prefix(spec);
+    let mut seen = EnvSet::EMPTY;
+    let root_no_env = spec.root_no_env();
+    let base = match prefix {
+        Some(pfx) => Some(pfx.push_byte(b'_')),
+        None => None,
+    };
+    const_collect_scope_envs(spec.fields, base, root_no_env, &mut seen);
+    const_check_subcommand_envs(spec.subcommands, base, root_no_env, &seen);
+}
+
+const fn const_collect_scope_envs(
+    fields: &[FieldSpec],
+    prefix: Option<EnvBuf>,
+    scope_no_env: bool,
+    seen: &mut EnvSet,
+) {
+    let mut i = 0;
+    while i < fields.len() {
+        let field = &fields[i];
+        if field.source.allows(SourceKind::Env) {
+            match field.env {
+                EnvBinding::Custom(var) => {
+                    if !seen.insert(EnvBuf::EMPTY.push_raw(var)) {
+                        panic!("clic: duplicate environment variable binding in command scope");
+                    }
+                    if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
+                        const_collect_scope_envs(nested, None, true, seen);
+                    }
+                }
+                EnvBinding::Default => {
+                    if field.binds_default_env_in(scope_no_env)
+                        && let Some(pfx) = prefix
+                    {
+                        let full = pfx.push_ascii_upper(field.name);
+                        if !seen.insert(full) {
+                            panic!("clic: duplicate environment variable binding in command scope");
+                        }
+                    }
+                    if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
+                        let child_prefix = match prefix {
+                            Some(pfx) => Some(pfx.push_ascii_upper(field.name).push_raw("__")),
+                            None => None,
+                        };
+                        let child_no_env = !field.binds_default_env_in(scope_no_env);
+                        const_collect_scope_envs(nested, child_prefix, child_no_env, seen);
+                    }
+                }
+                EnvBinding::Disabled => {
+                    if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
+                        const_collect_scope_envs(nested, None, true, seen);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+const fn const_check_subcommand_envs(
+    subcommands: &[SubcommandSpec],
+    prefix: Option<EnvBuf>,
+    parent_no_env: bool,
+    parent_seen: &EnvSet,
+) {
+    let mut i = 0;
+    while i < subcommands.len() {
+        let sub = &subcommands[i];
+        let mut branch_seen = *parent_seen;
+        let sub_no_env = parent_no_env || sub.no_env;
+        let sub_prefix = match prefix {
+            Some(pfx) => Some(pfx.push_ascii_upper(sub.config_key).push_raw("__")),
+            None => None,
+        };
+        const_collect_scope_envs(sub.fields, sub_prefix, sub_no_env, &mut branch_seen);
+        const_check_subcommand_envs(sub.subcommands, sub_prefix, sub_no_env, &branch_seen);
+        i += 1;
+    }
 }
 
 const fn const_check_subcommands(parent: &ConstCheckCtx<'_>, next_chain: &ScopeChain<'_>) {
@@ -1869,6 +2086,7 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
     };
     validator.check_scope(spec.name, &root_ctx, &empty_flags, &mut root_flags);
     validate_scope_remaps(spec.name, &root_ctx, &mut validator.issues);
+    validate_env_collisions(spec, &mut validator.issues);
 
     let root_chain = ScopeChain::Cons {
         fields: spec.fields,
@@ -1916,7 +2134,6 @@ impl RuntimeSchemaValidator<'_> {
 
         let mut seen_names = BTreeSet::new();
         let sub_keys: BTreeSet<&str> = subcommands.iter().map(|s| s.config_key).collect();
-        let all_field_names: BTreeSet<&str> = fields.iter().map(|f| f.name).collect();
         let all_cli_longs: BTreeSet<&str> = fields
             .iter()
             .filter(|f| {
@@ -1953,26 +2170,57 @@ impl RuntimeSchemaValidator<'_> {
                     ),
                 ));
             }
+            if (!field.conflicts_with.is_empty() || !field.requires.is_empty())
+                && field_has_active_default(field)
+            {
+                self.issues.push(Issue::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "`{scope}`: field `{}` cannot declare `conflicts_with`/`requires` with an active default value",
+                        field.name
+                    ),
+                ));
+            }
             for other in field.conflicts_with {
-                if !all_field_names.contains(other) {
-                    self.issues.push(Issue::new(
+                match scope_find_field(fields, other) {
+                    None => self.issues.push(Issue::new(
                         ErrorKind::Usage,
                         format!(
                             "`{scope}`: field `{}` `conflicts_with` references unknown field `{other}`",
                             field.name
                         ),
-                    ));
+                    )),
+                    Some(target) if field_has_active_default(target) => {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: field `{}` `conflicts_with` cannot target defaulted field `{other}`",
+                                field.name
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
             for needed in field.requires {
-                if !all_field_names.contains(needed) {
-                    self.issues.push(Issue::new(
+                match scope_find_field(fields, needed) {
+                    None => self.issues.push(Issue::new(
                         ErrorKind::Usage,
                         format!(
                             "`{scope}`: field `{}` `requires` references unknown field `{needed}`",
                             field.name
                         ),
-                    ));
+                    )),
+                    Some(target) if field_has_active_default(target) => {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: field `{}` `requires` cannot target defaulted field `{needed}`",
+                                field.name
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
             if field.positional {
@@ -2146,5 +2394,126 @@ impl RuntimeSchemaValidator<'_> {
             };
             self.check_subcommands(&scope, &sub_ctx, &child_chain, &combined_flags);
         }
+    }
+}
+
+fn validate_env_collisions(spec: &CommandSpec, issues: &mut Vec<Issue>) {
+    let prefix = spec.resolve_active_env_prefix();
+    let mut seen = BTreeSet::new();
+    let root_no_env = spec.root_no_env();
+    let base = prefix.map(|pfx| format!("{pfx}_"));
+    collect_runtime_scope_envs(
+        spec.name,
+        spec.fields,
+        base.as_deref(),
+        root_no_env,
+        &mut seen,
+        issues,
+    );
+    validate_runtime_subcommand_envs(
+        spec.name,
+        spec.subcommands,
+        base.as_deref(),
+        root_no_env,
+        &seen,
+        issues,
+    );
+}
+
+fn collect_runtime_scope_envs(
+    scope: &str,
+    fields: &[FieldSpec],
+    prefix: Option<&str>,
+    scope_no_env: bool,
+    seen: &mut BTreeSet<String>,
+    issues: &mut Vec<Issue>,
+) {
+    for field in fields {
+        if !field.source.allows(SourceKind::Env) {
+            continue;
+        }
+        match field.env {
+            EnvBinding::Custom(var) => {
+                if !seen.insert(var.to_owned()) {
+                    issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{scope}`: duplicate environment variable binding `{var}` on field `{}`",
+                            field.name
+                        ),
+                    ));
+                }
+                if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
+                    collect_runtime_scope_envs(scope, nested, None, true, seen, issues);
+                }
+            }
+            EnvBinding::Default => {
+                if field.binds_default_env_in(scope_no_env)
+                    && let Some(pfx) = prefix
+                {
+                    let var = format!("{pfx}{}", field.name.to_ascii_uppercase());
+                    if !seen.insert(var.clone()) {
+                        issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: duplicate environment variable binding `{var}` on field `{}`",
+                                field.name
+                            ),
+                        ));
+                    }
+                }
+                if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
+                    let child_prefix =
+                        prefix.map(|pfx| format!("{pfx}{}__", field.name.to_ascii_uppercase()));
+                    let child_no_env = !field.binds_default_env_in(scope_no_env);
+                    collect_runtime_scope_envs(
+                        scope,
+                        nested,
+                        child_prefix.as_deref(),
+                        child_no_env,
+                        seen,
+                        issues,
+                    );
+                }
+            }
+            EnvBinding::Disabled => {
+                if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
+                    collect_runtime_scope_envs(scope, nested, None, true, seen, issues);
+                }
+            }
+        }
+    }
+}
+
+fn validate_runtime_subcommand_envs(
+    parent_scope: &str,
+    subcommands: &[SubcommandSpec],
+    prefix: Option<&str>,
+    parent_no_env: bool,
+    parent_seen: &BTreeSet<String>,
+    issues: &mut Vec<Issue>,
+) {
+    for sub in subcommands {
+        let scope = format!("{parent_scope} {}", sub.name);
+        let mut branch_seen = parent_seen.clone();
+        let sub_no_env = parent_no_env || sub.no_env;
+        let sub_prefix =
+            prefix.map(|pfx| format!("{pfx}{}__", sub.config_key.to_ascii_uppercase()));
+        collect_runtime_scope_envs(
+            &scope,
+            sub.fields,
+            sub_prefix.as_deref(),
+            sub_no_env,
+            &mut branch_seen,
+            issues,
+        );
+        validate_runtime_subcommand_envs(
+            &scope,
+            sub.subcommands,
+            sub_prefix.as_deref(),
+            sub_no_env,
+            &branch_seen,
+            issues,
+        );
     }
 }

@@ -5,11 +5,7 @@ use std::rc::Rc;
 
 use crate::error::{Error, ErrorKind, Issue};
 use crate::format::ConfigFormat;
-use crate::tree::{Entry, Node, Origin, Scalar, Table};
-
-/// Maximum object/array nesting depth to guard against stack overflow on
-/// maliciously nested inputs.
-const MAX_DEPTH: usize = 128;
+use crate::tree::{Entry, MAX_TREE_DEPTH, Node, Origin, Scalar, Table};
 
 /// Built-in `.json` format parser.
 pub struct JsonFormat;
@@ -113,7 +109,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<Node, Error> {
-        if depth > MAX_DEPTH {
+        if depth > MAX_TREE_DEPTH {
             return Err(self.syntax_at(self.pos, "JSON nesting exceeds maximum depth"));
         }
         self.skip_ws();
@@ -166,6 +162,9 @@ impl<'a> Parser<'a> {
                 return Err(self.syntax_at(key_start, "expected string key in JSON object"));
             }
             let key = self.parse_string()?;
+            if table.contains_key(&key) {
+                return Err(self.syntax_at(key_start, format!("duplicate key `{key}`")));
+            }
             self.skip_ws();
             if self.peek() != Some(b':') {
                 return Err(self.syntax_at(self.pos, "expected `:` after object key"));
@@ -377,7 +376,13 @@ impl<'a> Parser<'a> {
         } else if let Ok(v) = raw.parse::<u128>() {
             Ok(Scalar::Uint(v))
         } else {
-            Err(self.syntax_at(start, format!("integer `{raw}` overflowed")))
+            let parsed = raw
+                .parse::<f64>()
+                .map_err(|_| self.syntax_at(start, format!("number `{raw}` overflowed")))?;
+            if !parsed.is_finite() {
+                return Err(self.syntax_at(start, format!("number `{raw}` overflowed")));
+            }
+            Ok(Scalar::Float(parsed))
         }
     }
 }
