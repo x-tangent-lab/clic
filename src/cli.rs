@@ -282,7 +282,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
 
             // 2. Declared long flags (including remaps and `--no-<bool>`) and dotted overrides.
             if spec.overrides.accepts_flags() {
-                if !long_body.contains('.') {
+                if !flag_part.contains('.') {
                     if let Some(matched) =
                         match_cli_remap(spec, &active_subs, &[flag_part.to_owned()])
                     {
@@ -355,7 +355,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                 }
 
                 // 3. Dotted remaps and dotted nested overrides (`--a.b.c=val` or `--a.b.c val`).
-                if long_body.contains('.')
+                if flag_part.contains('.')
                     && let Some((segments, trailing)) = parse_key_path(long_body)
                     && segments.len() >= 2
                     && (trailing.is_empty() || trailing.starts_with('='))
@@ -1106,11 +1106,15 @@ fn active_subcommands<'a>(
         .map_or(spec.subcommands, |sub| sub.subcommands)
 }
 
-/// Splits `foo=bar` into `("foo", Some("bar"))`, respecting quotes before `=`.
+/// Splits `foo=bar` into `("foo", Some("bar"))`, respecting quotes (and `\`
+/// escapes inside double quotes) before `=`.
 fn split_flag_value(body: &str) -> (&str, Option<&str>) {
     let mut in_quote: Option<char> = None;
+    let mut escaped = false;
     for (i, ch) in body.char_indices() {
         match in_quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if ch == '\\' => escaped = true,
             Some(q) if ch == q => in_quote = None,
             Some(_) => {}
             None if ch == '"' || ch == '\'' => in_quote = Some(ch),
