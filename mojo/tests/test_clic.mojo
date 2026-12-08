@@ -973,6 +973,21 @@ def test_source_controls_and_remaps() raises:
     assert_equal(out_col.err.kind, "usage")
     assert_true("other.to" in out_col.err.message)
 
+    # Dotted value on plain `--flag=val.with.dot` and `--print-config json`
+    # expanding a defaulted nested struct as a table (never `"default"`).
+    var args_dot: List[String] = ["--to=10.0.0.1:80"]
+    var out_dot = clic.parse_from[RemapProxy](args_dot)
+    assert_true(out_dot.is_run())
+    assert_equal(out_dot.value.forwards.get("web").to.value, "10.0.0.1:80")
+    assert_equal(out_dot.value.other.host.value, "localhost")
+
+    var args_print: List[String] = ["--to=10.0.0.1:80", "--print-config", "json"]
+    var out_print = clic.parse_from[RemapProxy](args_print)
+    assert_true(out_print.is_exit())
+    assert_equal(out_print.code, 0)
+    assert_true(': "default"' not in out_print.stdout)
+    assert_true('"host": "localhost"' in out_print.stdout)
+
 
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()

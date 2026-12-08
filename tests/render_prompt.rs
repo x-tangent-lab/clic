@@ -967,3 +967,303 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
     };
     assert_eq!(parsed.value.key, "my-key");
 }
+
+#[cfg(all(feature = "toml", feature = "json"))]
+#[test]
+fn print_config_toml_and_json_roundtrip_all_value_shapes() {
+    #[derive(Debug, PartialEq, Clic)]
+    struct NestedDefaults {
+        #[clic(default = "127.0.0.1")]
+        host: String,
+        #[clic(default = 8080)]
+        port: u16,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct OptGroup {
+        cert: String,
+        #[clic(default = 30)]
+        timeout: u32,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct RouteRule {
+        to: String,
+        #[clic(default = false)]
+        tls: bool,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Mode {
+        Auto,
+        Fixed { rate: u16 },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct FlatMeta {
+        #[clic(default = "default-tag")]
+        tag: String,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Sub {
+        Run {
+            #[clic(default = 4)]
+            workers: u16,
+            nested_sub: NestedDefaults,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "rtapp", remap("routes.web.to" => "web-to", exclusive))]
+    struct RoundTripCli {
+        #[clic(flatten)]
+        flat: FlatMeta,
+        #[clic(flatten)]
+        color: clic::Color,
+        /// All-defaulted nested struct must expand as a table, never `"default"`.
+        nested: NestedDefaults,
+        /// Optional group omitted -> must not emit `"default"`.
+        opt_absent: Option<OptGroup>,
+        /// Optional group populated.
+        opt_present: Option<OptGroup>,
+        /// Bare `#[clic(default)]` on `Option<String>` must not emit `"default"`.
+        #[clic(default)]
+        opt_str: Option<String>,
+        #[clic(default)]
+        routes: BTreeMap<String, RouteRule>,
+        #[clic(default)]
+        tags: Vec<String>,
+        #[clic(default = ("localhost".into(), 443))]
+        endpoint: (String, u16),
+        #[clic(default = Mode::Auto)]
+        mode: Mode,
+        #[clic(subcommand)]
+        sub: Sub,
+    }
+
+    let args = [
+        "--tag=prod.v1",
+        "--color=always",
+        "--opt-present.cert=ca.pem",
+        "--web-to=10.0.0.1:80",
+        "--routes.\"a.b\".to=10.0.0.2:80",
+        "--routes.\"a.b\".tls=true",
+        "--tags=one.two",
+        "--tags=three",
+        "--mode={ fixed = { rate = 42 } }",
+        "run",
+        "--workers=8",
+    ];
+    let empty_env = Vec::<(&str, &str)>::new();
+
+    let Outcome::Run(original) = RoundTripCli::parse_from(args, empty_env.clone()).unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(original.value.nested.host, "127.0.0.1");
+    assert_eq!(original.value.nested.port, 8080);
+    assert_eq!(original.value.opt_absent, None);
+    assert_eq!(original.value.opt_str, None);
+
+    let dir = temp_dir("print-config-roundtrip");
+    for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
+        let mut print_args = vec!["--print-config", fmt];
+        print_args.extend(args);
+        let Outcome::Exit { stdout, code } =
+            RoundTripCli::parse_from(print_args, empty_env.clone()).unwrap()
+        else {
+            panic!("expected Exit for {fmt}");
+        };
+        assert_eq!(code, exit::OK);
+        assert!(
+            !stdout.contains("= \"default\"") && !stdout.contains(": \"default\""),
+            "unexpected placeholder default in {fmt}:\n{stdout}"
+        );
+
+        let path = dir.join(format!("out.{ext}"));
+        fs::write(&path, &stdout).unwrap();
+        let Outcome::Run(reloaded) = RoundTripCli::parse_with(
+            ["-c", path.to_str().unwrap(), "run"],
+            empty_env.clone(),
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap_or_else(|e| {
+            panic!("failed to round-trip {fmt} `--print-config`:\n{stdout}\nerr: {e}")
+        }) else {
+            panic!("expected Run on {fmt} reload");
+        };
+        assert_eq!(
+            reloaded.value, original.value,
+            "{fmt} `--print-config` did not round-trip identically:\n{stdout}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "interactive", unix))]
+#[test]
+fn terminal_prompter_secret_no_echo_and_ctrl_c_restores_echo_and_cancels() {
+    #[derive(Debug, Clic)]
+    #[clic(name = "ptysecret", interactive)]
+    struct PtySecretCli {
+        /// Password
+        password: Secret<String>,
+    }
+
+    #[derive(Debug, Clic)]
+    #[clic(name = "ptyline", interactive)]
+    struct PtyLineCli {
+        /// Username
+        username: String,
+    }
+
+    if let Ok(mode) = std::env::var("CLIC_PTY_CHILD") {
+        let opts = ParseOptions::new().with_prompter(clic::TerminalPrompter);
+        let empty_args = Vec::<&str>::new();
+        let empty_env = Vec::<(&str, &str)>::new();
+        match mode.as_str() {
+            "secret_ctrl_c" => match PtySecretCli::parse_with(empty_args, empty_env, opts) {
+                Err(err) if err.kind() == ErrorKind::Cancelled => std::process::exit(0),
+                other => {
+                    eprintln!("unexpected secret_ctrl_c result: {other:?}");
+                    std::process::exit(41);
+                }
+            },
+            "line_ctrl_c" => match PtyLineCli::parse_with(empty_args, empty_env, opts) {
+                Err(err) if err.kind() == ErrorKind::Cancelled => std::process::exit(0),
+                other => {
+                    eprintln!("unexpected line_ctrl_c result: {other:?}");
+                    std::process::exit(42);
+                }
+            },
+            "secret_ok" => match PtySecretCli::parse_with(empty_args, empty_env, opts) {
+                Ok(Outcome::Run(parsed)) if parsed.value.password.expose() == "s3cr3t!pass" => {
+                    std::process::exit(0)
+                }
+                other => {
+                    eprintln!("unexpected secret_ok result: {other:?}");
+                    std::process::exit(43);
+                }
+            },
+            other => {
+                eprintln!("unknown CLIC_PTY_CHILD mode: {other}");
+                std::process::exit(44);
+            }
+        }
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let test_name = "terminal_prompter_secret_no_echo_and_ctrl_c_restores_echo_and_cancels";
+    let driver = r#"
+import fcntl, os, pty, select, subprocess, sys, termios, time
+
+exe, test_name = sys.argv[1], sys.argv[2]
+
+def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None):
+    master, slave = pty.openpty()
+    try:
+        attrs = termios.tcgetattr(slave)
+        attrs[3] |= (termios.ECHO | termios.ISIG | termios.ICANON)
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
+        env = os.environ.copy()
+        env.pop("CI", None)
+        env["CLIC_PTY_CHILD"] = mode
+
+        def setup_ctty():
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            [exe, "--exact", test_name, "--nocapture"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            preexec_fn=setup_ctty,
+            close_fds=True,
+        )
+
+        buf = bytearray()
+        deadline = time.monotonic() + 5.0
+        while prompt_marker not in buf:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                proc.kill()
+                raise AssertionError(f"{mode}: timed out waiting for {prompt_marker!r}, got {bytes(buf)!r}")
+            r, _, _ = select.select([master], [], [], min(rem, 0.2))
+            if r:
+                try:
+                    chunk = os.read(master, 4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                except OSError:
+                    break
+
+        echo_during = bool(termios.tcgetattr(slave)[3] & termios.ECHO)
+        if expect_no_echo and echo_during:
+            proc.kill()
+            raise AssertionError(f"{mode}: expected ECHO off during secret prompt")
+
+        os.write(master, send_bytes)
+
+        deadline = time.monotonic() + 5.0
+        while proc.poll() is None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                proc.kill()
+                raise AssertionError(f"{mode}: child hung after sending {send_bytes!r}, output={bytes(buf)!r}")
+            r, _, _ = select.select([master], [], [], min(rem, 0.1))
+            if r:
+                try:
+                    chunk = os.read(master, 4096)
+                    if chunk:
+                        buf.extend(chunk)
+                except OSError:
+                    break
+
+        while True:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if not r:
+                break
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except OSError:
+                break
+
+        echo_after = bool(termios.tcgetattr(slave)[3] & termios.ECHO)
+        if not echo_after:
+            raise AssertionError(f"{mode}: terminal ECHO was left disabled after exit!")
+        if proc.returncode != 0:
+            raise AssertionError(f"{mode}: expected exit 0, got {proc.returncode}; output={bytes(buf)!r}")
+        if forbid_bytes and forbid_bytes in buf:
+            raise AssertionError(f"{mode}: secret bytes leaked to PTY output: {bytes(buf)!r}")
+    finally:
+        os.close(master)
+        os.close(slave)
+
+run_case("secret_ctrl_c", b"Password", True, b"\x03")
+run_case("line_ctrl_c", b"Username", False, b"\x03")
+run_case("secret_ok", b"Password", True, b"s3cr3t!pass\n", forbid_bytes=b"s3cr3t!pass")
+"#;
+
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(driver)
+        .arg(&exe)
+        .arg(test_name)
+        .output()
+        .expect("python3 must be available to run Unix PTY Ctrl-C verification");
+    assert!(
+        output.status.success(),
+        "PTY verification failed (status={:?}):\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
