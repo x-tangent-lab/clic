@@ -15,6 +15,7 @@ Architectural specification for `clic`. For the user-facing overview and example
 - Full-screen TUIs, multi-pane interactive forms, fuzzy-search widgets, or interactive editing of dynamic `BTreeMap<String, Struct>` tables (callers who want a rich TUI can plug one into `clic::Prompter`).
 - Business logic or knowledge of any application using `clic`.
 - List-of-tables merging (`[[items]]` / `[{...}]` stays forbidden across all formats; named tables in `BTreeMap` + `clic::ordered` remain the single merge rule).
+- Non-Unix platforms (Windows is not supported; `clic` targets Unix platforms, tested on Linux and macOS).
 - Backwards compatibility with `0.2` (`1.0` is a clean major-version redesign).
 
 ---

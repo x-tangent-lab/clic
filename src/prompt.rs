@@ -636,30 +636,6 @@ mod terminal {
         trim_line_end_in_place(&mut line);
         Ok(Some(line))
     }
-
-    #[cfg(not(unix))]
-    pub(super) fn read_line(prompt: &str, secret: bool) -> std::io::Result<Option<String>> {
-        use std::io::{self, Write};
-        if secret {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "no-echo secret prompting is not supported on this platform; \
-                 supply this value via environment variable or config file",
-            ));
-        }
-        let mut stderr = io::stderr().lock();
-        stderr.write_all(prompt.as_bytes())?;
-        stderr.flush()?;
-        drop(stderr);
-
-        let mut line = String::new();
-        let bytes = io::stdin().read_line(&mut line)?;
-        if bytes == 0 {
-            return Ok(None);
-        }
-        trim_line_end_in_place(&mut line);
-        Ok(Some(line))
-    }
 }
 
 /// Runs interactive prompting for missing fields (and missing required

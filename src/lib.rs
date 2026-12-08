@@ -11,6 +11,9 @@
     doc = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework."
 )]
 
+#[cfg(not(unix))]
+compile_error!("clic only supports Unix platforms (Linux and macOS)");
+
 mod cli;
 mod env;
 pub mod error;

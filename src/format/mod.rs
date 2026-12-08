@@ -236,7 +236,7 @@ pub fn discover_files_in(
         push_unique(path);
     }
 
-    // 2. User (XDG on Unix, APPDATA / USERPROFILE fallback on Windows):
+    // 2. User (XDG):
     //    `$XDG_CONFIG_HOME/<name>/config.<ext>` (must be absolute per XDG spec)
     //    or `$HOME/.config/<name>/config.<ext>`.
     if discover.user {
@@ -246,16 +246,6 @@ pub fn discover_files_in(
             .filter(|p| p.is_absolute())
             .or_else(|| {
                 env_lookup("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(|home| PathBuf::from(home).join(".config"))
-            })
-            .or_else(|| {
-                env_lookup("APPDATA")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            })
-            .or_else(|| {
-                env_lookup("USERPROFILE")
                     .filter(|v| !v.is_empty())
                     .map(|home| PathBuf::from(home).join(".config"))
             });
