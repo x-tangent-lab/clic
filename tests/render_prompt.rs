@@ -1779,19 +1779,22 @@ fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
     );
 
     // 2. Providing the unpromptable tuple lets interactive prompting complete normally.
-    let (mock, log) = MockPrompter::new([Some("alice"), Some("super-secret")]);
-    let Outcome::Run(parsed) = TupleApp::parse_with(
-        ["--coords", "[10, 20]"],
-        Vec::<(&str, &str)>::new(),
-        ParseOptions::new().with_prompter(mock),
-    )
-    .unwrap() else {
-        panic!("expected Run");
-    };
-    assert_eq!(parsed.value.name, "alice");
-    assert_eq!(parsed.value.token.expose(), "super-secret");
-    assert_eq!(parsed.value.coords, (10, 20));
-    assert_eq!(log.lock().unwrap().prompts.len(), 2);
+    #[cfg(any(feature = "toml", feature = "json"))]
+    {
+        let (mock, log) = MockPrompter::new([Some("alice"), Some("super-secret")]);
+        let Outcome::Run(parsed) = TupleApp::parse_with(
+            ["--coords", "[10, 20]"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_prompter(mock),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(parsed.value.name, "alice");
+        assert_eq!(parsed.value.token.expose(), "super-secret");
+        assert_eq!(parsed.value.coords, (10, 20));
+        assert_eq!(log.lock().unwrap().prompts.len(), 2);
+    }
 
     // 3. Required `no_prompt` or `Map` field missing also fails with 0 prompts.
     #[derive(Debug, PartialEq, Clic)]
