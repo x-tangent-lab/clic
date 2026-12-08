@@ -28,7 +28,7 @@ use std::ffi::OsString;
 
 use crate::error::ErrorKind;
 use crate::schema::{EnvBinding, FieldSpec, PromptMode, SourceRule, TypeSpec, VariantSpec};
-use crate::tree::{Entry, Node, SourceKind, Table};
+use crate::tree::{Entry, Node, Scalar, SourceKind, Table};
 use crate::value::{Flatten, ReadCtx, Value, check_unknown_keys, read_unit_enum};
 
 /// Standard verbosity / log level ordered from silent (`Quiet`) to most
@@ -108,6 +108,10 @@ impl LogLevel {
 impl Value for LogLevel {
     const TYPE_SPEC: TypeSpec = TypeSpec::Enum(Self::VARIANTS);
 
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.as_str().to_owned())))
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         read_unit_enum(entry, "log level", Self::VARIANTS, Self::parse_name, ctx)
     }
@@ -135,6 +139,7 @@ impl Verbosity {
             type_spec: TypeSpec::Integer("u8"),
             required: false,
             default_display: Some("0"),
+            default_value: None,
             positional: false,
             variadic: false,
             countable: true,
@@ -163,6 +168,7 @@ impl Verbosity {
             type_spec: TypeSpec::Bool,
             required: false,
             default_display: Some("false"),
+            default_value: None,
             positional: false,
             variadic: false,
             countable: false,
@@ -191,6 +197,7 @@ impl Verbosity {
             type_spec: TypeSpec::Enum(LogLevel::VARIANTS),
             required: false,
             default_display: Some("warn"),
+            default_value: None,
             positional: false,
             variadic: false,
             countable: false,
@@ -339,6 +346,10 @@ impl Value for Verbosity {
         Some(Self::default())
     }
 
+    fn to_node(&self) -> Option<Node> {
+        self.level.to_node()
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
             Node::Table(table) => {
@@ -411,6 +422,7 @@ impl Color {
         type_spec: TypeSpec::Enum(Self::VARIANTS),
         required: false,
         default_display: Some("auto"),
+        default_value: None,
         positional: false,
         variadic: false,
         countable: false,
@@ -494,6 +506,10 @@ impl Value for Color {
         Some(Self::Auto)
     }
 
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.as_str().to_owned())))
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         read_unit_enum(entry, "color choice", Self::VARIANTS, Self::parse_name, ctx)
     }
@@ -560,6 +576,7 @@ impl Format {
         type_spec: TypeSpec::Enum(Self::VARIANTS),
         required: false,
         default_display: Some("text"),
+        default_value: None,
         positional: false,
         variadic: false,
         countable: false,
@@ -605,6 +622,10 @@ impl Value for Format {
 
     fn implicit_default() -> Option<Self> {
         Some(Self::Text)
+    }
+
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.as_str().to_owned())))
     }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {

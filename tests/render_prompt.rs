@@ -808,7 +808,7 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
         assert!(tpl.contains("limit = 1000"), "{tpl}");
         assert!(!tpl.contains("only_env ="), "{tpl}");
         assert!(tpl.contains("# [tls]"), "{tpl}");
-        assert!(tpl.contains("# computed ="), "{tpl}");
+        assert!(tpl.contains("computed = 1024"), "{tpl}");
 
         let dir = temp_dir("tpl-roundtrip");
         fs::write(dir.join("default.toml"), &tpl).unwrap();
@@ -1496,6 +1496,7 @@ run_case("secret_ok", b"Password", True, b"s3cr3t!pass\n", forbid_bytes=b"s3cr3t
     );
 }
 
+#[cfg(all(feature = "toml", feature = "json"))]
 #[test]
 fn config_error_snippets_never_leak_same_line_or_syntax_secrets() {
     #[derive(Debug, Clic)]
@@ -1603,5 +1604,91 @@ fn config_error_snippets_never_leak_same_line_or_syntax_secrets() {
         assert!(rendered_yaml.contains("inline.yaml:1"), "{rendered_yaml}");
     }
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "toml", feature = "json"))]
+#[test]
+fn evaluated_default_expressions_render_values_in_help_templates_and_print_config() {
+    const DEFAULT_NAME: &str = "my-service";
+    const BASE_PORT: u16 = 8080;
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Mode {
+        Fast,
+        Safe,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "evaldef")]
+    struct EvalDef {
+        #[clic(default = DEFAULT_NAME.to_owned())]
+        name: String,
+        #[clic(default = BASE_PORT)]
+        port: u16,
+        #[clic(default = 1 << 4)]
+        workers: u16,
+        #[clic(default = 0xFF)]
+        mask: u16,
+        #[clic(default = vec![10, 20])]
+        ports: Vec<u16>,
+        #[clic(default = Mode::Fast)]
+        mode: Mode,
+        #[clic(default = Some("opt-val".to_owned()))]
+        note: Option<String>,
+        #[clic(default)]
+        unset_opt: Option<String>,
+    }
+
+    // 1. `--help` prints evaluated values, not Rust source text.
+    let Outcome::Exit { stdout: help, .. } =
+        EvalDef::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help");
+    };
+    assert!(help.contains("[default: my-service;"), "{help}");
+    assert!(!help.contains("DEFAULT_NAME"), "{help}");
+    assert!(help.contains("[default: 8080;"), "{help}");
+    assert!(help.contains("[default: 16;"), "{help}");
+    assert!(help.contains("[default: 255;"), "{help}");
+    assert!(help.contains("[default: [10, 20];"), "{help}");
+    assert!(help.contains("[default: fast;"), "{help}");
+    assert!(help.contains("[default: opt-val;"), "{help}");
+
+    // 2. `--print-default-config` and `--print-config` (TOML + JSON) emit exact values
+    //    and reload cleanly to identical structs.
+    let dir = temp_dir("eval-defaults");
+    let Outcome::Run(expected) =
+        EvalDef::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    for (flag, fmt, ext) in [
+        ("--print-config", "toml", "toml"),
+        ("--print-config", "json", "json"),
+        ("--print-default-config", "toml", "toml"),
+        ("--print-default-config", "json", "json"),
+    ] {
+        let Outcome::Exit { stdout, .. } =
+            EvalDef::parse_from([flag, fmt], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected exit for {flag} {fmt}");
+        };
+        assert!(!stdout.contains("DEFAULT_NAME"), "{flag} {fmt}:\n{stdout}");
+        assert!(!stdout.contains("1 << 4"), "{flag} {fmt}:\n{stdout}");
+        assert!(stdout.contains("my-service"), "{flag} {fmt}:\n{stdout}");
+        assert!(stdout.contains("8080"), "{flag} {fmt}:\n{stdout}");
+        assert!(stdout.contains("16"), "{flag} {fmt}:\n{stdout}");
+        assert!(stdout.contains("255"), "{flag} {fmt}:\n{stdout}");
+        let path = dir.join(format!("{flag}_{fmt}.{ext}"));
+        fs::write(&path, &stdout).unwrap();
+        let Outcome::Run(reloaded) =
+            EvalDef::parse_from(["-c", path.to_str().unwrap()], Vec::<(&str, &str)>::new())
+                .unwrap()
+        else {
+            panic!("expected Run reloading {flag} {fmt}");
+        };
+        assert_eq!(reloaded.value, expected.value, "mismatch for {flag} {fmt}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }

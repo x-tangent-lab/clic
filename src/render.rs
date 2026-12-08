@@ -619,13 +619,8 @@ fn render_field_help_line(
     if let Some(target) = remaps_target {
         meta_tags.push(format!("remaps {target}"));
     }
-    if let Some(def) = field.default_display {
-        if is_secret {
-            meta_tags.push(format!("default: {redacted}"));
-        } else {
-            let shown = format_default_display(def, &field.type_spec);
-            meta_tags.push(format!("default: {shown}"));
-        }
+    if let Some(shown) = resolve_default_help_text(field, redacted) {
+        meta_tags.push(format!("default: {shown}"));
     } else if field.required {
         meta_tags.push("required".to_owned());
     }
@@ -982,24 +977,8 @@ fn build_scope_view(
                     },
                 ));
             }
-        } else if allows && let Some(def) = field.default_display {
-            if field.type_spec.is_optional() && def == "default" {
-                continue;
-            }
-            let val = if field.secret || field.type_spec.is_secret() {
-                Some(RenderedValue::String(redacted.to_owned()))
-            } else {
-                try_parse_default_value(def, &field.type_spec)
-            };
-            if let Some(val) = val {
-                items.push((
-                    field.name.to_owned(),
-                    RenderedEntry {
-                        node: RenderedNode::Value(val),
-                        provenance: "default".into(),
-                    },
-                ));
-            }
+        } else if allows && let Some(rendered) = resolve_default_entry(field, redacted) {
+            items.push((field.name.to_owned(), rendered));
         }
     }
 
@@ -1204,6 +1183,108 @@ fn entry_to_rendered_value(
     }
 }
 
+fn resolve_default_entry(field: &FieldSpec, redacted: &'static str) -> Option<RenderedEntry> {
+    if field.secret || field.type_spec.is_secret() {
+        return field.default_display.map(|_| RenderedEntry {
+            node: RenderedNode::Value(RenderedValue::String(redacted.to_owned())),
+            provenance: "default".into(),
+        });
+    }
+    if let Some(eval) = field.default_value {
+        if let Some(node) = eval() {
+            if matches!(field.type_spec.unwrap_wrappers(), TypeSpec::Map(_))
+                && matches!(&node, Node::Table(t) if t.is_empty())
+            {
+                return Some(RenderedEntry {
+                    node: RenderedNode::Value(RenderedValue::EmptyTable),
+                    provenance: "default".into(),
+                });
+            }
+            let entry = Entry::new(node, crate::tree::Origin::default_origin(), None);
+            return Some(render_entry_with_schema(
+                &entry,
+                Some(&field.type_spec),
+                false,
+                redacted,
+            ));
+        }
+        if field.type_spec.is_optional() {
+            return None;
+        }
+    }
+    let def = field.default_display?;
+    if field.type_spec.is_optional() && def == "default" {
+        return None;
+    }
+    try_parse_default_value(def, &field.type_spec).map(|val| RenderedEntry {
+        node: RenderedNode::Value(val),
+        provenance: "default".into(),
+    })
+}
+
+pub(crate) fn resolve_default_help_text(field: &FieldSpec, redacted: &str) -> Option<String> {
+    if field.secret || field.type_spec.is_secret() {
+        return field.default_display.map(|_| redacted.to_owned());
+    }
+    if let Some(eval) = field.default_value {
+        if let Some(node) = eval() {
+            return Some(format_node_for_help(&node));
+        }
+        if field.type_spec.is_optional() {
+            return None;
+        }
+    }
+    let def = field.default_display?;
+    if field.type_spec.is_optional() && def == "default" {
+        return None;
+    }
+    Some(format_default_display(def, &field.type_spec))
+}
+
+fn format_node_for_help(node: &Node) -> String {
+    match node {
+        Node::Scalar(Scalar::String(s)) => s.clone(),
+        Node::Scalar(Scalar::OsString(s)) => s.to_string_lossy().into_owned(),
+        Node::Scalar(Scalar::Int(v)) => v.to_string(),
+        Node::Scalar(Scalar::Uint(v)) => v.to_string(),
+        Node::Scalar(Scalar::Float(v)) => v.to_string(),
+        Node::Scalar(Scalar::Bool(b)) => b.to_string(),
+        Node::Scalar(Scalar::Null) => "null".to_owned(),
+        Node::Typed { value, .. } => value.clone(),
+        Node::List(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .map(|e| format_node_for_help(&e.node))
+                .collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Node::Table(map) if map.is_empty() => "{}".to_owned(),
+        Node::Table(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{k} = {}", format_node_for_help(&v.node)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+fn format_toml_inline_table(children: &[(String, RenderedEntry)]) -> String {
+    let parts: Vec<String> = children
+        .iter()
+        .map(|(k, e)| {
+            let key = format_toml_key(k);
+            let val = match &e.node {
+                RenderedNode::Value(v) => format_toml_value(v),
+                RenderedNode::List(items) => format_toml_list(items),
+                RenderedNode::Table(nested) => format_toml_inline_table(nested),
+            };
+            format!("{key} = {val}")
+        })
+        .collect();
+    format!("{{ {} }}", parts.join(", "))
+}
+
 fn try_parse_default_value(display: &str, ty: &TypeSpec) -> Option<RenderedValue> {
     match ty.unwrap_wrappers() {
         TypeSpec::Bool if display == "default" => Some(RenderedValue::Bool(false)),
@@ -1385,38 +1466,31 @@ fn emit_default_toml_scope(
         }
         let k = format_toml_key(field.name);
         let env_hint = default_env_hint(field, opts.env_prefix, opts.scope_no_env);
-        let is_secret = field.secret || field.type_spec.is_secret();
-        if let Some(def) = field.default_display {
-            if is_secret {
-                let rendered = format_toml_value(&RenderedValue::String(opts.redacted.to_owned()));
-                match env_hint {
-                    Some(env) => {
-                        let _ = writeln!(out, "{comment_pfx}{k} = {rendered}  # env: {env}");
-                    }
-                    None => {
-                        let _ = writeln!(out, "{comment_pfx}{k} = {rendered}");
-                    }
+        if let Some(rendered_entry) = resolve_default_entry(field, opts.redacted) {
+            let rendered = match &rendered_entry.node {
+                RenderedNode::Value(val) => format_toml_value(val),
+                RenderedNode::List(items) => format_toml_list(items),
+                RenderedNode::Table(children) => format_toml_inline_table(children),
+            };
+            match env_hint {
+                Some(env) => {
+                    let _ = writeln!(out, "{comment_pfx}{k} = {rendered}  # env: {env}");
                 }
-            } else if let Some(val) = try_parse_default_value(def, &field.type_spec) {
-                let rendered = format_toml_value(&val);
-                match env_hint {
-                    Some(env) => {
-                        let _ = writeln!(out, "{comment_pfx}{k} = {rendered}  # env: {env}");
-                    }
-                    None => {
-                        let _ = writeln!(out, "{comment_pfx}{k} = {rendered}");
-                    }
+                None => {
+                    let _ = writeln!(out, "{comment_pfx}{k} = {rendered}");
                 }
-            } else {
-                let ty = field.type_spec.label();
-                let clean_def = sanitize_comment_line(def);
-                match env_hint {
-                    Some(env) => {
-                        let _ = writeln!(out, "# {k} = <{ty}>  # default: {clean_def}, env: {env}");
-                    }
-                    None => {
-                        let _ = writeln!(out, "# {k} = <{ty}>  # default: {clean_def}");
-                    }
+            }
+        } else if let Some(def) = field.default_display
+            && !(field.type_spec.is_optional() && def == "default")
+        {
+            let ty = field.type_spec.label();
+            let clean_def = sanitize_comment_line(def);
+            match env_hint {
+                Some(env) => {
+                    let _ = writeln!(out, "# {k} = <{ty}>  # default: {clean_def}, env: {env}");
+                }
+                None => {
+                    let _ = writeln!(out, "# {k} = <{ty}>  # default: {clean_def}");
                 }
             }
         } else {
@@ -1541,21 +1615,8 @@ fn build_default_json_scope(
                     provenance: "default".into(),
                 },
             ));
-        } else if allows && let Some(def) = field.default_display {
-            let val = if field.secret || field.type_spec.is_secret() {
-                Some(RenderedValue::String(redacted.to_owned()))
-            } else {
-                try_parse_default_value(def, &field.type_spec)
-            };
-            if let Some(val) = val {
-                items.push((
-                    field.name.to_owned(),
-                    RenderedEntry {
-                        node: RenderedNode::Value(val),
-                        provenance: "default".into(),
-                    },
-                ));
-            }
+        } else if allows && let Some(rendered) = resolve_default_entry(field, redacted) {
+            items.push((field.name.to_owned(), rendered));
         }
     }
     for sub in subcommands {

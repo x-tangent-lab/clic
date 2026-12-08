@@ -1016,6 +1016,9 @@ impl TypeSpec {
 /// Full typed parser and validator callback stored on [`FieldSpec::validator`].
 pub type FieldValidator = fn(&crate::tree::Entry) -> Result<(), String>;
 
+/// Evaluated default-value producer stored on [`FieldSpec::default_value`].
+pub type DefaultValueFn = fn() -> Option<crate::tree::Node>;
+
 /// Complete specification of one field on a struct or subcommand.
 #[derive(Debug, Clone, Copy)]
 pub struct FieldSpec {
@@ -1029,6 +1032,8 @@ pub struct FieldSpec {
     pub type_spec: TypeSpec,
     pub required: bool,
     pub default_display: Option<&'static str>,
+    /// Optional lazy evaluator producing the typed default value as a [`Node`](crate::tree::Node).
+    pub default_value: Option<DefaultValueFn>,
     pub positional: bool,
     pub variadic: bool,
     pub countable: bool,
@@ -1107,6 +1112,7 @@ impl FieldSpec {
         type_spec: TypeSpec::String,
         required: false,
         default_display: None,
+        default_value: None,
         positional: false,
         variadic: false,
         countable: false,

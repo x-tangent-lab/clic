@@ -106,8 +106,9 @@ impl Origin {
     }
 
     /// Origin representing a schema default value (used for validating default
-    /// values against declarative constraints).
-    pub(crate) fn default_origin() -> Rc<Self> {
+    /// values against declarative constraints and rendering evaluated defaults).
+    #[doc(hidden)]
+    pub fn default_origin() -> Rc<Self> {
         Rc::new(Self {
             kind: SourceKind::Default,
             name: "default".to_owned(),
