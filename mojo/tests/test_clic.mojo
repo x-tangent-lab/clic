@@ -661,11 +661,17 @@ def test_value_enums_and_unbounded_subcommands() raises:
 
 
 def test_ordered_and_exit_helpers() raises:
-    assert_equal(exit_exited(-5), 0)
+    assert_equal(exit_exited(-5), 255)
+    assert_equal(exit_exited(-1), 255)
+    assert_equal(exit_exited(0), 0)
     assert_equal(exit_exited(42), 42)
+    assert_equal(exit_exited(255), 255)
     assert_equal(exit_exited(300), 255)
     assert_equal(exit_signaled(2), 130)
     assert_equal(exit_signaled(9), 137)
+    assert_equal(exit_signaled(0), 255)
+    assert_equal(exit_signaled(-9), 255)
+    assert_equal(exit_signaled(200), 255)
 
     var mapping = Map[Int]()
     mapping.set("web", 1)
@@ -1097,6 +1103,61 @@ def test_kebab_case_matches_shared_corpus() raises:
     assert_equal(u_res.value.token.value.expose(), "sëcret-🔑")
 
 
+struct RestrictedFlat(ClicSubcommand, Copyable, Defaultable, Deinitable):
+    var hidden_from_cli: Opt[String, default = Optional[String]("init")]
+    var exposed: Opt[String, cli=True, default = Optional[String]("ok")]
+
+    def __init__(out self):
+        self.hidden_from_cli = Opt[String, default = Optional[String]("init")]()
+        self.exposed = Opt[String, cli=True, default = Optional[String]("ok")]()
+
+    @staticmethod
+    def clic_subcommand() -> SubcommandInfo:
+        return SubcommandInfo(no_cli=True)
+
+
+struct ParityMojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
+    var big: Opt[UInt64, default = Optional[UInt64](UInt64(18446744073709551615))]
+    var inner: Flatten[RestrictedFlat]
+
+    def __init__(out self):
+        self.big = Opt[
+            UInt64, default = Optional[UInt64](UInt64(18446744073709551615))
+        ]()
+        self.inner = Flatten[RestrictedFlat]()
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="mparity")
+
+
+def test_mojo_uint64_max_and_flattened_no_cli() raises:
+    # 1. `UInt64` above `i64::MAX` parses via CLI and default cleanly.
+    var def_res = clic.parse_from[ParityMojoApp](List[String]())
+    assert_true(def_res.is_run())
+    assert_equal(def_res.value.big.value, UInt64(18446744073709551615))
+    assert_equal(def_res.value.inner.value.hidden_from_cli.value, "init")
+    assert_equal(def_res.value.inner.value.exposed.value, "ok")
+
+    var cli_args = List[String]()
+    cli_args.append("--big")
+    cli_args.append("18446744073709551610")
+    cli_args.append("--exposed")
+    cli_args.append("yes")
+    var cli_res = clic.parse_from[ParityMojoApp](cli_args)
+    assert_true(cli_res.is_run())
+    assert_equal(cli_res.value.big.value, UInt64(18446744073709551610))
+    assert_equal(cli_res.value.inner.value.exposed.value, "yes")
+
+    # 2. Flattening a `no_cli=True` struct keeps non-opt-in fields off the CLI.
+    var bad_args = List[String]()
+    bad_args.append("--hidden-from-cli")
+    bad_args.append("nope")
+    var bad_res = clic.parse_from[ParityMojoApp](bad_args)
+    assert_true(bad_res.is_err())
+    assert_equal(bad_res.err.kind, "usage")
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -1107,4 +1168,5 @@ def main() raises:
     test_process_entrypoint_and_readme_example()
     test_source_controls_and_remaps()
     test_kebab_case_matches_shared_corpus()
-    print("all 9 full-parity mojo clic test suites passed")
+    test_mojo_uint64_max_and_flattened_no_cli()
+    print("all 10 full-parity mojo clic test suites passed")
