@@ -7,7 +7,7 @@ Zero-dependency Mojo bindings for `clic` driven by compile-time struct reflectio
 - **One schema (`@fieldwise_init struct`):** root options, nested structs, `Map[V]` named collections, variadic `Tup[*Ts]` tuples, unit and payload `ValueEnum[*Variants]`, positionals, unbounded variadic `Subcommand[*Variants]`, defaults, declarative bounds, custom `validate` callbacks, and docs live in one reflected Mojo struct.
 - **Full Rust parity:** shares `clic`'s exact layering engine, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`/`LogLevel`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), CLI argument remapping (`Remap`), `Meta` / `MetaFlag` prefixing/renames/disables, `overrides="bare"|"both"`, custom `FormatSpec`, custom `PrompterSpec`, live re-prompting custom validators, typed `ClicError`, and direct `clic.validate(cli)`.
 
-**Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts.
+For the layer precedence order and discovered config file locations, see [`src/run.rs`](../src/run.rs).
 
 ## Examples
 

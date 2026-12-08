@@ -198,8 +198,8 @@ pub fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Erro
     Ok(node)
 }
 
-/// Pure, testable config file auto-discovery in exact precedence order
-/// (lowest → highest): `system` → `user` → `walk_up` → `local`.
+/// Pure, testable config file auto-discovery following the precedence order
+/// documented in [`crate::run`].
 ///
 /// Missing files are skipped; if multiple registered extensions exist for the
 /// same stem in one directory, returns an error rather than guessing.

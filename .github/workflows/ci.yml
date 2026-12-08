@@ -31,6 +31,16 @@ jobs:
       - name: Install the toolchain that rust-toolchain.toml names
         run: rustup toolchain install
 
+      - name: Check workspace and binding versions match
+        run: |
+          python3 -c '
+          import tomllib
+          ws = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          py = tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"]
+          lock = next(p["version"] for p in tomllib.load(open("python/uv.lock", "rb"))["package"] if p["name"] == "clic")
+          assert ws == py == lock, f"version mismatch: Cargo.toml={ws}, pyproject.toml={py}, uv.lock={lock}"
+          '
+
       - name: Check the format
         run: cargo fmt --check
 
