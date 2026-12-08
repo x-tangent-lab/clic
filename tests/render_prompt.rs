@@ -1958,3 +1958,282 @@ fn print_config_sanitizes_control_chars_and_handles_extreme_and_non_finite_float
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(all(
+    feature = "toml",
+    feature = "json",
+    feature = "interactive",
+    feature = "completions"
+))]
+#[test]
+fn readme_shell_transcripts_match_actual_output() {
+    use clic::{Color, Verbosity};
+
+    // Exact structs from `README.md`.
+    #[derive(Debug, PartialEq, Clic)]
+    struct Route {
+        target: String,
+        tls: bool,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Command {
+        /// Run the server
+        Serve {
+            /// Port to bind (`min`/`max` declarative bounds + short flag + default)
+            #[clic(short = 'p', default = 8080, min = 1, max = 65535)]
+            port: u16,
+            /// Named routes merged recursively across config, env, and dotted CLI flags
+            #[clic(default)]
+            routes: BTreeMap<String, Route>,
+            /// Explicit route order for `clic::ordered`
+            order: Option<Vec<String>>,
+        },
+        /// Check status (unit subcommand)
+        Status,
+    }
+
+    /// Example service CLI.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "svc", version = "1.0.0")]
+    struct Cli {
+        #[clic(flatten)]
+        verbosity: Verbosity,
+        #[clic(flatten)]
+        color: Color,
+        #[clic(env = "API_TOKEN")]
+        token: Secret<String>,
+        #[clic(subcommand)]
+        cmd: Command,
+    }
+
+    fn must_be_even(n: &u16) -> Result<(), String> {
+        if n.is_multiple_of(2) {
+            Ok(())
+        } else {
+            Err(format!("{n} must be even"))
+        }
+    }
+
+    /// Interactive wizard with validation and secret prompting.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "wiz", interactive)]
+    struct Wizard {
+        /// Worker count (`min`/`max` + custom validator)
+        #[clic(min = 2, max = 16, validate = must_be_even)]
+        workers: u16,
+        /// Access secret (prompted with echo disabled on a terminal)
+        secret: Secret<String>,
+        /// Mutually exclusive options (`conflicts_with`)
+        #[clic(conflicts_with = "beta")]
+        alpha: Option<String>,
+        beta: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "tool", version = "1.0.0", meta(prefix, unset = "clear"))]
+    struct Tool {
+        /// User-defined `--interactive` flag
+        interactive: bool,
+        /// User-defined `--unset` field
+        unset: Option<String>,
+        /// Redacted automatically in `--clic-print-config`
+        #[clic(env = "TOOL_KEY")]
+        key: Secret<String>,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "kv", overrides = "bare")]
+    struct BareTool {
+        #[clic(default = 8080)]
+        port: u16,
+        unset: Option<String>,
+    }
+
+    // Parse all ```text fenced blocks from README.md.
+    let readme = include_str!("../README.md");
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut rest = readme;
+    while let Some(start) = rest.find("```text\n") {
+        let after = &rest[start + "```text\n".len()..];
+        let end = after.find("\n```").expect("unclosed ```text block");
+        blocks.push(&after[..end]);
+        rest = &after[end + "\n```".len()..];
+    }
+    assert_eq!(blocks.len(), 6, "expected 6 ```text blocks in README.md");
+
+    // Block 0: `$ svc --help`
+    let Outcome::Exit { stdout: help, code } =
+        Cli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    assert_eq!(code, exit::OK);
+    let expected_help = blocks[0]
+        .strip_prefix("$ svc --help\n")
+        .expect("block 0 header");
+    assert_eq!(
+        help.trim_end_matches('\n'),
+        expected_help,
+        "block 0 (--help)"
+    );
+
+    // Block 1: `$ svc --print-default-config`
+    let Outcome::Exit { stdout: tpl, code } =
+        Cli::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected print-default-config Exit");
+    };
+    assert_eq!(code, exit::OK);
+    let expected_tpl = blocks[1]
+        .strip_prefix("$ svc --print-default-config\n")
+        .expect("block 1 header");
+    assert_eq!(
+        tpl.trim_end_matches('\n'),
+        expected_tpl,
+        "block 1 (--print-default-config)"
+    );
+
+    // Block 2: `$ ... svc -c base.toml -vv --color always --print-config serve ...`
+    let dir = temp_dir("readme-svc");
+    let base = dir.join("base.toml");
+    fs::write(
+        &base,
+        "[serve]\nport = 7000\norder = [\"api\", \"web\"]\n\
+         [serve.routes.web]\ntarget = \"127.0.0.1:80\"\n\
+         [serve.routes.old]\ntarget = \"127.0.0.1:1\"\n",
+    )
+    .unwrap();
+    let Outcome::Exit { stdout: pc, code } = Cli::parse_with(
+        [
+            "-c",
+            "base.toml",
+            "-vv",
+            "--color",
+            "always",
+            "--print-config",
+            "serve",
+            "--routes.web.tls=true",
+            "--unset",
+            "routes.old",
+        ],
+        [
+            ("API_TOKEN", "top-secret"),
+            ("SVC_SERVE__ROUTES__API__TARGET", "127.0.0.1:9000"),
+        ],
+        ParseOptions::new().with_cwd(&dir),
+    )
+    .unwrap() else {
+        panic!("expected print-config Exit");
+    };
+    assert_eq!(code, exit::OK);
+    let norm_pc = pc.replace(&format!("{}/", dir.display()), "");
+    let expected_pc = blocks[2]
+        .split_once("--unset routes.old\n")
+        .expect("block 2 header")
+        .1;
+    assert_eq!(
+        norm_pc.trim_end_matches('\n'),
+        expected_pc,
+        "block 2 (--print-config)"
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // Block 3: `$ svc serve --prot 80`
+    let err = Cli::parse_from(["serve", "--prot", "80"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(err.exit_code(), exit::USAGE);
+    let actual_typo = format!(
+        "error: {err}\n# exit code: {} (`clic::exit::USAGE`)",
+        err.exit_code()
+    );
+    let expected_typo = blocks[3]
+        .strip_prefix("$ svc serve --prot 80\n")
+        .expect("block 3 header");
+    assert_eq!(actual_typo, expected_typo, "block 3 (typo)");
+
+    // Block 4: interactive `$ wiz` transcript + `$ CI=true wiz --workers 17 --alpha a --beta b`
+    let (wiz_mock, wiz_log) = MockPrompter::new([Some("99"), Some("4"), Some("s3cr3t")]);
+    let Outcome::Run(wiz_parsed) = Wizard::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(wiz_mock),
+    )
+    .unwrap() else {
+        panic!("expected wiz Run");
+    };
+    assert_eq!(wiz_parsed.value.workers, 4);
+    assert_eq!(wiz_parsed.value.secret.expose(), "s3cr3t");
+    {
+        let log = wiz_log.lock().unwrap();
+        let interactive_block = blocks[4]
+            .split_once("\n\n$ CI=true")
+            .expect("block 4 interactive section")
+            .0
+            .strip_prefix("$ wiz\n")
+            .expect("block 4 wiz header");
+        let expected_interactive = format!(
+            "{}99\n  ! {}\n{}4\n{}",
+            log.prompts[0].0,
+            log.errors[0],
+            log.prompts[1].0,
+            log.prompts[2].0.trim_end(),
+        );
+        assert_eq!(
+            interactive_block, expected_interactive,
+            "block 4 (interactive wiz)"
+        );
+        assert!(log.prompts[2].1, "secret prompt must disable echo");
+    }
+
+    let wiz_err = Wizard::parse_from(
+        ["--workers", "17", "--alpha", "a", "--beta", "b"],
+        [("CI", "true")],
+    )
+    .unwrap_err();
+    assert_eq!(wiz_err.exit_code(), exit::ERROR);
+    let actual_wiz = format!(
+        "error: {wiz_err}\n# exit code: {} (`clic::exit::ERROR`)",
+        wiz_err.exit_code()
+    );
+    let expected_wiz = blocks[4]
+        .split_once("$ CI=true wiz --workers 17 --alpha a --beta b\n")
+        .expect("block 4 CI header")
+        .1;
+    assert_eq!(actual_wiz, expected_wiz, "block 4 (CI wiz)");
+
+    // Block 5: `tool --interactive --unset draft --clic-print-config` + `kv ...`
+    let Outcome::Exit {
+        stdout: tool_pc,
+        code,
+    } = Tool::parse_from(
+        ["--interactive", "--unset", "draft", "--clic-print-config"],
+        [("TOOL_KEY", "raw-secret")],
+    )
+    .unwrap()
+    else {
+        panic!("expected tool Exit");
+    };
+    assert_eq!(code, exit::OK);
+    let (tool_part, kv_part) = blocks[5]
+        .split_once("\n\n$ kv ")
+        .expect("block 5 kv command");
+    let expected_tool = tool_part
+        .strip_prefix(
+            "$ TOOL_KEY=raw-secret tool --interactive --unset draft --clic-print-config\n",
+        )
+        .expect("block 5 tool header");
+    assert_eq!(
+        tool_pc.trim_end_matches('\n'),
+        expected_tool,
+        "block 5 (tool)"
+    );
+
+    let kv_args: Vec<&str> = kv_part.lines().next().unwrap().split_whitespace().collect();
+    let Outcome::Run(kv_parsed) =
+        BareTool::parse_from(kv_args, Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected kv Run");
+    };
+    assert_eq!(kv_parsed.value.port, 8080);
+    assert_eq!(kv_parsed.value.unset.as_deref(), Some("foo"));
+}

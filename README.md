@@ -153,7 +153,7 @@ Options:
   -q, --quiet                   Suppress normal output [default: false; env: SVC_QUIET; --no-quiet]
       --verbosity <enum>        Explicit log level (quiet, error, warn, info, debug, trace) [default: warn; env: SVC_VERBOSITY; possible values: quiet, error, warn, info, debug, trace]
       --color <enum>            When to colorize output (auto, always, never) [default: auto; env: SVC_COLOR; possible values: auto, always, never]
-      token <secret>            [required; env: API_TOKEN; config/env/prompt only]
+      token <secret>           [required; env: API_TOKEN; config/env/prompt only]
 
 Built-in options:
   -h, --help                    Print help
@@ -199,7 +199,7 @@ $ API_TOKEN=top-secret SVC_SERVE__ROUTES__API__TARGET=127.0.0.1:9000 \
 #   - base.toml
 # Active subcommand: serve
 quiet = false  # default
-verbosity = "warn"  # default
+verbosity = "debug"  # from cli -v
 color = "always"  # from cli --color always
 token = "<redacted>"  # from env API_TOKEN
 
@@ -209,6 +209,7 @@ order = ["api", "web"]  # from base.toml:3
 
 [serve.routes.api]
 target = "127.0.0.1:9000"  # from env SVC_SERVE__ROUTES__API__TARGET
+tls = false  # default
 
 [serve.routes.web]
 target = "127.0.0.1:80"  # from base.toml:5
@@ -284,10 +285,10 @@ Worker count (`min`/`max` + custom validator): 4
 Access secret (prompted with echo disabled on a terminal):
 
 $ CI=true wiz --workers 17 --alpha a --beta b
-error: `--workers 17`: `workers`: value 17 must be at most 16
+error: `--alpha a`: `alpha`: `alpha` cannot be used together with `beta`
+`--workers 17`: `workers`: value 17 must be at most 16
 `--workers 17`: `workers`: 17 must be even
 `secret`: missing field `secret`
-`--alpha a`: `alpha`: `alpha` cannot be used together with `beta`
 # exit code: 1 (`clic::exit::ERROR`)
 ```
 
@@ -351,7 +352,7 @@ interactive = true  # from cli --interactive
 unset = "draft"  # from cli --unset draft
 key = "<redacted>"  # from env TOOL_KEY
 
-$ kv --unset port port=9000 unset=foo
+$ kv port=9000 --unset port unset=foo
 ```
 
 ### Source disabling (`no_cli` / `no_config` / `no_env`) and CLI argument remapping (`remap(...)`)
