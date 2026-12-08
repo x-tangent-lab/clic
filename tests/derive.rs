@@ -2022,7 +2022,14 @@ fn main() {}
 
     // Pre-build dependencies once so each fixture check only compiles its bin.
     let prebuild = Command::new(cargo)
-        .args(["check", "--offline", "--lib", "--manifest-path"])
+        .env("CARGO_TERM_COLOR", "never")
+        .args([
+            "check",
+            "--offline",
+            "--color=never",
+            "--lib",
+            "--manifest-path",
+        ])
         .arg(dir.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&target_dir)
@@ -2036,9 +2043,11 @@ fn main() {}
 
     for &(name, _, derive_line, expected_line, expected_substr) in cases {
         let out = Command::new(cargo)
+            .env("CARGO_TERM_COLOR", "never")
             .args([
                 "check",
                 "--offline",
+                "--color=never",
                 "--message-format=short",
                 "--bin",
                 name,
