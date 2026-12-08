@@ -32,57 +32,16 @@
 
 A CLI is defined by standard Rust `struct`s and `enum`s annotated with `#[derive(Clic)]`. Doc comments (`///`) become help text, prompt labels, and comments in generated config templates.
 
-### 2.1 Root command & metadata
+### 2.1 Root command, fields & attributes
 
-The root `struct` declares command-level metadata via `#[clic(...)]`:
+The complete naming conventions table and container, field, and variant `#[clic(...)]` attribute reference live in one place: the `#[derive(Clic)]` rustdoc in `src/lib.rs`. Key schema invariants enforced across Rust and the FFI bindings:
 
-| Attribute | Purpose | Default |
-|---|---|---|
-| `name = "..."` | Command name shown in usage, help, completions, and default config paths | `CARGO_BIN_NAME`, then `CARGO_PKG_NAME` (or struct name in kebab-case) |
-| `version = "..."` / `version` | Enables `-V` / `--version`; bare `version` reads `CARGO_PKG_VERSION` | Disabled unless set |
-| `about = "..."` | Command summary (falls back to struct `///` doc) | Struct doc comment |
-| `env_prefix = "APP"` / `no_env` | Environment variable prefix (`APP_*`), or disable automatic `<PREFIX>_*` binding by default while allowing per-field `env` / `env = "VAR"` opt-ins | Uppercase snake_case of `name` |
-| `no_cli` | Disables CLI arguments by default for the scope (and its descendants) while allowing per-field `cli` / `cli_only` / `allow_cli` opt-ins or `remap(...)` aliases | Off |
-| `no_config` | Disables config files by default while allowing per-field `config` / `config_only` opt-ins; when no field in the command accepts config files, `-c`/`--config`, `--no-config`, `<PREFIX>_CONFIG`, and `--print-default-config` are disabled automatically (freeing `-c`/`--config` for user fields) and combining with `discover(...)` fails at compile time | Off |
-| `remap("from" => "to", short = 'x', exclusive)` | Repeatable CLI argument remapping rule (concrete leaves, concrete prefixes, dynamic `BTreeMap` captures `*`, and reordered `{1}`..=`{8}` captures) with compile-time trie collision checking; `exclusive` rejects the canonical CLI path with a hint | None |
-| `strict_env` | Turns unknown `<PREFIX>_*` env var warnings into hard errors | Off (warnings by default) |
-| `discover(...)` | Opt-in config file auto-discovery layers (`system`, `user`, `local`, `walk_up`) | None (explicit `--config` only) |
-| `config_name = "app"` | Filename stem used by `local` / `walk_up` discovery (checks enabled extensions) | `<name>` |
-| `interactive` | Prompts on a TTY for any missing required fields (still respects `CI` and `--no-interactive`) | Off (enabled on demand via `--interactive` or per-field `prompt`) |
-| `overrides = "flag" \| "bare" \| "both"` | Controls CLI syntax for user fields: POSIX `--flag` / `--a.b=v` (`"flag"`), bare `key=value` / `a.b=value` with `--...` reserved exclusively for built-in meta-flags (`"bare"`), or both (`"both"`) | `"flag"` |
-| `meta(...)` | Configures built-in meta-flags: `prefix` / `prefix = "..."` (bare `prefix` uses `"clic"`), individual renames (`help`, `version`, `config`, `no_config`, `unset`, `interactive`, `no_interactive`, `print_config`, `print_default_config`, `completions = "..."`), individual disables (`<flag> = false`), and short-flag disables (`short_help = false`, `short_version = false`, `short_config = false`) | Unprefixed defaults enabled when their feature is enabled |
+- **Canonical surface mapping:** Every field has one name per surface (snake_case config key, kebab-case CLI flag, `<PREFIX>_*` env var with `__` nesting).
+- **Defaults on nested structs:** `#[clic(default)]` and `#[clic(default = ...)]` apply to value fields, not nested `#[derive(Clic)]` struct fields (rejected at compile time). Defaults belong on the nested struct's own fields: an all-defaulted nested struct is optional automatically and expands as a table in `--print-config`, while an optional group with required fields uses `Option<T>`.
+- **Source controls:** `no_cli`, `no_config`, and `no_env` apply at root, subcommand, nested-struct, or field scope; per-field `cli`, `config`, and `env` opt back in, and individual field disables combine freely and apply recursively. When root `no_config` has no opted-in fields, `-c`/`--config`, `--no-config`, `<PREFIX>_CONFIG`, and `--print-default-config` are disabled automatically and `discover(...)` is rejected at compile time.
+- **Validation:** Declarative bounds (`min`, `max`, `non_empty`), cross-field relations (`conflicts_with`, `requires`), and custom validators `fn(&T) -> Result<(), E>` where `E: ToString` run after merging (and per-field during prompting) and also via `T::validate(&self)`.
 
-### 2.2 Fields & naming conventions
-
-Every struct field has one canonical name per surface:
-
-| Rust field | Config key (TOML / JSON / YAML) | CLI flag | Env var (with prefix `APP`) |
-|---|---|---|---|
-| `read_timeout` | `read_timeout` | `--read-timeout` | `APP_READ_TIMEOUT` |
-| `server.read_timeout` | `server.read_timeout` | `--server.read-timeout` | `APP_SERVER__READ_TIMEOUT` |
-| `forwards["web"].to` | `forwards.web.to` | `--forwards.web.to` | `APP_FORWARDS__WEB__TO` |
-
-Field-level `#[clic(...)]` attributes:
-
-| Attribute | Purpose |
-|---|---|
-| `short = 'p'` | Single-character short flag (`-p`). Checked for collisions at compile time. |
-| `long = "name"` | Override CLI long flag name. |
-| `positional` | Accepts value positionally on the CLI (still readable from config files, env, and prompts unless restricted). A trailing `Vec<T>` positional collects remaining positionals. |
-| `subcommand` | Marks a field whose type is a subcommand `enum` (may be `Option<Cmd>` if running without a subcommand is allowed). |
-| `flatten` | Lifts a nested `#[derive(Clic)]` struct's fields (such as a standard option pack) into the parent's CLI, config, and env scope, preserving declaration order. |
-| `count` | Countable flag (`-v`, `-vvv` -> `1`, `3`), implicitly defaulting to `0`. |
-| `default` / `default = <expr>` | Default value used if no layer sets the field (`bool`, `Option<T>`, all-defaulted nested structs, and option packs have implicit defaults). Shown in `--help`, prompts, and `--print-default-config`. |
-| `cli` / `config` / `env` / `env = "CUSTOM_VAR"` | Opt a field back into CLI, config files, or automatic `<PREFIX>_*` env binding under an enclosing `no_cli`/`no_config`/`no_env`, or bind an explicit custom env var. |
-| `prompt` / `prompt = "Label"` / `no_prompt` | Opt a specific field into interactive prompting when missing (with optional custom label), or exclude a field from `--interactive`. |
-| `cli_only` / `config_only` / `env_only` / `no_cli` / `no_config` / `no_env` | Restrict which sources may supply this field (individual disables combine freely in any order and are enforced recursively into nested structs, maps, lists, and tuples). |
-| `allow_cli` | Permits a `clic::Secret<T>` field to be passed on the CLI (disallowed by default). |
-| `min = ...` / `max = ...` / `non_empty` | Built-in declarative constraints, shown in `--help` and checked during prompting too. |
-| `validate = path::to::fn` | Custom validator `fn(&T) -> Result<(), String>` run after merging (and per-field during prompting). |
-| `conflicts_with = "other"` / `requires = "other"` | Cross-field constraints checked on the final merged tree. |
-| `hidden` | Hides the option from `--help` and completions (still accepted). |
-
-### 2.3 Subcommands & shared config files
+### 2.2 Subcommands & shared config files
 
 A subcommand `enum` derives `Clic`:
 
@@ -92,7 +51,7 @@ A subcommand `enum` derives `Clic`:
 - **Shared config files & env:** When running `mytool check`, sections/env vars belonging to *other known subcommands* (e.g. `serve` in config or `MYTOOL_SERVE__LISTEN`) are recognized from the schema and silently ignored, while typos in config files error with suggestions and typos in env vars emit a warning (or error under `strict_env`).
 - **Compile-time conflict checks:** `#[derive(Clic)]` rejects duplicate short flags, duplicate long flags, global/subcommand flag name shadowing, built-in flag collisions, and multiple trailing variadic positionals at compile time.
 
-### 2.4 Supported types & format-agnostic tree
+### 2.3 Supported types & format-agnostic tree
 
 | Category | Types |
 |---|---|
@@ -105,7 +64,7 @@ A subcommand `enum` derives `Clic`:
 **Intermediate tree representation:** Every input source converts into one format-agnostic tree:
 - `Table(BTreeMap<String, Entry>)`
 - `List(Vec<Entry>)`
-- `Scalar(String | Int(i128) | Uint(u128) | Float(f64) | Bool(bool) | Null)`
+- `Scalar(String | OsString | Int(i128) | Uint(u128) | Float(f64) | Bool(bool) | Null)`
 - `Typed { value: String, parse_error: Option<String> }` (from CLI, env, or interactive prompts)
 
 **Strict shape rules (uniform across all formats):**
@@ -181,7 +140,7 @@ A subcommand `enum` derives `Clic`:
 
 - Runs only when prompting is active (`#[clic(interactive)]`, `#[clic(prompt)]`, or `--interactive`) **and** the session is interactive (`stdin` and `stderr` are TTYs via `std::io::IsTerminal`, `CI` is unset/empty, and `--no-interactive` was not passed).
 - Prompts print to `stderr`; answers read from `stdin` (keeping `stdout` clean for piping such as `mytool --interactive --print-config > mytool.toml`).
-- Supports scalars, `bool`, enums/subcommands (numbered or by name, reloading subcommand env vars before prompting), `clic::Secret<T>` (no-echo terminal input via `stty -echo` on Unix; returns an explicit `Unsupported` I/O error rather than echoing plaintext if echo cannot be disabled), and simple `Vec<T>`. Re-prompts on parse, constraint, and custom `validate` errors; EOF/Ctrl-C returns `ErrorKind::Cancelled`. Complex `BTreeMap<String, Struct>` tables stay config/CLI-only.
+- Supports scalars, `bool`, enums/subcommands (numbered or by name, reloading subcommand env vars before prompting), `clic::Secret<T>` (no-echo terminal input via POSIX `termios` + `sigaction` on Linux/macOS with `stty` fallback on other Unix targets, returning an explicit `Unsupported` I/O error rather than echoing plaintext if echo cannot be disabled), and simple `Vec<T>`. Re-prompts on parse, constraint, and custom `validate` errors; EOF and Ctrl-C (`SIGINT`) restore terminal state and return `ErrorKind::Cancelled`. Complex `BTreeMap<String, Struct>` tables stay config/CLI-only.
 - Injectable `clic::Prompter` trait (`TerminalPrompter` for `parse()`, `NoPrompt` for `parse_from()`, custom prompter for tests or third-party TUIs via `parse_with()`).
 
 ---
@@ -235,20 +194,22 @@ A subcommand `enum` derives `Clic`:
 
 ## 5. Workspace, Files & Feature Layout
 
-Two-crate workspace presenting one public library (`clic`):
+Three-crate workspace presenting one core Rust library (`clic`), its internal proc-macro crate (`clic-derive`), its C-ABI bridge (`clic-ffi`), and native Python/Mojo bindings:
 
 - `clic` (root crate):
-  - `src/lib.rs`: public exports, `Parsed`, `Outcome`, `ordered`, and re-exported `#[derive(Clic)]`.
+  - `src/lib.rs`: public exports, `Parsed`, `Outcome`, `ordered`, and re-exported `#[derive(Clic)]` with the canonical naming and attribute reference.
   - `src/run.rs`: `Clic` trait (`parse`, `parse_details`, `parse_from`, `parse_with`), `ParseOptions`, and the unified layering pipeline.
   - `src/error.rs`: `Error`, `ErrorKind`, `Issue`, `Warning`, `suggest`, and `exit`.
   - `src/tree.rs`: format-agnostic origin-tracked tree (`Table`, `Entry`, `Node`, `Scalar`, `Origin`, `SourceKind`), merging, path formatting/parsing, and list-of-tables validation.
-  - `src/schema.rs`, `src/remap.rs`: runtime schema representation (`CommandSpec`, `FieldSpec`, `SubcommandSpec`, `RemapSpec`, `TypeSpec`, `VariantSpec`, `Constraint`, `SourceRule`, `Discover`, `OverrideSyntax`, `MetaConfig`), compile-time `assert_valid_spec`, and static/runtime remap expansion and trie collision checking.
+  - `src/schema.rs`, `src/remap.rs`: runtime schema representation (`CommandSpec`, `FieldSpec`, `SubcommandSpec`, `RemapSpec`, `TypeSpec`, `VariantSpec`, `Constraint`, `SourceRule`, `Discover`, `OverrideSyntax`, `MetaConfig`), compile-time `assert_valid_spec`, runtime `validate_command_spec`, and the unified `const fn` remap expansion and trie collision engine shared by both.
   - `src/value.rs`: `Value`, `Flatten`, `Subcommand`, `SubcommandField`, `CheckConstraints`, `ReadCtx`, built-in readers, `Path`, `Written`, and `Secret<T>`.
   - `src/format/`: `ConfigFormat`, `FormatRegistry`, discovery, `toml.rs`, zero-dep `json.rs`, and optional `yaml.rs`.
   - `src/cli.rs`, `src/env.rs`, `src/packs.rs`: hybrid CLI parser, env mapper, and standard option packs (`Verbosity`/`LogLevel`, `Color`, `Format`).
-  - `src/render.rs`, `src/prompt.rs`: `--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`, and `Prompter` / `TerminalPrompter`.
+  - `src/render.rs`, `src/prompt.rs`: `--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`, and `Prompter` / `TerminalPrompter` (with signal-safe Unix `termios` + `sigaction` handling).
   - `src/serde_bridge.rs`: optional `clic::Serde<T>` adapter behind feature `serde`.
 - `derive/` (`clic-derive`): zero-dependency `proc_macro` crate implementing `#[derive(Clic)]`.
+- `ffi/` (`clic-ffi`): zero-dependency C-ABI library exposing `clic`'s full pipeline to host languages.
+- `python/` and `mojo/`: native single-struct language bindings backed by `clic-ffi`.
 - Features: `derive` (default), `toml` (default), `json` (default), `interactive` (default), `completions` (default), `yaml` (opt-in), `serde` (opt-in).
 
 ---
@@ -257,3 +218,4 @@ Two-crate workspace presenting one public library (`clic`):
 
 - **1.0 unified CLI + config + env + prompt redesign (5 December 2026):** The owner approved replacing the `0.2` API with a single `#[derive(Clic)]` schema generating its own typed reader (no `serde` required by default) through a zero-dep internal `derive/` (`clic-derive`) crate; hybrid POSIX + dotted-override + `--unset` syntax plus opt-in `overrides = "bare" | "both"`; multi-format config files (TOML + zero-dep JSON + opt-in YAML + pluggable `ConfigFormat`); opt-in auto-discovery; unknown prefixed env vars as warnings (with opt-in `strict_env`); multi-error collection; unified `#[clic(meta(...))]` configuration (prefixing, individual renaming, and opt-outs); TTY-safe line-oriented prompting via `Prompter`; `Secret<T>`; standard option packs; and standardized exit codes.
 - **1.1 schema-level source controls & CLI argument remapping (6 December 2026):** The owner approved adding backwards-compatible schema-level `no_cli` / `no_config` / `no_env` defaults (on root commands, subcommands, and nested structs) with per-field `cli` / `config` / `env` opt-ins, freely combinable field disables (`no_cli`, `no_config`, `no_env`, `no_prompt`), automatic disabling of `-c`/`--config`/`--no-config`/`<PREFIX>_CONFIG`/`--print-default-config` when root `no_config` has no opted-in fields, and repeatable `#[clic(remap(...))]` rules (non-exclusive and `exclusive`, concrete, dynamic `BTreeMap` `*`, and reordered `{1}`..=`{8}` captures including merging into disjoint existing static namespaces) with 100% compile-time trie collision checking across Rust, `clic-ffi`, Python, and Mojo.
+- **1.1.1 review hardening (7 December 2026):** The owner approved forbidding `#[clic(default)]` / `#[clic(default = ...)]` on nested `#[derive(Clic)]` struct fields at compile time (defaults live on the nested struct's own fields, all-defaulted nested structs expand as tables in `--print-config`, and optional groups with required fields use `Option<T>`), replacing Unix `stty` subprocesses with a zero-dependency POSIX `termios` + `sigaction` guard so Ctrl-C restores terminal echo and returns `ErrorKind::Cancelled`, fixing `--flag=val.with.dot` CLI flag splitting, unifying compile-time and runtime remap validation onto a single `const fn` core, and deduplicating docs against `src/lib.rs`.

@@ -8,13 +8,7 @@
 - **Format-agnostic merge with provenance:** every source writes into one origin-tracked tree (`file:line`, `env VAR`, `cli ...`, `prompt`, `default`). Type checks, defaults, and cross-field constraints run once on the merged result and collect all errors together.
 - **Built-in standard CLI features:** `--help`, `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` (with provenance and secret redaction), `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, global/scope/field source controls (`no_cli`, `no_config`, `no_env` with per-field opt-ins), compile-time-checked CLI argument remapping (`#[clic(remap(...))]`), configurable `#[clic(meta(...))]` prefixing/renaming/opt-out, optional `#[clic(overrides = "bare" | "both")]` key=value syntax, and standardized `clic::exit` codes.
 
-**Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts.
-
-| Rust field | Config key | CLI flag | Env var (prefix `APP`) |
-|---|---|---|---|
-| `read_timeout` | `read_timeout` | `--read-timeout` | `APP_READ_TIMEOUT` |
-| `server.port` | `server.port` | `--server.port` | `APP_SERVER__PORT` |
-| `routes["api"].target` | `routes.api.target` | `--routes.api.target` | `APP_ROUTES__API__TARGET` |
+**Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts. For the full naming and `#[clic(...)]` attribute reference, see the `#[derive(Clic)]` rustdoc in [`src/lib.rs`](src/lib.rs).
 
 ## Quick start
 
@@ -399,7 +393,7 @@ struct Proxy {
     #[clic(default)]
     forwards: BTreeMap<String, Forward>,
     /// Existing static namespace sharing disjoint children with `other.{2}.{1}`
-    #[clic(default)]
+    /// (all-defaulted nested structs are optional automatically)
     other: Other,
     /// Combinable per-field source disables (env-only without CLI or config)
     #[clic(no_cli, no_config, default = "prod")]
