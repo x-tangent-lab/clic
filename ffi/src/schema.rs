@@ -6,9 +6,9 @@ use std::sync::{Mutex, OnceLock};
 
 use clic::__private::remap::{OwnedRemapSeg, parse_remap_pattern_owned};
 use clic::__private::schema::{
-    CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig,
-    OverrideSyntax, PromptMode, RemapSegment, RemapSpec, SourceRule, SubcommandSpec, TypeSpec,
-    VariantSpec, finalize_spec, type_has_config_opt_in, validate_command_spec,
+    CommandSpec, Constraint, DEFAULT_REDACTED, Discover, EnvBinding, EnvPrefix, FieldSpec,
+    MetaConfig, OverrideSyntax, PromptMode, RemapSegment, RemapSpec, SourceRule, SubcommandSpec,
+    TypeSpec, VariantSpec, finalize_spec, type_has_config_opt_in, validate_command_spec,
 };
 use clic::error::{Error, ErrorKind, Issue};
 use clic::packs::{Color, Format, LogLevel, Verbosity};
@@ -269,6 +269,9 @@ fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
     let interactive = opt_bool(table, "interactive")?.unwrap_or(false);
     let overrides = parse_overrides(opt_str(table, "overrides")?)?;
     let meta = parse_meta(table.get("meta"), interactive)?;
+    let redacted = opt_str(table, "redacted")?
+        .map(leak_str)
+        .unwrap_or(DEFAULT_REDACTED);
     let root = parse_scope(table, matches!(env_prefix, EnvPrefix::Disabled))?;
 
     let raw_spec = CommandSpec {
@@ -282,6 +285,7 @@ fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
         interactive,
         overrides,
         meta,
+        redacted,
         no_cli: root.no_cli,
         no_config: root.no_config,
         no_env: root.no_env,

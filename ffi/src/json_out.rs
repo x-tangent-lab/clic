@@ -3,6 +3,8 @@
 
 use std::fmt::Write as _;
 
+use clic::tree::push_quoted_string;
+
 /// Owned JSON value serialized back to language bindings.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonVal {
@@ -45,7 +47,7 @@ impl JsonVal {
                     out.push_str("null");
                 }
             }
-            Self::String(s) => write_json_string(out, s),
+            Self::String(s) => push_quoted_string(out, s),
             Self::Array(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
@@ -62,7 +64,7 @@ impl JsonVal {
                     if i > 0 {
                         out.push(',');
                     }
-                    write_json_string(out, k);
+                    push_quoted_string(out, k);
                     out.push(':');
                     v.write_to(out);
                 }
@@ -70,25 +72,4 @@ impl JsonVal {
             }
         }
     }
-}
-
-/// Appends `s` as an RFC 8259 double-quoted JSON string.
-pub fn write_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }

@@ -375,6 +375,11 @@ pub const MAX_REMAP_CAPTURES: usize = 8;
 /// Maximum number of dot-separated segments per remap pattern.
 pub const MAX_REMAP_SEGS: usize = 16;
 
+/// Default placeholder string used when redacting [`crate::Secret`] values in
+/// `--print-config`, `--print-default-config`, and `--help`, and rejected if
+/// loaded back into a secret field.
+pub const DEFAULT_REDACTED: &str = "<redacted>";
+
 /// Complete specification of a root CLI command.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CommandSpec {
@@ -388,6 +393,9 @@ pub struct CommandSpec {
     pub interactive: bool,
     pub overrides: OverrideSyntax,
     pub meta: MetaConfig,
+    /// Placeholder string used for redacted secrets in generated output and
+    /// rejected if loaded back into a secret field.
+    pub redacted: &'static str,
     /// When `true`, user CLI arguments are disabled by default unless opted back
     /// in per field (`#[clic(cli)]`, `#[clic(cli_only)]`, `#[clic(allow_cli)]`)
     /// or exposed via a remap.
@@ -1193,6 +1201,9 @@ pub const fn assert_valid_positionals(fields: &[FieldSpec]) {
 /// invalid `no_config` + `discover(...)` combinations, or colliding remaps.
 #[doc(hidden)]
 pub const fn assert_valid_spec(spec: &CommandSpec) {
+    if spec.redacted.is_empty() {
+        panic!("clic: `redacted` marker must not be empty");
+    }
     let has_version = spec.version.is_some();
     let has_discover = spec.discover.any();
     if spec.no_config && !spec.accepts_config() && has_discover {
@@ -1224,16 +1235,7 @@ pub const fn assert_valid_spec(spec: &CommandSpec) {
         depth: 0,
         parent: &ScopeChain::Empty,
     };
-    const_check_subcommands(
-        spec.subcommands,
-        spec.no_cli,
-        CanonPath::EMPTY,
-        &spec.meta,
-        has_version,
-        has_discover,
-        spec.overrides,
-        &root_chain,
-    );
+    const_check_subcommands(&root_ctx, &root_chain);
 }
 
 const fn const_check_builtin_uniqueness(meta: &MetaConfig, has_version: bool, has_discover: bool) {
@@ -1496,17 +1498,8 @@ const fn scope_has_field_name(fields: &[FieldSpec], name: &str) -> bool {
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-const fn const_check_subcommands(
-    subcommands: &'static [SubcommandSpec],
-    parent_no_cli: bool,
-    parent_canon: CanonPath,
-    meta: &MetaConfig,
-    has_version: bool,
-    has_discover: bool,
-    overrides: OverrideSyntax,
-    parents: &ScopeChain<'_>,
-) {
+const fn const_check_subcommands(parent: &ConstCheckCtx<'_>, next_chain: &ScopeChain<'_>) {
+    let subcommands = parent.subcommands;
     let mut i = 0;
     while i < subcommands.len() {
         let sub = &subcommands[i];
@@ -1519,8 +1512,8 @@ const fn const_check_subcommands(
             }
             j += 1;
         }
-        let sub_no_cli = parent_no_cli || sub.no_cli;
-        let sub_canon = parent_canon.push(sub.config_key);
+        let sub_no_cli = parent.no_cli || sub.no_cli;
+        let sub_canon = parent.scope_canon.push(sub.config_key);
         let sub_ctx = ConstCheckCtx {
             fields: sub.fields,
             subcommands: sub.subcommands,
@@ -1528,32 +1521,23 @@ const fn const_check_subcommands(
             no_cli: sub_no_cli,
             depth: sub_canon.len,
             scope_canon: sub_canon,
-            parents,
-            meta,
-            has_version,
-            has_discover,
-            overrides,
+            parents: next_chain,
+            meta: parent.meta,
+            has_version: parent.has_version,
+            has_discover: parent.has_discover,
+            overrides: parent.overrides,
         };
         const_check_scope(&sub_ctx);
         const_check_scope_remaps(&sub_ctx);
-        let next_chain = ScopeChain::Cons {
+        let child_chain = ScopeChain::Cons {
             fields: sub.fields,
             subcommands: sub.subcommands,
             remaps: sub.remaps,
             no_cli: sub_no_cli,
             depth: sub_canon.len,
-            parent: parents,
+            parent: next_chain,
         };
-        const_check_subcommands(
-            sub.subcommands,
-            sub_no_cli,
-            sub_canon,
-            meta,
-            has_version,
-            has_discover,
-            overrides,
-            &next_chain,
-        );
+        const_check_subcommands(&sub_ctx, &child_chain);
         i += 1;
     }
 }
@@ -1632,6 +1616,12 @@ pub(crate) const fn str_eq(a: &str, b: &str) -> bool {
 /// and remap collisions. Collects every schema conflict found.
 pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
     let mut issues = Vec::new();
+    if spec.redacted.is_empty() {
+        issues.push(Issue::new(
+            ErrorKind::Usage,
+            format!("`{}`: `redacted` marker must not be empty", spec.name),
+        ));
+    }
     let has_version = spec.version.is_some();
     let has_discover = spec.discover.any();
     if spec.no_config && !spec.accepts_config() && has_discover {
@@ -1659,8 +1649,17 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
         .into_iter()
         .collect();
 
-    let mut root_longs = BTreeSet::new();
-    let mut root_shorts = BTreeSet::new();
+    let mut validator = RuntimeSchemaValidator {
+        meta: &spec.meta,
+        has_version,
+        has_discover,
+        overrides: spec.overrides,
+        builtin_longs,
+        builtin_shorts,
+        issues,
+    };
+    let empty_flags = ScopeFlags::default();
+    let mut root_flags = ScopeFlags::default();
     let root_ctx = ConstCheckCtx {
         fields: spec.fields,
         subcommands: spec.subcommands,
@@ -1674,18 +1673,8 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
         has_discover,
         overrides: spec.overrides,
     };
-    check_scope(
-        spec.name,
-        &root_ctx,
-        &builtin_longs,
-        &builtin_shorts,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        &mut root_longs,
-        &mut root_shorts,
-        &mut issues,
-    );
-    validate_scope_remaps(spec.name, &root_ctx, &mut issues);
+    validator.check_scope(spec.name, &root_ctx, &empty_flags, &mut root_flags);
+    validate_scope_remaps(spec.name, &root_ctx, &mut validator.issues);
 
     let root_chain = ScopeChain::Cons {
         fields: spec.fields,
@@ -1695,273 +1684,233 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
         depth: 0,
         parent: &ScopeChain::Empty,
     };
+    validator.check_subcommands(spec.name, &root_ctx, &root_chain, &root_flags);
 
-    check_subcommands(
-        spec.name,
-        spec.subcommands,
-        spec.no_cli,
-        CanonPath::EMPTY,
-        &root_chain,
-        &spec.meta,
-        has_version,
-        has_discover,
-        spec.overrides,
-        &builtin_longs,
-        &builtin_shorts,
-        &root_longs,
-        &root_shorts,
-        &mut issues,
-    );
-
-    match Error::from_issues(issues) {
+    match Error::from_issues(validator.issues) {
         Some(error) => Err(error),
         None => Ok(()),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn check_scope(
-    scope: &str,
-    ctx: &ConstCheckCtx<'_>,
-    builtin_longs: &BTreeSet<&'static str>,
-    builtin_shorts: &BTreeSet<char>,
-    parent_longs: &BTreeSet<String>,
-    parent_shorts: &BTreeSet<char>,
-    seen_longs: &mut BTreeSet<String>,
-    seen_shorts: &mut BTreeSet<char>,
-    issues: &mut Vec<Issue>,
-) {
-    let fields = ctx.fields;
-    let subcommands = ctx.subcommands;
-    let accepts_flags = ctx.overrides.accepts_flags();
+#[derive(Clone, Default)]
+struct ScopeFlags {
+    longs: BTreeSet<String>,
+    shorts: BTreeSet<char>,
+}
 
-    let mut seen_names = BTreeSet::new();
-    let sub_keys: BTreeSet<&str> = subcommands.iter().map(|s| s.config_key).collect();
-    let all_field_names: BTreeSet<&str> = fields.iter().map(|f| f.name).collect();
-    let all_cli_longs: BTreeSet<&str> = fields
-        .iter()
-        .filter(|f| {
-            if f.positional || !f.exposes_on_cli_in(ctx.no_cli) || f.long.is_empty() {
-                return false;
-            }
-            let c = ctx.scope_canon.push(f.name);
-            !is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, c.slice())
-        })
-        .map(|f| f.long)
-        .collect();
+struct RuntimeSchemaValidator<'a> {
+    meta: &'a MetaConfig,
+    has_version: bool,
+    has_discover: bool,
+    overrides: OverrideSyntax,
+    builtin_longs: BTreeSet<&'static str>,
+    builtin_shorts: BTreeSet<char>,
+    issues: Vec<Issue>,
+}
 
-    let mut variadic_seen = false;
-    for field in fields {
-        if !seen_names.insert(field.name) {
-            issues.push(Issue::new(
-                ErrorKind::Usage,
-                format!("`{scope}`: duplicate field/config key `{}`", field.name),
-            ));
-        }
-        if sub_keys.contains(field.name) {
-            issues.push(Issue::new(
-                ErrorKind::Usage,
-                format!(
-                    "`{scope}`: field `{}` collides with subcommand config section `{}`",
-                    field.name, field.name
-                ),
-            ));
-        }
-        for other in field.conflicts_with {
-            if !all_field_names.contains(other) {
-                issues.push(Issue::new(
+impl RuntimeSchemaValidator<'_> {
+    fn check_scope(
+        &mut self,
+        scope: &str,
+        ctx: &ConstCheckCtx<'_>,
+        parent_flags: &ScopeFlags,
+        seen_flags: &mut ScopeFlags,
+    ) {
+        let fields = ctx.fields;
+        let subcommands = ctx.subcommands;
+        let accepts_flags = ctx.overrides.accepts_flags();
+
+        let mut seen_names = BTreeSet::new();
+        let sub_keys: BTreeSet<&str> = subcommands.iter().map(|s| s.config_key).collect();
+        let all_field_names: BTreeSet<&str> = fields.iter().map(|f| f.name).collect();
+        let all_cli_longs: BTreeSet<&str> = fields
+            .iter()
+            .filter(|f| {
+                if f.positional || !f.exposes_on_cli_in(ctx.no_cli) || f.long.is_empty() {
+                    return false;
+                }
+                let c = ctx.scope_canon.push(f.name);
+                !is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, c.slice())
+            })
+            .map(|f| f.long)
+            .collect();
+
+        let mut variadic_seen = false;
+        for field in fields {
+            if !seen_names.insert(field.name) {
+                self.issues.push(Issue::new(
+                    ErrorKind::Usage,
+                    format!("`{scope}`: duplicate field/config key `{}`", field.name),
+                ));
+            }
+            if sub_keys.contains(field.name) {
+                self.issues.push(Issue::new(
                     ErrorKind::Usage,
                     format!(
-                        "`{scope}`: field `{}` `conflicts_with` references unknown field `{other}`",
-                        field.name
+                        "`{scope}`: field `{}` collides with subcommand config section `{}`",
+                        field.name, field.name
                     ),
                 ));
             }
-        }
-        for needed in field.requires {
-            if !all_field_names.contains(needed) {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope}`: field `{}` `requires` references unknown field `{needed}`",
-                        field.name
-                    ),
-                ));
-            }
-        }
-        if field.positional {
-            if variadic_seen {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope}`: positional `{}` cannot follow a variadic positional",
-                        field.name
-                    ),
-                ));
-            }
-            if field.variadic {
-                variadic_seen = true;
-            }
-        }
-        let field_canon = ctx.scope_canon.push(field.name);
-        if !field.exposes_on_cli_in(ctx.no_cli)
-            || is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, field_canon.slice())
-        {
-            continue;
-        }
-        if !field.positional && !field.long.is_empty() {
-            if accepts_flags && builtin_longs.contains(field.long) {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope}`: field `{}` (`--{}`) collides with built-in `--{}`; \
-                         configure `meta(...)`, rename with `long = \"...\"`, mark `config_only`, \
-                         or use `overrides = \"bare\"`",
-                        field.name, field.long, field.long
-                    ),
-                ));
-            } else if parent_longs.contains(field.long) {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope}`: option `--{}` shadows a global option",
-                        field.long
-                    ),
-                ));
-            } else if !seen_longs.insert(field.long.to_owned()) {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!("`{scope}`: duplicate option `--{}`", field.long),
-                ));
-            }
-            if accepts_flags && field.type_spec.is_bool() {
-                let negated = format!("no-{}", field.long);
-                if builtin_longs.contains(negated.as_str()) {
-                    issues.push(Issue::new(
+            for other in field.conflicts_with {
+                if !all_field_names.contains(other) {
+                    self.issues.push(Issue::new(
                         ErrorKind::Usage,
                         format!(
-                            "`{scope}`: boolean field `{}` (`--{negated}`) collides with built-in `--{negated}`",
-                            field.name
-                        ),
-                    ));
-                } else if all_cli_longs.contains(negated.as_str()) {
-                    issues.push(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "`{scope}`: boolean field `{}` (`--{negated}`) collides with option `--{negated}`",
+                            "`{scope}`: field `{}` `conflicts_with` references unknown field `{other}`",
                             field.name
                         ),
                     ));
                 }
             }
-        }
-        if accepts_flags && let Some(short) = field.short {
-            if builtin_shorts.contains(&short) {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope}`: short flag `-{short}` on `{}` collides with built-in `-{short}`",
-                        field.name
-                    ),
-                ));
-            } else if parent_shorts.contains(&short) {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!("`{scope}`: short flag `-{short}` shadows a global short flag"),
-                ));
-            } else if !seen_shorts.insert(short) {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!("`{scope}`: duplicate short flag `-{short}`"),
-                ));
+            for needed in field.requires {
+                if !all_field_names.contains(needed) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{scope}`: field `{}` `requires` references unknown field `{needed}`",
+                            field.name
+                        ),
+                    ));
+                }
+            }
+            if field.positional {
+                if variadic_seen {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{scope}`: positional `{}` cannot follow a variadic positional",
+                            field.name
+                        ),
+                    ));
+                }
+                if field.variadic {
+                    variadic_seen = true;
+                }
+            }
+            let field_canon = ctx.scope_canon.push(field.name);
+            if !field.exposes_on_cli_in(ctx.no_cli)
+                || is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, field_canon.slice())
+            {
+                continue;
+            }
+            if !field.positional && !field.long.is_empty() {
+                if accepts_flags && self.builtin_longs.contains(field.long) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{scope}`: field `{}` (`--{}`) collides with built-in `--{}`; \
+                             configure `meta(...)`, rename with `long = \"...\"`, mark `config_only`, \
+                             or use `overrides = \"bare\"`",
+                            field.name, field.long, field.long
+                        ),
+                    ));
+                } else if parent_flags.longs.contains(field.long) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{scope}`: option `--{}` shadows a global option",
+                            field.long
+                        ),
+                    ));
+                } else if !seen_flags.longs.insert(field.long.to_owned()) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!("`{scope}`: duplicate option `--{}`", field.long),
+                    ));
+                }
+                if accepts_flags && field.type_spec.is_bool() {
+                    let negated = format!("no-{}", field.long);
+                    if self.builtin_longs.contains(negated.as_str()) {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: boolean field `{}` (`--{negated}`) collides with built-in `--{negated}`",
+                                field.name
+                            ),
+                        ));
+                    } else if all_cli_longs.contains(negated.as_str()) {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: boolean field `{}` (`--{negated}`) collides with option `--{negated}`",
+                                field.name
+                            ),
+                        ));
+                    }
+                }
+            }
+            if accepts_flags && let Some(short) = field.short {
+                if self.builtin_shorts.contains(&short) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{scope}`: short flag `-{short}` on `{}` collides with built-in `-{short}`",
+                            field.name
+                        ),
+                    ));
+                } else if parent_flags.shorts.contains(&short) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!("`{scope}`: short flag `-{short}` shadows a global short flag"),
+                    ));
+                } else if !seen_flags.shorts.insert(short) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!("`{scope}`: duplicate short flag `-{short}`"),
+                    ));
+                }
             }
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn check_subcommands(
-    parent_scope: &str,
-    subcommands: &'static [SubcommandSpec],
-    parent_no_cli: bool,
-    parent_canon: CanonPath,
-    parents: &ScopeChain<'_>,
-    meta: &MetaConfig,
-    has_version: bool,
-    has_discover: bool,
-    overrides: OverrideSyntax,
-    builtin_longs: &BTreeSet<&'static str>,
-    builtin_shorts: &BTreeSet<char>,
-    parent_longs: &BTreeSet<String>,
-    parent_shorts: &BTreeSet<char>,
-    issues: &mut Vec<Issue>,
-) {
-    let mut names = BTreeSet::new();
-    let mut keys = BTreeSet::new();
-    for sub in subcommands {
-        if !names.insert(sub.name) || !keys.insert(sub.config_key) {
-            issues.push(Issue::new(
-                ErrorKind::Usage,
-                format!("`{parent_scope}`: duplicate subcommand `{}`", sub.name),
-            ));
+    fn check_subcommands(
+        &mut self,
+        parent_scope: &str,
+        parent: &ConstCheckCtx<'_>,
+        next_chain: &ScopeChain<'_>,
+        parent_flags: &ScopeFlags,
+    ) {
+        let mut names = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for sub in parent.subcommands {
+            if !names.insert(sub.name) || !keys.insert(sub.config_key) {
+                self.issues.push(Issue::new(
+                    ErrorKind::Usage,
+                    format!("`{parent_scope}`: duplicate subcommand `{}`", sub.name),
+                ));
+            }
+            let scope = format!("{parent_scope} {}", sub.name);
+            let sub_no_cli = parent.no_cli || sub.no_cli;
+            let sub_canon = parent.scope_canon.push(sub.config_key);
+            let sub_ctx = ConstCheckCtx {
+                fields: sub.fields,
+                subcommands: sub.subcommands,
+                remaps: sub.remaps,
+                no_cli: sub_no_cli,
+                depth: sub_canon.len,
+                scope_canon: sub_canon,
+                parents: next_chain,
+                meta: self.meta,
+                has_version: self.has_version,
+                has_discover: self.has_discover,
+                overrides: self.overrides,
+            };
+            let mut sub_flags = ScopeFlags::default();
+            self.check_scope(&scope, &sub_ctx, parent_flags, &mut sub_flags);
+            validate_scope_remaps(&scope, &sub_ctx, &mut self.issues);
+            let mut combined_flags = parent_flags.clone();
+            combined_flags.longs.extend(sub_flags.longs);
+            combined_flags.shorts.extend(sub_flags.shorts);
+            let child_chain = ScopeChain::Cons {
+                fields: sub.fields,
+                subcommands: sub.subcommands,
+                remaps: sub.remaps,
+                no_cli: sub_no_cli,
+                depth: sub_canon.len,
+                parent: next_chain,
+            };
+            self.check_subcommands(&scope, &sub_ctx, &child_chain, &combined_flags);
         }
-        let scope = format!("{parent_scope} {}", sub.name);
-        let sub_no_cli = parent_no_cli || sub.no_cli;
-        let sub_canon = parent_canon.push(sub.config_key);
-        let sub_ctx = ConstCheckCtx {
-            fields: sub.fields,
-            subcommands: sub.subcommands,
-            remaps: sub.remaps,
-            no_cli: sub_no_cli,
-            depth: sub_canon.len,
-            scope_canon: sub_canon,
-            parents,
-            meta,
-            has_version,
-            has_discover,
-            overrides,
-        };
-        let mut sub_longs = BTreeSet::new();
-        let mut sub_shorts = BTreeSet::new();
-        check_scope(
-            &scope,
-            &sub_ctx,
-            builtin_longs,
-            builtin_shorts,
-            parent_longs,
-            parent_shorts,
-            &mut sub_longs,
-            &mut sub_shorts,
-            issues,
-        );
-        validate_scope_remaps(&scope, &sub_ctx, issues);
-        let mut combined_longs = parent_longs.clone();
-        combined_longs.extend(sub_longs);
-        let mut combined_shorts = parent_shorts.clone();
-        combined_shorts.extend(sub_shorts);
-        let next_chain = ScopeChain::Cons {
-            fields: sub.fields,
-            subcommands: sub.subcommands,
-            remaps: sub.remaps,
-            no_cli: sub_no_cli,
-            depth: sub_canon.len,
-            parent: parents,
-        };
-        check_subcommands(
-            &scope,
-            sub.subcommands,
-            sub_no_cli,
-            sub_canon,
-            &next_chain,
-            meta,
-            has_version,
-            has_discover,
-            overrides,
-            builtin_longs,
-            builtin_shorts,
-            &combined_longs,
-            &combined_shorts,
-            issues,
-        );
     }
 }

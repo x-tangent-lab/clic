@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use clic::__private::schema::{Constraint, SourceRule};
 use clic::error::{ErrorKind, Issue};
 use clic::packs::{Color, Format, Verbosity};
-use clic::tree::{Entry, Node, Origin, Scalar, SourceKind, Table};
+use clic::tree::{Entry, Node, Origin, Scalar, Table};
 use clic::value::{
     CheckConstraints, Flatten, Path, ReadCtx, Value, Written, check_unit_variant_payload,
     check_unknown_keys, expect_table, extract_enum_variant,
@@ -24,6 +24,7 @@ pub type ValidatorFn<'a> = dyn FnMut(&str, &JsonVal) -> Result<(), String> + 'a;
 /// trigger immediate re-prompting.
 pub fn validate_prompted_field(
     root: &ScopePlan,
+    redacted: &'static str,
     path: &[String],
     entry: &Entry,
     validator: &mut ValidatorFn<'_>,
@@ -34,7 +35,7 @@ pub fn validate_prompted_field(
     let Some(vid) = field.validator_id else {
         return Ok(());
     };
-    let mut ctx = ReadCtx::new();
+    let mut ctx = ReadCtx::new().with_redacted_marker(redacted);
     let parsed = ctx.with_secret(field.secret, |c| {
         read_type(&field.ty, entry, c, &mut |_, _| Ok(()))
     });
@@ -131,12 +132,20 @@ fn materialize_scope_inner(
                             let parsed = if src_ok {
                                 ctx.with_source_rule(f.source, |c| {
                                     c.with_secret(f.secret, |c| {
-                                        if f.allow_cli {
-                                            c.with_allow_cli_secret(true, |c| {
+                                        let mut read_field = |c: &mut ReadCtx| {
+                                            if f.secret
+                                                && !f.ty.is_secret()
+                                                && !c.check_secret_entry(entry)
+                                            {
+                                                None
+                                            } else {
                                                 read_type(&f.ty, entry, c, validator)
-                                            })
+                                            }
+                                        };
+                                        if f.allow_cli {
+                                            c.with_allow_cli_secret(true, read_field)
                                         } else {
-                                            read_type(&f.ty, entry, c, validator)
+                                            read_field(c)
                                         }
                                     })
                                 })
@@ -335,13 +344,7 @@ fn read_type(
             }
         }
         TypePlan::Secret(inner) => ctx.with_secret(true, |c| {
-            if entry.from.kind == SourceKind::Cli && !c.allow_cli_secret() {
-                c.error(
-                    entry,
-                    ErrorKind::Operation,
-                    "secret value cannot be passed via CLI argument; set it via environment \
-                     variable, config file, or interactive prompt",
-                );
+            if !c.check_secret_entry(entry) {
                 return None;
             }
             read_type(inner, entry, c, validator)

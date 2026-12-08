@@ -269,6 +269,7 @@ fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
         interactive: false,
         overrides: OverrideSyntax::Flag,
         meta: MetaConfig::DEFAULT,
+        redacted: clic::__private::schema::DEFAULT_REDACTED,
         no_cli: false,
         no_config: false,
         no_env: false,

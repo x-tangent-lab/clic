@@ -148,8 +148,6 @@ pub struct RemapAttr {
     pub to: Vec<RemapSegAttr>,
     pub short: Option<(char, Span)>,
     pub exclusive: bool,
-    #[allow(dead_code)]
-    pub span: Span,
 }
 
 pub struct ContainerAttrs {
@@ -164,6 +162,7 @@ pub struct ContainerAttrs {
     pub interactive: bool,
     pub overrides: OverrideSyntaxAttr,
     pub meta: MetaAttrs,
+    pub redacted: Option<String>,
     pub no_cli: bool,
     pub no_config: bool,
     pub no_env: bool,
@@ -184,6 +183,7 @@ impl Default for ContainerAttrs {
             interactive: false,
             overrides: OverrideSyntaxAttr::Flag,
             meta: MetaAttrs::default(),
+            redacted: None,
             no_cli: false,
             no_config: false,
             no_env: false,
@@ -882,6 +882,16 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
                 }
                 parse_meta_attrs(inner, &mut attrs.meta)?;
             }
+            "redacted" => {
+                let val = expect_eq_string(&mut cur, key.span(), "redacted")?;
+                if val.is_empty() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "`redacted` marker must not be empty",
+                    ));
+                }
+                attrs.redacted = Some(val);
+            }
             other => {
                 return Err(DeriveError::new(
                     key.span(),
@@ -1504,7 +1514,6 @@ fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveErr
         to,
         short,
         exclusive,
-        span,
     })
 }
 
