@@ -6,7 +6,7 @@
 
 - **One schema (`#[derive(Clic)]`):** root options, nested structs, `BTreeMap` named collections, value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, and doc comments live in one typed Rust structure (with zero `serde` dependency by default).
 - **Format-agnostic merge with provenance:** every source writes into one origin-tracked tree (`file:line`, `env VAR`, `cli ...`, `prompt`, `default`). Type checks, defaults, and cross-field constraints run once on the merged result and collect all errors together.
-- **Built-in standard CLI features:** `--help`, `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` (with provenance and secret redaction), `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, global/scope/field source controls (`no_cli`, `no_config`, `no_env` with per-field opt-ins), compile-time-checked CLI argument remapping (`#[clic(remap(...))]`), configurable `#[clic(meta(...))]` prefixing/renaming/opt-out, optional `#[clic(overrides = "bare" | "both")]` key=value syntax, and standardized `clic::exit` codes.
+- **Built-in standard CLI features:** `--help`, `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` (with provenance, omitting config-restricted fields, and redacting secrets with a configurable `redacted` marker rejected if loaded back), `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, global/scope/field source controls (`no_cli`, `no_config`, `no_env` with per-field opt-ins), compile-time-checked CLI argument remapping (`#[clic(remap(...))]`), configurable `#[clic(meta(...))]` prefixing/renaming/opt-out, optional `#[clic(overrides = "bare" | "both")]` key=value syntax, and standardized `clic::exit` codes.
 
 **Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts. For the full naming and `#[clic(...)]` attribute reference, see the `#[derive(Clic)]` rustdoc in [`src/lib.rs`](src/lib.rs).
 
@@ -198,7 +198,6 @@ $ API_TOKEN=top-secret SVC_SERVE__ROUTES__API__TARGET=127.0.0.1:9000 \
 # Config files loaded (lowest -> highest precedence):
 #   - base.toml
 # Active subcommand: serve
-verbose = 2  # from cli -v
 quiet = false  # default
 verbosity = "warn"  # default
 color = "always"  # from cli --color always

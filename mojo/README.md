@@ -133,7 +133,7 @@ Directly instantiated structs run all declarative, enum, cross-field, and custom
 ## API Reference
 
 ### Entrypoints & command configuration
-- **`ClicCommand` / `Command(...)`**: Optional trait declaring command metadata in one place on the CLI struct (`name`, `version`, `about`, `env_prefix`, `no_env`, `no_cli`, `no_config`, `remaps`, `strict_env`, `discover`, `config_name`, `interactive`, `overrides`, `meta`).
+- **`ClicCommand` / `Command(...)`**: Optional trait declaring command metadata in one place on the CLI struct (`name`, `version`, `about`, `env_prefix`, `no_env`, `no_cli`, `no_config`, `remaps`, `strict_env`, `discover`, `config_name`, `interactive`, `redacted`, `overrides`, `meta`).
 - **`ClicSubcommand` / `SubcommandInfo(name=..., about=..., no_cli=..., no_config=..., no_env=..., remaps=...)`**: Optional trait configuring a subcommand (or nested section) struct's CLI name, help summary, default source disables, and CLI remaps.
 - **`ClicVariant` / `VariantInfo(name=..., about=..., newtype=...)`**: Optional trait configuring a value-enum variant struct.
 - **`clic.parse[Cli](*, command=None, options=ParseOptions()) -> Cli`**: Process entrypoint reading `sys.argv[1:]`, process env, and config files; handles meta-actions (`--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`), prints warnings/errors to `stderr`, and exits with standardized `clic` exit codes.

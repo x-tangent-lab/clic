@@ -117,7 +117,7 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 
 ### Decorators & entrypoints
 - **`@clic.command(...)`**: Marks a dataclass as a root command and attaches `.parse()`, `.parse_details()`, `.parse_from()`, and `.validate()`.
-  - Keyword options: `name`, `version`, `about`, `env_prefix`, `no_env`, `no_cli`, `no_config`, `remaps` (sequence of `Remap(...)`), `strict_env`, `discover` (`Discover(...)` or tuple of `"system"`, `"user"`, `"walk_up"`, `"local"`), `config_name`, `interactive`, `overrides` (`"flag"` | `"bare"` | `"both"`), `meta` (`Meta(...)`).
+  - Keyword options: `name`, `version`, `about`, `env_prefix`, `no_env`, `no_cli`, `no_config`, `remaps` (sequence of `Remap(...)`), `strict_env`, `discover` (`Discover(...)` or tuple of `"system"`, `"user"`, `"walk_up"`, `"local"`), `config_name`, `interactive`, `redacted` (non-empty secret placeholder marker, default `"<redacted>"`), `overrides` (`"flag"` | `"bare"` | `"both"`), `meta` (`Meta(...)`).
 - **`@clic.subcommand(name=..., no_cli=False, no_config=False, no_env=False, remaps=())`**: Configures a subcommand (or nested section) dataclass's kebab-case CLI name, default source disables, and CLI argument remaps.
 - **`@clic.variant(name=..., newtype=False)`**: Configures a value-enum variant's CLI name or marks a 1-field dataclass as a newtype payload variant.
 - **`Cli.parse(*, options=None)` / `clic.parse(Cli, ...)`**: Process entrypoint reading `sys.argv[1:]`, `os.environ`, and config files; handles meta-actions (`--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`), prints warnings/errors to `stderr`, and exits with standardized `clic.exit` codes.
@@ -141,5 +141,5 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 
 ```bash
 cargo build -p clic-ffi --all-features
-cd python && uv run --with pytest pytest -v
+cd python && uv run --frozen pytest -v
 ```

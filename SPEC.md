@@ -1,23 +1,14 @@
 # clic Specification
 
-`clic` is a Rust framework for defining a command-line interface and gathering all of its input parameters—from **config files (TOML, JSON, optional YAML, or pluggable formats), environment variables, CLI arguments, and optional interactive prompts**—in a single typed Rust structure.
+Architectural specification for `clic`. For the user-facing overview and examples, see [`README.md`](README.md); for the canonical `#[derive(Clic)]` naming and attribute reference, see [`src/lib.rs`](src/lib.rs).
 
-## 1. Philosophy & Scope
+## 1. Architecture & Boundaries
 
-### Core principle
+### Core invariants
 
-1. **One schema:** A single root Rust structure (composed of nested structs, maps, and subcommand enums via `#[derive(Clic)]`) defines CLI flags, positionals, subcommands, config keys, environment variables, interactive prompts, types, defaults, validation rules, and help text.
-2. **Format-agnostic tree, merge first, materialize once:** All sources write into one origin-tracked tree (`Table`, `List`, `Scalar`, `Typed`) carrying exact provenance (`file:line`, `env VAR`, `cli arg`, or `prompt`). Defaults, type checks, required-field checks, and cross-field constraints run once on the final merged tree and collect all errors together.
+1. **One schema:** A single root Rust structure (composed of nested structs, maps, and subcommand enums via `#[derive(Clic)]`) drives CLI flags, positionals, subcommands, config keys, environment variables, interactive prompts, types, defaults, validation rules, and help text.
+2. **Format-agnostic tree, merge first, materialize once:** Every source writes into one origin-tracked tree (`Table`, `List`, `Scalar`, `Typed`) carrying exact provenance (`file:line`, `env VAR`, `cli arg`, or `prompt`). Defaults, type checks, required-field checks, and cross-field constraints run once on the final merged tree and collect all errors together.
 3. **Zero external bloat:** `clic` owns its CLI parser, env mapper, zero-dep JSON parser, line-oriented interactive prompter, schema engine, and zero-dependency `clic-derive` proc-macro. Its only default third-party dependency is `toml`.
-
-### In scope
-
-- Declaring an entire CLI (root options, nested structs, `BTreeMap` named collections, enums, positionals, arbitrarily nested subcommands) via `#[derive(Clic)]`.
-- Combining defaults, opt-in discovered config files, explicit `--config` files, environment variables, CLI arguments, and opt-in TTY-safe interactive prompts with clear precedence and exact provenance.
-- Multi-format config files: **TOML** and **JSON** built-in (both with exact `file:line` spans), optional **YAML** behind a feature flag, and a small `ConfigFormat` trait for plugging in any other format.
-- Type checking, custom validation, cross-field constraints, and relative filesystem path resolution (`clic::Path`, `clic::Written`).
-- Automated standard CLI behaviors enabled by default (with prefixing, individual renaming, and opt-out via `#[clic(meta(...))]`, plus optional bare `key=value` syntax via `#[clic(overrides = "bare" | "both")]`): `--help`, `--version`, `--config`, `--no-config`, `--unset`, `--interactive`, `--no-interactive`, `--print-config`, `--print-default-config`, `--completions`, `clic::Secret<T>`, standardized exit codes, and opt-in standard option packs (`Verbosity`, `Color`, `Format`).
-- Pure, testable library entrypoints (`parse_from`, `parse_with`) alongside zero-boilerplate `main()` entrypoints (`parse`, `parse_details`, `parse_with_options`, `parse_details_with`).
 
 ### Out of scope
 
@@ -157,7 +148,7 @@ A subcommand `enum` derives `Clic`:
 | `--no-config` | `no_config` | Yes (`--<prefix>-no-config`) | Disables auto-discovered config files | — |
 | `--unset <path>` | `unset` | Yes (`--<prefix>-unset`) | Removes an inherited key (repeatable) | — |
 | `--interactive` / `--no-interactive` | `interactive`, `no_interactive` | Yes (`--<prefix>-interactive` / `--<prefix>-no-interactive`) | Forces or disables interactive prompting | — |
-| `--print-config [toml\|json]` | `print_config` | Yes (`--<prefix>-print-config`) | Prints effective config with provenance and redacted secrets | `0` |
+| `--print-config [toml\|json]` | `print_config` | Yes (`--<prefix>-print-config`) | Prints effective config-loadable values with provenance, omitting config-restricted fields and redacting secrets | `0` |
 | `--print-default-config [toml\|json]` | `print_default_config` | Yes (`--<prefix>-print-default-config`) | Prints generated config template from the schema | `0` |
 | `--completions <bash\|zsh\|fish>` | `completions` | Yes (`--<prefix>-completions`) | Emits shell completion script | `0` |
 
@@ -169,7 +160,8 @@ A subcommand `enum` derives `Clic`:
 
 - `Debug` formats as `"<redacted>"`; `Display` is not implemented.
 - `.expose(&self) -> &T` and `.into_inner(self) -> T` access the value explicitly.
-- `--print-config` prints `"<redacted>"` while preserving provenance (`# from env APP_TOKEN` / `# from prompt`).
+- `--help`, `--print-default-config`, and `--print-config` render secrets with the command's `redacted` marker (default `"<redacted>"`, configurable via `#[clic(redacted = "...")]` / `redacted` across Rust, `clic-ffi`, Python, and Mojo; empty markers are rejected at compile time and in runtime schema validation) while preserving provenance (`# from env APP_TOKEN` / `# from prompt`).
+- Loading a secret value equal to the command's `redacted` marker from any layer is rejected with `ErrorKind::Validation` carrying exact provenance (and re-prompts during interactive input). A higher layer (such as an environment variable or interactive prompt) overriding a redacted placeholder in a lower config file succeeds cleanly.
 - CLI arguments are refused by default (`ErrorKind::Operation`) unless `#[clic(allow_cli)]` is set; interactive prompts disable echo.
 
 ### 4.3 Standard option packs (opt-in via `#[clic(flatten)]` or as a field)
@@ -219,3 +211,4 @@ Three-crate workspace presenting one core Rust library (`clic`), its internal pr
 - **1.0 unified CLI + config + env + prompt redesign (5 December 2026):** The owner approved replacing the `0.2` API with a single `#[derive(Clic)]` schema generating its own typed reader (no `serde` required by default) through a zero-dep internal `derive/` (`clic-derive`) crate; hybrid POSIX + dotted-override + `--unset` syntax plus opt-in `overrides = "bare" | "both"`; multi-format config files (TOML + zero-dep JSON + opt-in YAML + pluggable `ConfigFormat`); opt-in auto-discovery; unknown prefixed env vars as warnings (with opt-in `strict_env`); multi-error collection; unified `#[clic(meta(...))]` configuration (prefixing, individual renaming, and opt-outs); TTY-safe line-oriented prompting via `Prompter`; `Secret<T>`; standard option packs; and standardized exit codes.
 - **1.1 schema-level source controls & CLI argument remapping (6 December 2026):** The owner approved adding backwards-compatible schema-level `no_cli` / `no_config` / `no_env` defaults (on root commands, subcommands, and nested structs) with per-field `cli` / `config` / `env` opt-ins, freely combinable field disables (`no_cli`, `no_config`, `no_env`, `no_prompt`), automatic disabling of `-c`/`--config`/`--no-config`/`<PREFIX>_CONFIG`/`--print-default-config` when root `no_config` has no opted-in fields, and repeatable `#[clic(remap(...))]` rules (non-exclusive and `exclusive`, concrete, dynamic `BTreeMap` `*`, and reordered `{1}`..=`{8}` captures including merging into disjoint existing static namespaces) with 100% compile-time trie collision checking across Rust, `clic-ffi`, Python, and Mojo.
 - **1.1.1 review hardening (7 December 2026):** The owner approved forbidding `#[clic(default)]` / `#[clic(default = ...)]` on nested `#[derive(Clic)]` struct fields at compile time (defaults live on the nested struct's own fields, all-defaulted nested structs expand as tables in `--print-config`, and optional groups with required fields use `Option<T>`), replacing Unix `stty` subprocesses with a zero-dependency POSIX `termios` + `sigaction` guard so Ctrl-C restores terminal echo and returns `ErrorKind::Cancelled`, fixing `--flag=val.with.dot` CLI flag splitting, unifying compile-time and runtime remap validation onto a single `const fn` core, and deduplicating docs against `src/lib.rs`.
+- **1.2 configurable secret redaction, `--print-config` round-trip, & codebase hardening (8 December 2026):** The owner approved omitting config-restricted fields (`cli_only`, `env_only`, `no_config`, and fields in `no_config` scopes without `config` opt-in) from `--print-config` output so generated configs reload cleanly, adding a non-empty root-command `redacted` sentinel (default `"<redacted>"`) across Rust, `clic-ffi`, Python, and Mojo, rejecting any secret loaded equal to that sentinel with `ErrorKind::Validation` (or re-prompting interactively) while letting higher layers override a printed placeholder, adding a `macos-latest` CI job and locked Python/Mojo CI dependencies, deduplicating the workspace version and TOML/JSON string escaper, trimming prompt line endings in place, and removing all `clippy::too_many_arguments` suppressions across `src/`.
