@@ -81,6 +81,7 @@ def _load_lib() -> ctypes.CDLL:
 
 def _wrap_callback(
     handler: Callable[[dict[str, Any]], dict[str, Any]] | None,
+    pending_exc: list[BaseException],
 ) -> Any:
     if handler is None:
         return _CLIC_CB()
@@ -95,7 +96,10 @@ def _wrap_callback(
             req = json.loads(req_ptr.decode("utf-8"))
             resp = handler(req)
         except Exception as exc:  # noqa: BLE001
-            resp = {"err": str(exc)}
+            resp = {"err": str(exc) or type(exc).__name__}
+        except BaseException as exc:  # noqa: BLE001
+            pending_exc.append(exc)
+            resp = {"err": f"{type(exc).__name__}: {exc}"}
         raw = json.dumps(resp).encode("utf-8")
         write_res(rust_ctx, raw, len(raw))
 
@@ -113,12 +117,13 @@ def _call_with_hooks(
     lib = _load_lib()
     fn = getattr(lib, fn_name)
     raw_in = json.dumps(payload).encode("utf-8")
+    pending_exc: list[BaseException] = []
     if prompt_handler is None and format_handler is None and validate_handler is None:
         ptr = fn(raw_in, None)
     else:
-        p_cb = _wrap_callback(prompt_handler)
-        f_cb = _wrap_callback(format_handler)
-        v_cb = _wrap_callback(validate_handler)
+        p_cb = _wrap_callback(prompt_handler, pending_exc)
+        f_cb = _wrap_callback(format_handler, pending_exc)
+        v_cb = _wrap_callback(validate_handler, pending_exc)
         hooks = _ClicHooks(
             user_data=None,
             prompt_cb=p_cb,
@@ -127,11 +132,15 @@ def _call_with_hooks(
         )
         ptr = fn(raw_in, ctypes.byref(hooks))
     if not ptr:
+        if pending_exc:
+            raise pending_exc[0]
         raise RuntimeError(f"{fn_name} returned a null pointer")
     try:
         raw_out = ctypes.string_at(ptr).decode("utf-8")
     finally:
         lib.clic_free(ptr)
+    if pending_exc:
+        raise pending_exc[0]
     result = json.loads(raw_out)
     assert isinstance(result, dict)
     return result

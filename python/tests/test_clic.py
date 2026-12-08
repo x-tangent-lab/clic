@@ -8,7 +8,7 @@ import os
 import pathlib
 import subprocess
 import sys
-from typing import Annotated
+from typing import Annotated, Any
 
 import pytest
 
@@ -821,3 +821,118 @@ def test_ffi_loader_ignores_cwd_and_ancestor_targets(tmp_path: pathlib.Path) -> 
     )
     assert proc_ok.returncode == 0, proc_ok.stderr
     assert proc_ok.stdout.strip() == "5"
+
+
+def test_python_parity_exit_codes_defaults_flatten_and_base_exception() -> None:
+    # 1. `exit.exited` and `exit.signaled` match Rust clamping semantics.
+    assert clic_exit.exited(0) == 0
+    assert clic_exit.exited(42) == 42
+    assert clic_exit.exited(255) == 255
+    assert clic_exit.exited(-1) == 255
+    assert clic_exit.exited(256) == 255
+    assert clic_exit.signaled(2) == 130
+    assert clic_exit.signaled(127) == 255
+    assert clic_exit.signaled(128) == 255
+    assert clic_exit.signaled(0) == 255
+    assert clic_exit.signaled(-9) == 255
+
+    # 2. Defaults on packs, flattened structs, and subcommands are preserved.
+    @dataclass
+    class Net:
+        host: str = "127.0.0.1"
+        port: int = 8080
+
+    @dataclass
+    class Ping:
+        count: int = 3
+
+    @dataclass
+    class Pong:
+        pass
+
+    @clic.command(name="defs")
+    @dataclass
+    class DefaultedApp:
+        verbosity: Verbosity = Verbosity(LogLevel.DEBUG)
+        color: Color = Color.ALWAYS
+        fmt: Format = Format.JSON
+        net: Annotated[Net, clic.opt(flatten=True)] = field(
+            default_factory=lambda: Net(host="0.0.0.0", port=9000)
+        )
+        cmd: Annotated[Ping | Pong, clic.opt(subcommand=True)] = field(
+            default_factory=lambda: Ping(count=5)
+        )
+
+    out = DefaultedApp.parse_from([])
+    assert isinstance(out, Run)
+    assert out.value.verbosity == Verbosity(LogLevel.DEBUG)
+    assert out.value.color is Color.ALWAYS
+    assert out.value.fmt is Format.JSON
+    assert out.value.net == Net(host="0.0.0.0", port=9000)
+    assert out.value.cmd == Ping(count=5)
+
+    # CLI overrides still beat custom defaults.
+    overridden = DefaultedApp.parse_from(["-q", "--port", "7000", "pong"])
+    assert isinstance(overridden, Run)
+    assert overridden.value.verbosity == Verbosity(LogLevel.QUIET)
+    assert overridden.value.net == Net(host="0.0.0.0", port=7000)
+    assert overridden.value.cmd == Pong()
+
+    # 3. Wrong-typed defaults raise `TypeError` instead of coercing.
+    bad_defs: list[tuple[type[Any], Any]] = [
+        (int, "8080"),
+        (int, True),
+        (bool, 1),
+        (str, None),
+        (list[int], "abc"),
+        (Mode, "fast"),
+        (Secret[str], "plain"),
+        (Verbosity, "debug"),
+    ]
+    for ann, bad_val in bad_defs:
+        with pytest.raises(TypeError, match="expected|default"):
+            cls = dataclass(
+                type("BadDef", (), {"__annotations__": {"x": ann}, "x": bad_val})
+            )
+            clic.command(name="baddef")(cls)
+
+    # 4. Flattening a `@clic.subcommand(no_cli=True)` dataclass preserves `no_cli`
+    #    while allowing explicit `cli=True` opt-in on individual fields.
+    @clic.subcommand(no_cli=True)
+    @dataclass
+    class Restricted:
+        hidden_from_cli: str = "init"
+        exposed: Annotated[str, clic.opt(cli=True)] = "ok"
+
+    @clic.command(name="flatnocli")
+    @dataclass
+    class FlatNoCli:
+        inner: Annotated[Restricted, clic.opt(flatten=True)] = field(
+            default_factory=Restricted
+        )
+
+    ok_flat = FlatNoCli.parse_from(["--exposed", "yes"])
+    assert isinstance(ok_flat, Run)
+    assert ok_flat.value.inner == Restricted(hidden_from_cli="init", exposed="yes")
+
+    with pytest.raises(ClicError) as flat_err:
+        FlatNoCli.parse_from(["--hidden-from-cli", "nope"])
+    assert flat_err.value.kind == "usage"
+
+    # 5. A validator raising `BaseException` propagates instead of silently passing.
+    class AbortValidation(BaseException):
+        pass
+
+    def explode(_val: int) -> None:
+        raise AbortValidation("stop now")
+
+    @clic.command(name="boom")
+    @dataclass
+    class BoomApp:
+        n: Annotated[int, clic.opt(validate=explode)] = 1
+
+    with pytest.raises(AbortValidation, match="stop now"):
+        BoomApp.parse_from(["--n", "2"])
+
+    with pytest.raises(AbortValidation, match="stop now"):
+        BoomApp(n=2).validate()

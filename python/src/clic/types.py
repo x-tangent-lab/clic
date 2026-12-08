@@ -109,11 +109,13 @@ class exit:
 
     @staticmethod
     def exited(code: int) -> int:
-        return max(0, min(255, code))
+        return code if 0 <= code <= 255 else 255
 
     @staticmethod
     def signaled(signal: int) -> int:
-        return max(0, min(255, 128 + signal))
+        if signal <= 0:
+            return 255
+        return exit.exited(128 + signal)
 
 
 class Secret(Generic[T]):

@@ -132,6 +132,8 @@ class ScopePlan:
     subcommand_attr: str | None
     subcommand_optional: bool
     subcommands: tuple[SubcommandVariant, ...]
+    subcommand_default: Any = None
+    subcommand_default_factory: Callable[[], Any] | None = None
 
 
 def build_command_schema(
@@ -254,6 +256,8 @@ def _build_scope(
     pack_bindings: list[PackBinding] = []
     subcommand_attr: str | None = None
     subcommand_optional = False
+    subcommand_default: Any = None
+    subcommand_default_factory: Callable[[], Any] | None = None
     subcommand_variants: list[SubcommandVariant] = []
     schema_subcommands: list[dict[str, Any]] = []
 
@@ -270,9 +274,27 @@ def _build_scope(
             sub_classes, is_opt = _extract_subcommand_classes(
                 base_tp, cls.__name__, f.name
             )
-            subcommand_optional = is_opt or (
-                f.default is not MISSING and f.default is None
+            has_sub_default = (
+                f.default is not MISSING or f.default_factory is not MISSING
             )
+            if has_sub_default:
+                raw_sub_default = (
+                    f.default_factory()
+                    if f.default_factory is not MISSING
+                    else f.default
+                )
+                if raw_sub_default is not None and not isinstance(
+                    raw_sub_default, tuple(sub_classes)
+                ):
+                    raise TypeError(
+                        f"{cls.__name__}.{f.name}: subcommand default must be an instance of "
+                        f"{tuple(c.__name__ for c in sub_classes)}, got {raw_sub_default!r}"
+                    )
+                if f.default_factory is not MISSING:
+                    subcommand_default_factory = f.default_factory
+                else:
+                    subcommand_default = raw_sub_default
+            subcommand_optional = is_opt or has_sub_default
             for sub_cls in sub_classes:
                 explicit = getattr(sub_cls, "__clic_subcommand_name__", None)
                 cli_name = explicit if explicit else to_kebab_case(sub_cls.__name__)
@@ -321,6 +343,15 @@ def _build_scope(
                 else "format"
             )
             pack_schema: dict[str, Any] = {"name": f.name, "pack": pack_kind}
+            if f.default is not MISSING or f.default_factory is not MISSING:
+                raw_pack_def = (
+                    f.default_factory()
+                    if f.default_factory is not MISSING
+                    else f.default
+                )
+                pack_schema["default_value"] = _serialize_pack_default(
+                    f.name, pack_kind, raw_pack_def
+                )
             pack_source = _resolve_source_rule(f.name, opt_meta)
             if pack_source != "any":
                 pack_schema["source"] = pack_source
@@ -343,9 +374,31 @@ def _build_scope(
                     raise ValueError(
                         f"cannot flatten dataclass `{base_tp.__name__}` containing a subcommand"
                     )
+                flat_defaults: dict[str, Any] | None = None
+                if f.default is not MISSING or f.default_factory is not MISSING:
+                    raw_flat_def = (
+                        f.default_factory()
+                        if f.default_factory is not MISSING
+                        else f.default
+                    )
+                    if not isinstance(raw_flat_def, base_tp):
+                        raise TypeError(
+                            f"default for flattened field `{f.name}` must be `{base_tp.__name__}`, "
+                            f"got {type(raw_flat_def).__name__}"
+                        )
+                    flat_defaults, _ = serialize_scope(sub_plan, raw_flat_def)
                 flat_source = _resolve_source_rule(f.name, opt_meta)
+                flat_no_cli = bool(sub_schema.get("no_cli"))
+                flat_no_config = bool(sub_schema.get("no_config"))
+                flat_no_env = bool(sub_schema.get("no_env"))
                 for sub_f in sub_schema["fields"]:
                     copied = dict(sub_f)
+                    if flat_defaults is not None and copied["name"] in flat_defaults:
+                        if "pack" in copied:
+                            copied["default_value"] = flat_defaults[copied["name"]]
+                        else:
+                            copied["has_default"] = True
+                            copied["default_value"] = flat_defaults[copied["name"]]
                     if flat_source != "any":
                         copied["source"] = _intersect_source_rules(
                             copied.get("source", "any"), flat_source
@@ -354,10 +407,16 @@ def _build_scope(
                         copied["env"] = {"mode": "disabled"}
                     if opt_meta.cli:
                         copied["opt_in_cli"] = True
+                    elif flat_no_cli and not copied.get("opt_in_cli"):
+                        copied["default_no_cli"] = True
                     if opt_meta.config:
                         copied["opt_in_config"] = True
+                    elif flat_no_config and not copied.get("opt_in_config"):
+                        copied["default_no_config"] = True
                     if opt_meta.env is True:
                         copied["opt_in_env"] = True
+                    elif flat_no_env and not copied.get("opt_in_env"):
+                        copied["default_no_env"] = True
                     schema_fields.append(copied)
                 flattened_bindings.append(FlattenedBinding(f.name, sub_plan))
                 continue
@@ -431,11 +490,15 @@ def _build_scope(
 
         constraints: list[dict[str, Any]] = []
         if opt_meta.min is not None:
+            if isinstance(opt_meta.min, bool):
+                raise TypeError(f"field `{f.name}` `min` cannot be a bool")
             if isinstance(opt_meta.min, float):
                 constraints.append({"kind": "min_float", "value": opt_meta.min})
             else:
                 constraints.append({"kind": "min_int", "value": opt_meta.min})
         if opt_meta.max is not None:
+            if isinstance(opt_meta.max, bool):
+                raise TypeError(f"field `{f.name}` `max` cannot be a bool")
             if isinstance(opt_meta.max, float):
                 constraints.append({"kind": "max_float", "value": opt_meta.max})
             else:
@@ -486,8 +549,32 @@ def _build_scope(
         subcommand_attr=subcommand_attr,
         subcommand_optional=subcommand_optional,
         subcommands=tuple(subcommand_variants),
+        subcommand_default=subcommand_default,
+        subcommand_default_factory=subcommand_default_factory,
     )
     return scope_schema, scope_plan
+
+
+def _serialize_pack_default(field_name: str, pack_kind: str, value: Any) -> str:
+    if pack_kind == "verbosity":
+        if not isinstance(value, Verbosity) or not isinstance(value.level, LogLevel):
+            raise TypeError(
+                f"default for `{field_name}` must be `Verbosity`, got {type(value).__name__}"
+            )
+        return value.level.value
+    if pack_kind == "color":
+        if not isinstance(value, Color):
+            raise TypeError(
+                f"default for `{field_name}` must be `Color`, got {type(value).__name__}"
+            )
+        return value.value
+    if pack_kind == "format":
+        if not isinstance(value, Format):
+            raise TypeError(
+                f"default for `{field_name}` must be `Format`, got {type(value).__name__}"
+            )
+        return value.value
+    raise ValueError(f"unknown pack kind `{pack_kind}`")
 
 
 def _source_flags(rule: str | dict[str, bool]) -> tuple[bool, bool, bool, bool]:
@@ -845,7 +932,10 @@ def materialize_scope(
                 variant.scope, sub_values, tail
             )
         else:
-            kwargs[plan.subcommand_attr] = None
+            if plan.subcommand_default_factory is not None:
+                kwargs[plan.subcommand_attr] = plan.subcommand_default_factory()
+            else:
+                kwargs[plan.subcommand_attr] = plan.subcommand_default
 
     return plan.cls(**kwargs)
 
@@ -946,29 +1036,68 @@ def serialize_scope(plan: ScopePlan, instance: Any) -> tuple[dict[str, Any], lis
 
 
 def serialize_value(plan: TypePlan, value: Any) -> Any:
-    if value is None:
-        return None
     if plan.kind == "optional":
+        if value is None:
+            return None
         assert plan.inner is not None
         return serialize_value(plan.inner, value)
+    if value is None:
+        raise TypeError(f"expected `{plan.kind}`, got None")
     if plan.kind == "secret":
         assert plan.inner is not None
-        inner = value.expose() if isinstance(value, Secret) else value
-        return serialize_value(plan.inner, inner)
-    if plan.kind in ("clic_path", "pathlib_path"):
+        if not isinstance(value, Secret):
+            raise TypeError(f"expected `Secret`, got {type(value).__name__}")
+        return serialize_value(plan.inner, value.expose())
+    if plan.kind == "bool":
+        if not isinstance(value, bool):
+            raise TypeError(f"expected `bool`, got {type(value).__name__}")
+        return value
+    if plan.kind == "int":
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise TypeError(f"expected `int`, got {type(value).__name__}")
+        return value
+    if plan.kind == "float":
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise TypeError(f"expected `float`, got {type(value).__name__}")
+        return float(value)
+    if plan.kind == "string":
+        if not isinstance(value, str):
+            raise TypeError(f"expected `str`, got {type(value).__name__}")
+        return value
+    if plan.kind == "clic_path":
+        if not isinstance(value, (Path, pathlib.Path)):
+            raise TypeError(f"expected `clic.Path`, got {type(value).__name__}")
+        return str(value)
+    if plan.kind == "pathlib_path":
+        if not isinstance(value, pathlib.Path):
+            raise TypeError(f"expected `pathlib.Path`, got {type(value).__name__}")
         return str(value)
     if plan.kind == "written":
+        if not isinstance(value, Written):
+            raise TypeError(f"expected `Written`, got {type(value).__name__}")
         return {
             "text": value.text,
             "folder": str(value.folder) if value.folder is not None else None,
         }
     if plan.kind == "verbosity":
-        return value.level.value if isinstance(value, Verbosity) else value.value
-    if plan.kind in ("color", "format"):
+        if not isinstance(value, Verbosity) or not isinstance(value.level, LogLevel):
+            raise TypeError(f"expected `Verbosity`, got {type(value).__name__}")
+        return value.level.value
+    if plan.kind == "color":
+        if not isinstance(value, Color):
+            raise TypeError(f"expected `Color`, got {type(value).__name__}")
+        return value.value
+    if plan.kind == "format":
+        if not isinstance(value, Format):
+            raise TypeError(f"expected `Format`, got {type(value).__name__}")
         return value.value
     if plan.kind == "enum":
         assert plan.enum_rev is not None
-        return plan.enum_rev[value] if value in plan.enum_rev else str(value)
+        if not isinstance(value, plan.py_type) or value not in plan.enum_rev:
+            raise TypeError(
+                f"expected `{plan.py_type.__name__}`, got {type(value).__name__}"
+            )
+        return plan.enum_rev[value]
     if plan.kind == "union_enum":
         for v in plan.union_variants:
             if type(value) is v.cls or isinstance(value, v.cls):
@@ -988,16 +1117,36 @@ def serialize_value(plan: TypePlan, value: Any) -> Any:
         raise TypeError(f"unexpected variant instance {value!r}")
     if plan.kind == "list":
         assert plan.inner is not None
+        if not isinstance(value, list):
+            raise TypeError(f"expected `list`, got {type(value).__name__}")
         return [serialize_value(plan.inner, item) for item in value]
     if plan.kind == "map":
         assert plan.inner is not None
-        return {k: serialize_value(plan.inner, v) for k, v in value.items()}
+        if not isinstance(value, dict):
+            raise TypeError(f"expected `dict`, got {type(value).__name__}")
+        out_map: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"expected `str` dict key, got {type(k).__name__}")
+            out_map[k] = serialize_value(plan.inner, v)
+        return out_map
     if plan.kind == "tuple":
+        if not isinstance(value, tuple):
+            raise TypeError(f"expected `tuple`, got {type(value).__name__}")
+        if len(value) != len(plan.elems):
+            raise TypeError(
+                f"expected tuple of length {len(plan.elems)}, got {len(value)}"
+            )
         return [
-            serialize_value(ep, item) for ep, item in zip(plan.elems, value, strict=True)
+            serialize_value(ep, item)
+            for ep, item in zip(plan.elems, value, strict=True)
         ]
     if plan.kind == "struct":
         assert plan.struct_plan is not None
+        if not isinstance(value, plan.py_type):
+            raise TypeError(
+                f"expected `{plan.py_type.__name__}`, got {type(value).__name__}"
+            )
         vals, _ = serialize_scope(plan.struct_plan, value)
         return vals
     return value
