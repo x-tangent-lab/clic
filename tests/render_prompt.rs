@@ -1751,3 +1751,105 @@ fn print_config_preserves_verbosity_flags_with_provenance_and_roundtrips() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "unpromptable", interactive)]
+    struct TupleApp {
+        name: String,
+        token: Secret<String>,
+        coords: (i32, i32),
+    }
+
+    // 1. Missing required tuple fails before issuing a single prompt (secret never asked).
+    let (mock, log) = MockPrompter::new([Some("alice"), Some("super-secret")]);
+    let err = TupleApp::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Deserialize);
+    assert!(err.to_string().contains("coords"), "{err}");
+    assert!(
+        log.lock().unwrap().prompts.is_empty(),
+        "must not prompt when an unpromptable required field is missing: {:?}",
+        log.lock().unwrap().prompts
+    );
+
+    // 2. Providing the unpromptable tuple lets interactive prompting complete normally.
+    let (mock, log) = MockPrompter::new([Some("alice"), Some("super-secret")]);
+    let Outcome::Run(parsed) = TupleApp::parse_with(
+        ["--coords", "[10, 20]"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.name, "alice");
+    assert_eq!(parsed.value.token.expose(), "super-secret");
+    assert_eq!(parsed.value.coords, (10, 20));
+    assert_eq!(log.lock().unwrap().prompts.len(), 2);
+
+    // 3. Required `no_prompt` or `Map` field missing also fails with 0 prompts.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "no-prompt-req", interactive)]
+    struct BlockedReqApp {
+        name: String,
+        #[clic(no_prompt)]
+        non_interactive_id: String,
+        labels: BTreeMap<String, String>,
+    }
+
+    let (mock, log) = MockPrompter::new([Some("alice")]);
+    let err = BlockedReqApp::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Deserialize);
+    let msg = err.to_string();
+    assert!(msg.contains("non_interactive_id"), "{msg}");
+    assert!(msg.contains("labels"), "{msg}");
+    assert!(log.lock().unwrap().prompts.is_empty());
+
+    // 4. Interactive subcommand selection stops before prompting subcommand fields
+    //    if the chosen subcommand has an unpromptable required field.
+    #[derive(Debug, PartialEq, Clic)]
+    enum SubCmd {
+        Deploy { target: String, pair: (u16, u16) },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "sub-unprompt", interactive)]
+    struct SubUnpromptApp {
+        #[clic(subcommand)]
+        cmd: SubCmd,
+    }
+
+    let (mock, log) = MockPrompter::new([Some("deploy"), Some("prod")]);
+    let err = SubUnpromptApp::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Deserialize);
+    assert!(err.to_string().contains("pair"), "{err}");
+    // Only the subcommand choice prompt ran; `target` was never prompted.
+    let log_guard = log.lock().unwrap();
+    assert_eq!(
+        log_guard.prompts.len(),
+        1,
+        "expected only subcommand prompt: {:?}",
+        log_guard.prompts
+    );
+    assert!(
+        log_guard.prompts[0].0.contains("Command"),
+        "{:?}",
+        log_guard.prompts
+    );
+}

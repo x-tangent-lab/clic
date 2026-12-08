@@ -716,6 +716,37 @@ where
 
     let forced = run.cli_interactive == Some(true);
     let global_active = forced || spec.interactive;
+
+    // Fail before issuing any prompt when an active scope is already missing a
+    // required field that cannot be prompted interactively.
+    if should_precheck_scope(spec, active_subcommands, tree, forced, global_active) {
+        let mut issues = Vec::new();
+        let mut path = Vec::new();
+        collect_unpromptable_missing_fields(
+            spec.fields,
+            tree,
+            forced,
+            global_active,
+            false,
+            &mut path,
+            &mut issues,
+        );
+        collect_unpromptable_active_subs(
+            spec.subcommands,
+            spec.subcommand_required,
+            active_subcommands,
+            0,
+            tree,
+            forced,
+            global_active,
+            &mut path,
+            &mut issues,
+        );
+        if let Some(err) = Error::from_issues(issues) {
+            return Err(err);
+        }
+    }
+
     let mut session = PromptSession {
         prompter: run.prompter,
         cwd: run.cwd,
@@ -737,6 +768,254 @@ where
         &mut on_subcommand_selected,
         &mut session,
     )
+}
+
+fn type_is_promptable(ty: &TypeSpec) -> bool {
+    match ty.unwrap_wrappers() {
+        TypeSpec::Map(_) | TypeSpec::Tuple(_) | TypeSpec::Struct(_) => false,
+        TypeSpec::Enum(variants) => {
+            !variants.is_empty() && variants.iter().all(|v| v.payload.is_none())
+        }
+        TypeSpec::List(elem) => match elem.unwrap_wrappers() {
+            TypeSpec::Struct(_) | TypeSpec::Map(_) | TypeSpec::List(_) | TypeSpec::Tuple(_) => {
+                false
+            }
+            TypeSpec::Enum(variants) => {
+                !variants.is_empty() && variants.iter().all(|v| v.payload.is_none())
+            }
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+fn field_will_prompt(field: &FieldSpec, forced: bool, global_active: bool) -> bool {
+    if field.prompt == PromptMode::Never || !field.source.allows(SourceKind::Prompt) {
+        return false;
+    }
+    if !type_is_promptable(&field.type_spec) {
+        return false;
+    }
+    match field.prompt {
+        PromptMode::Always(_) => true,
+        PromptMode::Never => false,
+        PromptMode::Inherit => {
+            if field.hidden {
+                false
+            } else {
+                forced || (global_active && field.required)
+            }
+        }
+    }
+}
+
+fn fields_have_pending_prompt(
+    fields: &[FieldSpec],
+    tree: &Table,
+    forced: bool,
+    global_active: bool,
+    path: &mut Vec<String>,
+) -> bool {
+    for field in fields {
+        if field.prompt == PromptMode::Never || !field.source.allows(SourceKind::Prompt) {
+            continue;
+        }
+        path.push(field.name.to_owned());
+        if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
+            let child_forced = forced || matches!(field.prompt, PromptMode::Always(_));
+            let should_descend = if field.type_spec.is_optional() {
+                path_present(tree, path) || matches!(field.prompt, PromptMode::Always(_))
+            } else {
+                true
+            };
+            if should_descend
+                && fields_have_pending_prompt(
+                    nested,
+                    tree,
+                    child_forced,
+                    global_active || child_forced,
+                    path,
+                )
+            {
+                path.pop();
+                return true;
+            }
+            path.pop();
+            continue;
+        }
+        if !path_present(tree, path) && field_will_prompt(field, forced, global_active) {
+            path.pop();
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+fn should_precheck_scope(
+    spec: &CommandSpec,
+    active_subcommands: &[String],
+    tree: &Table,
+    forced: bool,
+    global_active: bool,
+) -> bool {
+    let mut path = Vec::new();
+    if fields_have_pending_prompt(spec.fields, tree, forced, global_active, &mut path) {
+        return true;
+    }
+    subs_have_pending_prompt(
+        spec.subcommands,
+        spec.subcommand_required,
+        active_subcommands,
+        0,
+        tree,
+        forced,
+        global_active,
+        &mut path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subs_have_pending_prompt(
+    subcommands: &[SubcommandSpec],
+    subcommand_required: bool,
+    active_subcommands: &[String],
+    depth: usize,
+    tree: &Table,
+    forced: bool,
+    global_active: bool,
+    path: &mut Vec<String>,
+) -> bool {
+    if subcommands.is_empty() {
+        return false;
+    }
+    let Some(key) = active_subcommands.get(depth) else {
+        return (subcommand_required && global_active) || forced;
+    };
+    let Some(sub) = subcommands.iter().find(|s| s.config_key == key) else {
+        return false;
+    };
+    path.push(sub.config_key.to_owned());
+    let pending = fields_have_pending_prompt(sub.fields, tree, forced, global_active, path)
+        || subs_have_pending_prompt(
+            sub.subcommands,
+            sub.subcommand_required,
+            active_subcommands,
+            depth + 1,
+            tree,
+            forced,
+            global_active,
+            path,
+        );
+    path.pop();
+    pending
+}
+
+fn collect_unpromptable_missing_fields(
+    fields: &[FieldSpec],
+    tree: &Table,
+    forced: bool,
+    global_active: bool,
+    blocked_by_parent: bool,
+    path: &mut Vec<String>,
+    issues: &mut Vec<Issue>,
+) {
+    for field in fields {
+        path.push(field.name.to_owned());
+        if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
+            let present = path_present(tree, path);
+            let must_populate = if field.type_spec.is_optional() {
+                present || matches!(field.prompt, PromptMode::Always(_))
+            } else {
+                field.required || present
+            };
+            if must_populate {
+                let child_blocked = blocked_by_parent
+                    || field.prompt == PromptMode::Never
+                    || !field.source.allows(SourceKind::Prompt);
+                let child_forced =
+                    !child_blocked && (forced || matches!(field.prompt, PromptMode::Always(_)));
+                let child_global = !child_blocked && (global_active || child_forced);
+                collect_unpromptable_missing_fields(
+                    nested,
+                    tree,
+                    child_forced,
+                    child_global,
+                    child_blocked,
+                    path,
+                    issues,
+                );
+            }
+            path.pop();
+            continue;
+        }
+
+        if field.required
+            && !path_present(tree, path)
+            && (blocked_by_parent || !field_will_prompt(field, forced, global_active))
+        {
+            let msg = if !type_is_promptable(&field.type_spec) {
+                format!(
+                    "missing field `{}` (cannot be prompted interactively)",
+                    field.name
+                )
+            } else {
+                format!("missing field `{}`", field.name)
+            };
+            issues.push(Issue::new(ErrorKind::Deserialize, msg).with_path(path.clone()));
+        }
+        path.pop();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_unpromptable_active_subs(
+    subcommands: &[SubcommandSpec],
+    subcommand_required: bool,
+    active_subcommands: &[String],
+    depth: usize,
+    tree: &Table,
+    forced: bool,
+    global_active: bool,
+    path: &mut Vec<String>,
+    issues: &mut Vec<Issue>,
+) {
+    if subcommands.is_empty() {
+        return;
+    }
+    let Some(key) = active_subcommands.get(depth) else {
+        if subcommand_required && !global_active && !forced {
+            issues.push(
+                Issue::new(ErrorKind::Usage, "a subcommand is required").with_path(path.clone()),
+            );
+        }
+        return;
+    };
+    let Some(sub) = subcommands.iter().find(|s| s.config_key == key) else {
+        return;
+    };
+    path.push(sub.config_key.to_owned());
+    collect_unpromptable_missing_fields(
+        sub.fields,
+        tree,
+        forced,
+        global_active,
+        false,
+        path,
+        issues,
+    );
+    collect_unpromptable_active_subs(
+        sub.subcommands,
+        sub.subcommand_required,
+        active_subcommands,
+        depth + 1,
+        tree,
+        forced,
+        global_active,
+        path,
+        issues,
+    );
+    path.pop();
 }
 
 fn is_ci_env(env_vars: &[(OsString, OsString)]) -> bool {
@@ -782,6 +1061,30 @@ where
             on_subcommand_selected(active_subcommands, tree)?;
         }
         session.path.push(sub.config_key.to_owned());
+        if newly_selected
+            && fields_have_pending_prompt(
+                sub.fields,
+                tree,
+                session.forced,
+                session.global_active,
+                &mut session.path,
+            )
+        {
+            let mut issues = Vec::new();
+            collect_unpromptable_missing_fields(
+                sub.fields,
+                tree,
+                session.forced,
+                session.global_active,
+                false,
+                &mut session.path,
+                &mut issues,
+            );
+            if let Some(err) = Error::from_issues(issues) {
+                session.path.pop();
+                return Err(err);
+            }
+        }
         prompt_fields(
             sub.fields,
             tree,
@@ -891,19 +1194,9 @@ fn prompt_fields(
             continue;
         }
 
-        let should_prompt = match field.prompt {
-            PromptMode::Always(_) => true,
-            PromptMode::Never => false,
-            PromptMode::Inherit => {
-                if field.hidden {
-                    false
-                } else {
-                    forced || (global_active && field.required)
-                }
-            }
-        };
-
-        if should_prompt && let Some(node) = prompt_single_field(field, session)? {
+        if field_will_prompt(field, forced, global_active)
+            && let Some(node) = prompt_single_field(field, session)?
+        {
             let origin = Origin::prompt(session.cwd.to_path_buf());
             set_at(tree, &session.path, Entry::new(node, origin, None))
                 .map_err(Error::from_issue)?;
@@ -918,6 +1211,9 @@ fn prompt_single_field(
     field: &FieldSpec,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
+    if !type_is_promptable(&field.type_spec) {
+        return Ok(None);
+    }
     let label = field_prompt_label(field);
     let secret = field.secret || field.type_spec.contains_secret();
     let ty = field.type_spec.unwrap_wrappers();
@@ -978,10 +1274,6 @@ fn prompt_enum(
     secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
-    // Only prompt unit-only enums interactively; complex payload enums stay config/CLI.
-    if variants.is_empty() || variants.iter().any(|v| v.payload.is_some()) {
-        return Ok(None);
-    }
     let choices: Vec<String> = variants
         .iter()
         .enumerate()
@@ -1072,12 +1364,6 @@ fn prompt_list(
     secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
-    if matches!(
-        elem_ty.unwrap_wrappers(),
-        TypeSpec::Struct(_) | TypeSpec::Map(_) | TypeSpec::List(_) | TypeSpec::Tuple(_)
-    ) {
-        return Ok(None);
-    }
     let hint = match crate::render::resolve_default_help_text(field, session.redacted) {
         Some(_) if secret => " (comma-separated) [default set]".to_owned(),
         Some(shown) => format!(" (comma-separated) [default: {shown}]"),
