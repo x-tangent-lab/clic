@@ -1874,3 +1874,202 @@ fn derive_remaps_concrete_dynamic_reordered_exclusive_and_render() {
         }
     }
 }
+
+#[test]
+fn derive_type_errors_point_to_faulty_field_or_attribute() {
+    use std::process::Command;
+
+    let dir = temp_dir("spans");
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let cargo_toml = format!(
+        r#"[package]
+name = "clic-span-fixture"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+clic = {{ path = {manifest_dir:?}, default-features = false, features = ["derive"] }}
+"#
+    );
+    fs::write(dir.join("Cargo.toml"), cargo_toml).unwrap();
+    fs::write(src_dir.join("lib.rs"), "").unwrap();
+
+    let cases: &[(&str, &str, usize, usize, &str)] = &[
+        (
+            "bad_type",
+            r#"use clic::Clic;
+struct NotAValue;
+#[derive(Clic)]
+struct App {
+    ok: u16,
+    bad: NotAValue,
+}
+fn main() {}
+"#,
+            3,
+            6,
+            "Value",
+        ),
+        (
+            "bad_default_expr",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    ok: u16,
+    #[clic(default = "x")]
+    bad: u16,
+}
+fn main() {}
+"#,
+            2,
+            5,
+            "From<&str>",
+        ),
+        (
+            "bad_default_trait",
+            r#"use clic::Clic;
+#[derive(Clic)]
+enum Mode { Fast, Safe }
+#[derive(Clic)]
+struct App {
+    #[clic(default)]
+    mode: Mode,
+}
+fn main() {}
+"#,
+            4,
+            6,
+            "Default",
+        ),
+        (
+            "bad_validate",
+            r#"use clic::Clic;
+fn check(_: &String) -> Result<(), &'static str> { Ok(()) }
+#[derive(Clic)]
+struct App {
+    ok: u16,
+    #[clic(validate = check)]
+    bad: u16,
+}
+fn main() {}
+"#,
+            3,
+            6,
+            "mismatched types",
+        ),
+        (
+            "bad_flatten",
+            r#"use clic::Clic;
+struct NotFlatten;
+#[derive(Clic)]
+struct App {
+    #[clic(flatten)]
+    bad: NotFlatten,
+}
+fn main() {}
+"#,
+            3,
+            6,
+            "Flatten",
+        ),
+        (
+            "bad_newtype",
+            r#"use clic::Clic;
+struct NotAValue;
+#[derive(Clic)]
+enum E {
+    Good,
+    Bad(NotAValue),
+}
+fn main() {}
+"#,
+            3,
+            6,
+            "Value",
+        ),
+        (
+            "bad_nested_default",
+            r#"use clic::Clic;
+#[derive(Default, Clic)]
+struct Inner {
+    #[clic(default = 1)]
+    x: u16,
+}
+#[derive(Clic)]
+struct App {
+    #[clic(default)]
+    inner: Inner,
+}
+fn main() {}
+"#,
+            7,
+            9,
+            "not allowed on nested",
+        ),
+    ];
+
+    let bin_dir = src_dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    for &(name, code, _, _, _) in cases {
+        fs::write(bin_dir.join(format!("{name}.rs")), code).unwrap();
+    }
+
+    let cargo = env!("CARGO");
+    let target_dir = dir.join("target");
+
+    // Pre-build dependencies once so each fixture check only compiles its bin.
+    let prebuild = Command::new(cargo)
+        .args(["check", "--offline", "--lib", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .output()
+        .unwrap();
+    assert!(
+        prebuild.status.success(),
+        "fixture lib prebuild failed:\n{}",
+        String::from_utf8_lossy(&prebuild.stderr)
+    );
+
+    for &(name, _, derive_line, expected_line, expected_substr) in cases {
+        let out = Command::new(cargo)
+            .args([
+                "check",
+                "--offline",
+                "--message-format=short",
+                "--bin",
+                name,
+                "--manifest-path",
+            ])
+            .arg(dir.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "case `{name}` unexpectedly compiled cleanly"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let expected_loc = format!("src/bin/{name}.rs:{expected_line}:");
+        let derive_loc = format!("src/bin/{name}.rs:{derive_line}:");
+        let error_lines: Vec<&str> = stderr.lines().filter(|l| l.contains(": error")).collect();
+        assert!(
+            error_lines.iter().any(|l| l.contains(&expected_loc)),
+            "case `{name}` did not report error at `{expected_loc}`:\n{stderr}"
+        );
+        assert!(
+            !error_lines.iter().any(|l| l.contains(&derive_loc)),
+            "case `{name}` still reported an error on the derive line `{derive_loc}`:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(expected_substr),
+            "case `{name}` missing expected message `{expected_substr}`:\n{stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

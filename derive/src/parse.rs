@@ -194,8 +194,9 @@ impl Default for ContainerAttrs {
 
 pub enum DefaultAttr {
     None,
-    TraitDefault,
+    TraitDefault(Span),
     Expr {
+        span: Span,
         tokens: Vec<TokenTree>,
         is_string_lit: bool,
         display: String,
@@ -1067,13 +1068,15 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                         },
                         _ => (false, tokens_to_display(&expr)),
                     };
+                    let span = expr[0].span();
                     attrs.default = DefaultAttr::Expr {
+                        span,
                         tokens: expr,
                         is_string_lit,
                         display,
                     };
                 } else {
-                    attrs.default = DefaultAttr::TraitDefault;
+                    attrs.default = DefaultAttr::TraitDefault(key.span());
                 }
             }
             "env" => {
@@ -2012,27 +2015,6 @@ pub fn to_kebab_case(input: &str) -> String {
             out.push(ch.to_ascii_lowercase());
         } else {
             out.push(ch);
-        }
-    }
-    out
-}
-
-/// Converts a `TokenTree` slice back into Rust source text with exact tokens.
-pub fn tokens_to_string(tokens: &[TokenTree]) -> String {
-    let mut out = String::new();
-    for tok in tokens {
-        match tok {
-            TokenTree::Punct(p) if p.spacing() == Spacing::Joint => {
-                out.push(p.as_char());
-            }
-            TokenTree::Punct(p) => {
-                out.push(p.as_char());
-                out.push(' ');
-            }
-            other => {
-                out.push_str(&other.to_string());
-                out.push(' ');
-            }
         }
     }
     out

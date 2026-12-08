@@ -22,9 +22,7 @@ pub fn derive_clic(input: TokenStream) -> TokenStream {
         Item::Enum(e) => codegen::expand_enum(e),
     };
     match generated {
-        Ok(code) => code
-            .parse()
-            .unwrap_or_else(|e| panic!("clic-derive emitted invalid Rust syntax: {e}\n{code}")),
+        Ok(stream) => stream,
         Err(err) => compile_error_stream(err),
     }
 }
