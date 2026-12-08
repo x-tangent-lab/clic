@@ -11,10 +11,14 @@
     doc = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework."
 )]
 
+#[cfg(not(unix))]
+compile_error!("clic only supports Unix platforms (Linux and macOS)");
+
 mod cli;
 mod env;
 pub mod error;
 pub mod format;
+mod kebab;
 pub mod packs;
 pub mod prompt;
 mod remap;
@@ -35,6 +39,9 @@ pub mod __private {
     }
     pub mod env {
         pub use crate::env::*;
+    }
+    pub mod kebab {
+        pub use crate::kebab::*;
     }
     pub mod remap {
         pub use crate::remap::*;

@@ -1623,3 +1623,45 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
         );
     }
 }
+
+#[test]
+fn kebab_case_matches_shared_corpus_and_invariants() {
+    use clic::__private::kebab::to_kebab_case;
+
+    let corpus = include_str!("kebab_cases.tsv");
+    let mut count = 0usize;
+    for line in corpus.lines() {
+        let Some((input, expected)) = line.split_once('\t') else {
+            continue;
+        };
+        let actual = to_kebab_case(input);
+        assert_eq!(actual, expected, "input={input:?}");
+        // Idempotence and output invariants.
+        assert_eq!(to_kebab_case(&actual), actual, "not idempotent: {input:?}");
+        assert!(!actual.contains('_'), "underscore left in {actual:?}");
+        assert!(
+            !actual.bytes().any(|b| b.is_ascii_uppercase()),
+            "ASCII uppercase left in {actual:?}"
+        );
+        count += 1;
+    }
+    assert!(count >= 10);
+
+    #[cfg(feature = "derive")]
+    {
+        #[derive(clic::Clic)]
+        #[allow(dead_code)]
+        enum ParityEnum {
+            HTTPServer,
+            ParseJSON2YAML,
+            ÉcoleServe,
+        }
+        let clic::__private::schema::TypeSpec::Enum(variants) =
+            <ParityEnum as clic::Value>::TYPE_SPEC
+        else {
+            panic!("expected enum TypeSpec");
+        };
+        let names: Vec<&str> = variants.iter().map(|v| v.name).collect();
+        assert_eq!(names, ["http-server", "parse-json2-yaml", "École-serve"]);
+    }
+}

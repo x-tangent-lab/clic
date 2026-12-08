@@ -724,3 +724,19 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
         BadRedacted.parse_from([])
     assert bad_red_err.value.kind == "usage"
     assert "redacted" in bad_red_err.value.message
+
+
+def test_kebab_case_matches_shared_corpus() -> None:
+    from clic.schema import to_kebab_case
+
+    corpus = pathlib.Path(__file__).resolve().parents[2] / "tests" / "kebab_cases.tsv"
+    count = 0
+    for line in corpus.read_text(encoding="utf-8").splitlines():
+        if "\t" not in line:
+            continue
+        raw, expected = line.split("\t", 1)
+        actual = to_kebab_case(raw)
+        assert actual == expected, f"raw={raw!r}"
+        assert to_kebab_case(actual) == actual
+        count += 1
+    assert count >= 10

@@ -33,8 +33,6 @@ class _ClicHooks(ctypes.Structure):
 def _lib_filenames() -> tuple[str, ...]:
     if sys.platform == "darwin":
         return ("libclic_ffi.dylib",)
-    if sys.platform == "win32":
-        return ("clic_ffi.dll", "libclic_ffi.dll")
     return ("libclic_ffi.so",)
 
 

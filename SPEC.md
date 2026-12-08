@@ -15,6 +15,7 @@ Architectural specification for `clic`. For the user-facing overview and example
 - Full-screen TUIs, multi-pane interactive forms, fuzzy-search widgets, or interactive editing of dynamic `BTreeMap<String, Struct>` tables (callers who want a rich TUI can plug one into `clic::Prompter`).
 - Business logic or knowledge of any application using `clic`.
 - List-of-tables merging (`[[items]]` / `[{...}]` stays forbidden across all formats; named tables in `BTreeMap` + `clic::ordered` remain the single merge rule).
+- Non-Unix platforms (Windows is not supported; `clic` targets Unix platforms, tested on Linux and macOS).
 - Backwards compatibility with `0.2` (`1.0` is a clean major-version redesign).
 
 ---
@@ -69,18 +70,9 @@ A subcommand `enum` derives `Clic`:
 
 ## 3. Unified Syntax, Formats, Layering & Interactive Prompting
 
-### 3.1 Layer precedence (lowest → highest)
+### 3.1 Layer precedence & merging
 
-1. Schema defaults
-2. Auto-discovered config files (only if opted in via `discover(...)` and `--no-config` not given):
-   - System: `/etc/<name>/config.<ext>`
-   - User: `$XDG_CONFIG_HOME/<name>/config.<ext>` (fallback `~/.config/<name>/config.<ext>`)
-   - Walk-up: parent directories from root down to cwd (if `walk_up` enabled)
-   - Local: `./<config_name>.<ext>`
-3. Explicit config files: `<PREFIX>_CONFIG` env var (platform path-list separated), then `--config` / `-c <file>` flags in CLI order
-4. Environment variables (`<PREFIX>_*`)
-5. CLI arguments (flags, dotted overrides, positionals, `--unset`) applied left-to-right
-6. Interactive prompts (TTY-only, when opted in or `--interactive` passed) for missing values
+The canonical layer precedence order and auto-discovered config file paths live in [`src/run.rs`](src/run.rs). Key layering invariants:
 
 - **Discovered files** are silently skipped if absent, error (`Io` / `Syntax`) if unreadable or malformed, and error explicitly if multiple enabled formats exist for the same stem in the same directory.
 - **Explicit files** (`--config` and `<PREFIX>_CONFIG`) always error (`Io`) if missing.

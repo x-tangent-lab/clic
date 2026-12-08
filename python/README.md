@@ -7,7 +7,7 @@ Zero-dependency Python bindings for `clic` backed by `libclic_ffi`: declare CLI 
 - **One schema (`@clic.command`):** root options, nested dataclasses, `dict[str, T]` named collections, fixed-length tuples, unit and payload value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, custom validators, and docstrings live in one dataclass.
 - **Full Rust parity:** shares `clic`'s exact layering engine, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), compile-checked CLI argument remapping (`Remap`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
 
-**Precedence (lowest → highest):** schema defaults → opt-in discovered config files (`system` → `user` → `walk_up` → `local`) → explicit `<PREFIX>_CONFIG` and `-c`/`--config` files → environment variables → CLI arguments → TTY interactive prompts.
+For the layer precedence order and discovered config file locations, see [`src/run.rs`](../src/run.rs).
 
 ## Examples
 

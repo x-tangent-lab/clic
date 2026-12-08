@@ -10,8 +10,8 @@
 //! - Single `_` separates words inside a field name (`APP_READ_TIMEOUT`);
 //!   double `__` descends into nested structs, subcommands, and `BTreeMap` keys
 //!   (`APP_SERVE__ROUTES__API__TARGET`, with dynamic map keys lowercased).
-//! - `<PREFIX>_CONFIG` accepts a platform path-list (`:` on Unix, `;` on
-//!   Windows) of explicit config files.
+//! - `<PREFIX>_CONFIG` accepts a `:`-separated path-list of explicit config
+//!   files.
 //! - Variables targeting inactive sibling subcommands are silently ignored.
 //! - Unknown `<PREFIX>_*` variables emit a [`Warning`] with a nearest-match
 //!   suggestion by default, or fail with [`ErrorKind::Deserialize`] under

@@ -1283,7 +1283,7 @@ fn normalize_enum_default(display: &str, variants: &[crate::schema::VariantSpec]
         return display.to_owned();
     }
     let tail = display.rsplit("::").next().unwrap_or(display).trim();
-    let kebab = pascal_to_kebab(tail);
+    let kebab = crate::kebab::to_kebab_case(tail);
     if let Some(found) = variants
         .iter()
         .find(|v| v.name.eq_ignore_ascii_case(&kebab) || v.name.eq_ignore_ascii_case(tail))
@@ -1291,31 +1291,6 @@ fn normalize_enum_default(display: &str, variants: &[crate::schema::VariantSpec]
         return found.name.to_owned();
     }
     display.to_owned()
-}
-
-fn pascal_to_kebab(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        if ch == '_' {
-            out.push('-');
-        } else if ch.is_ascii_uppercase() {
-            if i > 0 {
-                let prev = chars[i - 1];
-                let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
-                if prev.is_ascii_lowercase()
-                    || prev.is_ascii_digit()
-                    || (prev.is_ascii_uppercase() && next_lower)
-                {
-                    out.push('-');
-                }
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 fn sanitize_comment_line(raw: &str) -> String {

@@ -194,8 +194,9 @@ impl Default for ContainerAttrs {
 
 pub enum DefaultAttr {
     None,
-    TraitDefault,
+    TraitDefault(Span),
     Expr {
+        span: Span,
         tokens: Vec<TokenTree>,
         is_string_lit: bool,
         display: String,
@@ -631,7 +632,7 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
         let clean = strip_raw_ident(&ident_str);
         let cli_name = variant_attrs
             .explicit_name
-            .unwrap_or_else(|| to_kebab_case(clean));
+            .unwrap_or_else(|| crate::kebab::to_kebab_case(clean));
         let config_key = cli_name.replace('-', "_");
 
         let kind = match cur.peek() {
@@ -1067,13 +1068,15 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                         },
                         _ => (false, tokens_to_display(&expr)),
                     };
+                    let span = expr[0].span();
                     attrs.default = DefaultAttr::Expr {
+                        span,
                         tokens: expr,
                         is_string_lit,
                         display,
                     };
                 } else {
-                    attrs.default = DefaultAttr::TraitDefault;
+                    attrs.default = DefaultAttr::TraitDefault(key.span());
                 }
             }
             "env" => {
@@ -1990,52 +1993,6 @@ fn tokens_to_display(tokens: &[TokenTree]) -> String {
 
 pub fn strip_raw_ident(ident: &str) -> &str {
     ident.strip_prefix("r#").unwrap_or(ident)
-}
-
-pub fn to_kebab_case(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        if ch == '_' {
-            out.push('-');
-        } else if ch.is_ascii_uppercase() {
-            if i > 0 {
-                let prev = chars[i - 1];
-                let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
-                if prev.is_ascii_lowercase()
-                    || prev.is_ascii_digit()
-                    || (prev.is_ascii_uppercase() && next_lower)
-                {
-                    out.push('-');
-                }
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-/// Converts a `TokenTree` slice back into Rust source text with exact tokens.
-pub fn tokens_to_string(tokens: &[TokenTree]) -> String {
-    let mut out = String::new();
-    for tok in tokens {
-        match tok {
-            TokenTree::Punct(p) if p.spacing() == Spacing::Joint => {
-                out.push(p.as_char());
-            }
-            TokenTree::Punct(p) => {
-                out.push(p.as_char());
-                out.push(' ');
-            }
-            other => {
-                out.push_str(&other.to_string());
-                out.push(' ');
-            }
-        }
-    }
-    out
 }
 
 /// Creates a spanned `compile_error!(...)` token stream.

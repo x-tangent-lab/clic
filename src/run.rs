@@ -5,12 +5,17 @@
 //! # Layer precedence (lowest -> highest)
 //!
 //! 1. Schema defaults (`#[clic(default)]`, `#[clic(default = ...)]`, and
-//!    implicit defaults on `Option<T>`, `bool`, and standard option packs)
+//!    implicit defaults on `Option<T>`, `bool`, all-defaulted nested structs,
+//!    and standard option packs)
 //! 2. Auto-discovered config files (opt-in via `#[clic(discover(...))]`,
-//!    skipped when `--no-config` is passed): `system` -> `user` -> `walk_up` ->
-//!    `local`
-//! 3. Explicit config files: `<PREFIX>_CONFIG` environment variable, then
-//!    `-c` / `--config` CLI flags in order
+//!    skipped when `--no-config` is passed):
+//!    - `system`: `/etc/<name>/config.<ext>`
+//!    - `user`: `$XDG_CONFIG_HOME/<name>/config.<ext>` (fallback
+//!      `~/.config/<name>/config.<ext>`)
+//!    - `walk_up`: parent directories from root down to `cwd`
+//!    - `local`: `./<config_name>.<ext>`
+//! 3. Explicit config files: `<PREFIX>_CONFIG` environment variable
+//!    (`:`-separated path-list), then `-c` / `--config` CLI flags in order
 //! 4. Environment variables (`<PREFIX>_*` and explicit `#[clic(env = "...")]`)
 //! 5. CLI arguments (flags, dotted nested overrides, positionals, `--unset`)
 //!    applied left-to-right

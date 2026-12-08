@@ -69,6 +69,8 @@ def _find_lib_path() raises -> String:
         "target/debug/libclic_ffi.dylib",
         "../target/release/libclic_ffi.dylib",
         "../target/debug/libclic_ffi.dylib",
+        "../../target/release/libclic_ffi.dylib",
+        "../../target/debug/libclic_ffi.dylib",
     ]
     for i in range(len(candidates)):
         if exists(candidates[i]):
