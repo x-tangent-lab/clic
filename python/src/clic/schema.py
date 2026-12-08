@@ -135,6 +135,7 @@ def build_command_schema(
     interactive: bool,
     overrides: str,
     meta: Meta | None,
+    redacted: str | None = None,
     localns: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], ScopePlan, ValidatorMap]:
     if not is_dataclass(cls):
@@ -182,6 +183,8 @@ def build_command_schema(
         schema["config_name"] = config_name
     if meta is not None:
         schema["meta"] = meta.to_schema()
+    if redacted is not None:
+        schema["redacted"] = redacted
 
     return schema, scope_plan, validators
 
