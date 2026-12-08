@@ -150,6 +150,7 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
 
     emit_fields_const(&mut out, "__FIELDS", &item.fields, scope_defaults);
     emit_default_checks(&mut out, &item.fields);
+    emit_constraint_checks(&mut out, &item.fields);
     emit_remaps_const(&mut out, "__REMAPS", &item.attrs.remaps);
     writeln!(
         out,
@@ -531,6 +532,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
                     (v.no_cli, v.no_config, v.no_env),
                 );
                 emit_default_checks(&mut out, fields);
+                emit_constraint_checks(&mut out, fields);
                 emit_remaps_const(&mut out, &format!("__V{i}_REMAPS"), &v.remaps);
                 writeln!(
                     out,
@@ -930,6 +932,28 @@ fn emit_default_checks(out: &mut CodeBuf, fields: &[FieldDef]) {
             writeln!(
                 out,
                 "    const _: () = if <{ty_s} as ::clic::Value>::IS_SCOPE || ::core::matches!(<{ty_s} as ::clic::Value>::TYPE_SPEC.unwrap_secret(), ::clic::__private::schema::TypeSpec::Struct(_)) {{\n        ::core::panic!(\"clic: `#[clic(default)]` and `#[clic(default = ...)]` are not allowed on nested #[derive(Clic)] struct fields; define defaults on the nested struct's own fields (all-defaulted nested structs are optional automatically) or wrap the field in `Option<...>`\");\n    }};"
+            )
+            .unwrap();
+        });
+    }
+}
+
+fn emit_constraint_checks(out: &mut CodeBuf, fields: &[FieldDef]) {
+    for field in fields {
+        if field.attrs.subcommand || field.attrs.flatten {
+            continue;
+        }
+        let has_constraints =
+            field.attrs.min.is_some() || field.attrs.max.is_some() || field.attrs.non_empty;
+        if !has_constraints {
+            continue;
+        }
+        let constraints_expr = constraints_slice_expr(field);
+        out.with_span(field.span, |out| {
+            let ty_s = out.splice(&field.ty);
+            writeln!(
+                out,
+                "    const _: () = ::clic::__private::schema::assert_valid_field_constraints(&<{ty_s} as ::clic::Value>::TYPE_SPEC, {constraints_expr});"
             )
             .unwrap();
         });

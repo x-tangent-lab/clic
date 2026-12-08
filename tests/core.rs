@@ -1604,6 +1604,65 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                 ..base
             },
         ),
+        (
+            "invalid float min on integer field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "n",
+                    long: "n",
+                    type_spec: TypeSpec::Integer("i32"),
+                    constraints: &[clic::__private::schema::Constraint::MinF64(0.5)],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid min on string field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "s",
+                    long: "s",
+                    type_spec: TypeSpec::String,
+                    constraints: &[clic::__private::schema::Constraint::MinI128(3)],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid non_empty on integer field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "n",
+                    long: "n",
+                    type_spec: TypeSpec::Integer("u16"),
+                    constraints: &[clic::__private::schema::Constraint::NonEmpty],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid min exceeding max",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "n",
+                    long: "n",
+                    type_spec: TypeSpec::Integer("i32"),
+                    constraints: &[
+                        clic::__private::schema::Constraint::MinI128(10),
+                        clic::__private::schema::Constraint::MaxI128(5),
+                    ],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
     ];
 
     for (label, expected_valid, spec) in cases {
