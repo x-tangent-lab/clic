@@ -6,12 +6,10 @@ use saphyr::{LoadableYamlNode, MarkedYaml, Scalar as YamlScalar, YamlData};
 
 use crate::error::{Error, ErrorKind, Issue};
 use crate::format::ConfigFormat;
-use crate::tree::{Entry, Node, Origin, Scalar, Table};
+use crate::tree::{Entry, MAX_TREE_DEPTH, Node, Origin, Scalar, Table};
 
 /// Built-in `.yaml` / `.yml` format parser (enabled by the `yaml` feature).
 pub struct YamlFormat;
-
-const MAX_DEPTH: usize = 128;
 
 impl ConfigFormat for YamlFormat {
     fn extensions(&self) -> &[&str] {
@@ -61,7 +59,7 @@ impl ConfigFormat for YamlFormat {
 }
 
 fn convert_yaml(yaml: &MarkedYaml<'_>, origin: &Rc<Origin>, depth: usize) -> Result<Node, Error> {
-    if depth > MAX_DEPTH {
+    if depth > MAX_TREE_DEPTH {
         let at = origin.line_start(yaml.span.start.line());
         let mut issue = Issue::new(ErrorKind::Syntax, "YAML nesting exceeds maximum depth")
             .with_origin(origin.name.clone());

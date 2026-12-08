@@ -155,6 +155,19 @@ pub fn parse_env(
         }
 
         let segments: Vec<&str> = rest.split("__").collect();
+        if segments.len() > crate::tree::MAX_TREE_DEPTH {
+            issues.push(
+                Issue::new(
+                    ErrorKind::Operation,
+                    format!(
+                        "environment variable `{name}` exceeds maximum nesting depth of {}",
+                        crate::tree::MAX_TREE_DEPTH
+                    ),
+                )
+                .with_origin(format!("env {name}")),
+            );
+            continue;
+        }
         match resolve_env_segments(
             spec.fields,
             spec.subcommands,

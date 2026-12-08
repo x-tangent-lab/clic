@@ -1068,4 +1068,43 @@ fn cli_parser_handles_dotted_values_escaped_keys_and_value_edge_cases() {
         Some("10.0.0.2:9".into())
     );
     assert!(ctx.finish().is_ok());
+
+    // 3. Extremely deep dotted CLI flags, env vars, and programmatic `set_at` paths
+    //    hit the nesting depth cap instead of overflowing the stack.
+    let mut deep_flag = String::from("--serve.forwards");
+    for _ in 0..65_000 {
+        deep_flag.push_str(".a");
+    }
+    deep_flag.push_str("=1");
+    let err = parse_args(&SPEC, &os_args(&[deep_flag.as_str()]), cwd).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Usage);
+
+    let mut deep_env = String::from("MYTOOL_SERVE__FORWARDS");
+    for _ in 0..200 {
+        deep_env.push_str("__A");
+    }
+    let env_err = parse_env(
+        &SPEC,
+        &["serve".to_owned()],
+        &[(OsString::from(deep_env), OsString::from("1"))],
+        cwd,
+    )
+    .unwrap_err();
+    assert_eq!(env_err.kind(), ErrorKind::Operation);
+    assert!(env_err.to_string().contains("depth"), "{env_err}");
+
+    let deep_path: Vec<String> = (0..200).map(|i| format!("k{i}")).collect();
+    let mut table = Table::new();
+    let set_err = clic::tree::set_at(
+        &mut table,
+        &deep_path,
+        clic::tree::Entry::new(
+            Node::typed("1"),
+            clic::tree::Origin::cli("--deep", cwd.to_path_buf()),
+            None,
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(set_err.kind(), ErrorKind::Operation);
+    assert!(set_err.message().contains("depth"), "{set_err:?}");
 }

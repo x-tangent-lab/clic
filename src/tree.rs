@@ -480,6 +480,10 @@ pub fn push_quoted_string(out: &mut String, text: &str) {
     out.push('"');
 }
 
+/// Maximum nesting depth permitted in configuration trees and dotted key paths,
+/// guarding against stack overflow on deeply nested inputs.
+pub(crate) const MAX_TREE_DEPTH: usize = 128;
+
 /// Parses a non-empty dotted key path from the start of `input`, returning the
 /// segments and whatever text follows them. Double-quoted segments unescape
 /// `\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, and `\uXXXX`.
@@ -503,6 +507,9 @@ pub fn parse_key_path(input: &str) -> Option<(Vec<String>, &str)> {
             }
         };
         keys.push(key);
+        if keys.len() > MAX_TREE_DEPTH {
+            return None;
+        }
         match after.strip_prefix('.') {
             Some(more) => rest = more,
             None => return Some((keys, after)),
@@ -600,6 +607,13 @@ pub fn lay(under: &mut Table, over: Table) {
 /// creating missing intermediate tables.
 #[doc(hidden)]
 pub fn set_at(root: &mut Table, path: &[String], mut entry: Entry) -> Result<(), Issue> {
+    if path.len() > MAX_TREE_DEPTH {
+        return Err(entry.issue(
+            ErrorKind::Operation,
+            Vec::new(),
+            format!("key path exceeds maximum nesting depth of {MAX_TREE_DEPTH}"),
+        ));
+    }
     let Some((last, around)) = path.split_last() else {
         return Ok(());
     };

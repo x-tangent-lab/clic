@@ -510,6 +510,16 @@ fn json_parser_invariants_cover_escapes_numbers_depth_and_error_lines() {
             "\n2 |",
         ),
         ("leading zero number", "{\n  \"n\": 01\n}", "\n2 |"),
+        (
+            "duplicate top-level key",
+            "{\n  \"a\": 1,\n  \"a\": 2\n}",
+            "\n3 |",
+        ),
+        (
+            "duplicate nested key",
+            "{\n  \"obj\": {\n    \"k\": 1,\n    \"k\": 2\n  }\n}",
+            "\n4 |",
+        ),
     ];
     for (label, doc, expected_line) in bad_cases {
         let origin = Origin::file("bad.json", PathBuf::from("/cfg"), doc.into());
@@ -523,6 +533,19 @@ fn json_parser_invariants_cover_escapes_numbers_depth_and_error_lines() {
             "{label}: expected `{expected_line}` in `{rendered}`"
         );
     }
+
+    // 2b. Huge integer literals fall back to finite `f64`, while `f64` overflow still fails.
+    let big_int = format!("{{\"n\": 1{}}}", "0".repeat(300));
+    let big_origin = Origin::file("big.json", PathBuf::from("/cfg"), big_int.clone());
+    let big_table = JsonFormat.parse(&big_origin, &big_int).unwrap();
+    let mut big_ctx = ReadCtx::new();
+    assert_eq!(f64::read(&big_table["n"], &mut big_ctx), Some(1e300));
+    assert!(big_ctx.finish().is_ok());
+
+    let huge_int = format!("{{\"n\": 1{}}}", "0".repeat(400));
+    let huge_origin = Origin::file("huge.json", PathBuf::from("/cfg"), huge_int.clone());
+    let huge_err = JsonFormat.parse(&huge_origin, &huge_int).unwrap_err();
+    assert_eq!(huge_err.kind(), ErrorKind::Syntax);
 
     // 3. Nesting depth boundary: moderate nesting succeeds, >128 fails cleanly.
     let make_nested = |depth: usize| -> String {
