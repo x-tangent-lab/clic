@@ -313,3 +313,349 @@ route_order = ["web", "api"]
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn end_to_end_full_feature_matrix_layers_remaps_controls_prompts_and_roundtrip() {
+    use std::rc::Rc;
+
+    use clic::tree::{Entry, Node, Origin, Scalar, Table};
+    use clic::{ConfigFormat, Error, ErrorKind};
+
+    struct KvFormat;
+    impl ConfigFormat for KvFormat {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["kv"]
+        }
+        fn parse(&self, origin: &Rc<Origin>, input: &str) -> Result<Table, Error> {
+            let mut root = Table::new();
+            for (idx, raw) in input.lines().enumerate() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let Some((k, v)) = line.split_once('=') else {
+                    return Err(Error::new(ErrorKind::Syntax, "expected key=value"));
+                };
+                let key = k.trim();
+                let val = v.trim();
+                let entry = Entry::new(
+                    Node::Scalar(Scalar::String(val.to_owned())),
+                    origin.clone(),
+                    Some(idx + 1),
+                );
+                let segs: Vec<String> = key.split('.').map(str::to_owned).collect();
+                clic::tree::set_at(&mut root, &segs, entry).map_err(Error::from_issue)?;
+            }
+            Ok(root)
+        }
+    }
+
+    fn even_port(p: &u16) -> Result<(), String> {
+        if p.is_multiple_of(2) {
+            Ok(())
+        } else {
+            Err(format!("port {p} must be even"))
+        }
+    }
+
+    #[derive(Debug, Default, PartialEq, Clic)]
+    struct ForwardSpec {
+        #[clic(default = "0.0.0.0:0")]
+        listen: String,
+        #[clic(default = "127.0.0.1:80")]
+        to: String,
+    }
+
+    #[derive(Debug, Default, PartialEq, Clic)]
+    struct OtherNs {
+        #[clic(default = "edge.internal")]
+        host: String,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct AuditFlat {
+        #[clic(default = "v1.0")]
+        release: String,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum RetryPolicy {
+        None,
+        Fixed(u16),
+        Backoff { base_ms: u32, max_ms: u32 },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Command {
+        #[clic(remap("routes.*.to" => "dst.*"))]
+        Deploy {
+            /// Listening port (validated even)
+            #[clic(short = 'p', default = 8080, min = 2, max = 65534, validate = even_port)]
+            port: u16,
+            /// Dotted endpoint value via plain `--endpoint=api.v2.local`
+            #[clic(default = "localhost")]
+            endpoint: String,
+            /// Named routes with dynamic map keys and subcommand-scoped remap
+            #[clic(default)]
+            routes: BTreeMap<String, ForwardSpec>,
+            /// Existing static struct sharing namespace with root `other.{2}.{1}`
+            other: OtherNs,
+            /// Retry policy value enum
+            #[clic(default = RetryPolicy::None)]
+            retry: RetryPolicy,
+            /// Config path preserving written spelling + resolving relative to source
+            manifest: Option<clic::Written>,
+            /// Positional targets (accepting negative/flag-like tokens after `--`)
+            #[clic(positional, default)]
+            targets: Vec<String>,
+        },
+        #[clic(no_cli)]
+        Inspect {
+            #[clic(cli, default = "summary")]
+            mode: String,
+            #[clic(default = "internal")]
+            secret_tag: String,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(
+        name = "mesh",
+        version = "2.1.0",
+        no_env,
+        strict_env,
+        discover(walk_up, local),
+        meta(prefix, unset = "clear"),
+        remap("deploy.routes.web.to" => "to", short = 't', exclusive),
+        remap("deploy.routes.{1}.{2}" => "other.{2}.{1}"),
+        interactive
+    )]
+    struct MeshCli {
+        #[clic(flatten)]
+        verbosity: Verbosity,
+        #[clic(flatten)]
+        color: Color,
+        #[clic(flatten)]
+        audit: AuditFlat,
+        /// User `--interactive` and `--unset` freed by `meta(prefix, unset = "clear")`.
+        interactive: bool,
+        unset: Option<String>,
+        /// Per-field env opt-in under root `no_env`, combinable with `no_cli, no_config`.
+        #[clic(env, no_cli, no_config, default = "us-east")]
+        region: String,
+        /// Explicit custom env secret prompted if missing.
+        #[clic(env = "MESH_AUTH_TOKEN")]
+        token: Secret<String>,
+        #[clic(conflicts_with = "dry_run")]
+        force: bool,
+        dry_run: bool,
+        #[clic(subcommand)]
+        cmd: Command,
+    }
+
+    let root = temp_dir("full-matrix");
+    let parent = root.join("org");
+    let work = parent.join("svc");
+    let extra = root.join("extra");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&extra).unwrap();
+
+    // 1. Walk-up TOML in `org/mesh.toml`
+    fs::write(
+        parent.join("mesh.toml"),
+        r#"
+release = "walkup.1"
+unset = "from-walkup"
+
+[deploy]
+port = 7000
+manifest = "org-manifest.json"
+retry = { backoff = { base_ms = 50, max_ms = 500 } }
+
+[deploy.routes.legacy]
+listen = "0.0.0.0:1"
+to = "127.0.0.1:1"
+
+[deploy.routes.web]
+listen = "0.0.0.0:80"
+to = "127.0.0.1:80"
+"#,
+    )
+    .unwrap();
+
+    // 2. Local JSON in `org/svc/mesh.json` (unsets `legacy`, sets `api`)
+    fs::write(
+        work.join("mesh.json"),
+        r#"{
+  "deploy": {
+    "routes": {
+      "legacy": null,
+      "api": { "listen": "0.0.0.0:9000", "to": "127.0.0.1:9000" }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    // 3. Custom `.kv` explicit config passed via `-c`
+    let kv_path = extra.join("override.kv");
+    fs::write(&kv_path, "deploy.other.host = custom.kv.host\n").unwrap();
+
+    let opts = || {
+        ParseOptions::new()
+            .with_cwd(&work)
+            .with_format(KvFormat)
+            .with_prompter(ScriptedPrompter::new(["prompted-mesh-token"]))
+    };
+
+    let cli_args = [
+        "-c",
+        kv_path.to_str().unwrap(),
+        "-v",
+        "--color=never",
+        "--interactive",
+        "--unset=draft.v1",
+        "--clear",
+        "release",
+        "deploy",
+        // Plain long flag with dotted value (defect 1 regression guard).
+        "--endpoint=api.v2.example.com",
+        // Exclusive short remap `-t` for `deploy.routes.web.to`.
+        "-t",
+        "10.0.0.10:443",
+        // Reordered root remap `other.{2}.{1}` merged into static `other` namespace.
+        "--other.listen.metrics=0.0.0.0:9100",
+        // Subcommand-scoped dynamic remap `dst.*` -> `deploy.routes.*.to`.
+        "--dst.metrics=10.0.0.20:9100",
+        // Quoted dynamic map key with dots and escaped quote.
+        "--routes.\"edge.\\\"1\".to=10.0.0.30:80",
+        "--",
+        "-5",
+        "--not-a-flag=a.b",
+    ];
+    let env_vars = vec![("MESH_REGION", "eu-central")];
+
+    let Outcome::Run(parsed) = MeshCli::parse_with(cli_args, env_vars.clone(), opts()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+
+    assert_eq!(parsed.files.len(), 3, "{:?}", parsed.files);
+    assert_eq!(parsed.value.verbosity.level(), LogLevel::Info);
+    assert_eq!(parsed.value.color, Color::Never);
+    // `release` was unset via `--clear release`, falling back to its schema default.
+    assert_eq!(parsed.value.audit.release, "v1.0");
+    assert!(parsed.value.interactive);
+    assert_eq!(parsed.value.unset.as_deref(), Some("draft.v1"));
+    assert_eq!(parsed.value.region, "eu-central");
+    assert_eq!(parsed.value.token.expose(), "prompted-mesh-token");
+    assert!(parsed.value.validate().is_ok());
+
+    let Command::Deploy {
+        port,
+        endpoint,
+        routes,
+        other,
+        retry,
+        manifest,
+        targets,
+    } = &parsed.value.cmd
+    else {
+        panic!("expected Deploy");
+    };
+    assert_eq!(*port, 7000);
+    assert_eq!(endpoint, "api.v2.example.com");
+    assert_eq!(other.host, "custom.kv.host");
+    assert_eq!(
+        *retry,
+        RetryPolicy::Backoff {
+            base_ms: 50,
+            max_ms: 500
+        }
+    );
+    // Relative `manifest` came from `org/mesh.toml`, so it resolves against `org/`.
+    let manifest = manifest.as_ref().expect("manifest from org/mesh.toml");
+    assert_eq!(manifest.text, "org-manifest.json");
+    assert_eq!(manifest.resolve(), parent.join("org-manifest.json"));
+    assert_eq!(targets, &["-5", "--not-a-flag=a.b"]);
+    assert!(!routes.contains_key("legacy"));
+    assert_eq!(routes["web"].to, "10.0.0.10:443");
+    assert_eq!(routes["metrics"].listen, "0.0.0.0:9100");
+    assert_eq!(routes["metrics"].to, "10.0.0.20:9100");
+    assert_eq!(routes["edge.\"1"].to, "10.0.0.30:80");
+
+    // Source control enforcement:
+    // - `region` is `no_cli, no_config` -> rejected from CLI.
+    assert_eq!(
+        MeshCli::parse_with(
+            ["--region=bad", "deploy"],
+            [("MESH_AUTH_TOKEN", "t")],
+            opts(),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Usage
+    );
+    // - Exclusive canonical path `--deploy.routes.web.to` rejected with hint to `--to`.
+    let excl_err = MeshCli::parse_with(
+        ["deploy", "--routes.web.to=bad"],
+        [("MESH_AUTH_TOKEN", "t")],
+        opts(),
+    )
+    .unwrap_err();
+    assert_eq!(excl_err.kind(), ErrorKind::Usage);
+    assert!(excl_err.to_string().contains("--to"), "{excl_err}");
+    // - Subcommand `no_cli` blocks `--secret-tag` while allowing opted-in `--mode`.
+    assert!(
+        MeshCli::parse_with(
+            ["inspect", "--secret-tag=x"],
+            [("MESH_AUTH_TOKEN", "t")],
+            opts(),
+        )
+        .is_err()
+    );
+    let Outcome::Run(inspected) = MeshCli::parse_with(
+        ["inspect", "--mode=full.detail"],
+        [("MESH_AUTH_TOKEN", "t")],
+        opts(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        inspected.value.cmd,
+        Command::Inspect {
+            mode: "full.detail".into(),
+            secret_tag: "internal".into(),
+        }
+    );
+    // - `strict_env` turns unknown `MESH_*` var into `ErrorKind::Deserialize`.
+    let strict_err = MeshCli::parse_with(
+        ["deploy"],
+        [("MESH_AUTH_TOKEN", "t"), ("MESH_REGIN", "bad")],
+        opts(),
+    )
+    .unwrap_err();
+    assert_eq!(strict_err.kind(), ErrorKind::Deserialize);
+    // - Cross-field `conflicts_with` and custom `validate` fail cleanly via `validate()`.
+    let mut broken = parsed.value;
+    broken.force = true;
+    broken.dry_run = true;
+    let val_err = broken.validate().unwrap_err();
+    assert_eq!(val_err.kind(), ErrorKind::Validation);
+
+    // `--clic-print-config json` redacts secrets and expands nested structs as tables.
+    let mut print_args = vec!["--clic-print-config", "json"];
+    print_args.extend(cli_args);
+    let Outcome::Exit { stdout, code } = MeshCli::parse_with(print_args, env_vars, opts()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert_eq!(code, 0);
+    assert!(!stdout.contains("prompted-mesh-token"), "{stdout}");
+    assert!(stdout.contains("<redacted>"), "{stdout}");
+    assert!(stdout.contains("\"custom.kv.host\""), "{stdout}");
+    assert!(!stdout.contains(": \"default\""), "{stdout}");
+
+    let _ = fs::remove_dir_all(&root);
+}

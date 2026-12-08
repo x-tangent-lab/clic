@@ -9,7 +9,8 @@ use std::str::FromStr;
 
 use clic::__private::schema::{
     CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig,
-    OverrideSyntax, PromptMode, SourceRule, SubcommandSpec, TypeSpec, validate_command_spec,
+    OverrideSyntax, PromptMode, RemapSegment, RemapSpec, SourceRule, SubcommandSpec, TypeSpec,
+    assert_valid_spec, validate_command_spec,
 };
 use clic::tree::{
     Entry, Node, Origin, Scalar, Table, format_path, lay, parse_key_path, set_at, unset_at,
@@ -907,4 +908,657 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
         "{spec_err}"
     );
     assert!(spec_err.contains("--no-color"), "{spec_err}");
+}
+
+#[test]
+fn key_path_format_and_parse_roundtrip_invariant() {
+    let tricky_segments = [
+        "simple",
+        "with-hyphen",
+        "with_underscore",
+        "123",
+        "",
+        ".",
+        "..",
+        "a.b",
+        "a.b.c",
+        "k=v",
+        "a.b=c.d",
+        " ",
+        "has space",
+        "tab\there",
+        "new\nline",
+        "cr\rhere",
+        "quote\"inside",
+        "single'quote",
+        "back\\slash",
+        "combo\\\"=.\t\n",
+        "café.é",
+        "日本語",
+        "-leading-dash",
+    ];
+
+    // Single-segment round-trip invariant: `parse_key_path(format_path([s])) == ([s], "")`.
+    for seg in tricky_segments {
+        let formatted = format_path([seg]);
+        let (parsed, rest) = parse_key_path(&formatted).unwrap_or_else(|| {
+            panic!("failed to parse formatted single key `{formatted}` for `{seg:?}`")
+        });
+        assert_eq!(rest, "", "trailing remainder for `{seg:?}` (`{formatted}`)");
+        assert_eq!(
+            parsed,
+            vec![seg.to_owned()],
+            "single-key mismatch for `{seg:?}`"
+        );
+    }
+
+    // Multi-segment pairwise & 3-segment round-trip invariant across every boundary character.
+    for (i, a) in tricky_segments.iter().enumerate() {
+        let b = tricky_segments[(i * 7 + 3) % tricky_segments.len()];
+        let c = tricky_segments[(i * 11 + 5) % tricky_segments.len()];
+        for segs in [vec![*a, b], vec![*a, b, c]] {
+            let formatted = format_path(segs.iter().copied());
+            let (parsed, rest) = parse_key_path(&formatted)
+                .unwrap_or_else(|| panic!("failed to parse `{formatted}` for `{segs:?}`"));
+            assert_eq!(
+                rest, "",
+                "trailing remainder for `{segs:?}` (`{formatted}`)"
+            );
+            let expected: Vec<String> = segs.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(parsed, expected, "multi-segment mismatch for `{segs:?}`");
+        }
+    }
+
+    // Trailing `=value` preservation after quoted keys with dots and escaped quotes.
+    let (parsed, rest) = parse_key_path("routes.\"a.\\\"b=c\".to=10.0.0.1:80").unwrap();
+    assert_eq!(parsed, vec!["routes", "a.\"b=c", "to"]);
+    assert_eq!(rest, "=10.0.0.1:80");
+
+    // Unterminated quotes and empty segments are rejected cleanly.
+    assert!(parse_key_path("a.\"unterminated").is_none());
+    assert!(parse_key_path("a.'unterminated").is_none());
+    assert!(parse_key_path("a..b").is_none());
+    assert!(parse_key_path(".leading").is_none());
+}
+
+#[test]
+fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
+    const FWD_FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "listen",
+            long: "listen",
+            type_spec: TypeSpec::String,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "to",
+            long: "to",
+            type_spec: TypeSpec::String,
+            ..FieldSpec::PLACEHOLDER
+        },
+    ];
+    const FWD_STRUCT: TypeSpec = TypeSpec::Struct(FWD_FIELDS);
+    const FWD_MAP: TypeSpec = TypeSpec::Map(&FWD_STRUCT);
+
+    const OTHER_OK_FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "host",
+        long: "host",
+        type_spec: TypeSpec::String,
+        ..FieldSpec::PLACEHOLDER
+    }];
+    const OTHER_OK_STRUCT: TypeSpec = TypeSpec::Struct(OTHER_OK_FIELDS);
+
+    const OTHER_COLLIDE_FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "to",
+        long: "to",
+        type_spec: TypeSpec::String,
+        ..FieldSpec::PLACEHOLDER
+    }];
+    const OTHER_COLLIDE_STRUCT: TypeSpec = TypeSpec::Struct(OTHER_COLLIDE_FIELDS);
+
+    const INNER_NO_CLI_FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "secret_port",
+        long: "secret-port",
+        type_spec: TypeSpec::Integer("u16"),
+        source: SourceRule::NoCli,
+        ..FieldSpec::PLACEHOLDER
+    }];
+    const INNER_NO_CLI_STRUCT: TypeSpec = TypeSpec::Struct(INNER_NO_CLI_FIELDS);
+
+    const INNER_BOOL_FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "tls",
+        long: "tls",
+        type_spec: TypeSpec::Bool,
+        ..FieldSpec::PLACEHOLDER
+    }];
+    const INNER_BOOL_STRUCT: TypeSpec = TypeSpec::Struct(INNER_BOOL_FIELDS);
+
+    const BASE_FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "forwards",
+            long: "forwards",
+            type_spec: FWD_MAP,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "other",
+            long: "other",
+            type_spec: OTHER_OK_STRUCT,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "inner",
+            long: "inner",
+            type_spec: INNER_BOOL_STRUCT,
+            ..FieldSpec::PLACEHOLDER
+        },
+    ];
+
+    const SUB_FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "port",
+        long: "port",
+        short: Some('p'),
+        type_spec: TypeSpec::Integer("u16"),
+        ..FieldSpec::PLACEHOLDER
+    }];
+
+    let base = CommandSpec {
+        name: "matrix",
+        version: Some("1.0.0"),
+        about: "",
+        env_prefix: EnvPrefix::Auto,
+        strict_env: false,
+        discover: Discover::NONE,
+        config_name: None,
+        interactive: false,
+        overrides: OverrideSyntax::Flag,
+        meta: MetaConfig::DEFAULT,
+        no_cli: false,
+        no_config: false,
+        no_env: false,
+        remaps: &[],
+        fields: BASE_FIELDS,
+        subcommands: &[],
+        subcommand_required: false,
+    };
+
+    let cases: Vec<(&str, bool, CommandSpec)> = vec![
+        ("valid baseline", true, base),
+        (
+            "valid concrete + short + exclusive + dynamic + reordered namespace merge",
+            true,
+            CommandSpec {
+                remaps: &[
+                    RemapSpec {
+                        from: &[
+                            RemapSegment::Literal("forwards"),
+                            RemapSegment::Literal("web"),
+                            RemapSegment::Literal("to"),
+                        ],
+                        to: &[RemapSegment::Literal("to")],
+                        short: Some('t'),
+                        exclusive: true,
+                    },
+                    RemapSpec {
+                        from: &[RemapSegment::Literal("forwards"), RemapSegment::Capture(1)],
+                        to: &[RemapSegment::Literal("f"), RemapSegment::Capture(1)],
+                        short: None,
+                        exclusive: false,
+                    },
+                    RemapSpec {
+                        from: &[
+                            RemapSegment::Literal("forwards"),
+                            RemapSegment::Capture(1),
+                            RemapSegment::Capture(2),
+                        ],
+                        to: &[
+                            RemapSegment::Literal("other"),
+                            RemapSegment::Capture(2),
+                            RemapSegment::Capture(1),
+                        ],
+                        short: None,
+                        exclusive: false,
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "valid exclusive remap freeing canonical option name for another remap",
+            true,
+            CommandSpec {
+                remaps: &[
+                    RemapSpec {
+                        from: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
+                        to: &[RemapSegment::Literal("tls")],
+                        short: None,
+                        exclusive: true,
+                    },
+                    RemapSpec {
+                        from: &[
+                            RemapSegment::Literal("forwards"),
+                            RemapSegment::Literal("web"),
+                            RemapSegment::Literal("to"),
+                        ],
+                        to: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
+                        short: None,
+                        exclusive: false,
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "valid root no_config frees -c/--config",
+            true,
+            CommandSpec {
+                no_config: true,
+                meta: MetaConfig {
+                    config: None,
+                    short_config: false,
+                    no_config: None,
+                    print_default_config: None,
+                    ..MetaConfig::DEFAULT
+                },
+                fields: &[FieldSpec {
+                    name: "config",
+                    long: "config",
+                    short: Some('c'),
+                    type_spec: TypeSpec::String,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid root no_config + discover without field opt-in",
+            false,
+            CommandSpec {
+                no_config: true,
+                discover: Discover {
+                    local: true,
+                    ..Discover::NONE
+                },
+                ..base
+            },
+        ),
+        (
+            "invalid leading dynamic wildcard forwards.* => *",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[RemapSegment::Literal("forwards"), RemapSegment::Capture(1)],
+                    to: &[RemapSegment::Capture(1)],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid reordered remap root colliding with scalar option",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "listen",
+                        long: "listen",
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "forwards",
+                        long: "forwards",
+                        type_spec: FWD_MAP,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("forwards"),
+                        RemapSegment::Capture(1),
+                        RemapSegment::Capture(2),
+                    ],
+                    to: &[RemapSegment::Capture(2), RemapSegment::Capture(1)],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid namespace merge colliding with existing struct field",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "forwards",
+                        long: "forwards",
+                        type_spec: FWD_MAP,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: OTHER_COLLIDE_STRUCT,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("forwards"),
+                        RemapSegment::Capture(1),
+                        RemapSegment::Capture(2),
+                    ],
+                    to: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Capture(2),
+                        RemapSegment::Capture(1),
+                    ],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid dynamic capture directly under static struct namespace",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[RemapSegment::Literal("forwards"), RemapSegment::Capture(1)],
+                    to: &[RemapSegment::Literal("other"), RemapSegment::Capture(1)],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid remap descending into existing BTreeMap",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "forwards",
+                        long: "forwards",
+                        type_spec: FWD_MAP,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: FWD_MAP,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("forwards"),
+                        RemapSegment::Capture(1),
+                        RemapSegment::Capture(2),
+                    ],
+                    to: &[
+                        RemapSegment::Literal("other"),
+                        RemapSegment::Capture(2),
+                        RemapSegment::Capture(1),
+                    ],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid hard no_cli field targeted by remap",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "inner",
+                    long: "inner",
+                    type_spec: INNER_NO_CLI_STRUCT,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("inner"),
+                        RemapSegment::Literal("secret_port"),
+                    ],
+                    to: &[RemapSegment::Literal("port")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid overlapping prefix remaps",
+            false,
+            CommandSpec {
+                remaps: &[
+                    RemapSpec {
+                        from: &[
+                            RemapSegment::Literal("forwards"),
+                            RemapSegment::Literal("web"),
+                        ],
+                        to: &[RemapSegment::Literal("web")],
+                        short: None,
+                        exclusive: false,
+                    },
+                    RemapSpec {
+                        from: &[
+                            RemapSegment::Literal("forwards"),
+                            RemapSegment::Literal("web"),
+                            RemapSegment::Literal("to"),
+                        ],
+                        to: &[RemapSegment::Literal("web"), RemapSegment::Literal("to")],
+                        short: None,
+                        exclusive: false,
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid short flag on container remap",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("forwards"),
+                        RemapSegment::Literal("web"),
+                    ],
+                    to: &[RemapSegment::Literal("web")],
+                    short: Some('w'),
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid boolean remap --no-<flag> colliding with built-in --no-tls",
+            false,
+            CommandSpec {
+                discover: Discover {
+                    local: true,
+                    ..Discover::NONE
+                },
+                meta: MetaConfig {
+                    no_config: Some("no-tls"),
+                    ..MetaConfig::DEFAULT
+                },
+                remaps: &[RemapSpec {
+                    from: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
+                    to: &[RemapSegment::Literal("tls")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid identity remap",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
+                    to: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid parent remap colliding with child subcommand option",
+            false,
+            CommandSpec {
+                subcommands: &[SubcommandSpec {
+                    name: "serve",
+                    config_key: "serve",
+                    about: "",
+                    no_cli: false,
+                    no_config: false,
+                    no_env: false,
+                    remaps: &[],
+                    fields: SUB_FIELDS,
+                    subcommands: &[],
+                    subcommand_required: false,
+                }],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("forwards"),
+                        RemapSegment::Literal("web"),
+                        RemapSegment::Literal("to"),
+                    ],
+                    to: &[RemapSegment::Literal("port")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid child subcommand remap colliding with root remap",
+            false,
+            CommandSpec {
+                subcommands: &[SubcommandSpec {
+                    name: "serve",
+                    config_key: "serve",
+                    about: "",
+                    no_cli: false,
+                    no_config: false,
+                    no_env: false,
+                    remaps: &[RemapSpec {
+                        from: &[RemapSegment::Literal("port")],
+                        to: &[RemapSegment::Literal("target")],
+                        short: None,
+                        exclusive: false,
+                    }],
+                    fields: SUB_FIELDS,
+                    subcommands: &[],
+                    subcommand_required: false,
+                }],
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("forwards"),
+                        RemapSegment::Literal("web"),
+                        RemapSegment::Literal("to"),
+                    ],
+                    to: &[RemapSegment::Literal("target")],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "valid subcommand remap with no_cli parent exposing targeted leaf",
+            true,
+            CommandSpec {
+                no_cli: true,
+                subcommands: &[SubcommandSpec {
+                    name: "serve",
+                    config_key: "serve",
+                    about: "",
+                    no_cli: false,
+                    no_config: false,
+                    no_env: false,
+                    remaps: &[RemapSpec {
+                        from: &[RemapSegment::Literal("port")],
+                        to: &[RemapSegment::Literal("listen-port")],
+                        short: Some('p'),
+                        exclusive: true,
+                    }],
+                    fields: SUB_FIELDS,
+                    subcommands: &[],
+                    subcommand_required: false,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate short flag across remaps",
+            false,
+            CommandSpec {
+                remaps: &[
+                    RemapSpec {
+                        from: &[
+                            RemapSegment::Literal("forwards"),
+                            RemapSegment::Literal("web"),
+                            RemapSegment::Literal("to"),
+                        ],
+                        to: &[RemapSegment::Literal("to")],
+                        short: Some('t'),
+                        exclusive: false,
+                    },
+                    RemapSpec {
+                        from: &[
+                            RemapSegment::Literal("forwards"),
+                            RemapSegment::Literal("web"),
+                            RemapSegment::Literal("listen"),
+                        ],
+                        to: &[RemapSegment::Literal("listen")],
+                        short: Some('t'),
+                        exclusive: false,
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid non-bijective remap captures",
+            false,
+            CommandSpec {
+                remaps: &[RemapSpec {
+                    from: &[
+                        RemapSegment::Literal("forwards"),
+                        RemapSegment::Capture(1),
+                        RemapSegment::Capture(2),
+                    ],
+                    to: &[RemapSegment::Literal("f"), RemapSegment::Capture(1)],
+                    short: None,
+                    exclusive: false,
+                }],
+                ..base
+            },
+        ),
+    ];
+
+    for (label, expected_valid, spec) in cases {
+        let const_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_valid_spec(&spec);
+        }))
+        .is_ok();
+        let runtime_res = validate_command_spec(&spec);
+        let runtime_ok = runtime_res.is_ok();
+        assert_eq!(
+            const_ok, runtime_ok,
+            "validator parity mismatch on `{label}`: const_ok={const_ok}, runtime_res={runtime_res:?}"
+        );
+        assert_eq!(
+            const_ok, expected_valid,
+            "unexpected validity for `{label}`: expected={expected_valid}, got={const_ok}, runtime_res={runtime_res:?}"
+        );
+    }
 }

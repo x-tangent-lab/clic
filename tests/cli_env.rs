@@ -932,3 +932,139 @@ fn cli_and_env_schema_guided_literals_negative_positionals_and_builtins() {
     assert_eq!(String::read(&web["listen"], &mut ctx), Some("[]".into()));
     assert!(ctx.finish().is_ok());
 }
+
+#[test]
+fn cli_parser_handles_dotted_values_escaped_keys_and_value_edge_cases() {
+    let cwd = Path::new("/work");
+
+    // 1. Plain long flags (`--flag=value`) containing dots, `=`, empty values,
+    //    negative numbers, and Unicode must parse as plain long flags (not dotted overrides).
+    let parsed = parse_args(
+        &SPEC,
+        &os_args(&[
+            "--api-token=tok.v1.a=b",
+            "serve",
+            "--allow=127.0.0.1",
+            "--allow=a.b=c.d",
+            "--allow=",
+            "--allow=-5.25",
+            "--allow=café.é",
+            // Short flag form with `=`.
+            "-p=8080",
+            // Dotted overrides with quoted keys containing dots, `=`, and escaped quotes.
+            "--forwards.\"a.b=c\".listen=0.0.0.0:8080",
+            "--forwards.\"a.b=c\".to",
+            "10.0.0.1:8080",
+            "--forwards.\"quote\\\"key\".listen=127.0.0.1:1",
+            "--forwards.\"quote\\\"key\".to=127.0.0.1:2",
+            // Everything after `--` flows strictly to positionals even with `--flag=a.b`.
+            "--",
+            "--api-token=literal.pos",
+            "-5",
+            "k=v.dotted",
+        ]),
+        cwd,
+    )
+    .unwrap();
+
+    let mut tree = Table::new();
+    apply_cli_ops(&mut tree, parsed.ops).unwrap();
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        String::read(&tree["api_token"], &mut ctx),
+        Some("tok.v1.a=b".into())
+    );
+    let Node::Table(serve) = &tree["serve"].node else {
+        panic!("expected serve");
+    };
+    assert_eq!(u16::read(&serve["port"], &mut ctx), Some(8080));
+    assert_eq!(
+        Vec::<String>::read(&serve["allow"], &mut ctx),
+        Some(vec![
+            "127.0.0.1".into(),
+            "a.b=c.d".into(),
+            "".into(),
+            "-5.25".into(),
+            "café.é".into(),
+        ])
+    );
+    assert_eq!(
+        Vec::<String>::read(&serve["files"], &mut ctx),
+        Some(vec![
+            "--api-token=literal.pos".into(),
+            "-5".into(),
+            "k=v.dotted".into(),
+        ])
+    );
+    let Node::Table(fwds) = &serve["forwards"].node else {
+        panic!("expected forwards");
+    };
+    let Node::Table(ab) = &fwds["a.b=c"].node else {
+        panic!("expected quoted a.b=c key");
+    };
+    assert_eq!(
+        String::read(&ab["listen"], &mut ctx),
+        Some("0.0.0.0:8080".into())
+    );
+    assert_eq!(
+        String::read(&ab["to"], &mut ctx),
+        Some("10.0.0.1:8080".into())
+    );
+    let Node::Table(qk) = &fwds["quote\"key"].node else {
+        panic!("expected escaped quote key");
+    };
+    assert_eq!(
+        String::read(&qk["listen"], &mut ctx),
+        Some("127.0.0.1:1".into())
+    );
+    assert_eq!(
+        String::read(&qk["to"], &mut ctx),
+        Some("127.0.0.1:2".into())
+    );
+    assert!(ctx.finish().is_ok());
+
+    // 2. Bare overrides mode (`overrides = "bare"`) also preserves dots, `=`,
+    //    and escaped quotes inside map keys and values.
+    let bare_spec = CommandSpec {
+        overrides: OverrideSyntax::Bare,
+        ..SPEC
+    };
+    let bare = parse_args(
+        &bare_spec,
+        &os_args(&[
+            "api_token=a.b=c",
+            "serve",
+            "port=9090",
+            "forwards.\"x\\\"y.z\".listen=127.0.0.1:9",
+            "forwards.\"x\\\"y.z\".to=10.0.0.2:9",
+        ]),
+        cwd,
+    )
+    .unwrap();
+    let mut bare_tree = Table::new();
+    apply_cli_ops(&mut bare_tree, bare.ops).unwrap();
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        String::read(&bare_tree["api_token"], &mut ctx),
+        Some("a.b=c".into())
+    );
+    let Node::Table(serve) = &bare_tree["serve"].node else {
+        panic!("expected serve");
+    };
+    assert_eq!(u16::read(&serve["port"], &mut ctx), Some(9090));
+    let Node::Table(fwds) = &serve["forwards"].node else {
+        panic!("expected forwards");
+    };
+    let Node::Table(xyz) = &fwds["x\"y.z"].node else {
+        panic!("expected x\"y.z");
+    };
+    assert_eq!(
+        String::read(&xyz["listen"], &mut ctx),
+        Some("127.0.0.1:9".into())
+    );
+    assert_eq!(
+        String::read(&xyz["to"], &mut ctx),
+        Some("10.0.0.2:9".into())
+    );
+    assert!(ctx.finish().is_ok());
+}

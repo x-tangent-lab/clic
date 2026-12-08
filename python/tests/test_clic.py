@@ -653,3 +653,26 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
         BadProxy.parse_from([])
     assert col.value.kind == "usage"
     assert "other.to" in col.value.message
+
+    # 5. Dotted value on plain `--flag=val.with.dot`, escaped-quote map key,
+    #    and `--print-config` round-tripping a defaulted nested dataclass as a table.
+    res_dot = Proxy.parse_from(
+        ["--to=10.0.0.1:80", '--forwards."a\\"b.c".to=10.0.0.9:80']
+    )
+    assert isinstance(res_dot, Run)
+    assert res_dot.value.forwards["web"].to == "10.0.0.1:80"
+    assert res_dot.value.forwards['a"b.c'].to == "10.0.0.9:80"
+    assert res_dot.value.other.host == "localhost"
+
+    for fmt, ext in [("toml", "toml"), ("json", "json")]:
+        printed = Proxy.parse_from(["--to=10.0.0.1:80", "--print-config", fmt])
+        assert isinstance(printed, Exit)
+        assert printed.code == 0
+        assert '= "default"' not in printed.stdout
+        assert ': "default"' not in printed.stdout
+        rt_file = tmp_path / f"rt.{ext}"
+        rt_file.write_text(printed.stdout, encoding="utf-8")
+        reloaded = Proxy.parse_from(["-c", str(rt_file)])
+        assert isinstance(reloaded, Run)
+        assert reloaded.value.forwards["web"].to == "10.0.0.1:80"
+        assert reloaded.value.other.host == "localhost"

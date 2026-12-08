@@ -457,3 +457,91 @@ fn json_and_yaml_unicode_escape_and_depth_edge_cases() {
         assert!(err.to_string().contains("depth"), "{err}");
     }
 }
+
+#[cfg(feature = "json")]
+#[test]
+fn json_parser_invariants_cover_escapes_numbers_depth_and_error_lines() {
+    use clic::format::json::JsonFormat;
+
+    // 1. Escape sequences, surrogate pairs, boundary integers, scientific floats, and null.
+    let src = r#"{
+  "escapes": "\"\\\/\b\f\n\r\t\u00e9\uD83D\uDE80",
+  "zero_neg": -0.0,
+  "sci_small": 1.25e-4,
+  "sci_big": 2.5E+3,
+  "i64_min": -9223372036854775808,
+  "u64_max": 18446744073709551615,
+  "cleared": null
+}"#;
+    let origin = Origin::file("inv.json", PathBuf::from("/cfg"), src.into());
+    let table = JsonFormat.parse(&origin, src).unwrap();
+    let mut ctx = ReadCtx::new();
+    assert_eq!(
+        String::read(&table["escapes"], &mut ctx),
+        Some("\"\\/\u{0008}\u{000C}\n\r\t\u{00e9}🚀".into())
+    );
+    assert_eq!(f64::read(&table["zero_neg"], &mut ctx), Some(0.0));
+    assert_eq!(f64::read(&table["sci_small"], &mut ctx), Some(1.25e-4));
+    assert_eq!(f64::read(&table["sci_big"], &mut ctx), Some(2500.0));
+    assert_eq!(i64::read(&table["i64_min"], &mut ctx), Some(i64::MIN));
+    assert_eq!(u64::read(&table["u64_max"], &mut ctx), Some(u64::MAX));
+    assert_eq!(table["cleared"].node, Node::Scalar(Scalar::Null));
+    assert!(ctx.finish().is_ok());
+
+    // 2. Malformed edge cases report `ErrorKind::Syntax` with accurate line numbers.
+    let bad_cases = [
+        (
+            "unpaired high surrogate",
+            "{\n  \"s\": \"\\uD83D\"\n}",
+            "\n2 |",
+        ),
+        (
+            "unpaired low surrogate",
+            "{\n  \"s\": \"\\uDE80\"\n}",
+            "\n2 |",
+        ),
+        ("float overflow", "{\n  \"n\": 1e9999\n}", "\n2 |"),
+        ("trailing comma", "{\n  \"a\": 1,\n}", "\n3 |"),
+        ("trailing garbage", "{\n  \"a\": 1\n}\nextra", "\n4 |"),
+        (
+            "unescaped control char",
+            "{\n  \"a\": \"bad\tchar\"\n}",
+            "\n2 |",
+        ),
+        ("leading zero number", "{\n  \"n\": 01\n}", "\n2 |"),
+    ];
+    for (label, doc, expected_line) in bad_cases {
+        let origin = Origin::file("bad.json", PathBuf::from("/cfg"), doc.into());
+        let err = JsonFormat
+            .parse(&origin, doc)
+            .expect_err(&format!("expected JSON error for `{label}`"));
+        assert_eq!(err.kind(), ErrorKind::Syntax, "{label}: {err}");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains(expected_line),
+            "{label}: expected `{expected_line}` in `{rendered}`"
+        );
+    }
+
+    // 3. Nesting depth boundary: moderate nesting succeeds, >128 fails cleanly.
+    let make_nested = |depth: usize| -> String {
+        let mut s = String::new();
+        for _ in 0..depth {
+            s.push_str("{\"a\":");
+        }
+        s.push('1');
+        for _ in 0..depth {
+            s.push('}');
+        }
+        s
+    };
+    let ok_deep = make_nested(64);
+    let ok_origin = Origin::file("ok.json", PathBuf::from("/cfg"), ok_deep.clone());
+    assert!(JsonFormat.parse(&ok_origin, &ok_deep).is_ok());
+
+    let too_deep = make_nested(140);
+    let bad_origin = Origin::file("deep.json", PathBuf::from("/cfg"), too_deep.clone());
+    let err = JsonFormat.parse(&bad_origin, &too_deep).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Syntax);
+    assert!(err.to_string().contains("depth"), "{err}");
+}

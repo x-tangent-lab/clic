@@ -468,6 +468,7 @@ fn parse_field(
     let default_display = match opt_str(table, "default_display")? {
         Some(d) => Some(leak_str(d)),
         None if countable => Some("0"),
+        None if matches!(ty, TypePlan::Struct(_)) => None,
         None if has_default => default_value
             .as_ref()
             .and_then(format_json_default_display)

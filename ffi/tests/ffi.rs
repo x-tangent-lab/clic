@@ -589,5 +589,47 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     assert_eq!(str_field(&bad_resp, "kind"), "usage");
     assert!(str_field(&bad_resp, "message").contains("dynamic"));
 
+    // 4. Dotted value on plain `--flag=val.with.dot`, quoted map key with escaped quote,
+    //    and `--print-config json` expanding defaulted nested struct as a table and round-tripping.
+    let dot_ok = parse_json(&run_json(&format!(
+        r#"{{ "schema": {remap_schema}, "args": ["--to=10.0.0.1:80", "--forwards.\"a\\\"b.c\".to=10.0.0.9:80"], "env": [] }}"#
+    )));
+    assert_eq!(str_field(&dot_ok, "status"), "run");
+    let Node::Table(dot_vals) = &dot_ok["values"].node else {
+        panic!("expected values");
+    };
+    let Node::Table(dot_fwds) = &dot_vals["forwards"].node else {
+        panic!("expected forwards");
+    };
+    let Node::Table(dot_quoted) = &dot_fwds["a\"b.c"].node else {
+        panic!("expected escaped-quote key");
+    };
+    assert_eq!(str_field(dot_quoted, "to"), "10.0.0.9:80");
+
+    let printed = parse_json(&run_json(&format!(
+        r#"{{ "schema": {remap_schema}, "args": ["--to=10.0.0.1:80", "--print-config", "json"], "env": [] }}"#
+    )));
+    assert_eq!(str_field(&printed, "status"), "exit");
+    let printed_json = str_field(&printed, "stdout");
+    assert!(!printed_json.contains(": \"default\""), "{printed_json}");
+    assert!(
+        printed_json.contains("\"host\": \"localhost\""),
+        "{printed_json}"
+    );
+    let rt_path = dir.join("rt.json");
+    fs::write(&rt_path, printed_json).unwrap();
+    let rt_resp = parse_json(&run_json(&format!(
+        r#"{{ "schema": {remap_schema}, "args": ["-c", {:?}], "env": [] }}"#,
+        rt_path.to_str().unwrap()
+    )));
+    assert_eq!(str_field(&rt_resp, "status"), "run");
+    let Node::Table(rt_vals) = &rt_resp["values"].node else {
+        panic!("expected roundtrip values");
+    };
+    let Node::Table(rt_other) = &rt_vals["other"].node else {
+        panic!("expected roundtrip nested struct table");
+    };
+    assert_eq!(str_field(rt_other, "host"), "localhost");
+
     let _ = fs::remove_dir_all(&dir);
 }

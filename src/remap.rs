@@ -533,10 +533,11 @@ pub(crate) const fn is_canon_excluded(
 }
 
 // ---------------------------------------------------------------------------
-// Compile-time (`const fn`) remap validation & trie collision checking
+// Unified `const fn` remap syntax, expansion steps, and trie collision engine
 // ---------------------------------------------------------------------------
 
-/// Context passed through `const fn` remap collision checks.
+/// Context passed through remap validation checks at both compile time and
+/// runtime.
 #[derive(Clone, Copy)]
 pub(crate) struct ConstCheckCtx<'a> {
     pub fields: &'static [FieldSpec],
@@ -552,99 +553,52 @@ pub(crate) struct ConstCheckCtx<'a> {
     pub overrides: OverrideSyntax,
 }
 
-/// Validates every remap in `ctx.remaps` at compile time: syntax/bijection,
-/// target resolution, leading-literal rule, short-flag legality, and full trie
-/// collision checking against built-ins, fields, subcommands, ancestors,
-/// descendants, and all other remaps.
-pub(crate) const fn const_check_scope_remaps(ctx: &ConstCheckCtx<'_>) {
-    let mut i = 0;
-    while i < ctx.remaps.len() {
-        const_check_remap_syntax(&ctx.remaps[i]);
-        let mut branch_counter = 0usize;
-        let count = const_expand_and_check(
-            ctx,
-            i,
-            &ctx.remaps[i],
-            0,
-            TargetCursor::Scope {
-                fields: ctx.fields,
-                subcommands: ctx.subcommands,
-            },
-            CaptureTable::EMPTY,
-            [ConstExpanded::DUMMY_SEG; MAX_REMAP_SEGS],
-            0,
-            None,
-            false,
-            false,
-            &mut branch_counter,
-        );
-        if count == 0 {
-            panic!("clic: remap target capture matched no CLI-usable fields or variants");
-        }
-        i += 1;
-    }
+/// Result of advancing one segment along `remap.from`.
+#[derive(Clone, Copy)]
+struct StepOut {
+    next_cursor: TargetCursor,
+    canon_seg: ExpandedSeg,
+    leaf_field: Option<&'static FieldSpec>,
+    replace_leaf_field: bool,
+    is_secret: bool,
+    allow_cli: bool,
 }
 
-const fn const_check_remap_syntax(remap: &RemapSpec) {
+/// Validates remap syntax, capture bijection (`1..=N`), `short` legality, and
+/// non-identity. Shared by compile-time and runtime validation.
+const fn check_remap_syntax(remap: &RemapSpec) -> Result<(), &'static str> {
     if remap.from.is_empty() || remap.to.is_empty() {
-        panic!("clic: remap `from` and `to` paths must not be empty");
+        return Err("clic: remap `from` and `to` paths must not be empty");
     }
     if remap.from.len() > MAX_REMAP_SEGS || remap.to.len() > MAX_REMAP_SEGS {
-        panic!("clic: remap path exceeds maximum supported depth");
+        return Err("clic: remap path exceeds maximum supported depth");
     }
-    // Check capture bijection: every {n} in `from` appears once in `from` and
-    // once in `to`, and indices form a contiguous range `1..=max`.
     let mut from_counts = [0u8; MAX_REMAP_CAPTURES];
     let mut to_counts = [0u8; MAX_REMAP_CAPTURES];
     let mut max_cap = 0usize;
 
-    let mut i = 0;
-    while i < remap.from.len() {
-        match remap.from[i] {
-            RemapSegment::Literal(s) => {
-                if s.is_empty() {
-                    panic!("clic: remap `from` segment must not be empty");
-                }
-            }
-            RemapSegment::Capture(n) => {
-                if n == 0 || (n as usize) > MAX_REMAP_CAPTURES {
-                    panic!("clic: remap capture index out of range (expected 1..=8)");
-                }
-                from_counts[(n as usize) - 1] += 1;
-                if (n as usize) > max_cap {
-                    max_cap = n as usize;
-                }
-            }
-        }
-        i += 1;
+    if let Err(err) = count_pattern_captures(
+        remap.from,
+        &mut from_counts,
+        &mut max_cap,
+        "clic: remap `from` segment must not be empty",
+    ) {
+        return Err(err);
     }
-
-    let mut j = 0;
-    while j < remap.to.len() {
-        match remap.to[j] {
-            RemapSegment::Literal(s) => {
-                if s.is_empty() {
-                    panic!("clic: remap `to` segment must not be empty");
-                }
-            }
-            RemapSegment::Capture(n) => {
-                if n == 0 || (n as usize) > MAX_REMAP_CAPTURES {
-                    panic!("clic: remap capture index out of range (expected 1..=8)");
-                }
-                to_counts[(n as usize) - 1] += 1;
-                if (n as usize) > max_cap {
-                    max_cap = n as usize;
-                }
-            }
-        }
-        j += 1;
+    if let Err(err) = count_pattern_captures(
+        remap.to,
+        &mut to_counts,
+        &mut max_cap,
+        "clic: remap `to` segment must not be empty",
+    ) {
+        return Err(err);
     }
 
     let mut c = 0;
     while c < max_cap {
         if from_counts[c] != 1 || to_counts[c] != 1 {
-            panic!(
-                "clic: remap captures must be a 1-to-1 bijection between `from` and `to` (contiguous 1..=N)"
+            return Err(
+                "clic: remap captures must be a 1-to-1 bijection between `from` and `to` (contiguous 1..=N)",
             );
         }
         c += 1;
@@ -652,10 +606,12 @@ const fn const_check_remap_syntax(remap: &RemapSpec) {
 
     if remap.short.is_some() {
         if max_cap != 0 || remap.to.len() != 1 {
-            panic!("clic: remap `short` flag is only supported on concrete single-segment remaps");
+            return Err(
+                "clic: remap `short` flag is only supported on concrete single-segment remaps",
+            );
         }
         if !matches!(remap.to[0], RemapSegment::Literal(_)) {
-            panic!("clic: remap `short` flag requires a literal single-segment alias");
+            return Err("clic: remap `short` flag requires a literal single-segment alias");
         }
     }
 
@@ -676,375 +632,280 @@ const fn const_check_remap_syntax(remap: &RemapSpec) {
             k += 1;
         }
         if all_same {
-            panic!("clic: remap `from` and `to` must not be identical");
+            return Err("clic: remap `from` and `to` must not be identical");
         }
+    }
+
+    Ok(())
+}
+
+const fn count_pattern_captures(
+    segs: &[RemapSegment],
+    counts: &mut [u8; MAX_REMAP_CAPTURES],
+    max_cap: &mut usize,
+    empty_err: &'static str,
+) -> Result<(), &'static str> {
+    let mut i = 0;
+    while i < segs.len() {
+        match segs[i] {
+            RemapSegment::Literal(s) => {
+                if s.is_empty() {
+                    return Err(empty_err);
+                }
+            }
+            RemapSegment::Capture(n) => {
+                if n == 0 || (n as usize) > MAX_REMAP_CAPTURES {
+                    return Err("clic: remap capture index out of range (expected 1..=8)");
+                }
+                counts[(n as usize) - 1] += 1;
+                if (n as usize) > *max_cap {
+                    *max_cap = n as usize;
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Validates and advances one literal segment along `remap.from`.
+const fn step_literal(
+    cursor: TargetCursor,
+    seg: &'static str,
+    is_last: bool,
+) -> Result<StepOut, &'static str> {
+    match cursor {
+        TargetCursor::Scope {
+            fields,
+            subcommands,
+        } => {
+            if let Some(f) = const_find_field(fields, seg) {
+                return step_field_literal(f);
+            }
+            if let Some(sub) = const_find_subcommand(subcommands, seg) {
+                return Ok(StepOut {
+                    next_cursor: TargetCursor::Scope {
+                        fields: sub.fields,
+                        subcommands: sub.subcommands,
+                    },
+                    canon_seg: ExpandedSeg::Literal(sub.config_key),
+                    leaf_field: None,
+                    replace_leaf_field: true,
+                    is_secret: false,
+                    allow_cli: false,
+                });
+            }
+            Err("clic: remap `from` references an unknown field or subcommand")
+        }
+        TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
+            TypeSpec::Struct(fields) => match const_find_field(fields, seg) {
+                Some(f) => step_field_literal(f),
+                None => Err("clic: remap `from` references an unknown nested struct field"),
+            },
+            TypeSpec::Map(inner) => Ok(StepOut {
+                next_cursor: TargetCursor::Type(inner),
+                canon_seg: ExpandedSeg::Literal(seg),
+                leaf_field: None,
+                replace_leaf_field: false,
+                is_secret: inner.is_secret(),
+                allow_cli: false,
+            }),
+            TypeSpec::Enum(variants) => {
+                let Some(v) = const_find_variant(variants, seg) else {
+                    return Err("clic: remap `from` references an unknown enum variant");
+                };
+                match v.payload {
+                    Some(payload) => Ok(StepOut {
+                        next_cursor: TargetCursor::Type(payload),
+                        canon_seg: ExpandedSeg::Literal(v.name),
+                        leaf_field: None,
+                        replace_leaf_field: false,
+                        is_secret: payload.is_secret(),
+                        allow_cli: false,
+                    }),
+                    None if is_last => Ok(StepOut {
+                        next_cursor: TargetCursor::Type(ty),
+                        canon_seg: ExpandedSeg::Literal(v.name),
+                        leaf_field: None,
+                        replace_leaf_field: false,
+                        is_secret: false,
+                        allow_cli: false,
+                    }),
+                    None => Err("clic: remap `from` cannot descend into a unit enum variant"),
+                }
+            }
+            _ => Err("clic: remap `from` cannot descend into a scalar or list field"),
+        },
     }
 }
 
-/// Depth-first `const fn` expansion of `remap.from`, invoking full collision
-/// checking on every completed expansion.
-#[allow(clippy::too_many_arguments)]
-const fn const_expand_and_check(
-    ctx: &ConstCheckCtx<'_>,
-    remap_idx: usize,
-    remap: &RemapSpec,
-    step: usize,
-    cursor: TargetCursor,
-    captures: CaptureTable,
-    canon: [ExpandedSeg; MAX_REMAP_SEGS],
-    canon_len: usize,
-    leaf_field: Option<&'static FieldSpec>,
-    is_secret: bool,
-    allow_cli: bool,
-    branch_counter: &mut usize,
-) -> usize {
-    if step == remap.from.len() {
-        let exp = const_build_expanded(
-            remap, cursor, captures, canon, canon_len, leaf_field, is_secret, allow_cli,
+const fn step_field_literal(f: &'static FieldSpec) -> Result<StepOut, &'static str> {
+    if f.positional {
+        return Err("clic: cannot remap a positional argument");
+    }
+    if !f.source.allows(SourceKind::Cli) {
+        return Err(
+            "clic: cannot remap a field explicitly disabled on CLI (`no_cli` / `config_only` / `env_only`)",
         );
-        let my_branch = *branch_counter;
-        *branch_counter += 1;
-        const_verify_expanded(ctx, remap_idx, my_branch, &exp);
-        return 1;
     }
+    Ok(StepOut {
+        next_cursor: TargetCursor::Type(&f.type_spec),
+        canon_seg: ExpandedSeg::Literal(f.name),
+        leaf_field: Some(f),
+        replace_leaf_field: true,
+        is_secret: f.secret || f.type_spec.is_secret(),
+        allow_cli: f.allow_cli,
+    })
+}
 
-    let is_last = step + 1 == remap.from.len();
-    match remap.from[step] {
-        RemapSegment::Literal(seg) => match cursor {
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            } => {
-                if let Some(f) = const_find_field(fields, seg) {
-                    if f.positional {
-                        panic!("clic: cannot remap a positional argument");
-                    }
-                    if !f.source.allows(SourceKind::Cli) {
-                        panic!(
-                            "clic: cannot remap a field explicitly disabled on CLI (`no_cli` / `config_only` / `env_only`)"
-                        );
-                    }
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                    return const_expand_and_check(
-                        ctx,
-                        remap_idx,
-                        remap,
-                        step + 1,
-                        TargetCursor::Type(&f.type_spec),
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        Some(f),
-                        is_secret || f.secret || f.type_spec.is_secret(),
-                        allow_cli || f.allow_cli,
-                        branch_counter,
-                    );
-                }
-                if let Some(sub) = const_find_subcommand(subcommands, seg) {
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(sub.config_key);
-                    return const_expand_and_check(
-                        ctx,
-                        remap_idx,
-                        remap,
-                        step + 1,
-                        TargetCursor::Scope {
-                            fields: sub.fields,
-                            subcommands: sub.subcommands,
-                        },
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        None,
-                        is_secret,
-                        allow_cli,
-                        branch_counter,
-                    );
-                }
-                panic!("clic: remap `from` references an unknown field or subcommand");
-            }
-            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                TypeSpec::Struct(fields) => {
-                    let Some(f) = const_find_field(fields, seg) else {
-                        panic!("clic: remap `from` references an unknown nested struct field");
-                    };
-                    if f.positional {
-                        panic!("clic: cannot remap a positional argument");
-                    }
-                    if !f.source.allows(SourceKind::Cli) {
-                        panic!(
-                            "clic: cannot remap a field explicitly disabled on CLI (`no_cli` / `config_only` / `env_only`)"
-                        );
-                    }
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                    const_expand_and_check(
-                        ctx,
-                        remap_idx,
-                        remap,
-                        step + 1,
-                        TargetCursor::Type(&f.type_spec),
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        Some(f),
-                        is_secret || f.secret || f.type_spec.is_secret(),
-                        allow_cli || f.allow_cli,
-                        branch_counter,
-                    )
-                }
-                TypeSpec::Map(inner) => {
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(seg);
-                    const_expand_and_check(
-                        ctx,
-                        remap_idx,
-                        remap,
-                        step + 1,
-                        TargetCursor::Type(inner),
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        leaf_field,
-                        is_secret || inner.is_secret(),
-                        allow_cli,
-                        branch_counter,
-                    )
-                }
-                TypeSpec::Enum(variants) => {
-                    let Some(v) = const_find_variant(variants, seg) else {
-                        panic!("clic: remap `from` references an unknown enum variant");
-                    };
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(v.name);
-                    match v.payload {
-                        Some(payload) => const_expand_and_check(
-                            ctx,
-                            remap_idx,
-                            remap,
-                            step + 1,
-                            TargetCursor::Type(payload),
-                            captures,
-                            next_canon,
-                            canon_len + 1,
-                            leaf_field,
-                            is_secret || payload.is_secret(),
-                            allow_cli,
-                            branch_counter,
-                        ),
-                        None if is_last => const_expand_and_check(
-                            ctx,
-                            remap_idx,
-                            remap,
-                            step + 1,
-                            TargetCursor::Type(ty),
-                            captures,
-                            next_canon,
-                            canon_len + 1,
-                            leaf_field,
-                            is_secret,
-                            allow_cli,
-                            branch_counter,
-                        ),
-                        None => {
-                            panic!("clic: remap `from` cannot descend into a unit enum variant")
-                        }
-                    }
-                }
-                _ => panic!("clic: remap `from` cannot descend into a scalar or list field"),
-            },
-        },
-        RemapSegment::Capture(cap_idx) => match cursor {
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            } => {
-                let mut total = 0usize;
-                let mut i = 0;
-                while i < fields.len() {
-                    let f = &fields[i];
-                    if !f.positional && f.exposes_on_cli_in(false) {
-                        let can_continue = is_last
-                            || const_cursor_accepts_more(
-                                TargetCursor::Type(&f.type_spec),
-                                remap.from[step + 1],
-                            );
-                        if can_continue {
-                            let next_caps =
-                                captures.set(cap_idx, CaptureBind::Static { cli: f.long });
-                            let mut next_canon = canon;
-                            next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                            total += const_expand_and_check(
-                                ctx,
-                                remap_idx,
-                                remap,
-                                step + 1,
-                                TargetCursor::Type(&f.type_spec),
-                                next_caps,
-                                next_canon,
-                                canon_len + 1,
-                                Some(f),
-                                is_secret || f.secret || f.type_spec.is_secret(),
-                                allow_cli || f.allow_cli,
-                                branch_counter,
-                            );
-                        }
-                    }
-                    i += 1;
-                }
-                if !is_last {
-                    let mut s = 0;
-                    while s < subcommands.len() {
-                        let sub = &subcommands[s];
-                        let next_cursor = TargetCursor::Scope {
-                            fields: sub.fields,
-                            subcommands: sub.subcommands,
-                        };
-                        if const_cursor_accepts_more(next_cursor, remap.from[step + 1]) {
-                            let next_caps =
-                                captures.set(cap_idx, CaptureBind::Static { cli: sub.name });
-                            let mut next_canon = canon;
-                            next_canon[canon_len] = ExpandedSeg::Literal(sub.config_key);
-                            total += const_expand_and_check(
-                                ctx,
-                                remap_idx,
-                                remap,
-                                step + 1,
-                                next_cursor,
-                                next_caps,
-                                next_canon,
-                                canon_len + 1,
-                                None,
-                                is_secret,
-                                allow_cli,
-                                branch_counter,
-                            );
-                        }
-                        s += 1;
-                    }
-                }
-                total
-            }
-            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                TypeSpec::Map(inner) => {
-                    let hint = match leaf_field {
-                        Some(f) => f.name,
-                        None => "key",
-                    };
-                    let next_caps = captures.set(cap_idx, CaptureBind::Dynamic { hint });
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Dynamic {
-                        capture: cap_idx,
-                        hint,
-                    };
-                    const_expand_and_check(
-                        ctx,
-                        remap_idx,
-                        remap,
-                        step + 1,
-                        TargetCursor::Type(inner),
-                        next_caps,
-                        next_canon,
-                        canon_len + 1,
-                        leaf_field,
-                        is_secret || inner.is_secret(),
-                        allow_cli,
-                        branch_counter,
-                    )
-                }
-                TypeSpec::Struct(fields) => {
-                    let mut total = 0usize;
-                    let mut i = 0;
-                    while i < fields.len() {
-                        let f = &fields[i];
-                        if !f.positional && f.exposes_on_cli_in(false) {
-                            let can_continue = is_last
-                                || const_cursor_accepts_more(
-                                    TargetCursor::Type(&f.type_spec),
-                                    remap.from[step + 1],
-                                );
-                            if can_continue {
-                                let next_caps =
-                                    captures.set(cap_idx, CaptureBind::Static { cli: f.long });
-                                let mut next_canon = canon;
-                                next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                                total += const_expand_and_check(
-                                    ctx,
-                                    remap_idx,
-                                    remap,
-                                    step + 1,
-                                    TargetCursor::Type(&f.type_spec),
-                                    next_caps,
-                                    next_canon,
-                                    canon_len + 1,
-                                    Some(f),
-                                    is_secret || f.secret || f.type_spec.is_secret(),
-                                    allow_cli || f.allow_cli,
-                                    branch_counter,
-                                );
-                            }
-                        }
-                        i += 1;
-                    }
-                    total
-                }
-                TypeSpec::Enum(variants) => {
-                    let mut total = 0usize;
-                    let mut i = 0;
-                    while i < variants.len() {
-                        let v = &variants[i];
-                        let next_caps = captures.set(cap_idx, CaptureBind::Static { cli: v.name });
-                        let mut next_canon = canon;
-                        next_canon[canon_len] = ExpandedSeg::Literal(v.name);
-                        if let Some(payload) = v.payload {
-                            if is_last
-                                || const_cursor_accepts_more(
-                                    TargetCursor::Type(payload),
-                                    remap.from[step + 1],
-                                )
-                            {
-                                total += const_expand_and_check(
-                                    ctx,
-                                    remap_idx,
-                                    remap,
-                                    step + 1,
-                                    TargetCursor::Type(payload),
-                                    next_caps,
-                                    next_canon,
-                                    canon_len + 1,
-                                    leaf_field,
-                                    is_secret || payload.is_secret(),
-                                    allow_cli,
-                                    branch_counter,
-                                );
-                            }
-                        } else if is_last {
-                            total += const_expand_and_check(
-                                ctx,
-                                remap_idx,
-                                remap,
-                                step + 1,
-                                TargetCursor::Type(ty),
-                                next_caps,
-                                next_canon,
-                                canon_len + 1,
-                                leaf_field,
-                                is_secret,
-                                allow_cli,
-                                branch_counter,
-                            );
-                        }
-                        i += 1;
-                    }
-                    total
-                }
-                _ => panic!(
-                    "clic: remap capture placeholder can only match a `BTreeMap`, nested struct, subcommand, or enum"
-                ),
-            },
+/// Validates that `cursor` supports a capture placeholder and returns the
+/// number of candidate branches to inspect via [`step_capture_branch`].
+const fn capture_branch_count(cursor: TargetCursor) -> Result<usize, &'static str> {
+    match cursor {
+        TargetCursor::Scope {
+            fields,
+            subcommands,
+        } => Ok(fields.len() + subcommands.len()),
+        TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
+            TypeSpec::Map(_) => Ok(1),
+            TypeSpec::Struct(fields) => Ok(fields.len()),
+            TypeSpec::Enum(variants) => Ok(variants.len()),
+            _ => Err(
+                "clic: remap capture placeholder can only match a `BTreeMap`, nested struct, subcommand, or enum",
+            ),
         },
     }
+}
+
+/// Computes branch `idx` (`0..capture_branch_count(cursor)`) of a capture
+/// segment, returning `None` when that candidate is skipped (positional,
+/// CLI-disabled, or incompatible with `next_seg`).
+const fn step_capture_branch(
+    cursor: TargetCursor,
+    idx: usize,
+    cap_idx: u8,
+    next_seg: Option<RemapSegment>,
+    leaf_field: Option<&'static FieldSpec>,
+) -> Option<(StepOut, CaptureBind)> {
+    match cursor {
+        TargetCursor::Scope {
+            fields,
+            subcommands,
+        } => {
+            if idx < fields.len() {
+                step_field_capture(&fields[idx], next_seg)
+            } else {
+                let Some(next) = next_seg else {
+                    return None;
+                };
+                let sub = &subcommands[idx - fields.len()];
+                let next_cursor = TargetCursor::Scope {
+                    fields: sub.fields,
+                    subcommands: sub.subcommands,
+                };
+                if !const_cursor_accepts_more(next_cursor, next) {
+                    return None;
+                }
+                Some((
+                    StepOut {
+                        next_cursor,
+                        canon_seg: ExpandedSeg::Literal(sub.config_key),
+                        leaf_field: None,
+                        replace_leaf_field: true,
+                        is_secret: false,
+                        allow_cli: false,
+                    },
+                    CaptureBind::Static { cli: sub.name },
+                ))
+            }
+        }
+        TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
+            TypeSpec::Map(inner) => {
+                let hint = match leaf_field {
+                    Some(f) => f.name,
+                    None => "key",
+                };
+                Some((
+                    StepOut {
+                        next_cursor: TargetCursor::Type(inner),
+                        canon_seg: ExpandedSeg::Dynamic {
+                            capture: cap_idx,
+                            hint,
+                        },
+                        leaf_field: None,
+                        replace_leaf_field: false,
+                        is_secret: inner.is_secret(),
+                        allow_cli: false,
+                    },
+                    CaptureBind::Dynamic { hint },
+                ))
+            }
+            TypeSpec::Struct(fields) => step_field_capture(&fields[idx], next_seg),
+            TypeSpec::Enum(variants) => {
+                let v = &variants[idx];
+                let bind = CaptureBind::Static { cli: v.name };
+                if let Some(payload) = v.payload {
+                    if let Some(next) = next_seg
+                        && !const_cursor_accepts_more(TargetCursor::Type(payload), next)
+                    {
+                        return None;
+                    }
+                    Some((
+                        StepOut {
+                            next_cursor: TargetCursor::Type(payload),
+                            canon_seg: ExpandedSeg::Literal(v.name),
+                            leaf_field: None,
+                            replace_leaf_field: false,
+                            is_secret: payload.is_secret(),
+                            allow_cli: false,
+                        },
+                        bind,
+                    ))
+                } else if next_seg.is_none() {
+                    Some((
+                        StepOut {
+                            next_cursor: TargetCursor::Type(ty),
+                            canon_seg: ExpandedSeg::Literal(v.name),
+                            leaf_field: None,
+                            replace_leaf_field: false,
+                            is_secret: false,
+                            allow_cli: false,
+                        },
+                        bind,
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+    }
+}
+
+const fn step_field_capture(
+    f: &'static FieldSpec,
+    next_seg: Option<RemapSegment>,
+) -> Option<(StepOut, CaptureBind)> {
+    if f.positional || !f.exposes_on_cli_in(false) {
+        return None;
+    }
+    let next_cursor = TargetCursor::Type(&f.type_spec);
+    if let Some(next) = next_seg
+        && !const_cursor_accepts_more(next_cursor, next)
+    {
+        return None;
+    }
+    Some((
+        StepOut {
+            next_cursor,
+            canon_seg: ExpandedSeg::Literal(f.name),
+            leaf_field: Some(f),
+            replace_leaf_field: true,
+            is_secret: f.secret || f.type_spec.is_secret(),
+            allow_cli: f.allow_cli,
+        },
+        CaptureBind::Static { cli: f.long },
+    ))
 }
 
 const fn const_cursor_accepts_more(cursor: TargetCursor, next: RemapSegment) -> bool {
@@ -1077,184 +938,128 @@ const fn const_cursor_accepts_more(cursor: TargetCursor, next: RemapSegment) -> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-const fn const_build_expanded(
-    remap: &RemapSpec,
+/// Mutable traversal state carried across depth-first remap expansion steps.
+#[derive(Clone, Copy)]
+struct WalkState {
+    step: usize,
     cursor: TargetCursor,
     captures: CaptureTable,
-    canonical: [ExpandedSeg; MAX_REMAP_SEGS],
-    canonical_len: usize,
+    canon: [ExpandedSeg; MAX_REMAP_SEGS],
+    canon_len: usize,
     leaf_field: Option<&'static FieldSpec>,
     is_secret: bool,
     allow_cli: bool,
-) -> ConstExpanded {
-    let mut alias = [ConstExpanded::DUMMY_SEG; MAX_REMAP_SEGS];
-    let mut i = 0;
-    while i < remap.to.len() {
-        alias[i] = match remap.to[i] {
-            RemapSegment::Literal(s) => ExpandedSeg::Literal(s),
-            RemapSegment::Capture(n) => match captures.get(n) {
-                CaptureBind::Static { cli, .. } => ExpandedSeg::Literal(cli),
-                CaptureBind::Dynamic { hint } => ExpandedSeg::Dynamic { capture: n, hint },
-                CaptureBind::Unset => panic!("clic: unbound capture in remap `to`"),
-            },
-        };
-        i += 1;
+}
+
+impl WalkState {
+    const fn start(cursor: TargetCursor) -> Self {
+        Self {
+            step: 0,
+            cursor,
+            captures: CaptureTable::EMPTY,
+            canon: [ConstExpanded::DUMMY_SEG; MAX_REMAP_SEGS],
+            canon_len: 0,
+            leaf_field: None,
+            is_secret: false,
+            allow_cli: false,
+        }
     }
-    ConstExpanded {
-        alias,
-        alias_len: remap.to.len(),
-        canonical,
-        canonical_len,
-        cursor,
-        leaf_field,
-        short: remap.short,
-        exclusive: remap.exclusive,
-        is_secret,
-        allow_cli,
+
+    const fn advance(self, out: StepOut, capture: Option<(u8, CaptureBind)>) -> Self {
+        let mut canon = self.canon;
+        canon[self.canon_len] = out.canon_seg;
+        let captures = match capture {
+            Some((idx, bind)) => self.captures.set(idx, bind),
+            None => self.captures,
+        };
+        Self {
+            step: self.step + 1,
+            cursor: out.next_cursor,
+            captures,
+            canon,
+            canon_len: self.canon_len + 1,
+            leaf_field: if out.replace_leaf_field {
+                out.leaf_field
+            } else {
+                self.leaf_field
+            },
+            is_secret: self.is_secret || out.is_secret,
+            allow_cli: self.allow_cli || out.allow_cli,
+        }
+    }
+
+    const fn build_expanded(self, remap: &RemapSpec) -> ConstExpanded {
+        let mut alias = [ConstExpanded::DUMMY_SEG; MAX_REMAP_SEGS];
+        let mut i = 0;
+        while i < remap.to.len() {
+            alias[i] = match remap.to[i] {
+                RemapSegment::Literal(s) => ExpandedSeg::Literal(s),
+                RemapSegment::Capture(n) => match self.captures.get(n) {
+                    CaptureBind::Static { cli } => ExpandedSeg::Literal(cli),
+                    CaptureBind::Dynamic { hint } => ExpandedSeg::Dynamic { capture: n, hint },
+                    CaptureBind::Unset => panic!("clic: unbound capture in remap `to`"),
+                },
+            };
+            i += 1;
+        }
+        ConstExpanded {
+            alias,
+            alias_len: remap.to.len(),
+            canonical: self.canon,
+            canonical_len: self.canon_len,
+            cursor: self.cursor,
+            leaf_field: self.leaf_field,
+            short: remap.short,
+            exclusive: remap.exclusive,
+            is_secret: self.is_secret,
+            allow_cli: self.allow_cli,
+        }
     }
 }
 
-/// Verifies one expanded remap `exp` at compile time against built-ins, own
-/// scope, ancestor scopes, descendant subcommands, and all other remaps.
-const fn const_verify_expanded(
+/// Checks leading-literal rule, short-on-container legality, and built-in
+/// meta-flag collisions for one expanded remap.
+const fn check_expanded_header(
     ctx: &ConstCheckCtx<'_>,
-    remap_idx: usize,
-    my_branch: usize,
     exp: &ConstExpanded,
-) {
+) -> Option<&'static str> {
     let alias = exp.alias_slice();
     let root_seg = match alias[0] {
         ExpandedSeg::Literal(s) => s,
         ExpandedSeg::Dynamic { .. } => {
-            panic!(
+            return Some(
                 "clic: remap alias cannot start with a dynamic BTreeMap capture; \
-                 use a static prefix (such as `f.*`) or place a static segment first (such as `{{2}}.{{1}}`)"
+                 use a static prefix (such as `f.*`) or place a static segment first (such as `{2}.{1}`)",
             );
         }
     };
 
     if exp.short.is_some() && exp.cursor.is_container() {
-        panic!("clic: remap `short` flag is only allowed when targeting a leaf value");
+        return Some("clic: remap `short` flag is only allowed when targeting a leaf value");
     }
 
-    let accepts_flags = ctx.overrides.accepts_flags();
-
-    // 1. Built-in meta-flag collisions.
-    if accepts_flags {
+    if ctx.overrides.accepts_flags() {
         if ctx
             .meta
             .has_builtin_long(ctx.has_version, ctx.has_discover, root_seg)
         {
-            panic!("clic: remap alias collides with a built-in meta-flag");
+            return Some("clic: remap alias collides with a built-in meta-flag");
         }
         if alias.len() == 1
             && exp.cursor.is_bool()
             && has_builtin_negated(ctx.meta, ctx.has_version, ctx.has_discover, root_seg)
         {
-            panic!("clic: boolean remap's `--no-<flag>` negation collides with a built-in flag");
+            return Some(
+                "clic: boolean remap's `--no-<flag>` negation collides with a built-in flag",
+            );
         }
         if let Some(ch) = exp.short
             && ctx.meta.has_builtin_short(ctx.has_version, ch)
         {
-            panic!("clic: remap short flag collides with a built-in short flag");
+            return Some("clic: remap short flag collides with a built-in short flag");
         }
     }
-
-    // 2. Current scope fields and subcommands.
-    const_check_expanded_against_scope(
-        exp,
-        ctx.fields,
-        ctx.subcommands,
-        ctx.no_cli,
-        ctx.scope_canon,
-        ctx.parents,
-        ctx.remaps,
-        ctx.depth,
-        accepts_flags,
-    );
-
-    // 3. Ancestor scopes' fields, subcommands, and remaps.
-    let mut anc = ctx.parents;
-    while let ScopeChain::Cons {
-        fields,
-        subcommands,
-        remaps,
-        no_cli,
-        depth,
-        parent,
-    } = anc
-    {
-        // Note: ancestor fields sit at `depth`, and we check root/ancestor
-        // fields + remaps without descending back into our own subcommand.
-        let anc_canon = truncate_canon(ctx.scope_canon, *depth);
-        const_check_expanded_against_scope_fields_only(
-            exp,
-            fields,
-            *no_cli,
-            anc_canon,
-            parent,
-            remaps,
-            *depth,
-            accepts_flags,
-        );
-        let mut r = 0;
-        while r < remaps.len() {
-            const_check_pair_against_remap(
-                exp,
-                &remaps[r],
-                TargetCursor::Scope {
-                    fields,
-                    subcommands,
-                },
-                accepts_flags,
-                None,
-            );
-            r += 1;
-        }
-        anc = parent;
-    }
-
-    // 4. Descendant subcommands' fields (a parent remap cannot be shadowed by
-    //    a child subcommand option unless that option is excluded by an
-    //    exclusive remap).
-    const_check_expanded_against_descendants(
-        exp,
-        ctx.subcommands,
-        ctx.no_cli,
-        ctx.scope_canon,
-        ctx.parents,
-        ctx.remaps,
-        ctx.depth,
-        accepts_flags,
-    );
-
-    // 5. Same-scope remaps (same remap's other branches + later remaps).
-    let mut other_branch_counter = 0usize;
-    const_check_pair_against_remap(
-        exp,
-        &ctx.remaps[remap_idx],
-        TargetCursor::Scope {
-            fields: ctx.fields,
-            subcommands: ctx.subcommands,
-        },
-        accepts_flags,
-        Some((my_branch, &mut other_branch_counter)),
-    );
-    let mut r = remap_idx + 1;
-    while r < ctx.remaps.len() {
-        const_check_pair_against_remap(
-            exp,
-            &ctx.remaps[r],
-            TargetCursor::Scope {
-                fields: ctx.fields,
-                subcommands: ctx.subcommands,
-            },
-            accepts_flags,
-            None,
-        );
-        r += 1;
-    }
+    None
 }
 
 const fn truncate_canon(canon: CanonPath, len: usize) -> CanonPath {
@@ -1266,7 +1071,7 @@ const fn truncate_canon(canon: CanonPath, len: usize) -> CanonPath {
 }
 
 #[allow(clippy::too_many_arguments)]
-const fn const_check_expanded_against_scope(
+const fn check_expanded_against_scope(
     exp: &ConstExpanded,
     fields: &'static [FieldSpec],
     subcommands: &'static [SubcommandSpec],
@@ -1276,8 +1081,8 @@ const fn const_check_expanded_against_scope(
     current_remaps: &[RemapSpec],
     current_depth: usize,
     accepts_flags: bool,
-) {
-    const_check_expanded_against_scope_fields_only(
+) -> Option<&'static str> {
+    if let Some(err) = check_expanded_against_fields_only(
         exp,
         fields,
         scope_no_cli,
@@ -1286,8 +1091,9 @@ const fn const_check_expanded_against_scope(
         current_remaps,
         current_depth,
         accepts_flags,
-    );
-    // Also check subcommands in this scope for trie collisions.
+    ) {
+        return Some(err);
+    }
     let alias = exp.alias_slice();
     if let ExpandedSeg::Literal(name) = alias[0] {
         let mut s = 0;
@@ -1297,9 +1103,9 @@ const fn const_check_expanded_against_scope(
                 let next_canon = scope_canon.push(sub.config_key);
                 if !is_canon_excluded(parents, current_remaps, current_depth, next_canon.slice()) {
                     if alias.len() == 1 {
-                        panic!("clic: remap alias collides with a subcommand name");
+                        return Some("clic: remap alias collides with a subcommand name");
                     }
-                    const_check_tail_against_cursor(
+                    if let Some(err) = check_tail_against_cursor(
                         alias.split_at(1).1,
                         TargetCursor::Scope {
                             fields: sub.fields,
@@ -1310,16 +1116,19 @@ const fn const_check_expanded_against_scope(
                         parents,
                         current_remaps,
                         current_depth,
-                    );
+                    ) {
+                        return Some(err);
+                    }
                 }
             }
             s += 1;
         }
     }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
-const fn const_check_expanded_against_scope_fields_only(
+const fn check_expanded_against_fields_only(
     exp: &ConstExpanded,
     fields: &'static [FieldSpec],
     scope_no_cli: bool,
@@ -1328,11 +1137,11 @@ const fn const_check_expanded_against_scope_fields_only(
     current_remaps: &[RemapSpec],
     current_depth: usize,
     accepts_flags: bool,
-) {
+) -> Option<&'static str> {
     let alias = exp.alias_slice();
     let root_seg = match alias[0] {
         ExpandedSeg::Literal(s) => s,
-        ExpandedSeg::Dynamic { .. } => return,
+        ExpandedSeg::Dynamic { .. } => return None,
     };
 
     let mut i = 0;
@@ -1348,25 +1157,25 @@ const fn const_check_expanded_against_scope_fields_only(
                     && let Some(fch) = f.short
                     && ch == fch
                 {
-                    panic!("clic: remap short flag collides with a CLI short flag");
+                    return Some("clic: remap short flag collides with a CLI short flag");
                 }
                 if accepts_flags && alias.len() == 1 {
                     if exp.cursor.is_bool() && str_eq_no_prefix(f.long, root_seg) {
-                        panic!(
-                            "clic: boolean remap's `--no-<flag>` negation collides with a CLI option"
+                        return Some(
+                            "clic: boolean remap's `--no-<flag>` negation collides with a CLI option",
                         );
                     }
                     if f.type_spec.is_bool() && str_eq_no_prefix(root_seg, f.long) {
-                        panic!(
-                            "clic: remap alias collides with a boolean option's `--no-<flag>` negation"
+                        return Some(
+                            "clic: remap alias collides with a boolean option's `--no-<flag>` negation",
                         );
                     }
                 }
                 if cli_seg_eq(f.long, root_seg) || cli_seg_eq(f.name, root_seg) {
                     if alias.len() == 1 {
-                        panic!("clic: remap alias collides with an existing CLI option");
+                        return Some("clic: remap alias collides with an existing CLI option");
                     }
-                    const_check_tail_against_cursor(
+                    if let Some(err) = check_tail_against_cursor(
                         alias.split_at(1).1,
                         TargetCursor::Type(&f.type_spec),
                         false,
@@ -1374,16 +1183,68 @@ const fn const_check_expanded_against_scope_fields_only(
                         parents,
                         current_remaps,
                         current_depth,
-                    );
+                    ) {
+                        return Some(err);
+                    }
                 }
             }
         }
         i += 1;
     }
+    None
+}
+
+const fn check_expanded_against_ancestors(
+    ctx: &ConstCheckCtx<'_>,
+    exp: &ConstExpanded,
+) -> Option<&'static str> {
+    let accepts_flags = ctx.overrides.accepts_flags();
+    let mut anc = ctx.parents;
+    while let ScopeChain::Cons {
+        fields,
+        subcommands,
+        remaps,
+        no_cli,
+        depth,
+        parent,
+    } = anc
+    {
+        let anc_canon = truncate_canon(ctx.scope_canon, *depth);
+        if let Some(err) = check_expanded_against_fields_only(
+            exp,
+            fields,
+            *no_cli,
+            anc_canon,
+            parent,
+            remaps,
+            *depth,
+            accepts_flags,
+        ) {
+            return Some(err);
+        }
+        let mut r = 0;
+        while r < remaps.len() {
+            if let Some(err) = check_pair_against_remap(
+                exp,
+                &remaps[r],
+                TargetCursor::Scope {
+                    fields,
+                    subcommands,
+                },
+                accepts_flags,
+                None,
+            ) {
+                return Some(err);
+            }
+            r += 1;
+        }
+        anc = parent;
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
-const fn const_check_expanded_against_descendants(
+const fn check_expanded_against_descendants(
     exp: &ConstExpanded,
     subcommands: &'static [SubcommandSpec],
     parent_no_cli: bool,
@@ -1392,7 +1253,7 @@ const fn const_check_expanded_against_descendants(
     current_remaps: &'static [RemapSpec],
     current_depth: usize,
     accepts_flags: bool,
-) {
+) -> Option<&'static str> {
     let mut s = 0;
     while s < subcommands.len() {
         let sub = &subcommands[s];
@@ -1406,7 +1267,7 @@ const fn const_check_expanded_against_descendants(
             depth: current_depth,
             parent: parents,
         };
-        const_check_expanded_against_scope(
+        if let Some(err) = check_expanded_against_scope(
             exp,
             sub.fields,
             sub.subcommands,
@@ -1416,8 +1277,10 @@ const fn const_check_expanded_against_descendants(
             sub.remaps,
             sub_canon.len,
             accepts_flags,
-        );
-        const_check_expanded_against_descendants(
+        ) {
+            return Some(err);
+        }
+        if let Some(err) = check_expanded_against_descendants(
             exp,
             sub.subcommands,
             sub_no_cli,
@@ -1426,15 +1289,18 @@ const fn const_check_expanded_against_descendants(
             sub.remaps,
             sub_canon.len,
             accepts_flags,
-        );
+        ) {
+            return Some(err);
+        }
         s += 1;
     }
+    None
 }
 
 /// Core recursive trie collision check: verifies whether `tail` (non-empty)
 /// collides with any active CLI-exposed path reachable from `cursor`.
 #[allow(clippy::too_many_arguments)]
-const fn const_check_tail_against_cursor(
+const fn check_tail_against_cursor(
     tail: &[ExpandedSeg],
     cursor: TargetCursor,
     scope_no_cli: bool,
@@ -1442,94 +1308,73 @@ const fn const_check_tail_against_cursor(
     parents: &ScopeChain<'_>,
     current_remaps: &[RemapSpec],
     current_depth: usize,
-) {
+) -> Option<&'static str> {
     match tail[0] {
-        ExpandedSeg::Dynamic { .. } => {
-            // A dynamic segment cannot share a parent namespace with any active
-            // leaf, map, or static sibling.
-            match cursor {
-                TargetCursor::Scope {
+        ExpandedSeg::Dynamic { .. } => match cursor {
+            TargetCursor::Scope {
+                fields,
+                subcommands,
+            } => {
+                if scope_has_active_cli(
                     fields,
                     subcommands,
-                } => {
-                    if const_scope_has_active_cli(
+                    scope_no_cli,
+                    canon,
+                    parents,
+                    current_remaps,
+                    current_depth,
+                ) {
+                    return Some(
+                        "clic: dynamic BTreeMap remap segment cannot share a parent namespace with static siblings",
+                    );
+                }
+            }
+            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
+                TypeSpec::Struct(fields) => {
+                    if scope_has_active_cli(
                         fields,
-                        subcommands,
-                        scope_no_cli,
+                        &[],
+                        false,
                         canon,
                         parents,
                         current_remaps,
                         current_depth,
                     ) {
-                        panic!(
-                            "clic: dynamic BTreeMap remap segment cannot share a parent namespace with static siblings"
+                        return Some(
+                            "clic: dynamic BTreeMap remap segment cannot share a parent namespace with struct fields",
                         );
                     }
                 }
-                TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                    TypeSpec::Struct(fields) => {
-                        if const_scope_has_active_cli(
-                            fields,
-                            &[],
-                            false,
-                            canon,
-                            parents,
-                            current_remaps,
-                            current_depth,
-                        ) {
-                            panic!(
-                                "clic: dynamic BTreeMap remap segment cannot share a parent namespace with struct fields"
-                            );
-                        }
-                    }
-                    TypeSpec::Map(_) => {
-                        panic!("clic: dynamic BTreeMap remap collides with an existing BTreeMap");
-                    }
-                    TypeSpec::Enum(variants) if !variants.is_empty() => {
-                        panic!(
-                            "clic: dynamic BTreeMap remap segment cannot share a parent namespace with enum variants"
-                        );
-                    }
-                    _ => {
-                        panic!("clic: remap descends under an existing leaf option");
-                    }
-                },
-            }
-        }
+                TypeSpec::Map(_) => {
+                    return Some("clic: dynamic BTreeMap remap collides with an existing BTreeMap");
+                }
+                TypeSpec::Enum(variants) if !variants.is_empty() => {
+                    return Some(
+                        "clic: dynamic BTreeMap remap segment cannot share a parent namespace with enum variants",
+                    );
+                }
+                _ => {
+                    return Some("clic: remap descends under an existing leaf option");
+                }
+            },
+        },
         ExpandedSeg::Literal(name) => match cursor {
             TargetCursor::Scope {
                 fields,
                 subcommands,
             } => {
-                let mut i = 0;
-                while i < fields.len() {
-                    let f = &fields[i];
-                    if !f.positional
-                        && f.exposes_on_cli_in(scope_no_cli)
-                        && (cli_seg_eq(f.long, name) || cli_seg_eq(f.name, name))
-                    {
-                        let next_canon = canon.push(f.name);
-                        if !is_canon_excluded(
-                            parents,
-                            current_remaps,
-                            current_depth,
-                            next_canon.slice(),
-                        ) {
-                            if tail.len() == 1 {
-                                panic!("clic: remap alias collides with an existing CLI path");
-                            }
-                            const_check_tail_against_cursor(
-                                tail.split_at(1).1,
-                                TargetCursor::Type(&f.type_spec),
-                                false,
-                                next_canon,
-                                parents,
-                                current_remaps,
-                                current_depth,
-                            );
-                        }
-                    }
-                    i += 1;
+                if let Some(err) = check_literal_tail_in_fields(
+                    tail,
+                    name,
+                    fields,
+                    scope_no_cli,
+                    canon,
+                    parents,
+                    current_remaps,
+                    current_depth,
+                    "clic: remap alias collides with an existing CLI path",
+                ) {
+                    return Some(err);
                 }
                 let mut s = 0;
                 while s < subcommands.len() {
@@ -1543,9 +1388,9 @@ const fn const_check_tail_against_cursor(
                             next_canon.slice(),
                         ) {
                             if tail.len() == 1 {
-                                panic!("clic: remap alias collides with a subcommand");
+                                return Some("clic: remap alias collides with a subcommand");
                             }
-                            const_check_tail_against_cursor(
+                            if let Some(err) = check_tail_against_cursor(
                                 tail.split_at(1).1,
                                 TargetCursor::Scope {
                                     fields: sub.fields,
@@ -1556,7 +1401,9 @@ const fn const_check_tail_against_cursor(
                                 parents,
                                 current_remaps,
                                 current_depth,
-                            );
+                            ) {
+                                return Some(err);
+                            }
                         }
                     }
                     s += 1;
@@ -1564,42 +1411,23 @@ const fn const_check_tail_against_cursor(
             }
             TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
                 TypeSpec::Struct(fields) => {
-                    let mut i = 0;
-                    while i < fields.len() {
-                        let f = &fields[i];
-                        if !f.positional
-                            && f.exposes_on_cli_in(false)
-                            && (cli_seg_eq(f.long, name) || cli_seg_eq(f.name, name))
-                        {
-                            let next_canon = canon.push(f.name);
-                            if !is_canon_excluded(
-                                parents,
-                                current_remaps,
-                                current_depth,
-                                next_canon.slice(),
-                            ) {
-                                if tail.len() == 1 {
-                                    panic!(
-                                        "clic: remap alias collides with an existing struct field"
-                                    );
-                                }
-                                const_check_tail_against_cursor(
-                                    tail.split_at(1).1,
-                                    TargetCursor::Type(&f.type_spec),
-                                    false,
-                                    next_canon,
-                                    parents,
-                                    current_remaps,
-                                    current_depth,
-                                );
-                            }
-                        }
-                        i += 1;
+                    if let Some(err) = check_literal_tail_in_fields(
+                        tail,
+                        name,
+                        fields,
+                        false,
+                        canon,
+                        parents,
+                        current_remaps,
+                        current_depth,
+                        "clic: remap alias collides with an existing struct field",
+                    ) {
+                        return Some(err);
                     }
                 }
                 TypeSpec::Map(_) => {
-                    panic!(
-                        "clic: remap alias descends into an active BTreeMap namespace (any key is valid there)"
+                    return Some(
+                        "clic: remap alias descends into an active BTreeMap namespace (any key is valid there)",
                     );
                 }
                 TypeSpec::Enum(variants) => {
@@ -1617,9 +1445,11 @@ const fn const_check_tail_against_cursor(
                                     next_canon.slice(),
                                 ) {
                                     if tail.len() == 1 {
-                                        panic!("clic: remap alias collides with an enum variant");
+                                        return Some(
+                                            "clic: remap alias collides with an enum variant",
+                                        );
                                     }
-                                    const_check_tail_against_cursor(
+                                    if let Some(err) = check_tail_against_cursor(
                                         tail.split_at(1).1,
                                         TargetCursor::Type(payload),
                                         false,
@@ -1627,26 +1457,71 @@ const fn const_check_tail_against_cursor(
                                         parents,
                                         current_remaps,
                                         current_depth,
-                                    );
+                                    ) {
+                                        return Some(err);
+                                    }
                                 }
                             }
                         }
                         i += 1;
                     }
                     if !has_payload {
-                        panic!("clic: remap descends under an existing leaf enum option");
+                        return Some("clic: remap descends under an existing leaf enum option");
                     }
                 }
                 _ => {
-                    panic!("clic: remap descends under an existing leaf option");
+                    return Some("clic: remap descends under an existing leaf option");
                 }
             },
         },
     }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
-const fn const_scope_has_active_cli(
+const fn check_literal_tail_in_fields(
+    tail: &[ExpandedSeg],
+    name: &'static str,
+    fields: &'static [FieldSpec],
+    scope_no_cli: bool,
+    canon: CanonPath,
+    parents: &ScopeChain<'_>,
+    current_remaps: &[RemapSpec],
+    current_depth: usize,
+    leaf_collision_msg: &'static str,
+) -> Option<&'static str> {
+    let mut i = 0;
+    while i < fields.len() {
+        let f = &fields[i];
+        if !f.positional
+            && f.exposes_on_cli_in(scope_no_cli)
+            && (cli_seg_eq(f.long, name) || cli_seg_eq(f.name, name))
+        {
+            let next_canon = canon.push(f.name);
+            if !is_canon_excluded(parents, current_remaps, current_depth, next_canon.slice()) {
+                if tail.len() == 1 {
+                    return Some(leaf_collision_msg);
+                }
+                if let Some(err) = check_tail_against_cursor(
+                    tail.split_at(1).1,
+                    TargetCursor::Type(&f.type_spec),
+                    false,
+                    next_canon,
+                    parents,
+                    current_remaps,
+                    current_depth,
+                ) {
+                    return Some(err);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn scope_has_active_cli(
     fields: &[FieldSpec],
     subcommands: &[SubcommandSpec],
     scope_no_cli: bool,
@@ -1675,386 +1550,6 @@ const fn const_scope_has_active_cli(
         s += 1;
     }
     false
-}
-
-/// Expands `other_remap` and checks each expansion against `exp`.
-/// When `same_remap_skip` is `Some((my_branch, counter))`, only compares
-/// branches strictly after `my_branch` so each pair is checked once.
-const fn const_check_pair_against_remap(
-    exp: &ConstExpanded,
-    other_remap: &RemapSpec,
-    root_cursor: TargetCursor,
-    accepts_flags: bool,
-    same_remap_skip: Option<(usize, &mut usize)>,
-) {
-    const_check_pair_walk(
-        exp,
-        other_remap,
-        0,
-        root_cursor,
-        CaptureTable::EMPTY,
-        [ConstExpanded::DUMMY_SEG; MAX_REMAP_SEGS],
-        0,
-        None,
-        false,
-        false,
-        accepts_flags,
-        same_remap_skip,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-const fn const_check_pair_walk(
-    exp: &ConstExpanded,
-    other_remap: &RemapSpec,
-    step: usize,
-    cursor: TargetCursor,
-    captures: CaptureTable,
-    canon: [ExpandedSeg; MAX_REMAP_SEGS],
-    canon_len: usize,
-    leaf_field: Option<&'static FieldSpec>,
-    is_secret: bool,
-    allow_cli: bool,
-    accepts_flags: bool,
-    mut same_remap_skip: Option<(usize, &mut usize)>,
-) {
-    if step == other_remap.from.len() {
-        if let Some((my_branch, counter)) = same_remap_skip {
-            let idx = *counter;
-            *counter += 1;
-            if idx <= my_branch {
-                return;
-            }
-        }
-        let other = const_build_expanded(
-            other_remap,
-            cursor,
-            captures,
-            canon,
-            canon_len,
-            leaf_field,
-            is_secret,
-            allow_cli,
-        );
-        if let Some(msg) = const_pair_collision_reason(exp, &other, accepts_flags) {
-            panic!("{}", msg);
-        }
-        return;
-    }
-
-    let is_last = step + 1 == other_remap.from.len();
-    match other_remap.from[step] {
-        RemapSegment::Literal(seg) => match cursor {
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            } => {
-                if let Some(f) = const_find_field(fields, seg) {
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                    const_check_pair_walk(
-                        exp,
-                        other_remap,
-                        step + 1,
-                        TargetCursor::Type(&f.type_spec),
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        Some(f),
-                        is_secret || f.secret || f.type_spec.is_secret(),
-                        allow_cli || f.allow_cli,
-                        accepts_flags,
-                        same_remap_skip,
-                    );
-                } else if let Some(sub) = const_find_subcommand(subcommands, seg) {
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(sub.config_key);
-                    const_check_pair_walk(
-                        exp,
-                        other_remap,
-                        step + 1,
-                        TargetCursor::Scope {
-                            fields: sub.fields,
-                            subcommands: sub.subcommands,
-                        },
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        None,
-                        is_secret,
-                        allow_cli,
-                        accepts_flags,
-                        same_remap_skip,
-                    );
-                }
-            }
-            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                TypeSpec::Struct(fields) => {
-                    if let Some(f) = const_find_field(fields, seg) {
-                        let mut next_canon = canon;
-                        next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                        const_check_pair_walk(
-                            exp,
-                            other_remap,
-                            step + 1,
-                            TargetCursor::Type(&f.type_spec),
-                            captures,
-                            next_canon,
-                            canon_len + 1,
-                            Some(f),
-                            is_secret || f.secret || f.type_spec.is_secret(),
-                            allow_cli || f.allow_cli,
-                            accepts_flags,
-                            same_remap_skip,
-                        );
-                    }
-                }
-                TypeSpec::Map(inner) => {
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(seg);
-                    const_check_pair_walk(
-                        exp,
-                        other_remap,
-                        step + 1,
-                        TargetCursor::Type(inner),
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        leaf_field,
-                        is_secret || inner.is_secret(),
-                        allow_cli,
-                        accepts_flags,
-                        same_remap_skip,
-                    );
-                }
-                TypeSpec::Enum(variants) => {
-                    if let Some(v) = const_find_variant(variants, seg) {
-                        let mut next_canon = canon;
-                        next_canon[canon_len] = ExpandedSeg::Literal(v.name);
-                        let next_cursor = match v.payload {
-                            Some(p) => TargetCursor::Type(p),
-                            None => TargetCursor::Type(ty),
-                        };
-                        const_check_pair_walk(
-                            exp,
-                            other_remap,
-                            step + 1,
-                            next_cursor,
-                            captures,
-                            next_canon,
-                            canon_len + 1,
-                            leaf_field,
-                            is_secret,
-                            allow_cli,
-                            accepts_flags,
-                            same_remap_skip,
-                        );
-                    }
-                }
-                _ => {}
-            },
-        },
-        RemapSegment::Capture(cap_idx) => match cursor {
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            } => {
-                let mut i = 0;
-                while i < fields.len() {
-                    let f = &fields[i];
-                    if !f.positional
-                        && f.exposes_on_cli_in(false)
-                        && (is_last
-                            || const_cursor_accepts_more(
-                                TargetCursor::Type(&f.type_spec),
-                                other_remap.from[step + 1],
-                            ))
-                    {
-                        let next_caps = captures.set(cap_idx, CaptureBind::Static { cli: f.long });
-                        let mut next_canon = canon;
-                        next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                        let skip_reborrow = match &mut same_remap_skip {
-                            Some((b, c)) => Some((*b, &mut **c)),
-                            None => None,
-                        };
-                        const_check_pair_walk(
-                            exp,
-                            other_remap,
-                            step + 1,
-                            TargetCursor::Type(&f.type_spec),
-                            next_caps,
-                            next_canon,
-                            canon_len + 1,
-                            Some(f),
-                            is_secret || f.secret || f.type_spec.is_secret(),
-                            allow_cli || f.allow_cli,
-                            accepts_flags,
-                            skip_reborrow,
-                        );
-                    }
-                    i += 1;
-                }
-                if !is_last {
-                    let mut s = 0;
-                    while s < subcommands.len() {
-                        let sub = &subcommands[s];
-                        let next_cursor = TargetCursor::Scope {
-                            fields: sub.fields,
-                            subcommands: sub.subcommands,
-                        };
-                        if const_cursor_accepts_more(next_cursor, other_remap.from[step + 1]) {
-                            let next_caps =
-                                captures.set(cap_idx, CaptureBind::Static { cli: sub.name });
-                            let mut next_canon = canon;
-                            next_canon[canon_len] = ExpandedSeg::Literal(sub.config_key);
-                            let skip_reborrow = match &mut same_remap_skip {
-                                Some((b, c)) => Some((*b, &mut **c)),
-                                None => None,
-                            };
-                            const_check_pair_walk(
-                                exp,
-                                other_remap,
-                                step + 1,
-                                next_cursor,
-                                next_caps,
-                                next_canon,
-                                canon_len + 1,
-                                None,
-                                is_secret,
-                                allow_cli,
-                                accepts_flags,
-                                skip_reborrow,
-                            );
-                        }
-                        s += 1;
-                    }
-                }
-            }
-            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                TypeSpec::Map(inner) => {
-                    let hint = match leaf_field {
-                        Some(f) => f.name,
-                        None => "key",
-                    };
-                    let next_caps = captures.set(cap_idx, CaptureBind::Dynamic { hint });
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Dynamic {
-                        capture: cap_idx,
-                        hint,
-                    };
-                    const_check_pair_walk(
-                        exp,
-                        other_remap,
-                        step + 1,
-                        TargetCursor::Type(inner),
-                        next_caps,
-                        next_canon,
-                        canon_len + 1,
-                        leaf_field,
-                        is_secret || inner.is_secret(),
-                        allow_cli,
-                        accepts_flags,
-                        same_remap_skip,
-                    );
-                }
-                TypeSpec::Struct(fields) => {
-                    let mut i = 0;
-                    while i < fields.len() {
-                        let f = &fields[i];
-                        if !f.positional
-                            && f.exposes_on_cli_in(false)
-                            && (is_last
-                                || const_cursor_accepts_more(
-                                    TargetCursor::Type(&f.type_spec),
-                                    other_remap.from[step + 1],
-                                ))
-                        {
-                            let next_caps =
-                                captures.set(cap_idx, CaptureBind::Static { cli: f.long });
-                            let mut next_canon = canon;
-                            next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                            let skip_reborrow = match &mut same_remap_skip {
-                                Some((b, c)) => Some((*b, &mut **c)),
-                                None => None,
-                            };
-                            const_check_pair_walk(
-                                exp,
-                                other_remap,
-                                step + 1,
-                                TargetCursor::Type(&f.type_spec),
-                                next_caps,
-                                next_canon,
-                                canon_len + 1,
-                                Some(f),
-                                is_secret || f.secret || f.type_spec.is_secret(),
-                                allow_cli || f.allow_cli,
-                                accepts_flags,
-                                skip_reborrow,
-                            );
-                        }
-                        i += 1;
-                    }
-                }
-                TypeSpec::Enum(variants) => {
-                    let mut i = 0;
-                    while i < variants.len() {
-                        let v = &variants[i];
-                        let next_caps = captures.set(cap_idx, CaptureBind::Static { cli: v.name });
-                        let mut next_canon = canon;
-                        next_canon[canon_len] = ExpandedSeg::Literal(v.name);
-                        if let Some(payload) = v.payload {
-                            if is_last
-                                || const_cursor_accepts_more(
-                                    TargetCursor::Type(payload),
-                                    other_remap.from[step + 1],
-                                )
-                            {
-                                let skip_reborrow = match &mut same_remap_skip {
-                                    Some((b, c)) => Some((*b, &mut **c)),
-                                    None => None,
-                                };
-                                const_check_pair_walk(
-                                    exp,
-                                    other_remap,
-                                    step + 1,
-                                    TargetCursor::Type(payload),
-                                    next_caps,
-                                    next_canon,
-                                    canon_len + 1,
-                                    leaf_field,
-                                    is_secret || payload.is_secret(),
-                                    allow_cli,
-                                    accepts_flags,
-                                    skip_reborrow,
-                                );
-                            }
-                        } else if is_last {
-                            let skip_reborrow = match &mut same_remap_skip {
-                                Some((b, c)) => Some((*b, &mut **c)),
-                                None => None,
-                            };
-                            const_check_pair_walk(
-                                exp,
-                                other_remap,
-                                step + 1,
-                                TargetCursor::Type(ty),
-                                next_caps,
-                                next_canon,
-                                canon_len + 1,
-                                leaf_field,
-                                is_secret,
-                                allow_cli,
-                                accepts_flags,
-                                skip_reborrow,
-                            );
-                        }
-                        i += 1;
-                    }
-                }
-                _ => {}
-            },
-        },
-    }
 }
 
 /// Checks whether two expanded remaps collide in the CLI trie, returning a
@@ -2118,98 +1613,20 @@ pub(crate) const fn const_pair_collision_reason(
         (b.cursor, a_alias.split_at(b_alias.len()).1)
     };
 
-    if const_tail_overlaps_cursor(longer_tail, shorter_cursor) {
+    if check_tail_against_cursor(
+        longer_tail,
+        shorter_cursor,
+        false,
+        CanonPath::EMPTY,
+        &ScopeChain::Empty,
+        &[],
+        0,
+    )
+    .is_some()
+    {
         Some("clic: overlapping CLI remap prefixes")
     } else {
         None
-    }
-}
-
-/// Whether `tail` (non-empty) collides with any CLI-exposed child of `cursor`
-/// (with no exclusions — used when `cursor` is the target of an active remap).
-const fn const_tail_overlaps_cursor(tail: &[ExpandedSeg], cursor: TargetCursor) -> bool {
-    match tail[0] {
-        ExpandedSeg::Dynamic { .. } => match cursor {
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            } => !fields.is_empty() || !subcommands.is_empty(),
-            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                TypeSpec::Struct(fields) => !fields.is_empty(),
-                _ => true,
-            },
-        },
-        ExpandedSeg::Literal(name) => match cursor {
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            } => {
-                if let Some(f) = const_find_field(fields, name)
-                    && !f.positional
-                    && f.exposes_on_cli_in(false)
-                {
-                    if tail.len() == 1 {
-                        return true;
-                    }
-                    return const_tail_overlaps_cursor(
-                        tail.split_at(1).1,
-                        TargetCursor::Type(&f.type_spec),
-                    );
-                }
-                if let Some(sub) = const_find_subcommand(subcommands, name) {
-                    if tail.len() == 1 {
-                        return true;
-                    }
-                    return const_tail_overlaps_cursor(
-                        tail.split_at(1).1,
-                        TargetCursor::Scope {
-                            fields: sub.fields,
-                            subcommands: sub.subcommands,
-                        },
-                    );
-                }
-                false
-            }
-            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                TypeSpec::Struct(fields) => {
-                    if let Some(f) = const_find_field(fields, name)
-                        && !f.positional
-                        && f.exposes_on_cli_in(false)
-                    {
-                        if tail.len() == 1 {
-                            return true;
-                        }
-                        return const_tail_overlaps_cursor(
-                            tail.split_at(1).1,
-                            TargetCursor::Type(&f.type_spec),
-                        );
-                    }
-                    false
-                }
-                TypeSpec::Map(_) => true,
-                TypeSpec::Enum(variants) => {
-                    let mut has_payload = false;
-                    let mut i = 0;
-                    while i < variants.len() {
-                        if let Some(payload) = variants[i].payload {
-                            has_payload = true;
-                            if cli_seg_eq(variants[i].name, name) {
-                                if tail.len() == 1 {
-                                    return true;
-                                }
-                                return const_tail_overlaps_cursor(
-                                    tail.split_at(1).1,
-                                    TargetCursor::Type(payload),
-                                );
-                            }
-                        }
-                        i += 1;
-                    }
-                    !has_payload
-                }
-                _ => true,
-            },
-        },
     }
 }
 
@@ -2255,8 +1672,230 @@ const fn const_find_variant(
 }
 
 // ---------------------------------------------------------------------------
-// Runtime remap expansion, schema validation, CLI matching & exclusive checks
+// Compile-time (`const fn`) entry point & unified `const` schema walker
 // ---------------------------------------------------------------------------
+
+enum WalkSink<'a> {
+    Verify {
+        ctx: &'a ConstCheckCtx<'a>,
+        remap_idx: usize,
+        branch_counter: usize,
+    },
+    CheckPair {
+        target: &'a ConstExpanded,
+        accepts_flags: bool,
+        same_remap_skip: Option<(usize, usize)>,
+    },
+}
+
+/// Validates every remap in `ctx.remaps` at compile time: syntax/bijection,
+/// target resolution, leading-literal rule, short-flag legality, and full trie
+/// collision checking against built-ins, fields, subcommands, ancestors,
+/// descendants, and all other remaps.
+pub(crate) const fn const_check_scope_remaps(ctx: &ConstCheckCtx<'_>) {
+    let root_cursor = TargetCursor::Scope {
+        fields: ctx.fields,
+        subcommands: ctx.subcommands,
+    };
+    let mut i = 0;
+    while i < ctx.remaps.len() {
+        if let Err(msg) = check_remap_syntax(&ctx.remaps[i]) {
+            panic!("{}", msg);
+        }
+        let mut sink = WalkSink::Verify {
+            ctx,
+            remap_idx: i,
+            branch_counter: 0,
+        };
+        match const_walk_remap(&ctx.remaps[i], WalkState::start(root_cursor), &mut sink) {
+            Ok(0) => panic!("clic: remap target capture matched no CLI-usable fields or variants"),
+            Ok(_) => {}
+            Err(msg) => panic!("{}", msg),
+        }
+        i += 1;
+    }
+}
+
+/// Expands `other_remap` and checks each expansion against `exp`.
+/// When `same_remap_skip` is `Some(my_branch)`, only compares branches strictly
+/// after `my_branch` so each pair is checked once.
+const fn check_pair_against_remap(
+    exp: &ConstExpanded,
+    other_remap: &RemapSpec,
+    root_cursor: TargetCursor,
+    accepts_flags: bool,
+    same_remap_skip: Option<usize>,
+) -> Option<&'static str> {
+    if check_remap_syntax(other_remap).is_err() {
+        return None;
+    }
+    let mut sink = WalkSink::CheckPair {
+        target: exp,
+        accepts_flags,
+        same_remap_skip: match same_remap_skip {
+            Some(my_branch) => Some((my_branch, 0)),
+            None => None,
+        },
+    };
+    match const_walk_remap(other_remap, WalkState::start(root_cursor), &mut sink) {
+        Ok(_) => None,
+        Err(msg) => Some(msg),
+    }
+}
+
+/// Single `const fn` depth-first walker over `remap.from`, driving both
+/// compile-time remap verification (`WalkSink::Verify`) and pair collision
+/// checks (`WalkSink::CheckPair`).
+const fn const_walk_remap(
+    remap: &RemapSpec,
+    state: WalkState,
+    sink: &mut WalkSink<'_>,
+) -> Result<usize, &'static str> {
+    if state.step == remap.from.len() {
+        let exp = state.build_expanded(remap);
+        match sink {
+            WalkSink::Verify {
+                ctx,
+                remap_idx,
+                branch_counter,
+            } => {
+                let my_branch = *branch_counter;
+                *branch_counter += 1;
+                if let Some(err) = check_expanded_all(ctx, *remap_idx, my_branch, &exp) {
+                    return Err(err);
+                }
+            }
+            WalkSink::CheckPair {
+                target,
+                accepts_flags,
+                same_remap_skip,
+            } => {
+                let should_check = match same_remap_skip {
+                    Some((my_branch, counter)) => {
+                        let idx = *counter;
+                        *counter += 1;
+                        idx > *my_branch
+                    }
+                    None => true,
+                };
+                if should_check
+                    && let Some(err) = const_pair_collision_reason(target, &exp, *accepts_flags)
+                {
+                    return Err(err);
+                }
+            }
+        }
+        return Ok(1);
+    }
+
+    let is_last = state.step + 1 == remap.from.len();
+    let ignore_step_errors = matches!(sink, WalkSink::CheckPair { .. });
+
+    match remap.from[state.step] {
+        RemapSegment::Literal(seg) => match step_literal(state.cursor, seg, is_last) {
+            Ok(out) => const_walk_remap(remap, state.advance(out, None), sink),
+            Err(_) if ignore_step_errors => Ok(0),
+            Err(err) => Err(err),
+        },
+        RemapSegment::Capture(cap_idx) => {
+            let count = match capture_branch_count(state.cursor) {
+                Ok(n) => n,
+                Err(_) if ignore_step_errors => return Ok(0),
+                Err(err) => return Err(err),
+            };
+            let next_seg = if is_last {
+                None
+            } else {
+                Some(remap.from[state.step + 1])
+            };
+            let mut total = 0usize;
+            let mut idx = 0;
+            while idx < count {
+                if let Some((out, bind)) =
+                    step_capture_branch(state.cursor, idx, cap_idx, next_seg, state.leaf_field)
+                {
+                    match const_walk_remap(remap, state.advance(out, Some((cap_idx, bind))), sink) {
+                        Ok(n) => total += n,
+                        Err(err) => return Err(err),
+                    }
+                }
+                idx += 1;
+            }
+            Ok(total)
+        }
+    }
+}
+
+const fn check_expanded_all(
+    ctx: &ConstCheckCtx<'_>,
+    remap_idx: usize,
+    my_branch: usize,
+    exp: &ConstExpanded,
+) -> Option<&'static str> {
+    if let Some(err) = check_expanded_header(ctx, exp) {
+        return Some(err);
+    }
+    let accepts_flags = ctx.overrides.accepts_flags();
+    if let Some(err) = check_expanded_against_scope(
+        exp,
+        ctx.fields,
+        ctx.subcommands,
+        ctx.no_cli,
+        ctx.scope_canon,
+        ctx.parents,
+        ctx.remaps,
+        ctx.depth,
+        accepts_flags,
+    ) {
+        return Some(err);
+    }
+    if let Some(err) = check_expanded_against_ancestors(ctx, exp) {
+        return Some(err);
+    }
+    if let Some(err) = check_expanded_against_descendants(
+        exp,
+        ctx.subcommands,
+        ctx.no_cli,
+        ctx.scope_canon,
+        ctx.parents,
+        ctx.remaps,
+        ctx.depth,
+        accepts_flags,
+    ) {
+        return Some(err);
+    }
+    let root_cursor = TargetCursor::Scope {
+        fields: ctx.fields,
+        subcommands: ctx.subcommands,
+    };
+    if let Some(err) = check_pair_against_remap(
+        exp,
+        &ctx.remaps[remap_idx],
+        root_cursor,
+        accepts_flags,
+        Some(my_branch),
+    ) {
+        return Some(err);
+    }
+    let mut r = remap_idx + 1;
+    while r < ctx.remaps.len() {
+        if let Some(err) =
+            check_pair_against_remap(exp, &ctx.remaps[r], root_cursor, accepts_flags, None)
+        {
+            return Some(err);
+        }
+        r += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Runtime remap expansion & validation (delegating to the unified `const` core)
+// ---------------------------------------------------------------------------
+
+fn strip_clic_prefix(msg: &'static str) -> &'static str {
+    msg.strip_prefix("clic: ").unwrap_or(msg)
+}
 
 /// Expands all [`RemapSpec`]s declared on a scope into concrete
 /// [`ExpandedRemap`] rules (collecting diagnostics on invalid rules when
@@ -2270,510 +1909,99 @@ pub fn expand_scope_remaps(
 ) -> Vec<ExpandedRemap> {
     let mut out = Vec::new();
     for remap in remaps {
-        if let Err(msg) = check_remap_syntax_runtime(remap) {
-            if let Some(list) = issues.as_deref_mut() {
-                list.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!("`{scope_name}`: {msg}"),
-                ));
-            }
+        if let Err(msg) = check_remap_syntax(remap) {
+            push_issue(
+                &mut issues,
+                format!("`{scope_name}`: {}", strip_clic_prefix(msg)),
+            );
             continue;
         }
         let before = out.len();
+        let mut had_err = false;
+        let root_cursor = TargetCursor::Scope {
+            fields,
+            subcommands,
+        };
         expand_remap_runtime(
             scope_name,
             remap,
-            0,
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            },
-            CaptureTable::EMPTY,
-            [ConstExpanded::DUMMY_SEG; MAX_REMAP_SEGS],
-            0,
-            None,
-            false,
-            false,
+            WalkState::start(root_cursor),
             &mut out,
+            &mut had_err,
             &mut issues,
         );
-        if out.len() == before
-            && let Some(list) = issues.as_deref_mut()
-        {
-            list.push(Issue::new(
-                ErrorKind::Usage,
+        if out.len() == before && !had_err {
+            push_issue(
+                &mut issues,
                 format!("`{scope_name}`: remap capture matched no CLI-usable fields or variants"),
-            ));
+            );
         }
     }
     out
 }
 
-fn check_remap_syntax_runtime(remap: &RemapSpec) -> Result<(), String> {
-    if remap.from.is_empty() || remap.to.is_empty() {
-        return Err("remap `from` and `to` paths must not be empty".into());
-    }
-    if remap.from.len() > MAX_REMAP_SEGS || remap.to.len() > MAX_REMAP_SEGS {
-        return Err(format!(
-            "remap path exceeds maximum depth of {MAX_REMAP_SEGS} segments"
-        ));
-    }
-    let mut from_counts = [0u8; MAX_REMAP_CAPTURES];
-    let mut to_counts = [0u8; MAX_REMAP_CAPTURES];
-    let mut max_cap = 0usize;
-
-    for seg in remap.from {
-        match *seg {
-            RemapSegment::Literal("") => {
-                return Err("remap `from` segment must not be empty".into());
-            }
-            RemapSegment::Capture(n) => {
-                if n == 0 || usize::from(n) > MAX_REMAP_CAPTURES {
-                    return Err(format!(
-                        "remap capture `{{{n}}}` out of range (expected 1..={MAX_REMAP_CAPTURES})"
-                    ));
-                }
-                from_counts[usize::from(n) - 1] += 1;
-                max_cap = max_cap.max(usize::from(n));
-            }
-            RemapSegment::Literal(_) => {}
-        }
-    }
-    for seg in remap.to {
-        match *seg {
-            RemapSegment::Literal("") => {
-                return Err("remap `to` segment must not be empty".into());
-            }
-            RemapSegment::Capture(n) => {
-                if n == 0 || usize::from(n) > MAX_REMAP_CAPTURES {
-                    return Err(format!(
-                        "remap capture `{{{n}}}` out of range (expected 1..={MAX_REMAP_CAPTURES})"
-                    ));
-                }
-                to_counts[usize::from(n) - 1] += 1;
-                max_cap = max_cap.max(usize::from(n));
-            }
-            RemapSegment::Literal(_) => {}
-        }
-    }
-    for c in 0..max_cap {
-        if from_counts[c] != 1 || to_counts[c] != 1 {
-            return Err(format!(
-                "remap captures must be a 1-to-1 bijection between `from` and `to` (issue with capture `{{{}}}`)",
-                c + 1
-            ));
-        }
-    }
-    if remap.short.is_some()
-        && (max_cap != 0 || remap.to.len() != 1 || !matches!(remap.to[0], RemapSegment::Literal(_)))
-    {
-        return Err(
-            "remap `short` flag is only supported on concrete single-segment leaf remaps".into(),
-        );
-    }
-    if remap.from.len() == remap.to.len()
-        && remap
-            .from
-            .iter()
-            .zip(remap.to.iter())
-            .all(|(a, b)| match (a, b) {
-                (RemapSegment::Literal(sa), RemapSegment::Literal(sb)) => cli_seg_eq(sa, sb),
-                (RemapSegment::Capture(ca), RemapSegment::Capture(cb)) => ca == cb,
-                _ => false,
-            })
-    {
-        return Err("remap `from` and `to` must not be identical".into());
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
 fn expand_remap_runtime(
     scope_name: &str,
     remap: &RemapSpec,
-    step: usize,
-    cursor: TargetCursor,
-    captures: CaptureTable,
-    canon: [ExpandedSeg; MAX_REMAP_SEGS],
-    canon_len: usize,
-    leaf_field: Option<&'static FieldSpec>,
-    is_secret: bool,
-    allow_cli: bool,
+    state: WalkState,
     out: &mut Vec<ExpandedRemap>,
+    had_err: &mut bool,
     issues: &mut Option<&mut Vec<Issue>>,
 ) {
-    if step == remap.from.len() {
-        let built = const_build_expanded(
-            remap, cursor, captures, canon, canon_len, leaf_field, is_secret, allow_cli,
-        );
+    if state.step == remap.from.len() {
+        let built = state.build_expanded(remap);
         out.push(ExpandedRemap::from_const(&built));
         return;
     }
 
-    let is_last = step + 1 == remap.from.len();
-    match remap.from[step] {
-        RemapSegment::Literal(seg) => match cursor {
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            } => {
-                if let Some(f) = const_find_field(fields, seg) {
-                    if f.positional {
-                        push_issue(
-                            issues,
-                            format!(
-                                "`{scope_name}`: cannot remap positional argument `{}`",
-                                f.name
-                            ),
-                        );
-                        return;
-                    }
-                    if !f.source.allows(SourceKind::Cli) {
-                        push_issue(
-                            issues,
-                            format!(
-                                "`{scope_name}`: cannot remap field `{}` explicitly disabled on CLI",
-                                f.name
-                            ),
-                        );
-                        return;
-                    }
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                    expand_remap_runtime(
-                        scope_name,
-                        remap,
-                        step + 1,
-                        TargetCursor::Type(&f.type_spec),
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        Some(f),
-                        is_secret || f.secret || f.type_spec.is_secret(),
-                        allow_cli || f.allow_cli,
-                        out,
-                        issues,
-                    );
-                } else if let Some(sub) = const_find_subcommand(subcommands, seg) {
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(sub.config_key);
-                    expand_remap_runtime(
-                        scope_name,
-                        remap,
-                        step + 1,
-                        TargetCursor::Scope {
-                            fields: sub.fields,
-                            subcommands: sub.subcommands,
-                        },
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        None,
-                        is_secret,
-                        allow_cli,
-                        out,
-                        issues,
-                    );
-                } else {
-                    push_issue(
-                        issues,
-                        format!("`{scope_name}`: remap `from` references unknown segment `{seg}`"),
-                    );
-                }
-            }
-            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                TypeSpec::Struct(fields) => {
-                    let Some(f) = const_find_field(fields, seg) else {
-                        push_issue(
-                            issues,
-                            format!(
-                                "`{scope_name}`: remap `from` references unknown nested field `{seg}`"
-                            ),
-                        );
-                        return;
-                    };
-                    if f.positional {
-                        push_issue(
-                            issues,
-                            format!(
-                                "`{scope_name}`: cannot remap positional argument `{}`",
-                                f.name
-                            ),
-                        );
-                        return;
-                    }
-                    if !f.source.allows(SourceKind::Cli) {
-                        push_issue(
-                            issues,
-                            format!(
-                                "`{scope_name}`: cannot remap field `{}` explicitly disabled on CLI",
-                                f.name
-                            ),
-                        );
-                        return;
-                    }
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                    expand_remap_runtime(
-                        scope_name,
-                        remap,
-                        step + 1,
-                        TargetCursor::Type(&f.type_spec),
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        Some(f),
-                        is_secret || f.secret || f.type_spec.is_secret(),
-                        allow_cli || f.allow_cli,
-                        out,
-                        issues,
-                    );
-                }
-                TypeSpec::Map(inner) => {
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(seg);
-                    expand_remap_runtime(
-                        scope_name,
-                        remap,
-                        step + 1,
-                        TargetCursor::Type(inner),
-                        captures,
-                        next_canon,
-                        canon_len + 1,
-                        leaf_field,
-                        is_secret || inner.is_secret(),
-                        allow_cli,
-                        out,
-                        issues,
-                    );
-                }
-                TypeSpec::Enum(variants) => {
-                    let Some(v) = const_find_variant(variants, seg) else {
-                        push_issue(
-                            issues,
-                            format!(
-                                "`{scope_name}`: remap `from` references unknown enum variant `{seg}`"
-                            ),
-                        );
-                        return;
-                    };
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Literal(v.name);
-                    match v.payload {
-                        Some(payload) => expand_remap_runtime(
-                            scope_name,
-                            remap,
-                            step + 1,
-                            TargetCursor::Type(payload),
-                            captures,
-                            next_canon,
-                            canon_len + 1,
-                            leaf_field,
-                            is_secret || payload.is_secret(),
-                            allow_cli,
-                            out,
-                            issues,
-                        ),
-                        None if is_last => expand_remap_runtime(
-                            scope_name,
-                            remap,
-                            step + 1,
-                            TargetCursor::Type(ty),
-                            captures,
-                            next_canon,
-                            canon_len + 1,
-                            leaf_field,
-                            is_secret,
-                            allow_cli,
-                            out,
-                            issues,
-                        ),
-                        None => push_issue(
-                            issues,
-                            format!(
-                                "`{scope_name}`: remap `from` cannot descend into unit enum variant `{}`",
-                                v.name
-                            ),
-                        ),
-                    }
-                }
-                _ => push_issue(
+    let is_last = state.step + 1 == remap.from.len();
+    match remap.from[state.step] {
+        RemapSegment::Literal(seg) => match step_literal(state.cursor, seg, is_last) {
+            Ok(step_out) => expand_remap_runtime(
+                scope_name,
+                remap,
+                state.advance(step_out, None),
+                out,
+                had_err,
+                issues,
+            ),
+            Err(msg) => {
+                *had_err = true;
+                push_issue(
                     issues,
-                    format!(
-                        "`{scope_name}`: remap `from` cannot descend into leaf segment `{seg}`"
-                    ),
-                ),
-            },
+                    format!("`{scope_name}`: {} (`{seg}`)", strip_clic_prefix(msg)),
+                );
+            }
         },
-        RemapSegment::Capture(cap_idx) => match cursor {
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            } => {
-                for f in fields {
-                    if !f.positional
-                        && f.exposes_on_cli_in(false)
-                        && (is_last
-                            || const_cursor_accepts_more(
-                                TargetCursor::Type(&f.type_spec),
-                                remap.from[step + 1],
-                            ))
+        RemapSegment::Capture(cap_idx) => match capture_branch_count(state.cursor) {
+            Ok(count) => {
+                let next_seg = if is_last {
+                    None
+                } else {
+                    Some(remap.from[state.step + 1])
+                };
+                for idx in 0..count {
+                    if let Some((step_out, bind)) =
+                        step_capture_branch(state.cursor, idx, cap_idx, next_seg, state.leaf_field)
                     {
-                        let next_caps = captures.set(cap_idx, CaptureBind::Static { cli: f.long });
-                        let mut next_canon = canon;
-                        next_canon[canon_len] = ExpandedSeg::Literal(f.name);
                         expand_remap_runtime(
                             scope_name,
                             remap,
-                            step + 1,
-                            TargetCursor::Type(&f.type_spec),
-                            next_caps,
-                            next_canon,
-                            canon_len + 1,
-                            Some(f),
-                            is_secret || f.secret || f.type_spec.is_secret(),
-                            allow_cli || f.allow_cli,
+                            state.advance(step_out, Some((cap_idx, bind))),
                             out,
+                            had_err,
                             issues,
                         );
                     }
                 }
-                if !is_last {
-                    for sub in subcommands {
-                        let next_cursor = TargetCursor::Scope {
-                            fields: sub.fields,
-                            subcommands: sub.subcommands,
-                        };
-                        if const_cursor_accepts_more(next_cursor, remap.from[step + 1]) {
-                            let next_caps =
-                                captures.set(cap_idx, CaptureBind::Static { cli: sub.name });
-                            let mut next_canon = canon;
-                            next_canon[canon_len] = ExpandedSeg::Literal(sub.config_key);
-                            expand_remap_runtime(
-                                scope_name,
-                                remap,
-                                step + 1,
-                                next_cursor,
-                                next_caps,
-                                next_canon,
-                                canon_len + 1,
-                                None,
-                                is_secret,
-                                allow_cli,
-                                out,
-                                issues,
-                            );
-                        }
-                    }
-                }
             }
-            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                TypeSpec::Map(inner) => {
-                    let hint = leaf_field.map_or("key", |f| f.name);
-                    let next_caps = captures.set(cap_idx, CaptureBind::Dynamic { hint });
-                    let mut next_canon = canon;
-                    next_canon[canon_len] = ExpandedSeg::Dynamic {
-                        capture: cap_idx,
-                        hint,
-                    };
-                    expand_remap_runtime(
-                        scope_name,
-                        remap,
-                        step + 1,
-                        TargetCursor::Type(inner),
-                        next_caps,
-                        next_canon,
-                        canon_len + 1,
-                        leaf_field,
-                        is_secret || inner.is_secret(),
-                        allow_cli,
-                        out,
-                        issues,
-                    );
-                }
-                TypeSpec::Struct(fields) => {
-                    for f in *fields {
-                        if !f.positional
-                            && f.exposes_on_cli_in(false)
-                            && (is_last
-                                || const_cursor_accepts_more(
-                                    TargetCursor::Type(&f.type_spec),
-                                    remap.from[step + 1],
-                                ))
-                        {
-                            let next_caps =
-                                captures.set(cap_idx, CaptureBind::Static { cli: f.long });
-                            let mut next_canon = canon;
-                            next_canon[canon_len] = ExpandedSeg::Literal(f.name);
-                            expand_remap_runtime(
-                                scope_name,
-                                remap,
-                                step + 1,
-                                TargetCursor::Type(&f.type_spec),
-                                next_caps,
-                                next_canon,
-                                canon_len + 1,
-                                Some(f),
-                                is_secret || f.secret || f.type_spec.is_secret(),
-                                allow_cli || f.allow_cli,
-                                out,
-                                issues,
-                            );
-                        }
-                    }
-                }
-                TypeSpec::Enum(variants) => {
-                    for v in *variants {
-                        let next_caps = captures.set(cap_idx, CaptureBind::Static { cli: v.name });
-                        let mut next_canon = canon;
-                        next_canon[canon_len] = ExpandedSeg::Literal(v.name);
-                        if let Some(payload) = v.payload {
-                            if is_last
-                                || const_cursor_accepts_more(
-                                    TargetCursor::Type(payload),
-                                    remap.from[step + 1],
-                                )
-                            {
-                                expand_remap_runtime(
-                                    scope_name,
-                                    remap,
-                                    step + 1,
-                                    TargetCursor::Type(payload),
-                                    next_caps,
-                                    next_canon,
-                                    canon_len + 1,
-                                    leaf_field,
-                                    is_secret || payload.is_secret(),
-                                    allow_cli,
-                                    out,
-                                    issues,
-                                );
-                            }
-                        } else if is_last {
-                            expand_remap_runtime(
-                                scope_name,
-                                remap,
-                                step + 1,
-                                TargetCursor::Type(ty),
-                                next_caps,
-                                next_canon,
-                                canon_len + 1,
-                                leaf_field,
-                                is_secret,
-                                allow_cli,
-                                out,
-                                issues,
-                            );
-                        }
-                    }
-                }
-                _ => push_issue(
+            Err(msg) => {
+                *had_err = true;
+                push_issue(
                     issues,
-                    format!(
-                        "`{scope_name}`: remap capture `{{{cap_idx}}}` can only match a `BTreeMap`, struct, subcommand, or enum"
-                    ),
-                ),
-            },
+                    format!("`{scope_name}`: {}", strip_clic_prefix(msg)),
+                );
+            }
         },
     }
 }
@@ -2784,172 +2012,100 @@ fn push_issue(issues: &mut Option<&mut Vec<Issue>>, msg: String) {
     }
 }
 
-/// Runtime descriptor of an enclosing scope used by [`validate_scope_remaps`].
-pub(crate) struct RuntimeScopeView {
-    pub fields: &'static [FieldSpec],
-    pub remaps: &'static [RemapSpec],
-    pub expanded: Vec<ExpandedRemap>,
-    pub no_cli: bool,
-    pub canon: Vec<&'static str>,
-}
-
 /// Validates all remaps in `scope_name` against built-ins, fields, subcommands,
-/// ancestor scopes, descendant subcommands, and all other remaps, collecting
-/// every conflict into `issues`.
-#[allow(clippy::too_many_arguments)]
+/// ancestor scopes, descendant subcommands, and all other remaps using the
+/// exact same `const fn` checks as compile-time validation.
 pub(crate) fn validate_scope_remaps(
     scope_name: &str,
-    fields: &'static [FieldSpec],
-    subcommands: &'static [SubcommandSpec],
-    remaps: &'static [RemapSpec],
-    scope_no_cli: bool,
-    scope_canon: &[&'static str],
-    ancestors: &[RuntimeScopeView],
-    meta: &MetaConfig,
-    has_version: bool,
-    has_discover: bool,
-    overrides: OverrideSyntax,
+    ctx: &ConstCheckCtx<'_>,
     issues: &mut Vec<Issue>,
-) -> Vec<ExpandedRemap> {
-    let expanded = expand_scope_remaps(scope_name, fields, subcommands, remaps, Some(issues));
-    let accepts_flags = overrides.accepts_flags();
-
-    let all_excl = |canon: &[&str]| -> bool {
-        if remaps_exclude_canon(remaps, scope_canon.len(), canon) {
-            return true;
-        }
-        ancestors
-            .iter()
-            .any(|anc| remaps_exclude_canon(anc.remaps, anc.canon.len(), canon))
-    };
+) {
+    let expanded = expand_scope_remaps(
+        scope_name,
+        ctx.fields,
+        ctx.subcommands,
+        ctx.remaps,
+        Some(issues),
+    );
+    let accepts_flags = ctx.overrides.accepts_flags();
 
     for (idx, exp) in expanded.iter().enumerate() {
         let alias_disp = exp.format_alias();
-        let Some(ExpandedSeg::Literal(root_seg)) = exp.alias.first().copied() else {
-            issues.push(Issue::new(
-                ErrorKind::Usage,
-                format!(
-                    "`{scope_name}`: remap `{alias_disp}` cannot start with a dynamic BTreeMap capture; \
-                     use a static prefix (such as `f.*`) or place a static segment first (such as `{{2}}.{{1}}`)"
-                ),
-            ));
-            continue;
-        };
-
-        if exp.short.is_some() && exp.cursor.is_container() {
-            issues.push(Issue::new(
-                ErrorKind::Usage,
-                format!(
-                    "`{scope_name}`: remap `{alias_disp}` cannot bind a short flag to a container target"
-                ),
-            ));
-        }
-
-        // 1. Built-in flags.
-        if accepts_flags {
-            if meta.has_builtin_long(has_version, has_discover, root_seg) {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope_name}`: remap `--{alias_disp}` collides with built-in `--{root_seg}`"
-                    ),
-                ));
-            }
-            if exp.alias.len() == 1
-                && exp.cursor.is_bool()
-                && has_builtin_negated(meta, has_version, has_discover, root_seg)
-            {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope_name}`: boolean remap `--no-{root_seg}` collides with a built-in flag"
-                    ),
-                ));
-            }
-            if let Some(ch) = exp.short
-                && meta.has_builtin_short(has_version, ch)
-            {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope_name}`: remap short flag `-{ch}` collides with built-in `-{ch}`"
-                    ),
-                ));
-            }
-        }
-
-        // 2. Own scope fields & subcommands.
-        runtime_check_against_scope(
-            scope_name,
-            exp,
-            fields,
-            subcommands,
-            scope_no_cli,
-            scope_canon,
-            &all_excl,
-            accepts_flags,
-            issues,
-        );
-
-        // 3. Ancestor scopes' fields & remaps.
         let exp_const = to_const_expanded(exp);
-        for anc in ancestors {
-            runtime_check_against_fields_only(
-                scope_name,
-                exp,
-                anc.fields,
-                anc.no_cli,
-                &anc.canon,
-                &all_excl,
-                accepts_flags,
-                issues,
-            );
-            for anc_exp in &anc.expanded {
-                if let Some(reason) = const_pair_collision_reason(
-                    &exp_const,
-                    &to_const_expanded(anc_exp),
-                    accepts_flags,
-                ) {
-                    issues.push(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "`{scope_name}`: remap `{alias_disp}` collides with inherited remap `{}` ({reason})",
-                            anc_exp.format_alias()
-                        ),
-                    ));
-                }
+
+        if let Some(msg) = check_expanded_header(ctx, &exp_const) {
+            issues.push(Issue::new(
+                ErrorKind::Usage,
+                format!(
+                    "`{scope_name}`: remap `{alias_disp}`: {}",
+                    strip_clic_prefix(msg)
+                ),
+            ));
+            if !matches!(exp.alias.first(), Some(ExpandedSeg::Literal(_))) {
+                continue;
             }
         }
-
-        // 4. Descendant subcommands' fields.
-        runtime_check_against_descendants(
-            scope_name,
-            exp,
-            subcommands,
-            scope_no_cli,
-            scope_canon,
-            &all_excl,
+        if let Some(msg) = check_expanded_against_scope(
+            &exp_const,
+            ctx.fields,
+            ctx.subcommands,
+            ctx.no_cli,
+            ctx.scope_canon,
+            ctx.parents,
+            ctx.remaps,
+            ctx.depth,
             accepts_flags,
-            issues,
-        );
-
-        // 5. Other remaps in this scope.
+        ) {
+            issues.push(Issue::new(
+                ErrorKind::Usage,
+                format!(
+                    "`{scope_name}`: remap `{alias_disp}`: {}",
+                    strip_clic_prefix(msg)
+                ),
+            ));
+        }
+        if let Some(msg) = check_expanded_against_ancestors(ctx, &exp_const) {
+            issues.push(Issue::new(
+                ErrorKind::Usage,
+                format!(
+                    "`{scope_name}`: remap `{alias_disp}`: {}",
+                    strip_clic_prefix(msg)
+                ),
+            ));
+        }
+        if let Some(msg) = check_expanded_against_descendants(
+            &exp_const,
+            ctx.subcommands,
+            ctx.no_cli,
+            ctx.scope_canon,
+            ctx.parents,
+            ctx.remaps,
+            ctx.depth,
+            accepts_flags,
+        ) {
+            issues.push(Issue::new(
+                ErrorKind::Usage,
+                format!(
+                    "`{scope_name}`: remap `{alias_disp}`: {}",
+                    strip_clic_prefix(msg)
+                ),
+            ));
+        }
         for other in &expanded[idx + 1..] {
-            if let Some(reason) =
+            if let Some(msg) =
                 const_pair_collision_reason(&exp_const, &to_const_expanded(other), accepts_flags)
             {
                 issues.push(Issue::new(
                     ErrorKind::Usage,
                     format!(
-                        "`{scope_name}`: remap `{alias_disp}` collides with remap `{}` ({reason})",
-                        other.format_alias()
+                        "`{scope_name}`: remap `{alias_disp}` collides with remap `{}` ({})",
+                        other.format_alias(),
+                        strip_clic_prefix(msg)
                     ),
                 ));
             }
         }
     }
-
-    expanded
 }
 
 fn to_const_expanded(exp: &ExpandedRemap) -> ConstExpanded {
@@ -2971,443 +2127,6 @@ fn to_const_expanded(exp: &ExpandedRemap) -> ConstExpanded {
         is_secret: exp.is_secret,
         allow_cli: exp.allow_cli,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn runtime_check_against_scope(
-    scope_name: &str,
-    exp: &ExpandedRemap,
-    fields: &'static [FieldSpec],
-    subcommands: &'static [SubcommandSpec],
-    scope_no_cli: bool,
-    scope_canon: &[&'static str],
-    is_excl: &dyn Fn(&[&str]) -> bool,
-    accepts_flags: bool,
-    issues: &mut Vec<Issue>,
-) {
-    runtime_check_against_fields_only(
-        scope_name,
-        exp,
-        fields,
-        scope_no_cli,
-        scope_canon,
-        is_excl,
-        accepts_flags,
-        issues,
-    );
-    if let ExpandedSeg::Literal(name) = exp.alias[0] {
-        for sub in subcommands {
-            if cli_seg_eq(sub.name, name) || cli_seg_eq(sub.config_key, name) {
-                let mut next = scope_canon.to_vec();
-                next.push(sub.config_key);
-                if !is_excl(&next) {
-                    if exp.alias.len() == 1 {
-                        issues.push(Issue::new(
-                            ErrorKind::Usage,
-                            format!(
-                                "`{scope_name}`: remap `{}` collides with subcommand `{}`",
-                                exp.format_alias(),
-                                sub.name
-                            ),
-                        ));
-                    } else {
-                        runtime_check_tail_against_cursor(
-                            scope_name,
-                            exp,
-                            &exp.alias[1..],
-                            TargetCursor::Scope {
-                                fields: sub.fields,
-                                subcommands: sub.subcommands,
-                            },
-                            scope_no_cli || sub.no_cli,
-                            &next,
-                            is_excl,
-                            issues,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn runtime_check_against_fields_only(
-    scope_name: &str,
-    exp: &ExpandedRemap,
-    fields: &'static [FieldSpec],
-    scope_no_cli: bool,
-    scope_canon: &[&'static str],
-    is_excl: &dyn Fn(&[&str]) -> bool,
-    accepts_flags: bool,
-    issues: &mut Vec<Issue>,
-) {
-    let ExpandedSeg::Literal(root_seg) = exp.alias[0] else {
-        return;
-    };
-    for f in fields {
-        if f.positional || !f.exposes_on_cli_in(scope_no_cli) {
-            continue;
-        }
-        let mut next = scope_canon.to_vec();
-        next.push(f.name);
-        if is_excl(&next) {
-            continue;
-        }
-        if accepts_flags
-            && let Some(ch) = exp.short
-            && f.short == Some(ch)
-        {
-            issues.push(Issue::new(
-                ErrorKind::Usage,
-                format!(
-                    "`{scope_name}`: remap short flag `-{ch}` collides with field `{}` (`-{ch}`)",
-                    f.name
-                ),
-            ));
-        }
-        if accepts_flags && exp.alias.len() == 1 {
-            if exp.cursor.is_bool() && str_eq_no_prefix(f.long, root_seg) {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope_name}`: boolean remap `--no-{root_seg}` collides with option `--{}`",
-                        f.long
-                    ),
-                ));
-            }
-            if f.type_spec.is_bool() && str_eq_no_prefix(root_seg, f.long) {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope_name}`: remap `--{root_seg}` collides with boolean negation `--no-{}`",
-                        f.long
-                    ),
-                ));
-            }
-        }
-        if cli_seg_eq(f.long, root_seg) || cli_seg_eq(f.name, root_seg) {
-            if exp.alias.len() == 1 {
-                issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope_name}`: remap `{}` collides with option `--{}`",
-                        exp.format_alias(),
-                        f.long
-                    ),
-                ));
-            } else {
-                runtime_check_tail_against_cursor(
-                    scope_name,
-                    exp,
-                    &exp.alias[1..],
-                    TargetCursor::Type(&f.type_spec),
-                    false,
-                    &next,
-                    is_excl,
-                    issues,
-                );
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn runtime_check_against_descendants(
-    scope_name: &str,
-    exp: &ExpandedRemap,
-    subcommands: &'static [SubcommandSpec],
-    parent_no_cli: bool,
-    parent_canon: &[&'static str],
-    is_excl: &dyn Fn(&[&str]) -> bool,
-    accepts_flags: bool,
-    issues: &mut Vec<Issue>,
-) {
-    for sub in subcommands {
-        let sub_no_cli = parent_no_cli || sub.no_cli;
-        let mut sub_canon = parent_canon.to_vec();
-        sub_canon.push(sub.config_key);
-        let sub_excl = |canon: &[&str]| -> bool {
-            is_excl(canon) || remaps_exclude_canon(sub.remaps, sub_canon.len(), canon)
-        };
-        runtime_check_against_scope(
-            scope_name,
-            exp,
-            sub.fields,
-            sub.subcommands,
-            sub_no_cli,
-            &sub_canon,
-            &sub_excl,
-            accepts_flags,
-            issues,
-        );
-        runtime_check_against_descendants(
-            scope_name,
-            exp,
-            sub.subcommands,
-            sub_no_cli,
-            &sub_canon,
-            &sub_excl,
-            accepts_flags,
-            issues,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn runtime_check_tail_against_cursor(
-    scope_name: &str,
-    exp: &ExpandedRemap,
-    tail: &[ExpandedSeg],
-    cursor: TargetCursor,
-    scope_no_cli: bool,
-    canon: &[&'static str],
-    is_excl: &dyn Fn(&[&str]) -> bool,
-    issues: &mut Vec<Issue>,
-) {
-    let alias_disp = exp.format_alias();
-    let canon_disp = format_path(canon.iter().copied());
-    match tail[0] {
-        ExpandedSeg::Dynamic { .. } => match cursor {
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            } => {
-                if runtime_scope_has_active_cli(fields, subcommands, scope_no_cli, canon, is_excl) {
-                    issues.push(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "`{scope_name}`: dynamic remap `{alias_disp}` cannot share namespace `{canon_disp}` with static siblings"
-                        ),
-                    ));
-                }
-            }
-            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                TypeSpec::Struct(fields) => {
-                    if runtime_scope_has_active_cli(fields, &[], false, canon, is_excl) {
-                        issues.push(Issue::new(
-                            ErrorKind::Usage,
-                            format!(
-                                "`{scope_name}`: dynamic remap `{alias_disp}` cannot share struct namespace `{canon_disp}` with static fields"
-                            ),
-                        ));
-                    }
-                }
-                TypeSpec::Map(_) => {
-                    issues.push(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "`{scope_name}`: dynamic remap `{alias_disp}` collides with BTreeMap `{canon_disp}`"
-                        ),
-                    ));
-                }
-                TypeSpec::Enum(variants) if !variants.is_empty() => {
-                    issues.push(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "`{scope_name}`: dynamic remap `{alias_disp}` cannot share namespace `{canon_disp}` with enum variants"
-                        ),
-                    ));
-                }
-                _ => {
-                    issues.push(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "`{scope_name}`: remap `{alias_disp}` descends under leaf option `{canon_disp}`"
-                        ),
-                    ));
-                }
-            },
-        },
-        ExpandedSeg::Literal(name) => match cursor {
-            TargetCursor::Scope {
-                fields,
-                subcommands,
-            } => {
-                for f in fields {
-                    if !f.positional
-                        && f.exposes_on_cli_in(scope_no_cli)
-                        && (cli_seg_eq(f.long, name) || cli_seg_eq(f.name, name))
-                    {
-                        let mut next = canon.to_vec();
-                        next.push(f.name);
-                        if !is_excl(&next) {
-                            if tail.len() == 1 {
-                                issues.push(Issue::new(
-                                    ErrorKind::Usage,
-                                    format!(
-                                        "`{scope_name}`: remap `{alias_disp}` collides with existing path `{}`",
-                                        format_path(next.iter().copied())
-                                    ),
-                                ));
-                            } else {
-                                runtime_check_tail_against_cursor(
-                                    scope_name,
-                                    exp,
-                                    &tail[1..],
-                                    TargetCursor::Type(&f.type_spec),
-                                    false,
-                                    &next,
-                                    is_excl,
-                                    issues,
-                                );
-                            }
-                        }
-                    }
-                }
-                for sub in subcommands {
-                    if cli_seg_eq(sub.name, name) || cli_seg_eq(sub.config_key, name) {
-                        let mut next = canon.to_vec();
-                        next.push(sub.config_key);
-                        if !is_excl(&next) {
-                            if tail.len() == 1 {
-                                issues.push(Issue::new(
-                                    ErrorKind::Usage,
-                                    format!(
-                                        "`{scope_name}`: remap `{alias_disp}` collides with subcommand `{}`",
-                                        sub.name
-                                    ),
-                                ));
-                            } else {
-                                runtime_check_tail_against_cursor(
-                                    scope_name,
-                                    exp,
-                                    &tail[1..],
-                                    TargetCursor::Scope {
-                                        fields: sub.fields,
-                                        subcommands: sub.subcommands,
-                                    },
-                                    scope_no_cli || sub.no_cli,
-                                    &next,
-                                    is_excl,
-                                    issues,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
-                TypeSpec::Struct(fields) => {
-                    for f in *fields {
-                        if !f.positional
-                            && f.exposes_on_cli_in(false)
-                            && (cli_seg_eq(f.long, name) || cli_seg_eq(f.name, name))
-                        {
-                            let mut next = canon.to_vec();
-                            next.push(f.name);
-                            if !is_excl(&next) {
-                                if tail.len() == 1 {
-                                    issues.push(Issue::new(
-                                        ErrorKind::Usage,
-                                        format!(
-                                            "`{scope_name}`: remap `{alias_disp}` collides with struct field `{}`",
-                                            format_path(next.iter().copied())
-                                        ),
-                                    ));
-                                } else {
-                                    runtime_check_tail_against_cursor(
-                                        scope_name,
-                                        exp,
-                                        &tail[1..],
-                                        TargetCursor::Type(&f.type_spec),
-                                        false,
-                                        &next,
-                                        is_excl,
-                                        issues,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                TypeSpec::Map(_) => {
-                    issues.push(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "`{scope_name}`: remap `{alias_disp}` descends into active BTreeMap `{canon_disp}`"
-                        ),
-                    ));
-                }
-                TypeSpec::Enum(variants) => {
-                    let mut has_payload = false;
-                    for v in *variants {
-                        if let Some(payload) = v.payload {
-                            has_payload = true;
-                            if cli_seg_eq(v.name, name) {
-                                let mut next = canon.to_vec();
-                                next.push(v.name);
-                                if !is_excl(&next) {
-                                    if tail.len() == 1 {
-                                        issues.push(Issue::new(
-                                            ErrorKind::Usage,
-                                            format!(
-                                                "`{scope_name}`: remap `{alias_disp}` collides with enum variant `{}`",
-                                                v.name
-                                            ),
-                                        ));
-                                    } else {
-                                        runtime_check_tail_against_cursor(
-                                            scope_name,
-                                            exp,
-                                            &tail[1..],
-                                            TargetCursor::Type(payload),
-                                            false,
-                                            &next,
-                                            is_excl,
-                                            issues,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !has_payload {
-                        issues.push(Issue::new(
-                            ErrorKind::Usage,
-                            format!(
-                                "`{scope_name}`: remap `{alias_disp}` descends under leaf enum `{canon_disp}`"
-                            ),
-                        ));
-                    }
-                }
-                _ => {
-                    issues.push(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "`{scope_name}`: remap `{alias_disp}` descends under leaf option `{canon_disp}`"
-                        ),
-                    ));
-                }
-            },
-        },
-    }
-}
-
-fn runtime_scope_has_active_cli(
-    fields: &[FieldSpec],
-    subcommands: &[SubcommandSpec],
-    scope_no_cli: bool,
-    canon: &[&'static str],
-    is_excl: &dyn Fn(&[&str]) -> bool,
-) -> bool {
-    for f in fields {
-        if !f.positional && f.exposes_on_cli_in(scope_no_cli) {
-            let mut next = canon.to_vec();
-            next.push(f.name);
-            if !is_excl(&next) {
-                return true;
-            }
-        }
-    }
-    for sub in subcommands {
-        let mut next = canon.to_vec();
-        next.push(sub.config_key);
-        if !is_excl(&next) {
-            return true;
-        }
-    }
-    false
 }
 
 // ---------------------------------------------------------------------------
@@ -3470,6 +2189,22 @@ pub fn match_cli_remap_short(
     active_subs: &[&SubcommandSpec],
     short: char,
 ) -> Option<RemapMatch> {
+    let build = |prefix: Vec<String>, exp: &ExpandedRemap| -> RemapMatch {
+        let mut full_prefix = prefix;
+        for seg in &exp.canonical {
+            if let ExpandedSeg::Literal(lit) = seg {
+                full_prefix.push((*lit).to_owned());
+            }
+        }
+        RemapMatch {
+            canonical_prefix: full_prefix,
+            extra_tail: Vec::new(),
+            cursor: exp.cursor,
+            leaf_field: exp.leaf_field,
+            is_secret: exp.is_secret,
+            allow_cli: exp.allow_cli,
+        }
+    };
     for depth in (0..active_subs.len()).rev() {
         let sub = active_subs[depth];
         if sub.remaps.is_empty() {
@@ -3477,45 +2212,18 @@ pub fn match_cli_remap_short(
         }
         let expanded = expand_scope_remaps(sub.name, sub.fields, sub.subcommands, sub.remaps, None);
         if let Some(exp) = expanded.iter().find(|e| e.short == Some(short)) {
-            let mut full_prefix: Vec<String> = active_subs[..=depth]
+            let prefix = active_subs[..=depth]
                 .iter()
                 .map(|s| s.config_key.to_owned())
                 .collect();
-            for seg in &exp.canonical {
-                if let ExpandedSeg::Literal(lit) = seg {
-                    full_prefix.push((*lit).to_owned());
-                }
-            }
-            return Some(RemapMatch {
-                canonical_prefix: full_prefix,
-                extra_tail: Vec::new(),
-                cursor: exp.cursor,
-                leaf_field: exp.leaf_field,
-                is_secret: exp.is_secret,
-                allow_cli: exp.allow_cli,
-            });
+            return Some(build(prefix, exp));
         }
     }
     if !spec.remaps.is_empty() {
         let expanded =
             expand_scope_remaps(spec.name, spec.fields, spec.subcommands, spec.remaps, None);
         if let Some(exp) = expanded.iter().find(|e| e.short == Some(short)) {
-            let full_prefix = exp
-                .canonical
-                .iter()
-                .filter_map(|seg| match seg {
-                    ExpandedSeg::Literal(lit) => Some((*lit).to_owned()),
-                    ExpandedSeg::Dynamic { .. } => None,
-                })
-                .collect();
-            return Some(RemapMatch {
-                canonical_prefix: full_prefix,
-                extra_tail: Vec::new(),
-                cursor: exp.cursor,
-                leaf_field: exp.leaf_field,
-                is_secret: exp.is_secret,
-                allow_cli: exp.allow_cli,
-            });
+            return Some(build(Vec::new(), exp));
         }
     }
     None

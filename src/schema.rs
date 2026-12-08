@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 
 use crate::error::{Error, ErrorKind, Issue};
 use crate::remap::{
-    CanonPath, ConstCheckCtx, RuntimeScopeView, ScopeChain, const_check_scope_remaps,
-    is_canon_excluded, remaps_exclude_canon, validate_scope_remaps,
+    CanonPath, ConstCheckCtx, ScopeChain, const_check_scope_remaps, is_canon_excluded,
+    validate_scope_remaps,
 };
 use crate::tree::SourceKind;
 
@@ -1661,16 +1661,22 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
 
     let mut root_longs = BTreeSet::new();
     let mut root_shorts = BTreeSet::new();
-    let mut ancestors: Vec<RuntimeScopeView> = Vec::new();
+    let root_ctx = ConstCheckCtx {
+        fields: spec.fields,
+        subcommands: spec.subcommands,
+        remaps: spec.remaps,
+        no_cli: spec.no_cli,
+        depth: 0,
+        scope_canon: CanonPath::EMPTY,
+        parents: &ScopeChain::Empty,
+        meta: &spec.meta,
+        has_version,
+        has_discover,
+        overrides: spec.overrides,
+    };
     check_scope(
         spec.name,
-        spec.fields,
-        spec.subcommands,
-        spec.remaps,
-        spec.no_cli,
-        &[],
-        &ancestors,
-        spec.overrides,
+        &root_ctx,
         &builtin_longs,
         &builtin_shorts,
         &BTreeSet::new(),
@@ -1679,35 +1685,23 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
         &mut root_shorts,
         &mut issues,
     );
-    let root_expanded = validate_scope_remaps(
-        spec.name,
-        spec.fields,
-        spec.subcommands,
-        spec.remaps,
-        spec.no_cli,
-        &[],
-        &ancestors,
-        &spec.meta,
-        has_version,
-        has_discover,
-        spec.overrides,
-        &mut issues,
-    );
+    validate_scope_remaps(spec.name, &root_ctx, &mut issues);
 
-    ancestors.push(RuntimeScopeView {
+    let root_chain = ScopeChain::Cons {
         fields: spec.fields,
+        subcommands: spec.subcommands,
         remaps: spec.remaps,
-        expanded: root_expanded,
         no_cli: spec.no_cli,
-        canon: Vec::new(),
-    });
+        depth: 0,
+        parent: &ScopeChain::Empty,
+    };
 
     check_subcommands(
         spec.name,
         spec.subcommands,
         spec.no_cli,
-        &[],
-        &mut ancestors,
+        CanonPath::EMPTY,
+        &root_chain,
         &spec.meta,
         has_version,
         has_discover,
@@ -1728,13 +1722,7 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
 #[allow(clippy::too_many_arguments)]
 fn check_scope(
     scope: &str,
-    fields: &'static [FieldSpec],
-    subcommands: &'static [SubcommandSpec],
-    remaps: &'static [RemapSpec],
-    scope_no_cli: bool,
-    scope_canon: &[&'static str],
-    ancestors: &[RuntimeScopeView],
-    overrides: OverrideSyntax,
+    ctx: &ConstCheckCtx<'_>,
     builtin_longs: &BTreeSet<&'static str>,
     builtin_shorts: &BTreeSet<char>,
     parent_longs: &BTreeSet<String>,
@@ -1743,15 +1731,9 @@ fn check_scope(
     seen_shorts: &mut BTreeSet<char>,
     issues: &mut Vec<Issue>,
 ) {
-    let accepts_flags = overrides.accepts_flags();
-    let is_excl = |canon: &[&str]| -> bool {
-        if remaps_exclude_canon(remaps, scope_canon.len(), canon) {
-            return true;
-        }
-        ancestors
-            .iter()
-            .any(|anc| remaps_exclude_canon(anc.remaps, anc.canon.len(), canon))
-    };
+    let fields = ctx.fields;
+    let subcommands = ctx.subcommands;
+    let accepts_flags = ctx.overrides.accepts_flags();
 
     let mut seen_names = BTreeSet::new();
     let sub_keys: BTreeSet<&str> = subcommands.iter().map(|s| s.config_key).collect();
@@ -1759,12 +1741,11 @@ fn check_scope(
     let all_cli_longs: BTreeSet<&str> = fields
         .iter()
         .filter(|f| {
-            if f.positional || !f.exposes_on_cli_in(scope_no_cli) || f.long.is_empty() {
+            if f.positional || !f.exposes_on_cli_in(ctx.no_cli) || f.long.is_empty() {
                 return false;
             }
-            let mut c = scope_canon.to_vec();
-            c.push(f.name);
-            !is_excl(&c)
+            let c = ctx.scope_canon.push(f.name);
+            !is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, c.slice())
         })
         .map(|f| f.long)
         .collect();
@@ -1822,9 +1803,10 @@ fn check_scope(
                 variadic_seen = true;
             }
         }
-        let mut field_canon = scope_canon.to_vec();
-        field_canon.push(field.name);
-        if !field.exposes_on_cli_in(scope_no_cli) || is_excl(&field_canon) {
+        let field_canon = ctx.scope_canon.push(field.name);
+        if !field.exposes_on_cli_in(ctx.no_cli)
+            || is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, field_canon.slice())
+        {
             continue;
         }
         if !field.positional && !field.long.is_empty() {
@@ -1902,8 +1884,8 @@ fn check_subcommands(
     parent_scope: &str,
     subcommands: &'static [SubcommandSpec],
     parent_no_cli: bool,
-    parent_canon: &[&'static str],
-    ancestors: &mut Vec<RuntimeScopeView>,
+    parent_canon: CanonPath,
+    parents: &ScopeChain<'_>,
     meta: &MetaConfig,
     has_version: bool,
     has_discover: bool,
@@ -1925,19 +1907,25 @@ fn check_subcommands(
         }
         let scope = format!("{parent_scope} {}", sub.name);
         let sub_no_cli = parent_no_cli || sub.no_cli;
-        let mut sub_canon = parent_canon.to_vec();
-        sub_canon.push(sub.config_key);
+        let sub_canon = parent_canon.push(sub.config_key);
+        let sub_ctx = ConstCheckCtx {
+            fields: sub.fields,
+            subcommands: sub.subcommands,
+            remaps: sub.remaps,
+            no_cli: sub_no_cli,
+            depth: sub_canon.len,
+            scope_canon: sub_canon,
+            parents,
+            meta,
+            has_version,
+            has_discover,
+            overrides,
+        };
         let mut sub_longs = BTreeSet::new();
         let mut sub_shorts = BTreeSet::new();
         check_scope(
             &scope,
-            sub.fields,
-            sub.subcommands,
-            sub.remaps,
-            sub_no_cli,
-            &sub_canon,
-            ancestors,
-            overrides,
+            &sub_ctx,
             builtin_longs,
             builtin_shorts,
             parent_longs,
@@ -1946,37 +1934,25 @@ fn check_subcommands(
             &mut sub_shorts,
             issues,
         );
-        let sub_expanded = validate_scope_remaps(
-            &scope,
-            sub.fields,
-            sub.subcommands,
-            sub.remaps,
-            sub_no_cli,
-            &sub_canon,
-            ancestors,
-            meta,
-            has_version,
-            has_discover,
-            overrides,
-            issues,
-        );
+        validate_scope_remaps(&scope, &sub_ctx, issues);
         let mut combined_longs = parent_longs.clone();
         combined_longs.extend(sub_longs);
         let mut combined_shorts = parent_shorts.clone();
         combined_shorts.extend(sub_shorts);
-        ancestors.push(RuntimeScopeView {
+        let next_chain = ScopeChain::Cons {
             fields: sub.fields,
+            subcommands: sub.subcommands,
             remaps: sub.remaps,
-            expanded: sub_expanded,
             no_cli: sub_no_cli,
-            canon: sub_canon.clone(),
-        });
+            depth: sub_canon.len,
+            parent: parents,
+        };
         check_subcommands(
             &scope,
             sub.subcommands,
             sub_no_cli,
-            &sub_canon,
-            ancestors,
+            sub_canon,
+            &next_chain,
             meta,
             has_version,
             has_discover,
@@ -1987,6 +1963,5 @@ fn check_subcommands(
             &combined_shorts,
             issues,
         );
-        ancestors.pop();
     }
 }

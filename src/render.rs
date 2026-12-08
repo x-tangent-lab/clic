@@ -919,20 +919,6 @@ fn build_scope_view(
                 field.name.to_owned(),
                 render_entry_with_schema(entry, Some(&field.type_spec), field.secret),
             ));
-        } else if let Some(def) = field.default_display {
-            let val = if field.secret || field.type_spec.is_secret() {
-                RenderedValue::String("<redacted>".into())
-            } else {
-                try_parse_default_value(def, &field.type_spec)
-                    .unwrap_or_else(|| RenderedValue::String(def.to_owned()))
-            };
-            items.push((
-                field.name.to_owned(),
-                RenderedEntry {
-                    node: RenderedNode::Value(val),
-                    provenance: "default".into(),
-                },
-            ));
         } else if !field.type_spec.is_optional()
             && !field.required
             && let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers()
@@ -945,6 +931,24 @@ fn build_scope_view(
                     field.name.to_owned(),
                     RenderedEntry {
                         node: RenderedNode::Table(children),
+                        provenance: "default".into(),
+                    },
+                ));
+            }
+        } else if let Some(def) = field.default_display {
+            if field.type_spec.is_optional() && def == "default" {
+                continue;
+            }
+            let val = if field.secret || field.type_spec.is_secret() {
+                Some(RenderedValue::String("<redacted>".into()))
+            } else {
+                try_parse_default_value(def, &field.type_spec)
+            };
+            if let Some(val) = val {
+                items.push((
+                    field.name.to_owned(),
+                    RenderedEntry {
+                        node: RenderedNode::Value(val),
                         provenance: "default".into(),
                     },
                 ));
@@ -1124,6 +1128,7 @@ fn entry_to_rendered_value(entry: &Entry, ty: Option<&TypeSpec>) -> RenderedValu
 
 fn try_parse_default_value(display: &str, ty: &TypeSpec) -> Option<RenderedValue> {
     match ty.unwrap_wrappers() {
+        TypeSpec::Bool if display == "default" => Some(RenderedValue::Bool(false)),
         TypeSpec::Bool => display.parse::<bool>().ok().map(RenderedValue::Bool),
         TypeSpec::Integer(_) if display == "default" => Some(RenderedValue::Int(0)),
         TypeSpec::Integer(_) => {
