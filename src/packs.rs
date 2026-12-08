@@ -292,38 +292,85 @@ impl Verbosity {
             return None;
         }
 
-        // Resolve precedence across layers (Prompt > Cli > Env > File > Default),
-        // breaking ties within the same layer by quiet > verbose > verbosity.
-        let mut best: Option<((u8, u8), LogLevel)> = None;
-        if let (Some(level), Some(entry)) = (explicit, verbosity_entry) {
-            let key = (source_rank(entry.from.kind), 0);
-            if best.is_none_or(|(k, _)| key > k) {
-                best = Some((key, level));
-            }
-        }
-        if verbose > 0
-            && let Some(entry) = verbose_entry
-        {
-            let level = match verbose {
-                1 => LogLevel::Info,
-                2 => LogLevel::Debug,
-                _ => LogLevel::Trace,
-            };
-            let key = (source_rank(entry.from.kind), 1);
-            if best.is_none_or(|(k, _)| key > k) {
-                best = Some((key, level));
-            }
-        }
-        if quiet && let Some(entry) = quiet_entry {
-            let key = (source_rank(entry.from.kind), 2);
-            if best.is_none_or(|(k, _)| key > k) {
-                best = Some((key, LogLevel::Quiet));
-            }
-        }
+        let (level, _) = resolve_verbosity_winner(
+            explicit,
+            verbosity_entry,
+            verbose,
+            verbose_entry,
+            quiet,
+            quiet_entry,
+        );
 
-        Some(Self {
-            level: best.map_or(LogLevel::Warn, |(_, level)| level),
-        })
+        Some(Self { level })
+    }
+}
+
+/// Resolves the effective [`LogLevel`] and its winning tree [`Entry`] from a
+/// merged scope table for `--print-config` rendering, sharing exact precedence
+/// rules with [`Verbosity::read_flattened`].
+pub(crate) fn resolve_verbosity_for_render(table: &Table) -> Option<(LogLevel, &Entry)> {
+    let mut ctx = ReadCtx::new();
+    let verbosity_entry = table.get("verbosity");
+    let explicit = verbosity_entry.and_then(|e| LogLevel::read(e, &mut ctx));
+    let quiet_entry = table.get("quiet");
+    let quiet = quiet_entry
+        .and_then(|e| bool::read(e, &mut ctx))
+        .unwrap_or(false);
+    let verbose_entry = table.get("verbose");
+    let verbose = verbose_entry
+        .and_then(|e| u8::read(e, &mut ctx))
+        .unwrap_or(0);
+    let (level, winner) = resolve_verbosity_winner(
+        explicit,
+        verbosity_entry,
+        verbose,
+        verbose_entry,
+        quiet,
+        quiet_entry,
+    );
+    winner.map(|entry| (level, entry))
+}
+
+fn resolve_verbosity_winner<'a>(
+    explicit: Option<LogLevel>,
+    verbosity_entry: Option<&'a Entry>,
+    verbose: u8,
+    verbose_entry: Option<&'a Entry>,
+    quiet: bool,
+    quiet_entry: Option<&'a Entry>,
+) -> (LogLevel, Option<&'a Entry>) {
+    // Resolve precedence across layers (Prompt > Cli > Env > File > Default),
+    // breaking ties within the same layer by quiet > verbose > verbosity.
+    let mut best: Option<((u8, u8), LogLevel, &'a Entry)> = None;
+    if let (Some(level), Some(entry)) = (explicit, verbosity_entry) {
+        let key = (source_rank(entry.from.kind), 0);
+        if best.is_none_or(|(k, _, _)| key > k) {
+            best = Some((key, level, entry));
+        }
+    }
+    if verbose > 0
+        && let Some(entry) = verbose_entry
+    {
+        let level = match verbose {
+            1 => LogLevel::Info,
+            2 => LogLevel::Debug,
+            _ => LogLevel::Trace,
+        };
+        let key = (source_rank(entry.from.kind), 1);
+        if best.is_none_or(|(k, _, _)| key > k) {
+            best = Some((key, level, entry));
+        }
+    }
+    if quiet && let Some(entry) = quiet_entry {
+        let key = (source_rank(entry.from.kind), 2);
+        if best.is_none_or(|(k, _, _)| key > k) {
+            best = Some((key, LogLevel::Quiet, entry));
+        }
+    }
+
+    match best {
+        Some((_, level, entry)) => (level, Some(entry)),
+        None => (LogLevel::Warn, None),
     }
 }
 

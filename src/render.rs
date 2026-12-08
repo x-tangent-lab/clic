@@ -927,6 +927,8 @@ fn build_scope_view(
 ) -> Vec<(String, RenderedEntry)> {
     let mut items = Vec::new();
     let mut emitted = std::collections::BTreeSet::new();
+    let has_verbosity_pack = fields.iter().any(|f| f.name == "verbose" && f.countable)
+        && fields.iter().any(|f| f.name == "verbosity");
 
     // 1. Declared fields allowed in config files (omitting CLI-only / env-only /
     //    no_config fields so generated configs can be loaded back with `-c`).
@@ -936,6 +938,20 @@ fn build_scope_view(
             continue;
         }
         let allows = field.allows_config_in(scope_no_config);
+        if has_verbosity_pack
+            && allows
+            && field.name == "verbosity"
+            && let Some((level, winner)) = crate::packs::resolve_verbosity_for_render(table)
+        {
+            items.push((
+                field.name.to_owned(),
+                RenderedEntry {
+                    node: RenderedNode::Value(RenderedValue::String(level.as_str().to_owned())),
+                    provenance: winner.from.provenance(winner.at, false),
+                },
+            ));
+            continue;
+        }
         if let Some(entry) = table.get(field.name) {
             if !allows {
                 if let (TypeSpec::Struct(nested), Node::Table(map)) =

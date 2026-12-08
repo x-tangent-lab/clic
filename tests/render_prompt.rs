@@ -1128,8 +1128,12 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
         }) else {
             panic!("expected Run on {fmt} reload");
         };
-        // Config-loadable fields match identically; CLI/env-only fields reset to defaults.
-        assert_eq!(reloaded.value.verbosity.level(), clic::LogLevel::Warn);
+        // Config-loadable fields (including resolved verbosity) match identically;
+        // CLI/env-only fields reset to defaults.
+        assert_eq!(
+            reloaded.value.verbosity.level(),
+            original.value.verbosity.level()
+        );
         assert_eq!(reloaded.value.cli_only_opt, None);
         assert_eq!(reloaded.value.env_only_opt, None);
         assert_eq!(reloaded.value.cli_group.ephemeral, None);
@@ -1689,6 +1693,61 @@ fn evaluated_default_expressions_render_values_in_help_templates_and_print_confi
             panic!("expected Run reloading {flag} {fmt}");
         };
         assert_eq!(reloaded.value, expected.value, "mismatch for {flag} {fmt}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "toml", feature = "json"))]
+#[test]
+fn print_config_preserves_verbosity_flags_with_provenance_and_roundtrips() {
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "vapp")]
+    struct VApp {
+        #[clic(flatten)]
+        verbosity: clic::Verbosity,
+    }
+
+    let dir = temp_dir("verbosity-print");
+    for (flag, expected_str, expected_level) in [
+        ("-v", "info", clic::LogLevel::Info),
+        ("-vv", "debug", clic::LogLevel::Debug),
+        ("-vvv", "trace", clic::LogLevel::Trace),
+        ("-q", "quiet", clic::LogLevel::Quiet),
+    ] {
+        for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
+            let Outcome::Exit { stdout, .. } =
+                VApp::parse_from([flag, "--print-config", fmt], Vec::<(&str, &str)>::new())
+                    .unwrap()
+            else {
+                panic!("expected print-config exit");
+            };
+            assert!(
+                stdout.contains(expected_str),
+                "{flag} {fmt} missing `{expected_str}`:\n{stdout}"
+            );
+            if fmt == "toml" {
+                let expected_prov = if flag == "-q" { "-q" } else { "-v" };
+                assert!(
+                    stdout.contains(&format!(
+                        "verbosity = \"{expected_str}\"  # from cli {expected_prov}"
+                    )),
+                    "{flag} toml:\n{stdout}"
+                );
+            }
+            let file = dir.join(format!("{expected_str}.{ext}"));
+            fs::write(&file, &stdout).unwrap();
+            let Outcome::Run(reloaded) =
+                VApp::parse_from(["-c", file.to_str().unwrap()], Vec::<(&str, &str)>::new())
+                    .unwrap()
+            else {
+                panic!("expected Run");
+            };
+            assert_eq!(
+                reloaded.value.verbosity.level(),
+                expected_level,
+                "{flag} {fmt}"
+            );
+        }
     }
     let _ = fs::remove_dir_all(&dir);
 }
