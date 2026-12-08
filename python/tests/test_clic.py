@@ -740,3 +740,84 @@ def test_kebab_case_matches_shared_corpus() -> None:
         assert to_kebab_case(actual) == actual
         count += 1
     assert count >= 10
+
+
+def test_process_parse_survives_non_utf8_env_var() -> None:
+    script = (
+        "from dataclasses import dataclass\n"
+        "import clic\n"
+        "@clic.command(name='echo')\n"
+        "@dataclass\n"
+        "class Echo:\n"
+        "    msg: str = 'default'\n"
+        "args = Echo.parse()\n"
+        "print(args.msg)\n"
+    )
+    env = dict(os.environb)
+    env[b"UNRELATED_BINARY"] = b"\xff\xfe"
+    env[b"ECHO_MSG"] = b"ok-utf8"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "ok-utf8"
+
+
+def test_ffi_loader_ignores_cwd_and_ancestor_targets(tmp_path: pathlib.Path) -> None:
+    import shutil
+
+    from clic.ffi import _find_library, _lib_filenames
+
+    real_lib = _find_library()
+    lib_name = _lib_filenames()[0]
+
+    # Plant dummy native libraries in an ancestor `target/` and in CWD.
+    pkg_parent = tmp_path / "workspace" / "sub" / "pkg"
+    shutil.copytree(pathlib.Path(__file__).resolve().parents[1] / "src" / "clic", pkg_parent / "clic")
+    for dummy_dir in (
+        tmp_path / "workspace" / "target" / "release",
+        tmp_path / "workspace" / "target" / "debug",
+        tmp_path / "cwd" / "target" / "release",
+    ):
+        dummy_dir.mkdir(parents=True, exist_ok=True)
+        (dummy_dir / lib_name).write_bytes(b"not a real library")
+
+    cwd = tmp_path / "cwd"
+    env = {k: v for k, v in os.environ.items() if k != "CLIC_FFI_LIB"}
+    env["PYTHONPATH"] = str(pkg_parent)
+    probe = (
+        "from dataclasses import dataclass\n"
+        "import clic\n"
+        "@clic.command(name='p')\n"
+        "@dataclass\n"
+        "class P:\n"
+        "    n: int = 1\n"
+        "print(P.parse_from(['--n', '5']).value.n)\n"
+    )
+    proc_fail = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_fail.returncode != 0
+    assert "FileNotFoundError" in proc_fail.stderr
+
+    # Bundling `libclic_ffi` directly beside `clic/ffi.py` loads without `CLIC_FFI_LIB`.
+    shutil.copy2(real_lib, pkg_parent / "clic" / lib_name)
+    proc_ok = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    assert proc_ok.stdout.strip() == "5"

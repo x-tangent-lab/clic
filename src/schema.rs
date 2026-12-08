@@ -434,6 +434,12 @@ impl CommandSpec {
         scope_accepts_config(self.fields, self.subcommands, true)
     }
 
+    /// Whether any field in this command (root, nested types, or subcommands)
+    /// holds a [`Secret`](crate::Secret).
+    pub const fn has_secrets(&self) -> bool {
+        scope_has_secrets(self.fields, self.subcommands)
+    }
+
     /// Whether root-level automatic environment binding defaults to disabled.
     pub const fn root_no_env(&self) -> bool {
         self.no_env || matches!(self.env_prefix, EnvPrefix::Disabled)
@@ -1010,6 +1016,9 @@ impl TypeSpec {
 /// Full typed parser and validator callback stored on [`FieldSpec::validator`].
 pub type FieldValidator = fn(&crate::tree::Entry) -> Result<(), String>;
 
+/// Evaluated default-value producer stored on [`FieldSpec::default_value`].
+pub type DefaultValueFn = fn() -> Option<crate::tree::Node>;
+
 /// Complete specification of one field on a struct or subcommand.
 #[derive(Debug, Clone, Copy)]
 pub struct FieldSpec {
@@ -1023,6 +1032,8 @@ pub struct FieldSpec {
     pub type_spec: TypeSpec,
     pub required: bool,
     pub default_display: Option<&'static str>,
+    /// Optional lazy evaluator producing the typed default value as a [`Node`](crate::tree::Node).
+    pub default_value: Option<DefaultValueFn>,
     pub positional: bool,
     pub variadic: bool,
     pub countable: bool,
@@ -1101,6 +1112,7 @@ impl FieldSpec {
         type_spec: TypeSpec::String,
         required: false,
         default_display: None,
+        default_value: None,
         positional: false,
         variadic: false,
         countable: false,
@@ -1171,6 +1183,134 @@ impl FieldSpec {
         !self.hidden
             && self.exposes_on_cli_in(scope_no_cli)
             && (!(self.secret || self.type_spec.is_secret()) || self.allow_cli)
+    }
+}
+
+/// Validates that every declarative constraint in `constraints` is supported
+/// by `ty` and that `min <= max`. Returns a static diagnostic on failure.
+pub const fn field_constraint_error(
+    ty: &TypeSpec,
+    constraints: &[Constraint],
+) -> Option<&'static str> {
+    if constraints.is_empty() {
+        return None;
+    }
+    let inner = ty.unwrap_wrappers();
+    let is_int = matches!(inner, TypeSpec::Integer(_));
+    let is_float = matches!(inner, TypeSpec::Float(_));
+    let is_non_empty_target = matches!(
+        inner,
+        TypeSpec::String
+            | TypeSpec::Path
+            | TypeSpec::Written
+            | TypeSpec::List(_)
+            | TypeSpec::Map(_)
+    );
+    let mut min_i: Option<i128> = None;
+    let mut max_i: Option<i128> = None;
+    let mut min_f: Option<f64> = None;
+    let mut max_f: Option<f64> = None;
+    let mut i = 0;
+    while i < constraints.len() {
+        match constraints[i] {
+            Constraint::MinI128(v) => {
+                if !is_int && !is_float {
+                    return Some("clic: `min` is only valid on integer or float fields");
+                }
+                min_i = Some(v);
+                if is_float {
+                    min_f = Some(v as f64);
+                }
+            }
+            Constraint::MaxI128(v) => {
+                if !is_int && !is_float {
+                    return Some("clic: `max` is only valid on integer or float fields");
+                }
+                max_i = Some(v);
+                if is_float {
+                    max_f = Some(v as f64);
+                }
+            }
+            Constraint::MinF64(v) => {
+                if !is_float {
+                    return Some("clic: floating-point `min` is only valid on float fields");
+                }
+                if v.is_nan() {
+                    return Some("clic: `min` bound must not be NaN");
+                }
+                min_f = Some(v);
+            }
+            Constraint::MaxF64(v) => {
+                if !is_float {
+                    return Some("clic: floating-point `max` is only valid on float fields");
+                }
+                if v.is_nan() {
+                    return Some("clic: `max` bound must not be NaN");
+                }
+                max_f = Some(v);
+            }
+            Constraint::NonEmpty => {
+                if !is_non_empty_target {
+                    return Some(
+                        "clic: `non_empty` is only valid on string, path, list, or map fields",
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+    if let (Some(lo), Some(hi)) = (min_i, max_i)
+        && lo > hi
+    {
+        return Some("clic: `min` must not exceed `max`");
+    }
+    if let (Some(lo), Some(hi)) = (min_f, max_f)
+        && lo > hi
+    {
+        return Some("clic: `min` must not exceed `max`");
+    }
+    None
+}
+
+/// Compile-time assertion checking that `constraints` fit `ty`.
+#[doc(hidden)]
+pub const fn assert_valid_field_constraints(ty: &TypeSpec, constraints: &[Constraint]) {
+    if let Some(msg) = field_constraint_error(ty, constraints) {
+        panic!("{}", msg);
+    }
+}
+
+const fn const_check_type_constraints(ty: &TypeSpec) {
+    match ty {
+        TypeSpec::Optional(inner)
+        | TypeSpec::Secret(inner)
+        | TypeSpec::List(inner)
+        | TypeSpec::Map(inner) => const_check_type_constraints(inner),
+        TypeSpec::Tuple(elems) => {
+            let mut i = 0;
+            while i < elems.len() {
+                const_check_type_constraints(&elems[i]);
+                i += 1;
+            }
+        }
+        TypeSpec::Struct(fields) => {
+            let mut i = 0;
+            while i < fields.len() {
+                assert_valid_field_constraints(&fields[i].type_spec, fields[i].constraints);
+                const_check_type_constraints(&fields[i].type_spec);
+                i += 1;
+            }
+        }
+        TypeSpec::Enum(variants) => {
+            let mut i = 0;
+            while i < variants.len() {
+                if let Some(payload) = variants[i].payload {
+                    const_check_type_constraints(payload);
+                }
+                i += 1;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1355,6 +1495,9 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
     while i < fields.len() {
         let field = &fields[i];
 
+        assert_valid_field_constraints(&field.type_spec, field.constraints);
+        const_check_type_constraints(&field.type_spec);
+
         // Config key uniqueness (across own + flattened fields and subcommand sections).
         let mut k = 0;
         while k < i {
@@ -1484,6 +1627,57 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
             }
         }
         i += 1;
+    }
+}
+
+const fn scope_has_secrets(fields: &[FieldSpec], subcommands: &[SubcommandSpec]) -> bool {
+    let mut i = 0;
+    while i < fields.len() {
+        if fields[i].secret || type_has_secret(&fields[i].type_spec) {
+            return true;
+        }
+        i += 1;
+    }
+    let mut s = 0;
+    while s < subcommands.len() {
+        if scope_has_secrets(subcommands[s].fields, subcommands[s].subcommands) {
+            return true;
+        }
+        s += 1;
+    }
+    false
+}
+
+const fn type_has_secret(ty: &TypeSpec) -> bool {
+    match ty {
+        TypeSpec::Secret(_) => true,
+        TypeSpec::Optional(inner) | TypeSpec::List(inner) | TypeSpec::Map(inner) => {
+            type_has_secret(inner)
+        }
+        TypeSpec::Tuple(elems) => {
+            let mut i = 0;
+            while i < elems.len() {
+                if type_has_secret(&elems[i]) {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        TypeSpec::Struct(fields) => scope_has_secrets(fields, &[]),
+        TypeSpec::Enum(variants) => {
+            let mut i = 0;
+            while i < variants.len() {
+                if let Some(payload) = variants[i].payload
+                    && type_has_secret(payload)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -1737,6 +1931,13 @@ impl RuntimeSchemaValidator<'_> {
 
         let mut variadic_seen = false;
         for field in fields {
+            if let Some(msg) = field_constraint_error(&field.type_spec, field.constraints) {
+                self.issues.push(Issue::new(
+                    ErrorKind::Usage,
+                    format!("`{scope}`: field `{}`: {msg}", field.name),
+                ));
+            }
+            self.check_type_constraints(scope, &field.type_spec);
             if !seen_names.insert(field.name) {
                 self.issues.push(Issue::new(
                     ErrorKind::Usage,
@@ -1861,6 +2062,39 @@ impl RuntimeSchemaValidator<'_> {
                     ));
                 }
             }
+        }
+    }
+
+    fn check_type_constraints(&mut self, scope: &str, ty: &TypeSpec) {
+        match ty {
+            TypeSpec::Optional(inner)
+            | TypeSpec::Secret(inner)
+            | TypeSpec::List(inner)
+            | TypeSpec::Map(inner) => self.check_type_constraints(scope, inner),
+            TypeSpec::Tuple(elems) => {
+                for elem in *elems {
+                    self.check_type_constraints(scope, elem);
+                }
+            }
+            TypeSpec::Struct(fields) => {
+                for field in *fields {
+                    if let Some(msg) = field_constraint_error(&field.type_spec, field.constraints) {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!("`{scope}`: field `{}`: {msg}", field.name),
+                        ));
+                    }
+                    self.check_type_constraints(scope, &field.type_spec);
+                }
+            }
+            TypeSpec::Enum(variants) => {
+                for var in *variants {
+                    if let Some(payload) = var.payload {
+                        self.check_type_constraints(scope, payload);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

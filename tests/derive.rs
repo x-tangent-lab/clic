@@ -2009,6 +2009,76 @@ fn main() {}
             9,
             "not allowed on nested",
         ),
+        (
+            "bad_float_min_on_int",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    #[clic(min = 0.5, max = 10.5)]
+    n: i32,
+}
+fn main() {}
+"#,
+            2,
+            5,
+            "floating-point `min` is only valid on float fields",
+        ),
+        (
+            "bad_min_on_string",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    #[clic(min = 3)]
+    s: String,
+}
+fn main() {}
+"#,
+            2,
+            5,
+            "`min` is only valid on integer or float fields",
+        ),
+        (
+            "bad_max_on_vec",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    #[clic(max = 1)]
+    items: Vec<u8>,
+}
+fn main() {}
+"#,
+            2,
+            5,
+            "`max` is only valid on integer or float fields",
+        ),
+        (
+            "bad_non_empty_on_int",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    #[clic(non_empty)]
+    n: u16,
+}
+fn main() {}
+"#,
+            2,
+            5,
+            "`non_empty` is only valid on string, path, list, or map fields",
+        ),
+        (
+            "bad_min_gt_max",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    #[clic(min = 10, max = 5)]
+    n: u16,
+}
+fn main() {}
+"#,
+            2,
+            5,
+            "`min` must not exceed `max`",
+        ),
     ];
 
     let bin_dir = src_dir.join("bin");

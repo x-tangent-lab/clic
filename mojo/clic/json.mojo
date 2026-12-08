@@ -105,34 +105,45 @@ struct JsonDoc(Copyable, Defaultable, Deinitable):
 
 def json_quote(text: String) -> String:
     """Encodes `text` as a double-quoted RFC 8259 JSON string."""
-    var out = String('"')
+    var out = List[UInt8]()
+    out.append(UInt8(ord('"')))
     var bytes = text.as_bytes()
+    var hex = String("0123456789abcdef")
+    var hb = hex.as_bytes()
     for i in range(len(bytes)):
         var b = Int(bytes[i])
         if b == ord('"'):
-            out += '\\"'
+            out.append(UInt8(ord("\\")))
+            out.append(UInt8(ord('"')))
         elif b == ord("\\"):
-            out += "\\\\"
+            out.append(UInt8(ord("\\")))
+            out.append(UInt8(ord("\\")))
         elif b == 0x08:
-            out += "\\b"
+            out.append(UInt8(ord("\\")))
+            out.append(UInt8(ord("b")))
         elif b == 0x0C:
-            out += "\\f"
+            out.append(UInt8(ord("\\")))
+            out.append(UInt8(ord("f")))
         elif b == ord("\n"):
-            out += "\\n"
+            out.append(UInt8(ord("\\")))
+            out.append(UInt8(ord("n")))
         elif b == ord("\r"):
-            out += "\\r"
+            out.append(UInt8(ord("\\")))
+            out.append(UInt8(ord("r")))
         elif b == ord("\t"):
-            out += "\\t"
+            out.append(UInt8(ord("\\")))
+            out.append(UInt8(ord("t")))
         elif b < 0x20:
-            var hex = String("0123456789abcdef")
-            var hb = hex.as_bytes()
-            out += "\\u00"
-            out += chr(Int(hb[b >> 4]))
-            out += chr(Int(hb[b & 0x0F]))
+            out.append(UInt8(ord("\\")))
+            out.append(UInt8(ord("u")))
+            out.append(UInt8(ord("0")))
+            out.append(UInt8(ord("0")))
+            out.append(hb[b >> 4])
+            out.append(hb[b & 0x0F])
         else:
-            out += chr(b)
-    out += '"'
-    return out
+            out.append(bytes[i])
+    out.append(UInt8(ord('"')))
+    return String(unsafe_from_utf8=Span(out))
 
 
 struct _JsonParser:

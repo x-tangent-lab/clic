@@ -86,7 +86,9 @@ use crate::render::{
     render_version,
 };
 use crate::schema::CommandSpec;
-use crate::tree::{Entry, Node, SourceKind, Table, lay, validate_no_table_in_list};
+use crate::tree::{
+    Entry, Node, SourceKind, Table, lay, mark_secret_lines, validate_no_table_in_list,
+};
 use crate::value::{ReadCtx, Value};
 use crate::{Outcome, Parsed};
 
@@ -401,9 +403,22 @@ where
     // Layer files, environment, and CLI operations into one tree.
     let mut tree = Table::new();
     let mut loaded_files = Vec::with_capacity(config_paths.len());
+    let has_secrets = spec.has_secrets();
     if spec.accepts_config() {
         for path in config_paths {
-            let file_table = options.formats.parse_file(&path)?;
+            let file_table = match options.formats.parse_file(&path) {
+                Ok(t) => t,
+                Err(err) => {
+                    return Err(if has_secrets {
+                        err.strip_line_snippets()
+                    } else {
+                        err
+                    });
+                }
+            };
+            if has_secrets {
+                mark_secret_lines(&file_table, spec);
+            }
             lay(&mut tree, file_table);
             loaded_files.push(path);
         }

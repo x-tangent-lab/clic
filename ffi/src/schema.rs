@@ -520,6 +520,7 @@ fn parse_field(
         type_spec,
         required,
         default_display,
+        default_value: None,
         positional,
         variadic,
         countable,

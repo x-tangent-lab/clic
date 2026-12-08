@@ -938,7 +938,12 @@ fn prompt_bool(
     field: &FieldSpec,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
-    let default_true = field.default_display == Some("true");
+    let default_true = field
+        .default_value
+        .and_then(|eval| eval())
+        .map_or(field.default_display == Some("true"), |node| {
+            matches!(node, Node::Scalar(Scalar::Bool(true)))
+        });
     let hint = if default_true { "[Y/n]" } else { "[y/N]" };
     let prompt = format!("{label} {hint}: ");
     loop {
@@ -982,13 +987,11 @@ fn prompt_enum(
         .enumerate()
         .map(|(i, v)| format!("{}) {}", i + 1, v.name))
         .collect();
-    let def = field
-        .default_display
-        .map(|d| {
+    let def = crate::render::resolve_default_help_text(field, session.redacted)
+        .map(|shown| {
             if secret {
                 " [default set]".to_owned()
             } else {
-                let shown = crate::render::format_default_display(d, &field.type_spec);
                 format!(" [default: {shown}]")
             }
         })
@@ -1075,12 +1078,9 @@ fn prompt_list(
     ) {
         return Ok(None);
     }
-    let hint = match field.default_display {
+    let hint = match crate::render::resolve_default_help_text(field, session.redacted) {
         Some(_) if secret => " (comma-separated) [default set]".to_owned(),
-        Some(d) => {
-            let shown = crate::render::format_default_display(d, &field.type_spec);
-            format!(" (comma-separated) [default: {shown}]")
-        }
+        Some(shown) => format!(" (comma-separated) [default: {shown}]"),
         None if !field.required => " (comma-separated, optional)".to_owned(),
         None => " (comma-separated)".to_owned(),
     };
@@ -1158,12 +1158,9 @@ fn prompt_scalar(
     secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
-    let suffix = match field.default_display {
+    let suffix = match crate::render::resolve_default_help_text(field, session.redacted) {
         Some(_) if secret => " [default set]".to_owned(),
-        Some(d) => {
-            let shown = crate::render::format_default_display(d, &field.type_spec);
-            format!(" [default: {shown}]")
-        }
+        Some(shown) => format!(" [default: {shown}]"),
         None if !field.required => " (optional)".to_owned(),
         None => String::new(),
     };

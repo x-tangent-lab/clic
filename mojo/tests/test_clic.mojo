@@ -823,6 +823,21 @@ def test_process_entrypoint_and_readme_example() raises:
         assert_true(bad_out.startswith("2:"))
         assert_true("did you mean `--port`" in bad_out)
 
+        # Planting `target/release/libclic_ffi.*` in CWD must NOT be loaded.
+        var planted_dir = tmp / "target" / "release"
+        makedirs(planted_dir, exist_ok=True)
+        (planted_dir / "libclic_ffi.so").write_text("dummy")
+        (planted_dir / "libclic_ffi.dylib").write_text("dummy")
+        var no_cwd = sh_run(
+            "out=$(cd '"
+            + String(tmp)
+            + "' && env -u CLIC_FFI_LIB '"
+            + String(bin)
+            + '\' -p 9000 2>&1); rc=$?; echo "$rc:$out"'
+        )
+        assert_true(not no_cwd.startswith("0:"))
+        assert_true("could not find `libclic_ffi`" in no_cwd)
+
         # Execute both examples directly from `mojo/README.md`.
         var readme = OsPath("mojo/README.md").read_text()
         var marker = String("```mojo\n")
@@ -1068,6 +1083,18 @@ def test_kebab_case_matches_shared_corpus() raises:
         count += 1
     assert_true(count >= 10)
     assert_equal(clic.to_kebab_case("mod.pkg.ÉcoleServe"), "École-serve")
+
+    # Non-ASCII strings must survive JSON encoding across CLI and env.
+    var u_args = List[String]()
+    u_args.append("--unset")
+    u_args.append("café-日本語")
+    u_args.append("status")
+    var u_env = Dict[String, String]()
+    u_env["API_TOKEN"] = "sëcret-🔑"
+    var u_res = clic.parse_from[ServiceCli](u_args, u_env)
+    assert_true(u_res.is_run())
+    assert_equal(u_res.value.unset.value(), "café-日本語")
+    assert_equal(u_res.value.token.value.expose(), "sëcret-🔑")
 
 
 def main() raises:

@@ -150,6 +150,7 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
 
     emit_fields_const(&mut out, "__FIELDS", &item.fields, scope_defaults);
     emit_default_checks(&mut out, &item.fields);
+    emit_constraint_checks(&mut out, &item.fields);
     emit_remaps_const(&mut out, "__REMAPS", &item.attrs.remaps);
     writeln!(
         out,
@@ -336,6 +337,13 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
     )
     .unwrap();
     emit_validate_fields_body(&mut out, &item.fields, true, "            ");
+    writeln!(out, "        }}").unwrap();
+    writeln!(
+        out,
+        "        fn to_node(&self) -> ::core::option::Option<::clic::tree::Node> {{"
+    )
+    .unwrap();
+    emit_struct_to_node_body(&mut out, &item.fields, true, "            ");
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
@@ -531,6 +539,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
                     (v.no_cli, v.no_config, v.no_env),
                 );
                 emit_default_checks(&mut out, fields);
+                emit_constraint_checks(&mut out, fields);
                 emit_remaps_const(&mut out, &format!("__V{i}_REMAPS"), &v.remaps);
                 writeln!(
                     out,
@@ -710,6 +719,13 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
     )
     .unwrap();
     emit_enum_validate_body(&mut out, &item.variants, false);
+    writeln!(out, "        }}").unwrap();
+    writeln!(
+        out,
+        "        fn to_node(&self) -> ::core::option::Option<::clic::tree::Node> {{"
+    )
+    .unwrap();
+    emit_enum_to_node_body(&mut out, &item.variants);
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
@@ -930,6 +946,28 @@ fn emit_default_checks(out: &mut CodeBuf, fields: &[FieldDef]) {
             writeln!(
                 out,
                 "    const _: () = if <{ty_s} as ::clic::Value>::IS_SCOPE || ::core::matches!(<{ty_s} as ::clic::Value>::TYPE_SPEC.unwrap_secret(), ::clic::__private::schema::TypeSpec::Struct(_)) {{\n        ::core::panic!(\"clic: `#[clic(default)]` and `#[clic(default = ...)]` are not allowed on nested #[derive(Clic)] struct fields; define defaults on the nested struct's own fields (all-defaulted nested structs are optional automatically) or wrap the field in `Option<...>`\");\n    }};"
+            )
+            .unwrap();
+        });
+    }
+}
+
+fn emit_constraint_checks(out: &mut CodeBuf, fields: &[FieldDef]) {
+    for field in fields {
+        if field.attrs.subcommand || field.attrs.flatten {
+            continue;
+        }
+        let has_constraints =
+            field.attrs.min.is_some() || field.attrs.max.is_some() || field.attrs.non_empty;
+        if !has_constraints {
+            continue;
+        }
+        let constraints_expr = constraints_slice_expr(field);
+        out.with_span(field.span, |out| {
+            let ty_s = out.splice(&field.ty);
+            writeln!(
+                out,
+                "    const _: () = ::clic::__private::schema::assert_valid_field_constraints(&<{ty_s} as ::clic::Value>::TYPE_SPEC, {constraints_expr});"
             )
             .unwrap();
         });
@@ -1232,6 +1270,9 @@ fn emit_field_spec(
         .unwrap();
         writeln!(out, "{indent}    required: {required_expr},").unwrap();
         writeln!(out, "{indent}    default_display: {default_display_expr},").unwrap();
+        write!(out, "{indent}    default_value: ").unwrap();
+        emit_field_default_value_expr(out, &ty_s, field);
+        writeln!(out, ",").unwrap();
         writeln!(out, "{indent}    positional: {},", field.attrs.positional).unwrap();
         writeln!(out, "{indent}    variadic: {variadic_expr},").unwrap();
         writeln!(out, "{indent}    countable: {},", field.attrs.count).unwrap();
@@ -1259,6 +1300,156 @@ fn emit_field_spec(
         writeln!(out, "{indent}    default_no_env: {default_no_env},").unwrap();
         writeln!(out, "{indent}}}{suffix}").unwrap();
     });
+}
+
+fn emit_field_default_value_expr(out: &mut CodeBuf, ty_s: &str, field: &FieldDef) {
+    match &field.attrs.default {
+        DefaultAttr::Expr {
+            span,
+            tokens,
+            is_string_lit,
+            ..
+        } => {
+            out.with_span(*span, |out| {
+                let expr_s = out.splice(tokens);
+                let rhs = if *is_string_lit {
+                    format!("::core::convert::Into::into({expr_s})")
+                } else {
+                    format!("({expr_s})")
+                };
+                write!(
+                    out,
+                    "if <{ty_s} as ::clic::Value>::IS_SECRET {{ ::core::option::Option::None }} else {{ ::core::option::Option::Some(|| {{ let __v: {ty_s} = {rhs}; <{ty_s} as ::clic::Value>::to_node(&__v) }}) }}"
+                )
+                .unwrap();
+            });
+        }
+        DefaultAttr::TraitDefault(span) => {
+            out.with_span(*span, |out| {
+                write!(
+                    out,
+                    "if <{ty_s} as ::clic::Value>::IS_SECRET {{ ::core::option::Option::None }} else {{ ::core::option::Option::Some(|| {{ let __v: {ty_s} = ::core::default::Default::default(); <{ty_s} as ::clic::Value>::to_node(&__v) }}) }}"
+                )
+                .unwrap();
+            });
+        }
+        DefaultAttr::None if field.attrs.count => {
+            write!(
+                out,
+                "::core::option::Option::Some(|| ::core::option::Option::Some(::clic::tree::Node::Scalar(::clic::tree::Scalar::Uint(0))))"
+            )
+            .unwrap();
+        }
+        DefaultAttr::None => {
+            write!(
+                out,
+                "if <{ty_s} as ::clic::Value>::IS_SECRET {{ ::core::option::Option::None }} else {{ ::core::option::Option::Some(|| <{ty_s} as ::clic::Value>::implicit_default().and_then(|__v| <{ty_s} as ::clic::Value>::to_node(&__v))) }}"
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn emit_struct_to_node_body(out: &mut CodeBuf, fields: &[FieldDef], use_self: bool, indent: &str) {
+    writeln!(out, "{indent}let mut __tbl = ::clic::tree::Table::new();").unwrap();
+    writeln!(
+        out,
+        "{indent}let __origin = ::clic::tree::Origin::default_origin();"
+    )
+    .unwrap();
+    for (i, f) in fields.iter().enumerate() {
+        if f.attrs.subcommand {
+            continue;
+        }
+        let r = if use_self {
+            format!("&self.{}", f.ident)
+        } else {
+            format!("__f{i}")
+        };
+        if f.attrs.flatten {
+            out.with_span(f.span, |out| {
+                let ty_s = out.splice(&f.ty);
+                writeln!(
+                    out,
+                    "{indent}if let ::core::option::Option::Some(::clic::tree::Node::Table(__inner)) = <{ty_s} as ::clic::Value>::to_node({r}) {{\n{indent}    __tbl.extend(__inner);\n{indent}}}"
+                )
+                .unwrap();
+            });
+            continue;
+        }
+        out.with_span(f.span, |out| {
+            let ty_s = out.splice(&f.ty);
+            writeln!(
+                out,
+                "{indent}if !<{ty_s} as ::clic::Value>::IS_SECRET {{\n{indent}    if let ::core::option::Option::Some(__n) = <{ty_s} as ::clic::Value>::to_node({r}) {{\n{indent}        __tbl.insert(::std::string::String::from({}), ::clic::tree::Entry::new(__n, ::std::rc::Rc::clone(&__origin), ::core::option::Option::None));\n{indent}    }}\n{indent}}}",
+                rust_str(&f.key)
+            )
+            .unwrap();
+        });
+    }
+    writeln!(out, "{indent}let _ = &__origin;").unwrap();
+    writeln!(
+        out,
+        "{indent}::core::option::Option::Some(::clic::tree::Node::Table(__tbl))"
+    )
+    .unwrap();
+}
+
+fn emit_enum_to_node_body(out: &mut CodeBuf, variants: &[VariantDef]) {
+    writeln!(out, "            match self {{").unwrap();
+    for v in variants {
+        let v_ident = &v.ident;
+        let name_lit = rust_str(&v.cli_name);
+        match &v.kind {
+            VariantKind::Unit => {
+                writeln!(
+                    out,
+                    "                Self::{v_ident} => ::core::option::Option::Some(::clic::tree::Node::Scalar(::clic::tree::Scalar::String(::std::string::String::from({name_lit})))),"
+                )
+                .unwrap();
+            }
+            VariantKind::Newtype(ty) => {
+                out.with_span(v.span, |out| {
+                    let ty_s = out.splice(ty);
+                    writeln!(
+                        out,
+                        "                Self::{v_ident}(__p) => {{\n                    let __n = <{ty_s} as ::clic::Value>::to_node(__p)?;\n                    let mut __tbl = ::clic::tree::Table::new();\n                    __tbl.insert(::std::string::String::from({name_lit}), ::clic::tree::Entry::new(__n, ::clic::tree::Origin::default_origin(), ::core::option::Option::None));\n                    ::core::option::Option::Some(::clic::tree::Node::Table(__tbl))\n                }}"
+                    )
+                    .unwrap();
+                });
+            }
+            VariantKind::Struct(fields) => {
+                if fields.is_empty() {
+                    writeln!(
+                        out,
+                        "                Self::{v_ident} {{}} => {{\n                    let mut __tbl = ::clic::tree::Table::new();\n                    __tbl.insert(::std::string::String::from({name_lit}), ::clic::tree::Entry::new(::clic::tree::Node::Table(::clic::tree::Table::new()), ::clic::tree::Origin::default_origin(), ::core::option::Option::None));\n                    ::core::option::Option::Some(::clic::tree::Node::Table(__tbl))\n                }}"
+                    )
+                    .unwrap();
+                } else {
+                    let bindings: Vec<String> = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| format!("{}: __f{i}", f.ident))
+                        .collect();
+                    writeln!(
+                        out,
+                        "                Self::{v_ident} {{ {} }} => {{",
+                        bindings.join(", ")
+                    )
+                    .unwrap();
+                    writeln!(out, "                    let __inner = {{").unwrap();
+                    emit_struct_to_node_body(out, fields, false, "                        ");
+                    writeln!(out, "                    }}?;").unwrap();
+                    writeln!(
+                        out,
+                        "                    let mut __tbl = ::clic::tree::Table::new();\n                    __tbl.insert(::std::string::String::from({name_lit}), ::clic::tree::Entry::new(__inner, ::clic::tree::Origin::default_origin(), ::core::option::Option::None));\n                    ::core::option::Option::Some(::clic::tree::Node::Table(__tbl))\n                }}"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    writeln!(out, "            }}").unwrap();
 }
 
 fn emit_field_validator_expr(

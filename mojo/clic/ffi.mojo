@@ -5,7 +5,8 @@ from std.collections import List
 from std.ffi import OwnedDLHandle, c_char
 from std.memory import Pointer
 from std.os import getenv
-from std.os.path import exists
+from std.os.path import dirname, exists
+from std.reflection import source_location
 
 from .json import JsonDoc, parse_json
 
@@ -58,27 +59,19 @@ def _find_lib_path() raises -> String:
             return env_path
         raise Error("CLIC_FFI_LIB points to missing library: " + env_path)
 
-    var candidates: List[String] = [
-        "target/release/libclic_ffi.so",
-        "target/debug/libclic_ffi.so",
-        "../target/release/libclic_ffi.so",
-        "../target/debug/libclic_ffi.so",
-        "../../target/release/libclic_ffi.so",
-        "../../target/debug/libclic_ffi.so",
-        "target/release/libclic_ffi.dylib",
-        "target/debug/libclic_ffi.dylib",
-        "../target/release/libclic_ffi.dylib",
-        "../target/debug/libclic_ffi.dylib",
-        "../../target/release/libclic_ffi.dylib",
-        "../../target/debug/libclic_ffi.dylib",
-    ]
-    for i in range(len(candidates)):
-        if exists(candidates[i]):
-            return candidates[i]
+    var pkg_dir = dirname(String(source_location().file_name()))
+    if pkg_dir.byte_length() > 0 and Int(pkg_dir.as_bytes()[0]) == ord("/"):
+        var candidates: List[String] = [
+            pkg_dir + "/libclic_ffi.so",
+            pkg_dir + "/libclic_ffi.dylib",
+        ]
+        for i in range(len(candidates)):
+            if exists(candidates[i]):
+                return candidates[i]
 
     raise Error(
         "could not find `libclic_ffi`; build it with `cargo build -p clic-ffi` "
-        "or set `CLIC_FFI_LIB` to the shared library path"
+        "and set `CLIC_FFI_LIB` or place it beside the `clic` Mojo package"
     )
 
 

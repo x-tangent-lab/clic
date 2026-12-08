@@ -823,6 +823,14 @@ pub trait Value: Sized {
     fn is_active(&self) -> bool {
         true
     }
+
+    /// Converts a Rust value back into an intermediate [`Node`] for rendering
+    /// evaluated schema defaults in `--print-config`, `--print-default-config`,
+    /// `--help`, and interactive prompt hints.
+    #[doc(hidden)]
+    fn to_node(&self) -> Option<Node> {
+        None
+    }
 }
 
 /// A struct or option pack whose fields can be flattened into an enclosing
@@ -1287,6 +1295,10 @@ impl Value for bool {
         *self
     }
 
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::Bool(*self)))
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
             Node::Scalar(Scalar::Bool(value)) => Some(*value),
@@ -1315,9 +1327,13 @@ impl Value for bool {
 }
 
 macro_rules! impl_int_value {
-    ($($ty:ty => $label:expr,)*) => {$(
+    ($($ty:ty => $label:expr => $scalar:ident => $cast:ty,)*) => {$(
         impl Value for $ty {
             const TYPE_SPEC: TypeSpec = TypeSpec::Integer($label);
+
+            fn to_node(&self) -> Option<Node> {
+                Some(Node::Scalar(Scalar::$scalar(*self as $cast)))
+            }
 
             fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
                 match &entry.node {
@@ -1372,24 +1388,28 @@ macro_rules! impl_int_value {
 }
 
 impl_int_value! {
-    i8 => "i8",
-    i16 => "i16",
-    i32 => "i32",
-    i64 => "i64",
-    i128 => "i128",
-    isize => "isize",
-    u8 => "u8",
-    u16 => "u16",
-    u32 => "u32",
-    u64 => "u64",
-    u128 => "u128",
-    usize => "usize",
+    i8 => "i8" => Int => i128,
+    i16 => "i16" => Int => i128,
+    i32 => "i32" => Int => i128,
+    i64 => "i64" => Int => i128,
+    i128 => "i128" => Int => i128,
+    isize => "isize" => Int => i128,
+    u8 => "u8" => Uint => u128,
+    u16 => "u16" => Uint => u128,
+    u32 => "u32" => Uint => u128,
+    u64 => "u64" => Uint => u128,
+    u128 => "u128" => Uint => u128,
+    usize => "usize" => Uint => u128,
 }
 
 macro_rules! impl_nonzero_value {
     ($($nz:ty => $base:ty => $label:expr,)*) => {$(
         impl Value for $nz {
             const TYPE_SPEC: TypeSpec = TypeSpec::Integer($label);
+
+            fn to_node(&self) -> Option<Node> {
+                self.get().to_node()
+            }
 
             fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
                 let raw = <$base>::read(entry, ctx)?;
@@ -1428,6 +1448,10 @@ macro_rules! impl_float_value {
     ($($ty:ty => $label:expr,)*) => {$(
         impl Value for $ty {
             const TYPE_SPEC: TypeSpec = TypeSpec::Float($label);
+
+            fn to_node(&self) -> Option<Node> {
+                Some(Node::Scalar(Scalar::Float(f64::from(*self))))
+            }
 
             fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
                 match &entry.node {
@@ -1523,6 +1547,10 @@ impl_float_value! {
 impl Value for char {
     const TYPE_SPEC: TypeSpec = TypeSpec::Char;
 
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.to_string())))
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let raw = read_string_ref(entry, "a character", ctx)?;
         match raw.parse::<char>() {
@@ -1543,6 +1571,10 @@ impl Value for char {
 impl Value for String {
     const TYPE_SPEC: TypeSpec = TypeSpec::String;
 
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.clone())))
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         read_string_ref(entry, "a string", ctx).map(str::to_owned)
     }
@@ -1550,6 +1582,10 @@ impl Value for String {
 
 impl Value for OsString {
     const TYPE_SPEC: TypeSpec = TypeSpec::String;
+
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::OsString(self.clone())))
+    }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
@@ -1562,6 +1598,10 @@ impl Value for OsString {
 impl Value for PathBuf {
     const TYPE_SPEC: TypeSpec = TypeSpec::Path;
 
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::OsString(self.as_os_str().to_owned())))
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
             Node::Scalar(Scalar::OsString(raw)) => Some(PathBuf::from(raw)),
@@ -1572,6 +1612,12 @@ impl Value for PathBuf {
 
 impl Value for Path {
     const TYPE_SPEC: TypeSpec = TypeSpec::Path;
+
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::OsString(
+            self.0.as_os_str().to_owned(),
+        )))
+    }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let resolved = match &entry.node {
@@ -1603,6 +1649,10 @@ impl Value for Path {
 
 impl Value for Written {
     const TYPE_SPEC: TypeSpec = TypeSpec::Written;
+
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.text.clone())))
+    }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let raw = read_string_ref(entry, "a string", ctx)?;
@@ -1638,6 +1688,10 @@ impl<T: Value> Value for Secret<T> {
 impl Value for IpAddr {
     const TYPE_SPEC: TypeSpec = TypeSpec::Custom("ip");
 
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.to_string())))
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         from_str_value(entry, "IP address", ctx)
     }
@@ -1645,6 +1699,10 @@ impl Value for IpAddr {
 
 impl Value for Ipv4Addr {
     const TYPE_SPEC: TypeSpec = TypeSpec::Custom("ipv4");
+
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.to_string())))
+    }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         from_str_value(entry, "IPv4 address", ctx)
@@ -1654,6 +1712,10 @@ impl Value for Ipv4Addr {
 impl Value for Ipv6Addr {
     const TYPE_SPEC: TypeSpec = TypeSpec::Custom("ipv6");
 
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.to_string())))
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         from_str_value(entry, "IPv6 address", ctx)
     }
@@ -1661,6 +1723,10 @@ impl Value for Ipv6Addr {
 
 impl Value for SocketAddr {
     const TYPE_SPEC: TypeSpec = TypeSpec::Custom("socket-addr");
+
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.to_string())))
+    }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         from_str_value(entry, "socket address", ctx)
@@ -1674,6 +1740,10 @@ impl<T: Value> Value for Option<T> {
 
     fn implicit_default() -> Option<Self> {
         Some(None)
+    }
+
+    fn to_node(&self) -> Option<Node> {
+        self.as_ref().and_then(Value::to_node)
     }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
@@ -1728,10 +1798,23 @@ impl<T: Value> Value for Box<T> {
     fn is_active(&self) -> bool {
         (**self).is_active()
     }
+
+    fn to_node(&self) -> Option<Node> {
+        (**self).to_node()
+    }
 }
 
 impl<T: Value> Value for Vec<T> {
     const TYPE_SPEC: TypeSpec = TypeSpec::List(&T::TYPE_SPEC);
+
+    fn to_node(&self) -> Option<Node> {
+        let origin = crate::tree::Origin::default_origin();
+        let mut out = Vec::with_capacity(self.len());
+        for item in self {
+            out.push(Entry::new(item.to_node()?, origin.clone(), None));
+        }
+        Some(Node::List(out))
+    }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
@@ -1779,6 +1862,15 @@ impl<T: Value> Value for Vec<T> {
 
 impl<T: Value> Value for BTreeMap<String, T> {
     const TYPE_SPEC: TypeSpec = TypeSpec::Map(&T::TYPE_SPEC);
+
+    fn to_node(&self) -> Option<Node> {
+        let origin = crate::tree::Origin::default_origin();
+        let mut out = Table::new();
+        for (k, v) in self {
+            out.insert(k.clone(), Entry::new(v.to_node()?, origin.clone(), None));
+        }
+        Some(Node::Table(out))
+    }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         match &entry.node {
@@ -1832,6 +1924,14 @@ impl<T: Value> Value for BTreeMap<String, T> {
 impl<A: Value, B: Value> Value for (A, B) {
     const TYPE_SPEC: TypeSpec = TypeSpec::Tuple(&[A::TYPE_SPEC, B::TYPE_SPEC]);
 
+    fn to_node(&self) -> Option<Node> {
+        let origin = crate::tree::Origin::default_origin();
+        Some(Node::List(vec![
+            Entry::new(self.0.to_node()?, origin.clone(), None),
+            Entry::new(self.1.to_node()?, origin, None),
+        ]))
+    }
+
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let items = read_tuple_items(entry, 2, ctx)?;
         let a = if ctx.has_active_source_rules() && !ctx.check_source(&items[0], SourceRule::Any) {
@@ -1859,6 +1959,15 @@ impl<A: Value, B: Value> Value for (A, B) {
 
 impl<A: Value, B: Value, C: Value> Value for (A, B, C) {
     const TYPE_SPEC: TypeSpec = TypeSpec::Tuple(&[A::TYPE_SPEC, B::TYPE_SPEC, C::TYPE_SPEC]);
+
+    fn to_node(&self) -> Option<Node> {
+        let origin = crate::tree::Origin::default_origin();
+        Some(Node::List(vec![
+            Entry::new(self.0.to_node()?, origin.clone(), None),
+            Entry::new(self.1.to_node()?, origin.clone(), None),
+            Entry::new(self.2.to_node()?, origin, None),
+        ]))
+    }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         let items = read_tuple_items(entry, 3, ctx)?;

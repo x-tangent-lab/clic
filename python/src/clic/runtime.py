@@ -373,6 +373,7 @@ def _run_pure(
     options: ParseOptions,
     *,
     interactive_tty: bool,
+    use_process_env: bool = False,
 ) -> Outcome[Any]:
     fmt_descs, fmt_handler = _make_format_handler(options.formats)
     prompt_handler = _make_prompter_handler(options.prompter)
@@ -381,9 +382,12 @@ def _run_pure(
     req: dict[str, Any] = {
         "schema": schema_dict,
         "args": [str(a) for a in args],
-        "env": _normalize_env(env),
         "interactive_tty": interactive_tty,
     }
+    if use_process_env:
+        req["use_process_env"] = True
+    else:
+        req["env"] = _normalize_env(env)
     if options.cwd is not None:
         req["cwd"] = os.fspath(options.cwd)
     if options.system_config_dir is not None:
@@ -427,9 +431,10 @@ def _run_process(
             scope_plan,
             validators,
             sys.argv[1:],
-            os.environ,
+            (),
             options,
             interactive_tty=True,
+            use_process_env=True,
         )
     except ClicError as err:
         print(f"error: {err}", file=sys.stderr)

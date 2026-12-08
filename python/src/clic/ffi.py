@@ -44,24 +44,15 @@ def _find_library() -> pathlib.Path:
             return p
         raise FileNotFoundError(f"CLIC_FFI_LIB points to missing library: {p}")
 
-    names = _lib_filenames()
     here = pathlib.Path(__file__).resolve().parent
-    candidates: list[pathlib.Path] = []
-    for name in names:
-        candidates.append(here / name)
-
-    for parent in (here, *here.parents):
-        for profile in ("release", "debug"):
-            for name in names:
-                candidates.append(parent / "target" / profile / name)
-
-    for candidate in candidates:
+    for name in _lib_filenames():
+        candidate = here / name
         if candidate.is_file():
             return candidate
 
     raise FileNotFoundError(
-        "could not find `libclic_ffi`; build it with `cargo build -p clic-ffi` "
-        "or set `CLIC_FFI_LIB` to the shared library path"
+        "could not find `libclic_ffi` beside the `clic` package; install a built wheel "
+        "or build it with `cargo build -p clic-ffi` and set `CLIC_FFI_LIB`"
     )
 
 
