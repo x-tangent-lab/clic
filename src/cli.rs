@@ -286,9 +286,14 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     if let Some(matched) =
                         match_cli_remap(spec, &active_subs, &[flag_part.to_owned()])
                     {
-                        handle_remap_flag(
-                            spec, matched, arg, inline_val, args, &mut idx, cwd, &mut out,
-                        )?;
+                        let mut cur = CliCursor {
+                            spec,
+                            args,
+                            idx: &mut idx,
+                            cwd,
+                            out: &mut out,
+                        };
+                        handle_remap_flag(&mut cur, matched, arg, inline_val)?;
                         continue;
                     }
                     if let Some((prefix, field)) = find_long_field(spec, &active_subs, flag_part) {
@@ -300,10 +305,14 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                                 format!("option `--{flag_part}` is remapped; use `--{hint}`"),
                             ));
                         }
-                        handle_field_flag(
-                            spec, field, path, arg, inline_val, args, &mut idx, cwd, &mut out,
-                            false,
-                        )?;
+                        let mut cur = CliCursor {
+                            spec,
+                            args,
+                            idx: &mut idx,
+                            cwd,
+                            out: &mut out,
+                        };
+                        handle_field_flag(&mut cur, field, path, arg, inline_val)?;
                         continue;
                     }
                     if let Some(base) = flag_part.strip_prefix("no-") {
@@ -368,19 +377,25 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                                 format!("option `{safe_flag}` is not enabled on the CLI"),
                             ));
                         };
-                        push_typed_cli_value(
+                        let mut cur = CliCursor {
                             spec,
-                            resolved.path,
-                            resolved.type_spec,
-                            resolved.is_secret,
+                            args,
+                            idx: &mut idx,
+                            cwd,
+                            out: &mut out,
+                        };
+                        let target = CliValueTarget {
+                            path: resolved.path,
+                            type_spec: resolved.type_spec,
+                            is_secret: resolved.is_secret,
+                            via_remap: true,
+                        };
+                        push_typed_cli_value(
+                            &mut cur,
+                            target,
                             safe_flag,
                             arg,
                             trailing.strip_prefix('='),
-                            args,
-                            &mut idx,
-                            cwd,
-                            &mut out,
-                            true,
                         )?;
                         continue;
                     }
@@ -400,19 +415,25 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                             format!("option `{safe_flag}` is remapped; use `--{hint}`"),
                         ));
                     }
-                    push_typed_cli_value(
+                    let mut cur = CliCursor {
                         spec,
-                        resolved.path,
-                        resolved.type_spec,
-                        resolved.is_secret,
+                        args,
+                        idx: &mut idx,
+                        cwd,
+                        out: &mut out,
+                    };
+                    let target = CliValueTarget {
+                        path: resolved.path,
+                        type_spec: resolved.type_spec,
+                        is_secret: resolved.is_secret,
+                        via_remap: false,
+                    };
+                    push_typed_cli_value(
+                        &mut cur,
+                        target,
                         safe_flag,
                         arg,
                         trailing.strip_prefix('='),
-                        args,
-                        &mut idx,
-                        cwd,
-                        &mut out,
-                        false,
                     )?;
                     continue;
                 }
@@ -507,16 +528,14 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                         None
                     };
                     let short_flag = format!("-{ch}");
-                    handle_remap_flag(
+                    let mut cur = CliCursor {
                         spec,
-                        matched,
-                        &short_flag,
-                        inline,
                         args,
-                        &mut idx,
+                        idx: &mut idx,
                         cwd,
-                        &mut out,
-                    )?;
+                        out: &mut out,
+                    };
+                    handle_remap_flag(&mut cur, matched, &short_flag, inline)?;
                     break;
                 }
                 let Some((prefix, field)) = find_short_field(spec, &active_subs, ch) else {
@@ -552,18 +571,14 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     None
                 };
                 let short_flag = format!("-{ch}");
-                handle_field_flag(
+                let mut cur = CliCursor {
                     spec,
-                    field,
-                    path,
-                    &short_flag,
-                    inline,
                     args,
-                    &mut idx,
+                    idx: &mut idx,
                     cwd,
-                    &mut out,
-                    false,
-                )?;
+                    out: &mut out,
+                };
+                handle_field_flag(&mut cur, field, path, &short_flag, inline)?;
                 break;
             }
             continue;
@@ -583,20 +598,20 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                         format!("option `{safe_flag}` is not enabled on the CLI"),
                     ));
                 };
-                push_typed_cli_value(
+                let mut cur = CliCursor {
                     spec,
-                    resolved.path,
-                    resolved.type_spec,
-                    resolved.is_secret,
-                    safe_flag,
-                    arg,
-                    Some(val),
                     args,
-                    &mut idx,
+                    idx: &mut idx,
                     cwd,
-                    &mut out,
-                    true,
-                )?;
+                    out: &mut out,
+                };
+                let target = CliValueTarget {
+                    path: resolved.path,
+                    type_spec: resolved.type_spec,
+                    is_secret: resolved.is_secret,
+                    via_remap: true,
+                };
+                push_typed_cli_value(&mut cur, target, safe_flag, arg, Some(val))?;
                 continue;
             }
             if let Some(resolved) = resolve_schema_path(spec, &active_subs, &segments, true) {
@@ -608,20 +623,20 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     };
                     return Err(usage_err(arg, msg));
                 }
-                push_typed_cli_value(
+                let mut cur = CliCursor {
                     spec,
-                    resolved.path,
-                    resolved.type_spec,
-                    resolved.is_secret,
-                    safe_flag,
-                    arg,
-                    Some(val),
                     args,
-                    &mut idx,
+                    idx: &mut idx,
                     cwd,
-                    &mut out,
-                    false,
-                )?;
+                    out: &mut out,
+                };
+                let target = CliValueTarget {
+                    path: resolved.path,
+                    type_spec: resolved.type_spec,
+                    is_secret: resolved.is_secret,
+                    via_remap: false,
+                };
+                push_typed_cli_value(&mut cur, target, safe_flag, arg, Some(val))?;
                 continue;
             }
             if !(spec.overrides == OverrideSyntax::Both
@@ -743,27 +758,38 @@ fn get_node_mut<'a>(root: &'a mut Table, path: &[String]) -> Option<&'a mut Node
     Some(&mut table.get_mut(last)?.node)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Mutable cursor over the active CLI parse state.
+struct CliCursor<'a> {
+    spec: &'a CommandSpec,
+    args: &'a [OsString],
+    idx: &'a mut usize,
+    cwd: &'a Path,
+    out: &'a mut CliParse,
+}
+
+/// Resolved target path and schema metadata for a value-taking CLI option.
+struct CliValueTarget<'a> {
+    path: Vec<String>,
+    type_spec: Option<&'a TypeSpec>,
+    is_secret: bool,
+    via_remap: bool,
+}
+
 fn handle_field_flag(
-    spec: &CommandSpec,
+    cur: &mut CliCursor<'_>,
     field: &FieldSpec,
     path: Vec<String>,
     raw_flag: &str,
     inline_val: Option<&str>,
-    args: &[OsString],
-    idx: &mut usize,
-    cwd: &Path,
-    out: &mut CliParse,
-    via_remap: bool,
 ) -> Result<(), Error> {
     if field.countable && inline_val.is_none() {
-        let origin = Origin::cli(raw_flag, cwd.to_path_buf());
-        out.ops.push(CliOp::Count { path, origin });
+        let origin = Origin::cli(raw_flag, cur.cwd.to_path_buf());
+        cur.out.ops.push(CliOp::Count { path, origin });
         return Ok(());
     }
     if field.type_spec.is_bool() && inline_val.is_none() {
-        let origin = Origin::cli(raw_flag, cwd.to_path_buf());
-        out.ops.push(CliOp::Set {
+        let origin = Origin::cli(raw_flag, cur.cwd.to_path_buf());
+        cur.out.ops.push(CliOp::Set {
             path,
             entry: Entry::new(Node::Scalar(Scalar::Bool(true)), origin, None),
         });
@@ -771,33 +797,20 @@ fn handle_field_flag(
     }
 
     let safe_flag = raw_flag.split_once('=').map_or(raw_flag, |(f, _)| f);
-    let is_secret = field.secret || field.type_spec.contains_secret();
-    push_typed_cli_value(
-        spec,
+    let target = CliValueTarget {
         path,
-        Some(&field.type_spec),
-        is_secret,
-        safe_flag,
-        raw_flag,
-        inline_val,
-        args,
-        idx,
-        cwd,
-        out,
-        via_remap,
-    )
+        type_spec: Some(&field.type_spec),
+        is_secret: field.secret || field.type_spec.contains_secret(),
+        via_remap: false,
+    };
+    push_typed_cli_value(cur, target, safe_flag, raw_flag, inline_val)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_remap_flag(
-    spec: &CommandSpec,
+    cur: &mut CliCursor<'_>,
     matched: RemapMatch,
     raw_flag: &str,
     inline_val: Option<&str>,
-    args: &[OsString],
-    idx: &mut usize,
-    cwd: &Path,
-    out: &mut CliParse,
 ) -> Result<(), Error> {
     let safe_flag = raw_flag.split_once('=').map_or(raw_flag, |(f, _)| f);
     if matched.extra_tail.is_empty() {
@@ -805,24 +818,24 @@ fn handle_remap_flag(
             && matched.cursor.type_spec() == Some(&field.type_spec)
         {
             if field.countable && inline_val.is_none() {
-                let origin = Origin::cli(raw_flag, cwd.to_path_buf());
-                out.ops.push(CliOp::Count {
+                let origin = Origin::cli(raw_flag, cur.cwd.to_path_buf());
+                cur.out.ops.push(CliOp::Count {
                     path: matched.canonical_prefix,
                     origin,
                 });
                 return Ok(());
             }
             if field.type_spec.is_bool() && inline_val.is_none() {
-                let origin = Origin::cli(raw_flag, cwd.to_path_buf());
-                out.ops.push(CliOp::Set {
+                let origin = Origin::cli(raw_flag, cur.cwd.to_path_buf());
+                cur.out.ops.push(CliOp::Set {
                     path: matched.canonical_prefix,
                     entry: Entry::new(Node::Scalar(Scalar::Bool(true)), origin, None),
                 });
                 return Ok(());
             }
         } else if matched.cursor.is_bool() && inline_val.is_none() {
-            let origin = Origin::cli(raw_flag, cwd.to_path_buf());
-            out.ops.push(CliOp::Set {
+            let origin = Origin::cli(raw_flag, cur.cwd.to_path_buf());
+            cur.out.ops.push(CliOp::Set {
                 path: matched.canonical_prefix,
                 entry: Entry::new(Node::Scalar(Scalar::Bool(true)), origin, None),
             });
@@ -835,67 +848,52 @@ fn handle_remap_flag(
             format!("option `{safe_flag}` is not enabled on the CLI"),
         ));
     };
-    push_typed_cli_value(
-        spec,
-        resolved.path,
-        resolved.type_spec,
-        resolved.is_secret,
-        safe_flag,
-        raw_flag,
-        inline_val,
-        args,
-        idx,
-        cwd,
-        out,
-        true,
-    )
+    let target = CliValueTarget {
+        path: resolved.path,
+        type_spec: resolved.type_spec,
+        is_secret: resolved.is_secret,
+        via_remap: true,
+    };
+    push_typed_cli_value(cur, target, safe_flag, raw_flag, inline_val)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_typed_cli_value(
-    spec: &CommandSpec,
-    path: Vec<String>,
-    target_ty: Option<&TypeSpec>,
-    is_secret: bool,
+    cur: &mut CliCursor<'_>,
+    target: CliValueTarget<'_>,
     safe_flag: &str,
     raw_flag: &str,
     inline_val: Option<&str>,
-    args: &[OsString],
-    idx: &mut usize,
-    cwd: &Path,
-    out: &mut CliParse,
-    via_remap: bool,
 ) -> Result<(), Error> {
     let raw_os: OsString;
     let (text_opt, origin) = match inline_val {
         Some(v) => {
-            let label = if is_secret {
+            let label = if target.is_secret {
                 safe_flag.to_owned()
             } else if raw_flag.contains('=') || raw_flag.starts_with("--") {
                 raw_flag.to_owned()
             } else {
                 format!("{raw_flag}{v}")
             };
-            (Some(v), Origin::cli(label, cwd.to_path_buf()))
+            (Some(v), Origin::cli(label, cur.cwd.to_path_buf()))
         }
         None => {
-            raw_os = next_os_arg(args, idx, safe_flag)?;
-            let label = if is_secret {
+            raw_os = next_os_arg(cur.args, cur.idx, safe_flag)?;
+            let label = if target.is_secret {
                 safe_flag.to_owned()
             } else {
                 format!("{safe_flag} {}", raw_os.to_string_lossy())
             };
-            (raw_os.to_str(), Origin::cli(label, cwd.to_path_buf()))
+            (raw_os.to_str(), Origin::cli(label, cur.cwd.to_path_buf()))
         }
     };
 
-    if let Some(TypeSpec::List(elem)) = target_ty.map(TypeSpec::unwrap_wrappers) {
+    if let Some(TypeSpec::List(elem)) = target.type_spec.map(TypeSpec::unwrap_wrappers) {
         if let Some(text) = text_opt
             && text.starts_with('[')
             && let Ok(Node::List(items)) = parse_inline_value(text, &origin)
         {
-            out.ops.push(CliOp::Set {
-                path,
+            cur.out.ops.push(CliOp::Set {
+                path: target.path,
                 entry: Entry::new(Node::List(items), origin, None),
             });
             return Ok(());
@@ -904,25 +902,32 @@ fn push_typed_cli_value(
             Some(text) => parse_scalar_or_inline(text, Some(elem), &origin)?,
             None => Node::Scalar(Scalar::OsString(
                 // `inline_val` is `None` when `text_opt` is `None`.
-                args[*idx - 1].clone(),
+                cur.args[*cur.idx - 1].clone(),
             )),
         };
-        out.ops.push(CliOp::Push {
-            path,
+        cur.out.ops.push(CliOp::Push {
+            path: target.path,
             entry: Entry::new(node, origin, None),
         });
         return Ok(());
     }
 
     let node = match text_opt {
-        Some(text) => parse_scalar_or_inline(text, target_ty, &origin)?,
-        None => Node::Scalar(Scalar::OsString(args[*idx - 1].clone())),
+        Some(text) => parse_scalar_or_inline(text, target.type_spec, &origin)?,
+        None => Node::Scalar(Scalar::OsString(cur.args[*cur.idx - 1].clone())),
     };
     if matches!(node, Node::Table(_)) {
-        validate_cli_inline_node(spec, &path, target_ty, &node, raw_flag, via_remap)?;
+        validate_cli_inline_node(
+            cur.spec,
+            &target.path,
+            target.type_spec,
+            &node,
+            raw_flag,
+            target.via_remap,
+        )?;
     }
-    out.ops.push(CliOp::Set {
-        path,
+    cur.out.ops.push(CliOp::Set {
+        path: target.path,
         entry: Entry::new(node, origin, None),
     });
     Ok(())

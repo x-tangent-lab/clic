@@ -251,6 +251,10 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
         OverrideSyntaxAttr::Both => "::clic::__private::schema::OverrideSyntax::Both",
     };
     let meta_expr = emit_meta_config_expr(&item.attrs.meta, item.attrs.interactive);
+    let redacted_expr = match &item.attrs.redacted {
+        Some(val) => rust_str(val),
+        None => "::clic::__private::schema::DEFAULT_REDACTED".to_owned(),
+    };
 
     writeln!(out, "    impl ::clic::Clic for {ident} {{").unwrap();
     writeln!(
@@ -291,6 +295,7 @@ pub fn expand_struct(item: &StructItem) -> Result<String, DeriveError> {
     .unwrap();
     writeln!(out, "                overrides: {overrides_expr},").unwrap();
     writeln!(out, "                meta: {meta_expr},").unwrap();
+    writeln!(out, "                redacted: {redacted_expr},").unwrap();
     writeln!(out, "                no_cli: {},", item.attrs.no_cli).unwrap();
     writeln!(out, "                no_config: {},", item.attrs.no_config).unwrap();
     writeln!(out, "                no_env: {},", item.attrs.no_env).unwrap();

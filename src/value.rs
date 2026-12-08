@@ -54,11 +54,13 @@ use std::str::FromStr;
 
 use crate::error::{Error, ErrorKind, Issue, suggest};
 pub use crate::schema::TypeSpec;
-use crate::schema::{Constraint, FieldSpec, RemapSpec, SourceRule, SubcommandSpec, VariantSpec};
+use crate::schema::{
+    Constraint, DEFAULT_REDACTED, FieldSpec, RemapSpec, SourceRule, SubcommandSpec, VariantSpec,
+};
 use crate::tree::{Entry, Node, Scalar, SourceKind, Table};
 
 /// Multi-error context threaded through tree-to-struct materialization.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReadCtx {
     path: Vec<String>,
     issues: Vec<Issue>,
@@ -66,12 +68,72 @@ pub struct ReadCtx {
     in_secret: bool,
     source_rules: Vec<SourceRule>,
     scope_no_config: bool,
+    redacted: &'static str,
+}
+
+impl Default for ReadCtx {
+    fn default() -> Self {
+        Self {
+            path: Vec::new(),
+            issues: Vec::new(),
+            allow_cli_secret: false,
+            in_secret: false,
+            source_rules: Vec::new(),
+            scope_no_config: false,
+            redacted: DEFAULT_REDACTED,
+        }
+    }
 }
 
 impl ReadCtx {
     /// Creates an empty read context.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the redaction placeholder sentinel rejected when loading
+    /// [`Secret`] values (defaults to `"<redacted>"`).
+    pub fn with_redacted_marker(mut self, marker: &'static str) -> Self {
+        self.redacted = marker;
+        self
+    }
+
+    /// Active redaction placeholder sentinel for this command.
+    pub fn redacted(&self) -> &'static str {
+        self.redacted
+    }
+
+    /// Verifies that an incoming `entry` is legal for a [`Secret`] target:
+    /// refuses CLI arguments unless `allow_cli_secret()` is active, and
+    /// rejects values equal to the command's redaction placeholder sentinel.
+    pub fn check_secret_entry(&mut self, entry: &Entry) -> bool {
+        if entry.from.kind == SourceKind::Cli && !self.allow_cli_secret {
+            self.error(
+                entry,
+                ErrorKind::Operation,
+                "secret value cannot be passed via CLI argument; set it via environment \
+                 variable, config file, or interactive prompt",
+            );
+            return false;
+        }
+        let marker = self.redacted;
+        let is_placeholder = match &entry.node {
+            Node::Scalar(Scalar::String(s)) | Node::Typed { value: s, .. } => s == marker,
+            Node::Scalar(Scalar::OsString(s)) => s.to_str() == Some(marker),
+            _ => false,
+        };
+        if is_placeholder {
+            self.error(
+                entry,
+                ErrorKind::Validation,
+                format!(
+                    "secret value is the redaction placeholder `{marker}`; \
+                     replace it or supply the secret via environment variable or interactive prompt"
+                ),
+            );
+            return false;
+        }
+        true
     }
 
     /// Pushes a key segment onto the active error path.
@@ -1557,13 +1619,7 @@ impl<T: Value> Value for Secret<T> {
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         ctx.with_secret(true, |ctx| {
-            if entry.from.kind == SourceKind::Cli && !ctx.allow_cli_secret() {
-                ctx.error(
-                    entry,
-                    ErrorKind::Operation,
-                    "secret value cannot be passed via CLI argument; set it via environment \
-                     variable, config file, or interactive prompt",
-                );
+            if !ctx.check_secret_entry(entry) {
                 return None;
             }
             T::read(entry, ctx).map(Secret)

@@ -659,6 +659,7 @@ struct Command(Copyable, Deinitable):
     var interactive: Bool
     var overrides: String
     var meta: Meta
+    var redacted: Optional[String]
 
     def __init__(
         out self,
@@ -677,6 +678,7 @@ struct Command(Copyable, Deinitable):
         interactive: Bool = False,
         overrides: String = "flag",
         meta: Meta = Meta(),
+        redacted: Optional[String] = None,
     ):
         self.name = name
         self.version = version
@@ -692,6 +694,7 @@ struct Command(Copyable, Deinitable):
         self.interactive = interactive
         self.overrides = overrides
         self.meta = meta.copy()
+        self.redacted = redacted.copy()
 
 
 comptime FormatParseFn = def(String, String) raises thin -> String

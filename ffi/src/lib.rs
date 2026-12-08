@@ -391,9 +391,13 @@ fn run_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<JsonVa
         env,
         options,
         |path, entry| {
-            eval::validate_prompted_field(&compiled.root, path, entry, &mut |id, val| {
-                call_host_validator(hooks, id, val)
-            })
+            eval::validate_prompted_field(
+                &compiled.root,
+                compiled.spec.redacted,
+                path,
+                entry,
+                &mut |id, val| call_host_validator(hooks, id, val),
+            )
         },
         |table, active, ctx| {
             chosen_subcommands = active.to_vec();
@@ -462,7 +466,7 @@ fn validate_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<J
     let values_table = schema::expect_object(values_entry, "values")?;
     let subcommands = parse_string_array(req.get("subcommands"), "subcommands")?;
 
-    let mut ctx = ReadCtx::new();
+    let mut ctx = ReadCtx::new().with_redacted_marker(compiled.spec.redacted);
     eval::validate_scope(
         &compiled.root,
         values_table,

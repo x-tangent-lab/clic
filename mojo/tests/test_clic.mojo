@@ -929,6 +929,26 @@ struct BadRemapProxy(Copyable, Deinitable, Defaultable, ClicCommand):
         return Command(name="badproxy", remaps=remaps)
 
 
+@fieldwise_init
+struct RedactedMojoApp(Copyable, Deinitable, Defaultable, ClicCommand):
+    var verbosity: Verbosity
+    var ephemeral: Opt[Optional[String], no_config=True]
+    var token: Opt[Secret[String], env="SECMOJO_TOKEN"]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="secmojo", redacted=String("__MASK__"))
+
+
+@fieldwise_init
+struct BadRedactedMojoApp(Copyable, Deinitable, Defaultable, ClicCommand):
+    var name: Opt[String, default="ok"]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="badred", redacted=String(""))
+
+
 def test_source_controls_and_remaps() raises:
     # 1. Global `no_config` without opt-ins frees `-c`/`--config`.
     var args1: List[String] = ["-c", "mine"]
@@ -987,6 +1007,49 @@ def test_source_controls_and_remaps() raises:
     assert_equal(out_print.code, 0)
     assert_true(': "default"' not in out_print.stdout)
     assert_true('"host": "localhost"' in out_print.stdout)
+
+    # Configurable `redacted` marker, omitting `verbose` and `no_config` from
+    # `--print-config`, placeholder rejection on reload vs env override.
+    var sec_tmp = _make_temp_dir("mojo-sec-rt")
+    try:
+        var sec_env = Dict[String, String]()
+        sec_env["SECMOJO_TOKEN"] = "<redacted>"
+        var sec_print_args: List[String] = [
+            "-vv",
+            "--ephemeral=tmp",
+            "--print-config",
+            "json",
+        ]
+        var sec_printed = clic.parse_from[RedactedMojoApp](
+            sec_print_args, sec_env
+        )
+        assert_true(sec_printed.is_exit())
+        assert_equal(sec_printed.code, 0)
+        assert_true('"verbose"' not in sec_printed.stdout)
+        assert_true("ephemeral" not in sec_printed.stdout)
+        assert_true("__MASK__" in sec_printed.stdout)
+        assert_true("<redacted>" not in sec_printed.stdout)
+
+        var sec_file = sec_tmp / "sec.json"
+        sec_file.write_text(sec_printed.stdout)
+
+        var sec_reload_args: List[String] = ["-c", String(sec_file)]
+        var sec_fail = clic.parse_from[RedactedMojoApp](sec_reload_args)
+        assert_true(sec_fail.is_err())
+        assert_equal(sec_fail.err.kind, "validation")
+        assert_true("__MASK__" in sec_fail.err.message)
+
+        var sec_ok = clic.parse_from[RedactedMojoApp](sec_reload_args, sec_env)
+        assert_true(sec_ok.is_run())
+        assert_equal(sec_ok.value.token.value.expose(), "<redacted>")
+        assert_false(Bool(sec_ok.value.ephemeral.value))
+    finally:
+        _cleanup(sec_tmp)
+
+    var bad_red = clic.parse_from[BadRedactedMojoApp](List[String]())
+    assert_true(bad_red.is_err())
+    assert_equal(bad_red.err.kind, "usage")
+    assert_true("redacted" in bad_red.err.message)
 
 
 def main() raises:

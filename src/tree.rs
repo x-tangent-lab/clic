@@ -321,14 +321,16 @@ pub fn format_path<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
         if !key.is_empty() && key.chars().all(is_bare) {
             out.push_str(key);
         } else {
-            push_quoted_key(&mut out, key);
+            push_quoted_string(&mut out, key);
         }
     }
     out
 }
 
-/// Appends `text` as a TOML/JSON basic string (`"..."`) with valid escapes.
-pub(crate) fn push_quoted_key(out: &mut String, text: &str) {
+/// Appends `text` as a double-quoted TOML/JSON basic string (`"..."`) with
+/// valid RFC 8259 and TOML escapes.
+#[doc(hidden)]
+pub fn push_quoted_string(out: &mut String, text: &str) {
     out.push('"');
     for ch in text.chars() {
         match ch {

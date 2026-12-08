@@ -676,3 +676,51 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
         assert isinstance(reloaded, Run)
         assert reloaded.value.forwards["web"].to == "10.0.0.1:80"
         assert reloaded.value.other.host == "localhost"
+
+    # 6. `--print-config` omits config-restricted fields (`verbose`, `no_config`),
+    #    uses configurable `redacted` marker, rejects loading the placeholder, and
+    #    allows overriding via env (including literal `"<redacted>"`).
+    @clic.command(name="secpy", redacted="__MASK__")
+    @dataclass(kw_only=True)
+    class SecApp:
+        verbosity: clic.Verbosity = field(default_factory=clic.Verbosity)
+        ephemeral: Annotated[str | None, clic.opt(no_config=True)] = None
+        token: Annotated[clic.Secret[str], clic.opt(env="SECPY_TOKEN")]
+
+    for fmt, ext in [("toml", "toml"), ("json", "json")]:
+        out = SecApp.parse_from(
+            ["-vv", "--ephemeral=tmp", "--print-config", fmt],
+            env=[("SECPY_TOKEN", "<redacted>")],
+        )
+        assert isinstance(out, Exit)
+        assert out.code == 0
+        assert "verbose =" not in out.stdout and '"verbose"' not in out.stdout
+        assert "ephemeral" not in out.stdout
+        assert "__MASK__" in out.stdout
+        assert "<redacted>" not in out.stdout
+
+        sec_file = tmp_path / f"sec.{ext}"
+        sec_file.write_text(out.stdout, encoding="utf-8")
+
+        with pytest.raises(ClicError) as placeholder_err:
+            SecApp.parse_from(["-c", str(sec_file)])
+        assert placeholder_err.value.kind == "validation"
+        assert "__MASK__" in placeholder_err.value.message
+
+        reloaded_sec = SecApp.parse_from(
+            ["-c", str(sec_file)],
+            env=[("SECPY_TOKEN", "<redacted>")],
+        )
+        assert isinstance(reloaded_sec, Run)
+        assert reloaded_sec.value.token.expose() == "<redacted>"
+        assert reloaded_sec.value.ephemeral is None
+
+    @clic.command(name="badred", redacted="")
+    @dataclass
+    class BadRedacted:
+        name: str = "ok"
+
+    with pytest.raises(ClicError) as bad_red_err:
+        BadRedacted.parse_from([])
+    assert bad_red_err.value.kind == "usage"
+    assert "redacted" in bad_red_err.value.message

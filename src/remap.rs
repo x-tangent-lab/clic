@@ -1070,28 +1070,62 @@ const fn truncate_canon(canon: CanonPath, len: usize) -> CanonPath {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Scope visibility and exclusion context threaded through const and runtime
+/// remap collision checks.
+#[derive(Clone, Copy)]
+struct ScopeExcl<'a> {
+    no_cli: bool,
+    canon: CanonPath,
+    parents: &'a ScopeChain<'a>,
+    current_remaps: &'static [RemapSpec],
+    current_depth: usize,
+}
+
+impl<'a> ScopeExcl<'a> {
+    const EMPTY: Self = Self {
+        no_cli: false,
+        canon: CanonPath::EMPTY,
+        parents: &ScopeChain::Empty,
+        current_remaps: &[],
+        current_depth: 0,
+    };
+
+    const fn from_ctx(ctx: &'a ConstCheckCtx<'a>) -> Self {
+        Self {
+            no_cli: ctx.no_cli,
+            canon: ctx.scope_canon,
+            parents: ctx.parents,
+            current_remaps: ctx.remaps,
+            current_depth: ctx.depth,
+        }
+    }
+
+    const fn descend(self, seg: &'static str, no_cli: bool) -> Self {
+        Self {
+            no_cli,
+            canon: self.canon.push(seg),
+            ..self
+        }
+    }
+
+    const fn is_excluded(&self, next_canon: CanonPath) -> bool {
+        is_canon_excluded(
+            self.parents,
+            self.current_remaps,
+            self.current_depth,
+            next_canon.slice(),
+        )
+    }
+}
+
 const fn check_expanded_against_scope(
     exp: &ConstExpanded,
     fields: &'static [FieldSpec],
     subcommands: &'static [SubcommandSpec],
-    scope_no_cli: bool,
-    scope_canon: CanonPath,
-    parents: &ScopeChain<'_>,
-    current_remaps: &[RemapSpec],
-    current_depth: usize,
+    excl: ScopeExcl<'_>,
     accepts_flags: bool,
 ) -> Option<&'static str> {
-    if let Some(err) = check_expanded_against_fields_only(
-        exp,
-        fields,
-        scope_no_cli,
-        scope_canon,
-        parents,
-        current_remaps,
-        current_depth,
-        accepts_flags,
-    ) {
+    if let Some(err) = check_expanded_against_fields_only(exp, fields, excl, accepts_flags) {
         return Some(err);
     }
     let alias = exp.alias_slice();
@@ -1100,8 +1134,8 @@ const fn check_expanded_against_scope(
         while s < subcommands.len() {
             let sub = &subcommands[s];
             if cli_seg_eq(sub.name, name) || cli_seg_eq(sub.config_key, name) {
-                let next_canon = scope_canon.push(sub.config_key);
-                if !is_canon_excluded(parents, current_remaps, current_depth, next_canon.slice()) {
+                let next_excl = excl.descend(sub.config_key, excl.no_cli || sub.no_cli);
+                if !excl.is_excluded(next_excl.canon) {
                     if alias.len() == 1 {
                         return Some("clic: remap alias collides with a subcommand name");
                     }
@@ -1111,11 +1145,7 @@ const fn check_expanded_against_scope(
                             fields: sub.fields,
                             subcommands: sub.subcommands,
                         },
-                        scope_no_cli || sub.no_cli,
-                        next_canon,
-                        parents,
-                        current_remaps,
-                        current_depth,
+                        next_excl,
                     ) {
                         return Some(err);
                     }
@@ -1127,15 +1157,10 @@ const fn check_expanded_against_scope(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 const fn check_expanded_against_fields_only(
     exp: &ConstExpanded,
     fields: &'static [FieldSpec],
-    scope_no_cli: bool,
-    scope_canon: CanonPath,
-    parents: &ScopeChain<'_>,
-    current_remaps: &[RemapSpec],
-    current_depth: usize,
+    excl: ScopeExcl<'_>,
     accepts_flags: bool,
 ) -> Option<&'static str> {
     let alias = exp.alias_slice();
@@ -1147,11 +1172,9 @@ const fn check_expanded_against_fields_only(
     let mut i = 0;
     while i < fields.len() {
         let f = &fields[i];
-        if !f.positional && f.exposes_on_cli_in(scope_no_cli) {
-            let next_canon = scope_canon.push(f.name);
-            let excluded =
-                is_canon_excluded(parents, current_remaps, current_depth, next_canon.slice());
-            if !excluded {
+        if !f.positional && f.exposes_on_cli_in(excl.no_cli) {
+            let next_excl = excl.descend(f.name, false);
+            if !excl.is_excluded(next_excl.canon) {
                 if accepts_flags
                     && let Some(ch) = exp.short
                     && let Some(fch) = f.short
@@ -1178,11 +1201,7 @@ const fn check_expanded_against_fields_only(
                     if let Some(err) = check_tail_against_cursor(
                         alias.split_at(1).1,
                         TargetCursor::Type(&f.type_spec),
-                        false,
-                        next_canon,
-                        parents,
-                        current_remaps,
-                        current_depth,
+                        next_excl,
                     ) {
                         return Some(err);
                     }
@@ -1209,17 +1228,15 @@ const fn check_expanded_against_ancestors(
         parent,
     } = anc
     {
-        let anc_canon = truncate_canon(ctx.scope_canon, *depth);
-        if let Some(err) = check_expanded_against_fields_only(
-            exp,
-            fields,
-            *no_cli,
-            anc_canon,
-            parent,
-            remaps,
-            *depth,
-            accepts_flags,
-        ) {
+        let anc_excl = ScopeExcl {
+            no_cli: *no_cli,
+            canon: truncate_canon(ctx.scope_canon, *depth),
+            parents: parent,
+            current_remaps: remaps,
+            current_depth: *depth,
+        };
+        if let Some(err) = check_expanded_against_fields_only(exp, fields, anc_excl, accepts_flags)
+        {
             return Some(err);
         }
         let mut r = 0;
@@ -1243,53 +1260,40 @@ const fn check_expanded_against_ancestors(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 const fn check_expanded_against_descendants(
     exp: &ConstExpanded,
     subcommands: &'static [SubcommandSpec],
-    parent_no_cli: bool,
-    parent_canon: CanonPath,
-    parents: &ScopeChain<'_>,
-    current_remaps: &'static [RemapSpec],
-    current_depth: usize,
+    excl: ScopeExcl<'_>,
     accepts_flags: bool,
 ) -> Option<&'static str> {
     let mut s = 0;
     while s < subcommands.len() {
         let sub = &subcommands[s];
-        let sub_no_cli = parent_no_cli || sub.no_cli;
-        let sub_canon = parent_canon.push(sub.config_key);
+        let sub_no_cli = excl.no_cli || sub.no_cli;
+        let sub_canon = excl.canon.push(sub.config_key);
         let next_parents = ScopeChain::Cons {
             fields: &[],
             subcommands: &[],
-            remaps: current_remaps,
-            no_cli: parent_no_cli,
-            depth: current_depth,
-            parent: parents,
+            remaps: excl.current_remaps,
+            no_cli: excl.no_cli,
+            depth: excl.current_depth,
+            parent: excl.parents,
         };
-        if let Some(err) = check_expanded_against_scope(
-            exp,
-            sub.fields,
-            sub.subcommands,
-            sub_no_cli,
-            sub_canon,
-            &next_parents,
-            sub.remaps,
-            sub_canon.len,
-            accepts_flags,
-        ) {
+        let sub_excl = ScopeExcl {
+            no_cli: sub_no_cli,
+            canon: sub_canon,
+            parents: &next_parents,
+            current_remaps: sub.remaps,
+            current_depth: sub_canon.len,
+        };
+        if let Some(err) =
+            check_expanded_against_scope(exp, sub.fields, sub.subcommands, sub_excl, accepts_flags)
+        {
             return Some(err);
         }
-        if let Some(err) = check_expanded_against_descendants(
-            exp,
-            sub.subcommands,
-            sub_no_cli,
-            sub_canon,
-            &next_parents,
-            sub.remaps,
-            sub_canon.len,
-            accepts_flags,
-        ) {
+        if let Some(err) =
+            check_expanded_against_descendants(exp, sub.subcommands, sub_excl, accepts_flags)
+        {
             return Some(err);
         }
         s += 1;
@@ -1299,15 +1303,10 @@ const fn check_expanded_against_descendants(
 
 /// Core recursive trie collision check: verifies whether `tail` (non-empty)
 /// collides with any active CLI-exposed path reachable from `cursor`.
-#[allow(clippy::too_many_arguments)]
 const fn check_tail_against_cursor(
     tail: &[ExpandedSeg],
     cursor: TargetCursor,
-    scope_no_cli: bool,
-    canon: CanonPath,
-    parents: &ScopeChain<'_>,
-    current_remaps: &[RemapSpec],
-    current_depth: usize,
+    excl: ScopeExcl<'_>,
 ) -> Option<&'static str> {
     match tail[0] {
         ExpandedSeg::Dynamic { .. } => match cursor {
@@ -1315,15 +1314,7 @@ const fn check_tail_against_cursor(
                 fields,
                 subcommands,
             } => {
-                if scope_has_active_cli(
-                    fields,
-                    subcommands,
-                    scope_no_cli,
-                    canon,
-                    parents,
-                    current_remaps,
-                    current_depth,
-                ) {
+                if scope_has_active_cli(fields, subcommands, excl) {
                     return Some(
                         "clic: dynamic BTreeMap remap segment cannot share a parent namespace with static siblings",
                     );
@@ -1331,15 +1322,11 @@ const fn check_tail_against_cursor(
             }
             TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
                 TypeSpec::Struct(fields) => {
-                    if scope_has_active_cli(
-                        fields,
-                        &[],
-                        false,
-                        canon,
-                        parents,
-                        current_remaps,
-                        current_depth,
-                    ) {
+                    let struct_excl = ScopeExcl {
+                        no_cli: false,
+                        ..excl
+                    };
+                    if scope_has_active_cli(fields, &[], struct_excl) {
                         return Some(
                             "clic: dynamic BTreeMap remap segment cannot share a parent namespace with struct fields",
                         );
@@ -1367,11 +1354,7 @@ const fn check_tail_against_cursor(
                     tail,
                     name,
                     fields,
-                    scope_no_cli,
-                    canon,
-                    parents,
-                    current_remaps,
-                    current_depth,
+                    excl,
                     "clic: remap alias collides with an existing CLI path",
                 ) {
                     return Some(err);
@@ -1380,13 +1363,8 @@ const fn check_tail_against_cursor(
                 while s < subcommands.len() {
                     let sub = &subcommands[s];
                     if cli_seg_eq(sub.name, name) || cli_seg_eq(sub.config_key, name) {
-                        let next_canon = canon.push(sub.config_key);
-                        if !is_canon_excluded(
-                            parents,
-                            current_remaps,
-                            current_depth,
-                            next_canon.slice(),
-                        ) {
+                        let next_excl = excl.descend(sub.config_key, excl.no_cli || sub.no_cli);
+                        if !excl.is_excluded(next_excl.canon) {
                             if tail.len() == 1 {
                                 return Some("clic: remap alias collides with a subcommand");
                             }
@@ -1396,11 +1374,7 @@ const fn check_tail_against_cursor(
                                     fields: sub.fields,
                                     subcommands: sub.subcommands,
                                 },
-                                scope_no_cli || sub.no_cli,
-                                next_canon,
-                                parents,
-                                current_remaps,
-                                current_depth,
+                                next_excl,
                             ) {
                                 return Some(err);
                             }
@@ -1411,15 +1385,15 @@ const fn check_tail_against_cursor(
             }
             TargetCursor::Type(ty) => match ty.unwrap_wrappers() {
                 TypeSpec::Struct(fields) => {
+                    let struct_excl = ScopeExcl {
+                        no_cli: false,
+                        ..excl
+                    };
                     if let Some(err) = check_literal_tail_in_fields(
                         tail,
                         name,
                         fields,
-                        false,
-                        canon,
-                        parents,
-                        current_remaps,
-                        current_depth,
+                        struct_excl,
                         "clic: remap alias collides with an existing struct field",
                     ) {
                         return Some(err);
@@ -1437,13 +1411,8 @@ const fn check_tail_against_cursor(
                         if let Some(payload) = variants[i].payload {
                             has_payload = true;
                             if cli_seg_eq(variants[i].name, name) {
-                                let next_canon = canon.push(variants[i].name);
-                                if !is_canon_excluded(
-                                    parents,
-                                    current_remaps,
-                                    current_depth,
-                                    next_canon.slice(),
-                                ) {
+                                let next_excl = excl.descend(variants[i].name, false);
+                                if !excl.is_excluded(next_excl.canon) {
                                     if tail.len() == 1 {
                                         return Some(
                                             "clic: remap alias collides with an enum variant",
@@ -1452,11 +1421,7 @@ const fn check_tail_against_cursor(
                                     if let Some(err) = check_tail_against_cursor(
                                         tail.split_at(1).1,
                                         TargetCursor::Type(payload),
-                                        false,
-                                        next_canon,
-                                        parents,
-                                        current_remaps,
-                                        current_depth,
+                                        next_excl,
                                     ) {
                                         return Some(err);
                                     }
@@ -1478,38 +1443,29 @@ const fn check_tail_against_cursor(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 const fn check_literal_tail_in_fields(
     tail: &[ExpandedSeg],
     name: &'static str,
     fields: &'static [FieldSpec],
-    scope_no_cli: bool,
-    canon: CanonPath,
-    parents: &ScopeChain<'_>,
-    current_remaps: &[RemapSpec],
-    current_depth: usize,
+    excl: ScopeExcl<'_>,
     leaf_collision_msg: &'static str,
 ) -> Option<&'static str> {
     let mut i = 0;
     while i < fields.len() {
         let f = &fields[i];
         if !f.positional
-            && f.exposes_on_cli_in(scope_no_cli)
+            && f.exposes_on_cli_in(excl.no_cli)
             && (cli_seg_eq(f.long, name) || cli_seg_eq(f.name, name))
         {
-            let next_canon = canon.push(f.name);
-            if !is_canon_excluded(parents, current_remaps, current_depth, next_canon.slice()) {
+            let next_excl = excl.descend(f.name, false);
+            if !excl.is_excluded(next_excl.canon) {
                 if tail.len() == 1 {
                     return Some(leaf_collision_msg);
                 }
                 if let Some(err) = check_tail_against_cursor(
                     tail.split_at(1).1,
                     TargetCursor::Type(&f.type_spec),
-                    false,
-                    next_canon,
-                    parents,
-                    current_remaps,
-                    current_depth,
+                    next_excl,
                 ) {
                     return Some(err);
                 }
@@ -1520,31 +1476,25 @@ const fn check_literal_tail_in_fields(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 const fn scope_has_active_cli(
     fields: &[FieldSpec],
     subcommands: &[SubcommandSpec],
-    scope_no_cli: bool,
-    canon: CanonPath,
-    parents: &ScopeChain<'_>,
-    current_remaps: &[RemapSpec],
-    current_depth: usize,
+    excl: ScopeExcl<'_>,
 ) -> bool {
     let mut i = 0;
     while i < fields.len() {
         let f = &fields[i];
-        if !f.positional && f.exposes_on_cli_in(scope_no_cli) {
-            let next_canon = canon.push(f.name);
-            if !is_canon_excluded(parents, current_remaps, current_depth, next_canon.slice()) {
-                return true;
-            }
+        if !f.positional
+            && f.exposes_on_cli_in(excl.no_cli)
+            && !excl.is_excluded(excl.canon.push(f.name))
+        {
+            return true;
         }
         i += 1;
     }
     let mut s = 0;
     while s < subcommands.len() {
-        let next_canon = canon.push(subcommands[s].config_key);
-        if !is_canon_excluded(parents, current_remaps, current_depth, next_canon.slice()) {
+        if !excl.is_excluded(excl.canon.push(subcommands[s].config_key)) {
             return true;
         }
         s += 1;
@@ -1613,17 +1563,7 @@ pub(crate) const fn const_pair_collision_reason(
         (b.cursor, a_alias.split_at(b_alias.len()).1)
     };
 
-    if check_tail_against_cursor(
-        longer_tail,
-        shorter_cursor,
-        false,
-        CanonPath::EMPTY,
-        &ScopeChain::Empty,
-        &[],
-        0,
-    )
-    .is_some()
-    {
+    if check_tail_against_cursor(longer_tail, shorter_cursor, ScopeExcl::EMPTY).is_some() {
         Some("clic: overlapping CLI remap prefixes")
     } else {
         None
@@ -1836,32 +1776,17 @@ const fn check_expanded_all(
         return Some(err);
     }
     let accepts_flags = ctx.overrides.accepts_flags();
-    if let Some(err) = check_expanded_against_scope(
-        exp,
-        ctx.fields,
-        ctx.subcommands,
-        ctx.no_cli,
-        ctx.scope_canon,
-        ctx.parents,
-        ctx.remaps,
-        ctx.depth,
-        accepts_flags,
-    ) {
+    let excl = ScopeExcl::from_ctx(ctx);
+    if let Some(err) =
+        check_expanded_against_scope(exp, ctx.fields, ctx.subcommands, excl, accepts_flags)
+    {
         return Some(err);
     }
     if let Some(err) = check_expanded_against_ancestors(ctx, exp) {
         return Some(err);
     }
-    if let Some(err) = check_expanded_against_descendants(
-        exp,
-        ctx.subcommands,
-        ctx.no_cli,
-        ctx.scope_canon,
-        ctx.parents,
-        ctx.remaps,
-        ctx.depth,
-        accepts_flags,
-    ) {
+    if let Some(err) = check_expanded_against_descendants(exp, ctx.subcommands, excl, accepts_flags)
+    {
         return Some(err);
     }
     let root_cursor = TargetCursor::Scope {
@@ -2045,15 +1970,12 @@ pub(crate) fn validate_scope_remaps(
                 continue;
             }
         }
+        let excl = ScopeExcl::from_ctx(ctx);
         if let Some(msg) = check_expanded_against_scope(
             &exp_const,
             ctx.fields,
             ctx.subcommands,
-            ctx.no_cli,
-            ctx.scope_canon,
-            ctx.parents,
-            ctx.remaps,
-            ctx.depth,
+            excl,
             accepts_flags,
         ) {
             issues.push(Issue::new(
@@ -2073,16 +1995,9 @@ pub(crate) fn validate_scope_remaps(
                 ),
             ));
         }
-        if let Some(msg) = check_expanded_against_descendants(
-            &exp_const,
-            ctx.subcommands,
-            ctx.no_cli,
-            ctx.scope_canon,
-            ctx.parents,
-            ctx.remaps,
-            ctx.depth,
-            accepts_flags,
-        ) {
+        if let Some(msg) =
+            check_expanded_against_descendants(&exp_const, ctx.subcommands, excl, accepts_flags)
+        {
             issues.push(Issue::new(
                 ErrorKind::Usage,
                 format!(

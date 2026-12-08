@@ -1006,6 +1006,12 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
     }
 
     #[derive(Debug, PartialEq, Clic)]
+    struct CliOnlyGroup {
+        #[clic(no_config)]
+        ephemeral: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
     enum Sub {
         Run {
             #[clic(default = 4)]
@@ -1018,9 +1024,17 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
     #[clic(name = "rtapp", remap("routes.web.to" => "web-to", exclusive))]
     struct RoundTripCli {
         #[clic(flatten)]
+        verbosity: clic::Verbosity,
+        #[clic(flatten)]
         flat: FlatMeta,
         #[clic(flatten)]
         color: clic::Color,
+        #[clic(no_config)]
+        cli_only_opt: Option<String>,
+        #[clic(env_only)]
+        env_only_opt: Option<String>,
+        /// Nested struct whose only field is `no_config` must not emit an empty table.
+        cli_group: CliOnlyGroup,
         /// All-defaulted nested struct must expand as a table, never `"default"`.
         nested: NestedDefaults,
         /// Optional group omitted -> must not emit `"default"`.
@@ -1043,6 +1057,9 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
     }
 
     let args = [
+        "-vv",
+        "--cli-only-opt=temp",
+        "--cli-group.ephemeral=hidden-from-file",
         "--tag=prod.v1",
         "--color=always",
         "--opt-present.cert=ca.pem",
@@ -1055,11 +1072,18 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
         "run",
         "--workers=8",
     ];
-    let empty_env = Vec::<(&str, &str)>::new();
+    let env = [("RTAPP_ENV_ONLY_OPT", "runtime-only")];
 
-    let Outcome::Run(original) = RoundTripCli::parse_from(args, empty_env.clone()).unwrap() else {
+    let Outcome::Run(original) = RoundTripCli::parse_from(args, env).unwrap() else {
         panic!("expected Run");
     };
+    assert_eq!(original.value.verbosity.level(), clic::LogLevel::Debug);
+    assert_eq!(original.value.cli_only_opt.as_deref(), Some("temp"));
+    assert_eq!(original.value.env_only_opt.as_deref(), Some("runtime-only"));
+    assert_eq!(
+        original.value.cli_group.ephemeral.as_deref(),
+        Some("hidden-from-file")
+    );
     assert_eq!(original.value.nested.host, "127.0.0.1");
     assert_eq!(original.value.nested.port, 8080);
     assert_eq!(original.value.opt_absent, None);
@@ -1069,8 +1093,7 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
     for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
         let mut print_args = vec!["--print-config", fmt];
         print_args.extend(args);
-        let Outcome::Exit { stdout, code } =
-            RoundTripCli::parse_from(print_args, empty_env.clone()).unwrap()
+        let Outcome::Exit { stdout, code } = RoundTripCli::parse_from(print_args, env).unwrap()
         else {
             panic!("expected Exit for {fmt}");
         };
@@ -1079,12 +1102,25 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
             !stdout.contains("= \"default\"") && !stdout.contains(": \"default\""),
             "unexpected placeholder default in {fmt}:\n{stdout}"
         );
+        // Restricted non-config fields (`verbose`, `no_config`, `env_only`, and
+        // an empty non-config nested struct) must be omitted from generated configs.
+        assert!(
+            !stdout.contains("verbose =") && !stdout.contains("\"verbose\""),
+            "CLI-only `verbose` leaked into {fmt} `--print-config`:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("cli_only_opt")
+                && !stdout.contains("env_only_opt")
+                && !stdout.contains("cli_group")
+                && !stdout.contains("ephemeral"),
+            "non-config field leaked into {fmt} `--print-config`:\n{stdout}"
+        );
 
         let path = dir.join(format!("out.{ext}"));
         fs::write(&path, &stdout).unwrap();
         let Outcome::Run(reloaded) = RoundTripCli::parse_with(
             ["-c", path.to_str().unwrap(), "run"],
-            empty_env.clone(),
+            Vec::<(&str, &str)>::new(),
             ParseOptions::new().with_cwd(&dir),
         )
         .unwrap_or_else(|e| {
@@ -1092,11 +1128,195 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
         }) else {
             panic!("expected Run on {fmt} reload");
         };
-        assert_eq!(
-            reloaded.value, original.value,
-            "{fmt} `--print-config` did not round-trip identically:\n{stdout}"
-        );
+        // Config-loadable fields match identically; CLI/env-only fields reset to defaults.
+        assert_eq!(reloaded.value.verbosity.level(), clic::LogLevel::Warn);
+        assert_eq!(reloaded.value.cli_only_opt, None);
+        assert_eq!(reloaded.value.env_only_opt, None);
+        assert_eq!(reloaded.value.cli_group.ephemeral, None);
+        assert_eq!(reloaded.value.flat, original.value.flat);
+        assert_eq!(reloaded.value.color, original.value.color);
+        assert_eq!(reloaded.value.nested, original.value.nested);
+        assert_eq!(reloaded.value.opt_absent, original.value.opt_absent);
+        assert_eq!(reloaded.value.opt_present, original.value.opt_present);
+        assert_eq!(reloaded.value.opt_str, original.value.opt_str);
+        assert_eq!(reloaded.value.routes, original.value.routes);
+        assert_eq!(reloaded.value.tags, original.value.tags);
+        assert_eq!(reloaded.value.endpoint, original.value.endpoint);
+        assert_eq!(reloaded.value.mode, original.value.mode);
+        assert_eq!(reloaded.value.sub, original.value.sub);
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "toml", feature = "json"))]
+#[test]
+fn secret_redaction_configurable_marker_and_placeholder_detection() {
+    #[derive(Debug, Clic)]
+    #[clic(name = "secdef")]
+    struct DefaultMarkerCli {
+        #[clic(flatten)]
+        verbosity: clic::Verbosity,
+        #[clic(env = "SECDEF_TOKEN")]
+        token: Secret<String>,
+        #[clic(default)]
+        tokens: Vec<Secret<String>>,
+        #[clic(default = ("pub".into(), Secret::new("def-secret".into())))]
+        pair: (String, Secret<String>),
+        #[clic(env = "SECDEF_PIN")]
+        pin: Option<Secret<u16>>,
+    }
+
+    let dir = temp_dir("secret-redaction-placeholder");
+    let env = [
+        ("SECDEF_TOKEN", "real-secret-value"),
+        ("SECDEF_TOKENS", "[\"s1\", \"s2\"]"),
+        ("SECDEF_PIN", "4242"),
+    ];
+
+    for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
+        let Outcome::Exit { stdout, code } =
+            DefaultMarkerCli::parse_from(["-vv", "--print-config", fmt], env).unwrap()
+        else {
+            panic!("expected Exit for {fmt}");
+        };
+        assert_eq!(code, exit::OK);
+        assert!(!stdout.contains("real-secret-value"), "{fmt}:\n{stdout}");
+        assert!(!stdout.contains("def-secret"), "{fmt}:\n{stdout}");
+        assert!(!stdout.contains("4242"), "{fmt}:\n{stdout}");
+        assert!(stdout.contains("<redacted>"), "{fmt}:\n{stdout}");
+        assert!(
+            !stdout.contains("verbose =") && !stdout.contains("\"verbose\""),
+            "CLI-only `verbose` leaked into {fmt}:\n{stdout}"
+        );
+
+        let path = dir.join(format!("default.{ext}"));
+        fs::write(&path, &stdout).unwrap();
+
+        // Reloading the printed config WITHOUT overriding secrets must fail with
+        // Validation errors pointing to the config file provenance (including for `Secret<u16>`).
+        let err = DefaultMarkerCli::parse_with(
+            ["-c", path.to_str().unwrap()],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Validation, "{fmt}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("redaction placeholder `<redacted>`"),
+            "{fmt}: {msg}"
+        );
+        assert!(msg.contains(&format!("default.{ext}:")), "{fmt}: {msg}");
+        assert!(msg.contains("`token`"), "{fmt}: {msg}");
+        assert!(msg.contains("`pin`"), "{fmt}: {msg}");
+
+        // Overriding the redacted config fields via env succeeds cleanly.
+        let Outcome::Run(reloaded) = DefaultMarkerCli::parse_with(
+            ["-c", path.to_str().unwrap()],
+            [
+                ("SECDEF_TOKEN", "fresh-token"),
+                ("SECDEF_TOKENS", "[\"t1\"]"),
+                ("SECDEF_PAIR", "[\"pub\", \"fresh-pair\"]"),
+                ("SECDEF_PIN", "9001"),
+            ],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap_or_else(|e| panic!("expected env override to succeed in {fmt}: {e}")) else {
+            panic!("expected Run");
+        };
+        assert_eq!(reloaded.value.token.expose(), "fresh-token");
+        assert_eq!(reloaded.value.tokens.len(), 1);
+        assert_eq!(reloaded.value.tokens[0].expose(), "t1");
+        assert_eq!(reloaded.value.pair.1.expose(), "fresh-pair");
+        assert_eq!(*reloaded.value.pin.unwrap().expose(), 9001);
+    }
+
+    // Custom `#[clic(redacted = "__MASK__")]`:
+    // - renders `__MASK__` in `--help`, `--print-default-config`, and `--print-config`
+    // - allows loading a real secret literally equal to `"<redacted>"`
+    // - rejects `"__MASK__"` from config, env, `allow_cli`, and interactive prompt (re-prompting).
+    #[derive(Debug, Clic)]
+    #[clic(name = "seccust", interactive, redacted = "__MASK__")]
+    struct CustomMarkerCli {
+        /// API token
+        #[clic(allow_cli, default = Secret::new("initial".into()))]
+        token: Secret<String>,
+        /// Required key
+        key: Secret<String>,
+    }
+
+    let Outcome::Exit { stdout: help, .. } =
+        CustomMarkerCli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    assert!(help.contains("default: __MASK__"), "{help}");
+    assert!(!help.contains("initial"), "{help}");
+
+    let Outcome::Exit {
+        stdout: def_toml, ..
+    } = CustomMarkerCli::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new())
+        .unwrap()
+    else {
+        panic!("expected default config Exit");
+    };
+    assert!(def_toml.contains("token = \"__MASK__\""), "{def_toml}");
+    assert!(!def_toml.contains("<redacted>"), "{def_toml}");
+
+    // Real secret literally equal to `"<redacted>"` is accepted when custom marker is `"__MASK__"`.
+    let Outcome::Run(literal_ok) =
+        CustomMarkerCli::parse_from(["--token", "<redacted>"], [("SECCUST_KEY", "<redacted>")])
+            .unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(literal_ok.value.token.expose(), "<redacted>");
+    assert_eq!(literal_ok.value.key.expose(), "<redacted>");
+
+    // `--print-config` uses `"__MASK__"` and rejects it when loaded back from CLI or env.
+    let Outcome::Exit {
+        stdout: cust_toml, ..
+    } = CustomMarkerCli::parse_from(
+        ["--token", "<redacted>", "--print-config"],
+        [("SECCUST_KEY", "<redacted>")],
+    )
+    .unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(cust_toml.contains("token = \"__MASK__\""), "{cust_toml}");
+    assert!(cust_toml.contains("key = \"__MASK__\""), "{cust_toml}");
+
+    let cli_err =
+        CustomMarkerCli::parse_from(["--token", "__MASK__"], [("SECCUST_KEY", "ok")]).unwrap_err();
+    assert_eq!(cli_err.kind(), ErrorKind::Validation);
+    assert!(cli_err.to_string().contains("__MASK__"), "{cli_err}");
+
+    let env_err =
+        CustomMarkerCli::parse_from(Vec::<&str>::new(), [("SECCUST_KEY", "__MASK__")]).unwrap_err();
+    assert_eq!(env_err.kind(), ErrorKind::Validation);
+    assert!(env_err.to_string().contains("__MASK__"), "{env_err}");
+
+    // Interactive prompt re-prompts when the user enters the custom redaction placeholder.
+    let (mock, log) = MockPrompter::new([Some("__MASK__"), Some("real-prompted-key")]);
+    let Outcome::Run(prompted) = CustomMarkerCli::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(prompted.value.key.expose(), "real-prompted-key");
+    let rec = log.lock().unwrap();
+    assert!(
+        rec.errors
+            .iter()
+            .any(|e| e.contains("redaction placeholder `__MASK__`")),
+        "expected interactive re-prompt error for custom placeholder: {:?}",
+        rec.errors
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1175,8 +1395,17 @@ def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None)
             os.setsid()
             fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
 
+        # Keep the PTY session leader alive until ECHO is checked after child
+        # exit: macOS revokes `slave` fds as soon as the session leader exits.
+        wrapper = (
+            "import signal, subprocess, sys, termios; "
+            "signal.signal(signal.SIGINT, lambda *_: None); "
+            "rc = subprocess.call(sys.argv[1:]); "
+            "echo = bool(termios.tcgetattr(0)[3] & termios.ECHO); "
+            "sys.exit(99 if not echo else rc)"
+        )
         proc = subprocess.Popen(
-            [exe, "--exact", test_name, "--nocapture"],
+            [sys.executable, "-c", wrapper, exe, "--exact", test_name, "--nocapture"],
             stdin=slave,
             stdout=slave,
             stderr=slave,
@@ -1236,8 +1465,7 @@ def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None)
             except OSError:
                 break
 
-        echo_after = bool(termios.tcgetattr(slave)[3] & termios.ECHO)
-        if not echo_after:
+        if proc.returncode == 99:
             raise AssertionError(f"{mode}: terminal ECHO was left disabled after exit!")
         if proc.returncode != 0:
             raise AssertionError(f"{mode}: expected exit 0, got {proc.returncode}; output={bytes(buf)!r}")

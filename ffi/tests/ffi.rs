@@ -631,5 +631,67 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     };
     assert_eq!(str_field(rt_other, "host"), "localhost");
 
+    // 5. Configurable `redacted` sentinel, omitting config-restricted fields from
+    //    `--print-config`, placeholder rejection on load vs env override, and empty-marker rejection.
+    let bad_redacted = parse_json(&run_json(
+        r#"{
+            "schema": {
+                "name": "badred",
+                "redacted": "",
+                "fields": [{ "name": "host", "type": { "kind": "string" }, "has_default": true, "default_value": "a" }]
+            },
+            "args": [],
+            "env": []
+        }"#,
+    ));
+    assert_eq!(str_field(&bad_redacted, "status"), "error");
+    assert_eq!(str_field(&bad_redacted, "kind"), "usage");
+    assert!(str_field(&bad_redacted, "message").contains("redacted"));
+
+    let redacted_schema = r#"{
+        "name": "secffi",
+        "redacted": "__MASK__",
+        "fields": [
+            { "name": "verbosity", "pack": "verbosity" },
+            { "name": "ephemeral", "type": { "kind": "optional", "inner": { "kind": "string" } }, "source": "no_config" },
+            { "name": "token", "type": { "kind": "secret", "inner": { "kind": "string" } }, "env": { "mode": "custom", "value": "SECFFI_TOKEN" } },
+            { "name": "raw_secret", "type": { "kind": "string" }, "secret": true, "env": { "mode": "custom", "value": "SECFFI_RAW" }, "has_default": true, "default_value": "init" }
+        ]
+    }"#;
+    let sec_print = parse_json(&run_json(&format!(
+        r#"{{ "schema": {redacted_schema}, "args": ["-vv", "--ephemeral=tmp", "--print-config", "json"], "env": [["SECFFI_TOKEN", "<redacted>"], ["SECFFI_RAW", "raw-val"]] }}"#
+    )));
+    assert_eq!(str_field(&sec_print, "status"), "exit");
+    let sec_json = str_field(&sec_print, "stdout");
+    assert!(!sec_json.contains("\"verbose\""), "{sec_json}");
+    assert!(!sec_json.contains("\"ephemeral\""), "{sec_json}");
+    assert!(sec_json.contains("\"__MASK__\""), "{sec_json}");
+    assert!(!sec_json.contains("<redacted>"), "{sec_json}");
+    assert!(!sec_json.contains("raw-val"), "{sec_json}");
+
+    let sec_path = dir.join("sec.json");
+    fs::write(&sec_path, sec_json).unwrap();
+
+    // Reloading without env must reject both `token` and `raw_secret` placeholders.
+    let sec_fail = parse_json(&run_json(&format!(
+        r#"{{ "schema": {redacted_schema}, "args": ["-c", {:?}], "env": [] }}"#,
+        sec_path.to_str().unwrap()
+    )));
+    assert_eq!(str_field(&sec_fail, "status"), "error");
+    assert_eq!(str_field(&sec_fail, "kind"), "validation");
+    assert!(str_field(&sec_fail, "message").contains("__MASK__"));
+
+    // Overriding via env succeeds, including a real secret literally equal to `"<redacted>"`.
+    let sec_ok = parse_json(&run_json(&format!(
+        r#"{{ "schema": {redacted_schema}, "args": ["-c", {:?}], "env": [["SECFFI_TOKEN", "<redacted>"], ["SECFFI_RAW", "fresh-raw"]] }}"#,
+        sec_path.to_str().unwrap()
+    )));
+    assert_eq!(str_field(&sec_ok, "status"), "run");
+    let Node::Table(sec_vals) = &sec_ok["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(str_field(sec_vals, "token"), "<redacted>");
+    assert_eq!(str_field(sec_vals, "raw_secret"), "fresh-raw");
+
     let _ = fs::remove_dir_all(&dir);
 }

@@ -75,7 +75,7 @@ use crate::cli::{MetaAction, apply_cli_ops, parse_args};
 use crate::env::parse_env;
 use crate::error::{Error, ErrorKind, Issue, exit};
 use crate::format::{ConfigFormat, FormatRegistry, discover_files_in};
-use crate::prompt::{NoPrompt, Prompter, prompt_missing_with_hook};
+use crate::prompt::{NoPrompt, PromptRun, Prompter, prompt_missing_with_hook};
 use crate::render::{
     render_completions, render_help, render_print_config, render_print_default_config,
     render_version,
@@ -183,7 +183,7 @@ pub trait Clic: Value {
     /// (`cli_only`, `config_only`, `env_only`, `allow_cli`) do not apply to
     /// direct Rust instances.
     fn validate(&self) -> Result<(), Error> {
-        let mut ctx = ReadCtx::new();
+        let mut ctx = ReadCtx::new().with_redacted_marker(Self::SPEC.redacted);
         self.validate_into(&mut ctx);
         ctx.finish()
     }
@@ -415,10 +415,12 @@ where
         spec,
         &mut active_subcommands,
         &mut tree,
-        prompter.as_mut(),
-        cli.interactive,
-        &env_vec,
-        &cwd,
+        PromptRun {
+            prompter: prompter.as_mut(),
+            cli_interactive: cli.interactive,
+            env_vars: &env_vec,
+            cwd: &cwd,
+        },
         |selected_subs, tree| {
             let sub_env = parse_env(spec, selected_subs, &env_vec, &cwd)?;
             merge_env_below_cli(tree, sub_env.table);
@@ -430,7 +432,7 @@ where
     validate_no_table_in_list(&tree)?;
 
     // Materialize the typed value and collect all issues in one pass.
-    let mut ctx = ReadCtx::new();
+    let mut ctx = ReadCtx::new().with_redacted_marker(spec.redacted);
     let value = ctx.with_scope_no_config(spec.no_config, |c| {
         materialize(&tree, &active_subcommands, c)
     });

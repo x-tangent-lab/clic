@@ -143,8 +143,10 @@ impl Prompter for TerminalPrompter {
 
 #[cfg(feature = "interactive")]
 mod terminal {
-    fn trim_line_end(line: &str) -> &str {
-        line.trim_end_matches(['\r', '\n'])
+    fn trim_line_end_in_place(line: &mut String) {
+        while line.ends_with(['\r', '\n']) {
+            line.pop();
+        }
     }
 
     #[cfg(any(
@@ -171,7 +173,7 @@ mod terminal {
         use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
         use std::sync::{Mutex, MutexGuard};
 
-        use super::trim_line_end;
+        use super::trim_line_end_in_place;
 
         const STDIN_FILENO: c_int = 0;
         const TCSANOW: c_int = 0;
@@ -528,7 +530,7 @@ mod terminal {
                 return Ok(None);
             }
 
-            let line = String::from_utf8(buf).map_err(|err| {
+            let mut line = String::from_utf8(buf).map_err(|err| {
                 let mut bytes = err.into_bytes();
                 bytes.fill(0);
                 io::Error::new(
@@ -536,7 +538,8 @@ mod terminal {
                     "stream did not contain valid UTF-8",
                 )
             })?;
-            Ok(Some(trim_line_end(&line).to_owned()))
+            trim_line_end_in_place(&mut line);
+            Ok(Some(line))
         }
     }
 
@@ -630,7 +633,8 @@ mod terminal {
         if bytes == 0 {
             return Ok(None);
         }
-        Ok(Some(trim_line_end(&line).to_owned()))
+        trim_line_end_in_place(&mut line);
+        Ok(Some(line))
     }
 
     #[cfg(not(unix))]
@@ -653,14 +657,14 @@ mod terminal {
         if bytes == 0 {
             return Ok(None);
         }
-        Ok(Some(trim_line_end(&line).to_owned()))
+        trim_line_end_in_place(&mut line);
+        Ok(Some(line))
     }
 }
 
 /// Runs interactive prompting for missing fields (and missing required
 /// subcommands) when prompting is active and permitted by TTY / `CI` /
 /// `--no-interactive` rules.
-#[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn prompt_missing(
     spec: &CommandSpec,
@@ -675,10 +679,12 @@ pub fn prompt_missing(
         spec,
         active_subcommands,
         tree,
-        prompter,
-        cli_interactive,
-        env_vars,
-        cwd,
+        PromptRun {
+            prompter,
+            cli_interactive,
+            env_vars,
+            cwd,
+        },
         |_, _| Ok(()),
         &mut |_, _| Ok(()),
     )
@@ -687,64 +693,73 @@ pub fn prompt_missing(
 /// Dynamic field validator hook invoked during interactive prompting.
 type FieldValidator<'a> = dyn FnMut(&[String], &Entry) -> Result<(), String> + 'a;
 
+/// Inputs describing whether and how an interactive prompting run executes.
+pub(crate) struct PromptRun<'a> {
+    pub prompter: &'a mut dyn Prompter,
+    pub cli_interactive: Option<bool>,
+    pub env_vars: &'a [(OsString, OsString)],
+    pub cwd: &'a Path,
+}
+
+/// Shared state threaded through one interactive prompting run.
+struct PromptSession<'a> {
+    prompter: &'a mut dyn Prompter,
+    cwd: &'a Path,
+    redacted: &'static str,
+    forced: bool,
+    global_active: bool,
+    path: Vec<String>,
+    validate_field: &'a mut FieldValidator<'a>,
+}
+
 /// Like [`prompt_missing`], invoking `on_subcommand_selected` whenever
 /// interactive prompting selects a subcommand that was not given on the CLI so
 /// the caller can load that subcommand's environment bindings before prompting
 /// its missing fields, and `validate_field` for dynamic host-language field
 /// validators.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn prompt_missing_with_hook<F>(
     spec: &CommandSpec,
     active_subcommands: &mut Vec<String>,
     tree: &mut Table,
-    prompter: &mut dyn Prompter,
-    cli_interactive: Option<bool>,
-    env_vars: &[(OsString, OsString)],
-    cwd: &Path,
+    run: PromptRun<'_>,
     mut on_subcommand_selected: F,
     validate_field: &mut FieldValidator<'_>,
 ) -> Result<(), Error>
 where
     F: FnMut(&[String], &mut Table) -> Result<(), Error>,
 {
-    if cli_interactive == Some(false) {
+    if run.cli_interactive == Some(false) {
         return Ok(());
     }
-    if is_ci_env(env_vars) {
+    if is_ci_env(run.env_vars) {
         return Ok(());
     }
-    if !prompter.is_interactive() {
+    if !run.prompter.is_interactive() {
         return Ok(());
     }
 
-    let forced = cli_interactive == Some(true);
+    let forced = run.cli_interactive == Some(true);
     let global_active = forced || spec.interactive;
-
-    let mut path = Vec::new();
-    prompt_fields(
-        spec.fields,
-        &mut path,
-        tree,
-        prompter,
+    let mut session = PromptSession {
+        prompter: run.prompter,
+        cwd: run.cwd,
+        redacted: spec.redacted,
         forced,
         global_active,
-        cwd,
+        path: Vec::new(),
         validate_field,
-    )?;
+    };
+
+    prompt_fields(spec.fields, tree, forced, global_active, &mut session)?;
 
     prompt_subcommand_chain(
         spec.subcommands,
         spec.subcommand_required,
         active_subcommands,
         0,
-        &mut path,
         tree,
-        prompter,
-        forced,
-        global_active,
-        cwd,
         &mut on_subcommand_selected,
-        validate_field,
+        &mut session,
     )
 }
 
@@ -756,20 +771,14 @@ fn is_ci_env(env_vars: &[(OsString, OsString)]) -> bool {
         .is_some_and(|(_, v)| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prompt_subcommand_chain<F>(
     subcommands: &[SubcommandSpec],
     subcommand_required: bool,
     active_subcommands: &mut Vec<String>,
     depth: usize,
-    path: &mut Vec<String>,
     tree: &mut Table,
-    prompter: &mut dyn Prompter,
-    forced: bool,
-    global_active: bool,
-    cwd: &Path,
     on_subcommand_selected: &mut F,
-    validate_field: &mut FieldValidator<'_>,
+    session: &mut PromptSession<'_>,
 ) -> Result<(), Error>
 where
     F: FnMut(&[String], &mut Table) -> Result<(), Error>,
@@ -781,11 +790,13 @@ where
     let mut newly_selected = false;
     let selected: Option<&SubcommandSpec> = if let Some(key) = active_subcommands.get(depth) {
         subcommands.iter().find(|s| s.config_key == key)
-    } else if (subcommand_required && global_active) || forced {
-        prompt_subcommand_choice(subcommands, subcommand_required, prompter)?.inspect(|sub| {
-            active_subcommands.push(sub.config_key.to_owned());
-            newly_selected = true;
-        })
+    } else if (subcommand_required && session.global_active) || session.forced {
+        prompt_subcommand_choice(subcommands, subcommand_required, session.prompter)?.inspect(
+            |sub| {
+                active_subcommands.push(sub.config_key.to_owned());
+                newly_selected = true;
+            },
+        )
     } else {
         None
     };
@@ -794,32 +805,24 @@ where
         if newly_selected {
             on_subcommand_selected(active_subcommands, tree)?;
         }
-        path.push(sub.config_key.to_owned());
+        session.path.push(sub.config_key.to_owned());
         prompt_fields(
             sub.fields,
-            path,
             tree,
-            prompter,
-            forced,
-            global_active,
-            cwd,
-            validate_field,
+            session.forced,
+            session.global_active,
+            session,
         )?;
         prompt_subcommand_chain(
             sub.subcommands,
             sub.subcommand_required,
             active_subcommands,
             depth + 1,
-            path,
             tree,
-            prompter,
-            forced,
-            global_active,
-            cwd,
             on_subcommand_selected,
-            validate_field,
+            session,
         )?;
-        path.pop();
+        session.path.pop();
     }
 
     Ok(())
@@ -865,16 +868,12 @@ fn prompt_subcommand_choice<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prompt_fields(
     fields: &[FieldSpec],
-    path: &mut Vec<String>,
     tree: &mut Table,
-    prompter: &mut dyn Prompter,
     forced: bool,
     global_active: bool,
-    cwd: &Path,
-    validate_field: &mut FieldValidator<'_>,
+    session: &mut PromptSession<'_>,
 ) -> Result<(), Error> {
     for field in fields {
         if field.prompt == PromptMode::Never {
@@ -887,35 +886,32 @@ fn prompt_fields(
             continue;
         }
 
-        path.push(field.name.to_owned());
+        session.path.push(field.name.to_owned());
 
         // Recurse into nested structs when applicable; skip absent `Option<Struct>`
         // unless explicitly marked `PromptMode::Always` or partially populated.
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
             let child_forced = forced || matches!(field.prompt, PromptMode::Always(_));
             let should_descend = if field.type_spec.is_optional() {
-                path_present(tree, path) || matches!(field.prompt, PromptMode::Always(_))
+                path_present(tree, &session.path) || matches!(field.prompt, PromptMode::Always(_))
             } else {
                 true
             };
             if should_descend {
                 prompt_fields(
                     nested,
-                    path,
                     tree,
-                    prompter,
                     child_forced,
                     global_active || child_forced,
-                    cwd,
-                    validate_field,
+                    session,
                 )?;
             }
-            path.pop();
+            session.path.pop();
             continue;
         }
 
-        if path_present(tree, path) {
-            path.pop();
+        if path_present(tree, &session.path) {
+            session.path.pop();
             continue;
         }
 
@@ -931,62 +927,32 @@ fn prompt_fields(
             }
         };
 
-        if should_prompt
-            && let Some(node) = prompt_single_field(path, field, prompter, cwd, validate_field)?
-        {
-            let origin = Origin::prompt(cwd.to_path_buf());
-            set_at(tree, path, Entry::new(node, origin, None)).map_err(Error::from_issue)?;
+        if should_prompt && let Some(node) = prompt_single_field(field, session)? {
+            let origin = Origin::prompt(session.cwd.to_path_buf());
+            set_at(tree, &session.path, Entry::new(node, origin, None))
+                .map_err(Error::from_issue)?;
         }
 
-        path.pop();
+        session.path.pop();
     }
     Ok(())
 }
 
 fn prompt_single_field(
-    path: &[String],
     field: &FieldSpec,
-    prompter: &mut dyn Prompter,
-    cwd: &Path,
-    validate_field: &mut FieldValidator<'_>,
+    session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
     let label = field_prompt_label(field);
     let secret = field.secret || field.type_spec.contains_secret();
     let ty = field.type_spec.unwrap_wrappers();
+    let path = session.path.clone();
 
     match ty {
-        TypeSpec::Bool => prompt_bool(path, &label, field, prompter, cwd, validate_field),
-        TypeSpec::Enum(variants) => prompt_enum(
-            path,
-            &label,
-            field,
-            variants,
-            secret,
-            prompter,
-            cwd,
-            validate_field,
-        ),
-        TypeSpec::List(elem) => prompt_list(
-            path,
-            &label,
-            field,
-            elem,
-            secret,
-            prompter,
-            cwd,
-            validate_field,
-        ),
+        TypeSpec::Bool => prompt_bool(&path, &label, field, session),
+        TypeSpec::Enum(variants) => prompt_enum(&path, &label, field, variants, secret, session),
+        TypeSpec::List(elem) => prompt_list(&path, &label, field, elem, secret, session),
         TypeSpec::Tuple(_) | TypeSpec::Map(_) | TypeSpec::Struct(_) => Ok(None),
-        _ => prompt_scalar(
-            path,
-            &label,
-            field,
-            ty,
-            secret,
-            prompter,
-            cwd,
-            validate_field,
-        ),
+        _ => prompt_scalar(&path, &label, field, ty, secret, session),
     }
 }
 
@@ -994,15 +960,13 @@ fn prompt_bool(
     path: &[String],
     label: &str,
     field: &FieldSpec,
-    prompter: &mut dyn Prompter,
-    cwd: &Path,
-    validate_field: &mut FieldValidator<'_>,
+    session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
     let default_true = field.default_display == Some("true");
     let hint = if default_true { "[Y/n]" } else { "[y/N]" };
     let prompt = format!("{label} {hint}: ");
     loop {
-        let raw = read_line_or_cancel(prompter, &prompt, false)?;
+        let raw = read_line_or_cancel(session.prompter, &prompt, false)?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -1013,28 +977,25 @@ fn prompt_bool(
             _ => None,
         };
         let Some(node) = parsed else {
-            prompter.report_error("enter `y` or `n`");
+            session.prompter.report_error("enter `y` or `n`");
             continue;
         };
-        let entry = Entry::new(node, Origin::prompt(cwd.to_path_buf()), None);
-        if let Err(msg) = validate_field(path, &entry) {
-            prompter.report_error(&msg);
+        let entry = Entry::new(node, Origin::prompt(session.cwd.to_path_buf()), None);
+        if let Err(msg) = (session.validate_field)(path, &entry) {
+            session.prompter.report_error(&msg);
             continue;
         }
         return Ok(Some(entry.node));
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prompt_enum(
     path: &[String],
     label: &str,
     field: &FieldSpec,
     variants: &[VariantSpec],
     secret: bool,
-    prompter: &mut dyn Prompter,
-    cwd: &Path,
-    validate_field: &mut FieldValidator<'_>,
+    session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
     // Only prompt unit-only enums interactively; complex payload enums stay config/CLI.
     if variants.is_empty() || variants.iter().any(|v| v.payload.is_some()) {
@@ -1058,13 +1019,20 @@ fn prompt_enum(
         .unwrap_or_default();
     let prompt = format!("{label} ({}){def}: ", choices.join(", "));
     loop {
-        let raw = read_line_or_cancel(prompter, &prompt, secret)?;
+        let raw = read_line_or_cancel(session.prompter, &prompt, secret)?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             if !field.required {
                 return Ok(None);
             }
-            prompter.report_error("a value is required");
+            session.prompter.report_error("a value is required");
+            continue;
+        }
+        if secret && trimmed == session.redacted {
+            session.prompter.report_error(&format!(
+                "secret value cannot be the redaction placeholder `{}`",
+                session.redacted
+            ));
             continue;
         }
         let chosen = if let Ok(num) = trimmed.parse::<usize>()
@@ -1079,7 +1047,7 @@ fn prompt_enum(
         };
         let Some(name) = chosen else {
             if secret {
-                prompter.report_error(&format!(
+                session.prompter.report_error(&format!(
                     "invalid choice; pick 1..={} or one of: {}",
                     variants.len(),
                     variants
@@ -1089,7 +1057,7 @@ fn prompt_enum(
                         .join(", ")
                 ));
             } else {
-                prompter.report_error(&format!(
+                session.prompter.report_error(&format!(
                     "invalid choice `{trimmed}`; pick 1..={} or one of: {}",
                     variants.len(),
                     variants
@@ -1102,31 +1070,28 @@ fn prompt_enum(
             continue;
         };
         let node = Node::typed(name);
-        let entry = Entry::new(node, Origin::prompt(cwd.to_path_buf()), None);
+        let entry = Entry::new(node, Origin::prompt(session.cwd.to_path_buf()), None);
         if let Some(validator) = field.validator
             && let Err(msg) = validator(&entry)
         {
-            prompter.report_error(&msg);
+            session.prompter.report_error(&msg);
             continue;
         }
-        if let Err(msg) = validate_field(path, &entry) {
-            prompter.report_error(&msg);
+        if let Err(msg) = (session.validate_field)(path, &entry) {
+            session.prompter.report_error(&msg);
             continue;
         }
         return Ok(Some(entry.node));
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prompt_list(
     path: &[String],
     label: &str,
     field: &FieldSpec,
     elem_ty: &TypeSpec,
     secret: bool,
-    prompter: &mut dyn Prompter,
-    cwd: &Path,
-    validate_field: &mut FieldValidator<'_>,
+    session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
     if matches!(
         elem_ty.unwrap_wrappers(),
@@ -1145,13 +1110,15 @@ fn prompt_list(
     };
     let prompt = format!("{label}{hint}: ");
     loop {
-        let raw = read_line_or_cancel(prompter, &prompt, secret)?;
+        let raw = read_line_or_cancel(session.prompter, &prompt, secret)?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             if !field.required && !field.constraints.contains(&Constraint::NonEmpty) {
                 return Ok(None);
             }
-            prompter.report_error("at least one item is required");
+            session
+                .prompter
+                .report_error("at least one item is required");
             continue;
         }
         let parts: Vec<&str> = trimmed
@@ -1160,10 +1127,17 @@ fn prompt_list(
             .filter(|s| !s.is_empty())
             .collect();
         if parts.is_empty() && field.constraints.contains(&Constraint::NonEmpty) {
-            prompter.report_error("value must not be empty");
+            session.prompter.report_error("value must not be empty");
             continue;
         }
-        let origin = Origin::prompt(cwd.to_path_buf());
+        if secret && parts.contains(&session.redacted) {
+            session.prompter.report_error(&format!(
+                "secret value cannot be the redaction placeholder `{}`",
+                session.redacted
+            ));
+            continue;
+        }
+        let origin = Origin::prompt(session.cwd.to_path_buf());
         let entries: Vec<Entry> = parts
             .iter()
             .map(|p| Entry::new(Node::typed(*p), origin.clone(), None))
@@ -1172,11 +1146,11 @@ fn prompt_list(
         let list_entry = Entry::new(node, origin, None);
         if let Some(validator) = field.validator {
             if let Err(msg) = validator(&list_entry) {
-                prompter.report_error(&msg);
+                session.prompter.report_error(&msg);
                 continue;
             }
-            if let Err(msg) = validate_field(path, &list_entry) {
-                prompter.report_error(&msg);
+            if let Err(msg) = (session.validate_field)(path, &list_entry) {
+                session.prompter.report_error(&msg);
                 continue;
             }
             return Ok(Some(list_entry.node));
@@ -1189,27 +1163,24 @@ fn prompt_list(
             }
         }
         if let Some(msg) = invalid {
-            prompter.report_error(&msg);
+            session.prompter.report_error(&msg);
             continue;
         }
-        if let Err(msg) = validate_field(path, &list_entry) {
-            prompter.report_error(&msg);
+        if let Err(msg) = (session.validate_field)(path, &list_entry) {
+            session.prompter.report_error(&msg);
             continue;
         }
         return Ok(Some(list_entry.node));
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prompt_scalar(
     path: &[String],
     label: &str,
     field: &FieldSpec,
     ty: &TypeSpec,
     secret: bool,
-    prompter: &mut dyn Prompter,
-    cwd: &Path,
-    validate_field: &mut FieldValidator<'_>,
+    session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
     let suffix = match field.default_display {
         Some(_) if secret => " [default set]".to_owned(),
@@ -1222,34 +1193,41 @@ fn prompt_scalar(
     };
     let prompt = format!("{label}{suffix}: ");
     loop {
-        let raw = read_line_or_cancel(prompter, &prompt, secret)?;
+        let raw = read_line_or_cancel(session.prompter, &prompt, secret)?;
         let trimmed = if secret { raw.as_str() } else { raw.trim() };
         if trimmed.is_empty() {
             if !field.required {
                 return Ok(None);
             }
-            prompter.report_error("a value is required");
+            session.prompter.report_error("a value is required");
+            continue;
+        }
+        if secret && trimmed == session.redacted {
+            session.prompter.report_error(&format!(
+                "secret value cannot be the redaction placeholder `{}`",
+                session.redacted
+            ));
             continue;
         }
         let node = Node::typed(trimmed);
-        let entry = Entry::new(node, Origin::prompt(cwd.to_path_buf()), None);
+        let entry = Entry::new(node, Origin::prompt(session.cwd.to_path_buf()), None);
         if let Some(validator) = field.validator {
             if let Err(msg) = validator(&entry) {
-                prompter.report_error(&msg);
+                session.prompter.report_error(&msg);
                 continue;
             }
-            if let Err(msg) = validate_field(path, &entry) {
-                prompter.report_error(&msg);
+            if let Err(msg) = (session.validate_field)(path, &entry) {
+                session.prompter.report_error(&msg);
                 continue;
             }
             return Ok(Some(entry.node));
         }
         if let Err(msg) = validate_scalar_text(trimmed, ty, field.constraints, secret) {
-            prompter.report_error(&msg);
+            session.prompter.report_error(&msg);
             continue;
         }
-        if let Err(msg) = validate_field(path, &entry) {
-            prompter.report_error(&msg);
+        if let Err(msg) = (session.validate_field)(path, &entry) {
+            session.prompter.report_error(&msg);
             continue;
         }
         return Ok(Some(entry.node));

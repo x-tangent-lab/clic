@@ -97,6 +97,7 @@ def command(
     interactive: bool = False,
     overrides: str = "flag",
     meta: Meta | None = None,
+    redacted: str | None = None,
 ) -> Callable[[C], C]:
     """Marks a dataclass as a `clic` root command and attaches `.parse()`,
     `.parse_details()`, `.parse_from()`, and `.validate()`."""
@@ -126,6 +127,7 @@ def command(
             interactive=interactive,
             overrides=overrides,
             meta=meta,
+            redacted=redacted,
             localns=caller_locals,
         )
 

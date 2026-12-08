@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use clic::__private::cli::{MetaAction, apply_cli_ops, parse_args};
 use clic::__private::env::parse_env;
 use clic::__private::schema::{
-    CommandSpec, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig, OverrideSyntax,
-    PromptMode, SourceRule, SubcommandSpec, TypeSpec,
+    CommandSpec, DEFAULT_REDACTED, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig,
+    OverrideSyntax, PromptMode, SourceRule, SubcommandSpec, TypeSpec,
 };
 use clic::tree::{Entry, Node, Origin, Scalar, Table, lay};
 use clic::value::ReadCtx;
@@ -320,6 +320,7 @@ const SPEC: CommandSpec = CommandSpec {
         no_interactive: Some("no-interactive"),
         ..MetaConfig::DEFAULT
     },
+    redacted: DEFAULT_REDACTED,
     no_cli: false,
     no_config: false,
     no_env: false,

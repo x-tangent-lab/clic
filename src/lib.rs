@@ -105,6 +105,11 @@ use std::path::PathBuf;
 ///   (defaults to `name`).
 /// - `interactive` — Prompts on a terminal for missing required fields (still
 ///   gated on TTY, `CI`, and `--no-interactive`).
+/// - `redacted = "<redacted>"` — Non-empty placeholder string used to redact
+///   [`Secret<T>`] values in `--help`, `--print-default-config`, and
+///   `--print-config` (defaults to `"<redacted>"`). Loading a secret value
+///   equal to this marker from any source is rejected with
+///   [`ErrorKind::Validation`] (or re-prompted interactively).
 /// - `overrides = "flag" | "bare" | "both"` — Controls how user fields are
 ///   passed on the CLI: POSIX `--flag` / `--a.b=v` (`"flag"`, default), bare
 ///   `key=value` / `a.b=value` with `--...` reserved strictly for built-in
@@ -502,6 +507,20 @@ use std::path::PathBuf;
 /// struct Bad {
 ///     #[clic(default = Inner { port: 9000 })]
 ///     inner: Inner,
+/// }
+/// ```
+///
+/// `#[clic(redacted = "")]` is rejected at compile time because an empty
+/// redaction placeholder would collide with blank inputs:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// #[clic(redacted = "")]
+/// struct Bad {
+///     #[clic(default = "ok")]
+///     name: String,
 /// }
 /// ```
 #[cfg(feature = "derive")]

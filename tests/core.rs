@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use clic::__private::schema::{
-    CommandSpec, Constraint, Discover, EnvBinding, EnvPrefix, FieldSpec, MetaConfig,
-    OverrideSyntax, PromptMode, RemapSegment, RemapSpec, SourceRule, SubcommandSpec, TypeSpec,
-    assert_valid_spec, validate_command_spec,
+    CommandSpec, Constraint, DEFAULT_REDACTED, Discover, EnvBinding, EnvPrefix, FieldSpec,
+    MetaConfig, OverrideSyntax, PromptMode, RemapSegment, RemapSpec, SourceRule, SubcommandSpec,
+    TypeSpec, assert_valid_spec, validate_command_spec,
 };
 use clic::tree::{
     Entry, Node, Origin, Scalar, Table, format_path, lay, parse_key_path, set_at, unset_at,
@@ -349,6 +349,7 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         interactive: false,
         overrides: OverrideSyntax::Flag,
         meta: full_meta,
+        redacted: DEFAULT_REDACTED,
         no_cli: false,
         no_config: false,
         no_env: false,
@@ -584,6 +585,48 @@ fn value_readers_enforce_types_collect_all_errors_and_preserve_non_utf8_paths() 
             .contains("secret value cannot be passed via CLI"),
         "{err}"
     );
+
+    // Secrets reject the active redaction placeholder, and custom markers avoid conflicts.
+    let mut ctx = ReadCtx::new();
+    ctx.push("token");
+    assert!(
+        Secret::<String>::read(
+            &Entry::new(
+                Node::Scalar(Scalar::String("<redacted>".into())),
+                file.clone(),
+                Some(0)
+            ),
+            &mut ctx
+        )
+        .is_none()
+    );
+    ctx.pop();
+    let err = ctx.finish().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
+    assert!(err.to_string().contains("<redacted>"), "{err}");
+
+    let mut ctx = ReadCtx::new().with_redacted_marker("__MASK__");
+    ctx.push("token");
+    assert_eq!(
+        Secret::<String>::read(
+            &Entry::new(Node::typed("<redacted>"), env.clone(), None),
+            &mut ctx
+        )
+        .unwrap()
+        .into_inner(),
+        "<redacted>"
+    );
+    assert!(
+        Secret::<u16>::read(
+            &Entry::new(Node::typed("__MASK__"), env.clone(), None),
+            &mut ctx
+        )
+        .is_none()
+    );
+    ctx.pop();
+    let err = ctx.finish().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Validation);
+    assert!(err.to_string().contains("__MASK__"), "{err}");
 
     // Multi-error collection, strict shape rules, malformed inline TOML, and constraints.
     let mut ctx = ReadCtx::new();
@@ -847,6 +890,7 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
         interactive: false,
         overrides: OverrideSyntax::Flag,
         meta: MetaConfig::DEFAULT,
+        redacted: DEFAULT_REDACTED,
         no_cli: false,
         no_config: false,
         no_env: false,
@@ -1073,6 +1117,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
         interactive: false,
         overrides: OverrideSyntax::Flag,
         meta: MetaConfig::DEFAULT,
+        redacted: DEFAULT_REDACTED,
         no_cli: false,
         no_config: false,
         no_env: false,
@@ -1540,6 +1585,22 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     short: None,
                     exclusive: false,
                 }],
+                ..base
+            },
+        ),
+        (
+            "invalid empty redacted marker",
+            false,
+            CommandSpec {
+                redacted: "",
+                ..base
+            },
+        ),
+        (
+            "valid custom redacted marker",
+            true,
+            CommandSpec {
+                redacted: "***",
                 ..base
             },
         ),

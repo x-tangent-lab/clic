@@ -235,6 +235,8 @@ def _build_command_schema[
     parts.append('"interactive":' + ("true" if cmd.interactive else "false"))
     parts.append('"overrides":' + json_quote(cmd.overrides))
     parts.append('"meta":' + cmd.meta.to_json())
+    if cmd.redacted:
+        parts.append('"redacted":' + json_quote(cmd.redacted.value()))
     parts.append('"fields":[' + _join(fields, ",") + "]")
     parts.append('"subcommands":' + subs_json)
     parts.append('"subcommand_required":' + ("true" if sub_req else "false"))
