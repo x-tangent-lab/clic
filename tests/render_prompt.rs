@@ -1853,3 +1853,108 @@ fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
         log_guard.prompts
     );
 }
+
+#[cfg(all(feature = "toml", feature = "json"))]
+#[test]
+fn print_config_sanitizes_control_chars_and_handles_extreme_and_non_finite_floats() {
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "reload-edge")]
+    struct EdgeApp {
+        #[clic(default = "ok")]
+        text: String,
+        #[clic(default = 0.0)]
+        val: f64,
+    }
+
+    let dir = temp_dir("print-edge");
+
+    // 1. Control characters in CLI values (including NUL-free ESC, BEL, BS, DEL, CR, LF)
+    //    must produce valid TOML comments and reload identically.
+    let weird = "line1\x07\x08\x1b[31m\x7f\r\nline2\tok";
+    let flag = format!("--text={weird}");
+    let Outcome::Exit { stdout, .. } = EdgeApp::parse_from(
+        [flag.as_str(), "--print-config", "toml"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected print-config exit");
+    };
+    let toml_file = dir.join("ctrl.toml");
+    fs::write(&toml_file, &stdout).unwrap();
+    let Outcome::Run(reloaded) = EdgeApp::parse_from(
+        ["-c", toml_file.to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(reloaded.value.text, weird);
+
+    // 2. Extreme finite floats (including 1e300, f64::MAX, f64::MIN_POSITIVE) round-trip
+    //    through both JSON and TOML `--print-config`.
+    for raw in [
+        "1e300",
+        "-1e300",
+        "1.7976931348623157e308",
+        "2.2250738585072014e-308",
+        "0.0",
+    ] {
+        let expected: f64 = raw.parse().unwrap();
+        for (fmt, ext) in [("json", "json"), ("toml", "toml")] {
+            let Outcome::Exit { stdout, .. } = EdgeApp::parse_from(
+                ["--val", raw, "--print-config", fmt],
+                Vec::<(&str, &str)>::new(),
+            )
+            .unwrap() else {
+                panic!("expected print-config exit");
+            };
+            let file = dir.join(format!("float-{fmt}.{ext}"));
+            fs::write(&file, &stdout).unwrap();
+            let Outcome::Run(reloaded) =
+                EdgeApp::parse_from(["-c", file.to_str().unwrap()], Vec::<(&str, &str)>::new())
+                    .unwrap()
+            else {
+                panic!("expected Run");
+            };
+            assert_eq!(reloaded.value.val, expected, "{raw} via {fmt}:\n{stdout}");
+        }
+    }
+
+    // 3. Non-finite floats (`inf`, `-inf`, `NaN`) round-trip through TOML, and fail
+    //    explicitly with `ErrorKind::Operation` when rendered as JSON (never `null`).
+    for raw in ["inf", "-inf", "NaN"] {
+        let Outcome::Exit { stdout, .. } = EdgeApp::parse_from(
+            ["--val", raw, "--print-config", "toml"],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected TOML print-config exit");
+        };
+        let toml_path = dir.join("nonfinite.toml");
+        fs::write(&toml_path, &stdout).unwrap();
+        let Outcome::Run(reloaded) = EdgeApp::parse_from(
+            ["-c", toml_path.to_str().unwrap()],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        if raw == "NaN" {
+            assert!(reloaded.value.val.is_nan(), "{stdout}");
+        } else if raw == "inf" {
+            assert!(reloaded.value.val.is_infinite() && reloaded.value.val.is_sign_positive());
+        } else {
+            assert!(reloaded.value.val.is_infinite() && reloaded.value.val.is_sign_negative());
+        }
+
+        let err = EdgeApp::parse_from(
+            ["--val", raw, "--print-config", "json"],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Operation, "{raw}: {err}");
+        assert!(err.to_string().contains("non-finite"), "{err}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

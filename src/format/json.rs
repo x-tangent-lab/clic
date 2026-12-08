@@ -377,7 +377,13 @@ impl<'a> Parser<'a> {
         } else if let Ok(v) = raw.parse::<u128>() {
             Ok(Scalar::Uint(v))
         } else {
-            Err(self.syntax_at(start, format!("integer `{raw}` overflowed")))
+            let parsed = raw
+                .parse::<f64>()
+                .map_err(|_| self.syntax_at(start, format!("number `{raw}` overflowed")))?;
+            if !parsed.is_finite() {
+                return Err(self.syntax_at(start, format!("number `{raw}` overflowed")));
+            }
+            Ok(Scalar::Float(parsed))
         }
     }
 }

@@ -193,16 +193,26 @@ impl Origin {
     }
 }
 
-fn sanitize_comment(raw: &str) -> String {
-    if !raw.contains(['\n', '\r']) {
+/// Replaces control characters forbidden in TOML comments (`U+0000..=U+0008`,
+/// `U+000A..=U+001F`, `U+007F`) so rendered comment lines stay valid single-line
+/// TOML comments.
+pub(crate) fn sanitize_comment(raw: &str) -> String {
+    let is_forbidden =
+        |c: char| matches!(c, '\u{0000}'..='\u{0008}' | '\u{000A}'..='\u{001F}' | '\u{007F}');
+    if !raw.chars().any(is_forbidden) {
         return raw.to_owned();
     }
-    raw.chars()
-        .map(|c| match c {
-            '\n' | '\r' => ' ',
-            other => other,
-        })
-        .collect()
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\n' | '\r' => out.push(' '),
+            c if is_forbidden(c) => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// One value in the merged tree together with its origin and optional byte offset.
