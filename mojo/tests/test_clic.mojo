@@ -823,6 +823,21 @@ def test_process_entrypoint_and_readme_example() raises:
         assert_true(bad_out.startswith("2:"))
         assert_true("did you mean `--port`" in bad_out)
 
+        # Planting `target/release/libclic_ffi.*` in CWD must NOT be loaded.
+        var planted_dir = tmp / "target" / "release"
+        makedirs(planted_dir, exist_ok=True)
+        (planted_dir / "libclic_ffi.so").write_text("dummy")
+        (planted_dir / "libclic_ffi.dylib").write_text("dummy")
+        var no_cwd = sh_run(
+            "out=$(cd '"
+            + String(tmp)
+            + "' && env -u CLIC_FFI_LIB '"
+            + String(bin)
+            + '\' -p 9000 2>&1); rc=$?; echo "$rc:$out"'
+        )
+        assert_true(not no_cwd.startswith("0:"))
+        assert_true("could not find `libclic_ffi`" in no_cwd)
+
         # Execute both examples directly from `mojo/README.md`.
         var readme = OsPath("mojo/README.md").read_text()
         var marker = String("```mojo\n")

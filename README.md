@@ -439,7 +439,7 @@ assert!(Proxy::parse_from(["--forwards.web.to", "bad"], Vec::<(&str, &str)>::new
 
 ## Language Bindings
 
-The workspace includes a zero-dependency C-ABI bridge (`ffi/` → `clic-ffi`) and native single-struct bindings with full feature parity. Build the shared library with `cargo build -p clic-ffi` (add `--all-features` for YAML); both bindings locate `libclic_ffi` via the `CLIC_FFI_LIB` environment variable or a checkout's `target/` directory:
+The workspace includes a zero-dependency C-ABI bridge (`ffi/` → `clic-ffi`) and native single-struct bindings. Building a Python wheel (`uv build --wheel python` / `pip install ./python`) compiles and bundles `libclic_ffi` beside the package automatically; both bindings only load `libclic_ffi` from `CLIC_FFI_LIB` or beside their own package directory (never from the working directory or parent `target/` directories):
 
 - **Python** (`@clic.command` dataclasses): see [`python/README.md`](python/README.md)
 - **Mojo** (compile-time reflected structs): see [`mojo/README.md`](mojo/README.md)

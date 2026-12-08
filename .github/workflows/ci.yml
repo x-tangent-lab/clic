@@ -72,10 +72,14 @@ jobs:
       - name: Build clic-ffi and run Python and Mojo tests
         run: |
           cargo build -p clic-ffi --locked --all-features
-          PYTHONPATH="$PWD/python/src" uv run --project python --frozen pytest -v python/tests
+          CLIC_FFI_LIB="$PWD/target/debug/libclic_ffi.so" PYTHONPATH="$PWD/python/src" uv run --project python --frozen pytest -v python/tests
+          uv build --wheel --out-dir /tmp/clic-wheels python
+          uv venv /tmp/clic-wheel-venv
+          uv pip install --python /tmp/clic-wheel-venv/bin/python /tmp/clic-wheels/clic-*.whl
+          (cd /tmp && env -u CLIC_FFI_LIB /tmp/clic-wheel-venv/bin/python -c "from dataclasses import dataclass; import clic; C = clic.command(name='w')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '9']).value.n == 9")
           uv venv /tmp/clic-mojo-venv
           uv pip install --python /tmp/clic-mojo-venv/bin/python mojo-compiler==1.2.0
-          PATH="/tmp/clic-mojo-venv/bin:$PATH" mojo -I mojo mojo/tests/test_clic.mojo
+          CLIC_FFI_LIB="$PWD/target/debug/libclic_ffi.so" PATH="/tmp/clic-mojo-venv/bin:$PATH" mojo -I mojo mojo/tests/test_clic.mojo
 
   macos:
     name: macOS
