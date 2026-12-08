@@ -180,6 +180,7 @@ pub enum ScopeItem {
         kind: PackKind,
         source: SourceRule,
         opt_in_config: bool,
+        default_value: Option<String>,
     },
 }
 
@@ -462,35 +463,59 @@ fn parse_scope(
                     || source == SourceRule::ConfigOnly;
                 let opt_in_env = parse_opt_in(ftable, "env_opt_in", "opt_in_env")?
                     || source == SourceRule::EnvOnly;
-                let (base_fields, kind) = match pack_name {
-                    "verbosity" => (Verbosity::FIELDS, PackKind::Verbosity),
-                    "color" => (Color::FIELDS, PackKind::Color),
-                    "format" => (Format::FIELDS, PackKind::Format),
+                let field_default_no_cli = opt_bool(ftable, "default_no_cli")?.unwrap_or(false);
+                let field_default_no_config =
+                    opt_bool(ftable, "default_no_config")?.unwrap_or(false);
+                let field_default_no_env = opt_bool(ftable, "default_no_env")?.unwrap_or(false);
+                let (base_fields, kind, primary_key) = match pack_name {
+                    "verbosity" => (Verbosity::FIELDS, PackKind::Verbosity, "verbosity"),
+                    "color" => (Color::FIELDS, PackKind::Color, "color"),
+                    "format" => (Format::FIELDS, PackKind::Format, "format"),
                     other => {
                         return Err(schema_err(format!(
                             "unknown pack `{other}` (expected `verbosity`, `color`, or `format`)"
                         )));
                     }
                 };
+                let default_value = match ftable.get("default_value") {
+                    None
+                    | Some(Entry {
+                        node: Node::Scalar(Scalar::Null),
+                        ..
+                    }) => None,
+                    Some(entry) => {
+                        let raw = node_to_json(&entry.node);
+                        validate_pack_default(&field_name, kind, &raw)?;
+                        match raw {
+                            JsonVal::String(s) => Some(s),
+                            _ => unreachable!(),
+                        }
+                    }
+                };
                 for &base in base_fields {
                     let mut f = base;
+                    if f.name == primary_key
+                        && let Some(ref def) = default_value
+                    {
+                        f.default_display = Some(arena.alloc_str(def));
+                    }
                     f.source = f.source.intersect(source);
                     if !f.source.allows(SourceKind::Env) {
                         f.env = EnvBinding::Disabled;
                     }
                     if opt_in_cli && f.source.allows(SourceKind::Cli) {
                         f.opt_in_cli = true;
-                    } else if scope_no_cli && !f.opt_in_cli {
+                    } else if (scope_no_cli || field_default_no_cli) && !f.opt_in_cli {
                         f.default_no_cli = true;
                     }
                     if opt_in_config && f.source.allows(SourceKind::File) {
                         f.opt_in_config = true;
-                    } else if scope_no_config && !f.opt_in_config {
+                    } else if (scope_no_config || field_default_no_config) && !f.opt_in_config {
                         f.default_no_config = true;
                     }
                     if opt_in_env && f.source.allows(SourceKind::Env) {
                         f.opt_in_env = true;
-                    } else if scope_no_env && !f.opt_in_env {
+                    } else if (scope_no_env || field_default_no_env) && !f.opt_in_env {
                         f.default_no_env = true;
                     }
                     field_specs.push(f);
@@ -500,6 +525,7 @@ fn parse_scope(
                     kind,
                     source,
                     opt_in_config,
+                    default_value,
                 });
             } else {
                 let (plan, spec) =
@@ -603,10 +629,12 @@ fn parse_field(
     let countable = opt_bool(table, "countable")?.unwrap_or(false);
     let has_default = opt_bool(table, "has_default")?.unwrap_or(false);
     let default_value = if has_default {
-        table
+        let val = table
             .get("default_value")
             .map(|e| node_to_json(&e.node))
-            .or(Some(JsonVal::Null))
+            .unwrap_or(JsonVal::Null);
+        validate_json_default(name, &ty, &val)?;
+        Some(val)
     } else {
         None
     };
@@ -651,9 +679,12 @@ fn parse_field(
         parse_opt_in(table, "config", "opt_in_config")? || source == SourceRule::ConfigOnly;
     let opt_in_env =
         parse_opt_in(table, "env_opt_in", "opt_in_env")? || source == SourceRule::EnvOnly;
-    let default_no_cli = scope_no_cli && !opt_in_cli;
-    let default_no_config = scope_no_config && !opt_in_config;
-    let default_no_env = scope_no_env && !opt_in_env;
+    let field_default_no_cli = opt_bool(table, "default_no_cli")?.unwrap_or(false);
+    let field_default_no_config = opt_bool(table, "default_no_config")?.unwrap_or(false);
+    let field_default_no_env = opt_bool(table, "default_no_env")?.unwrap_or(false);
+    let default_no_cli = (scope_no_cli || field_default_no_cli) && !opt_in_cli;
+    let default_no_config = (scope_no_config || field_default_no_config) && !opt_in_config;
+    let default_no_env = (scope_no_env || field_default_no_env) && !opt_in_env;
     let has_config_descendant = type_has_config_opt_in(&type_spec);
 
     let spec = FieldSpec {
@@ -1408,6 +1439,216 @@ fn req_f64(table: &Table, key: &str) -> Result<f64, Error> {
             "expected finite number for `{key}`, found {}",
             other.type_name()
         ))),
+    }
+}
+
+fn validate_pack_default(field_name: &str, kind: PackKind, val: &JsonVal) -> Result<(), Error> {
+    let variants = match kind {
+        PackKind::Verbosity => LogLevel::VARIANTS,
+        PackKind::Color => Color::VARIANTS,
+        PackKind::Format => Format::VARIANTS,
+    };
+    match val {
+        JsonVal::String(s) if variants.iter().any(|v| v.name == s) => Ok(()),
+        _ => Err(schema_err(format!(
+            "invalid default value for pack field `{field_name}`"
+        ))),
+    }
+}
+
+fn validate_int_default(field_name: &str, kind: IntKind, val: &JsonVal) -> Result<(), Error> {
+    let fits = match val {
+        JsonVal::Int(v) => match kind {
+            IntKind::I8 => i8::try_from(*v).is_ok(),
+            IntKind::I16 => i16::try_from(*v).is_ok(),
+            IntKind::I32 => i32::try_from(*v).is_ok(),
+            IntKind::I64 => i64::try_from(*v).is_ok(),
+            IntKind::I128 => true,
+            IntKind::Isize => isize::try_from(*v).is_ok(),
+            IntKind::U8 => u8::try_from(*v).is_ok(),
+            IntKind::U16 => u16::try_from(*v).is_ok(),
+            IntKind::U32 => u32::try_from(*v).is_ok(),
+            IntKind::U64 => u64::try_from(*v).is_ok(),
+            IntKind::U128 => u128::try_from(*v).is_ok(),
+            IntKind::Usize => usize::try_from(*v).is_ok(),
+        },
+        JsonVal::Uint(v) => match kind {
+            IntKind::I8 => i8::try_from(*v).is_ok(),
+            IntKind::I16 => i16::try_from(*v).is_ok(),
+            IntKind::I32 => i32::try_from(*v).is_ok(),
+            IntKind::I64 => i64::try_from(*v).is_ok(),
+            IntKind::I128 => i128::try_from(*v).is_ok(),
+            IntKind::Isize => isize::try_from(*v).is_ok(),
+            IntKind::U8 => u8::try_from(*v).is_ok(),
+            IntKind::U16 => u16::try_from(*v).is_ok(),
+            IntKind::U32 => u32::try_from(*v).is_ok(),
+            IntKind::U64 => u64::try_from(*v).is_ok(),
+            IntKind::U128 => true,
+            IntKind::Usize => usize::try_from(*v).is_ok(),
+        },
+        _ => false,
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(schema_err(format!(
+            "invalid default value for `{field_name}`: expected {}",
+            kind.label()
+        )))
+    }
+}
+
+fn validate_json_default(field_name: &str, ty: &TypePlan, val: &JsonVal) -> Result<(), Error> {
+    match ty {
+        TypePlan::Optional(inner) => {
+            if matches!(val, JsonVal::Null) {
+                Ok(())
+            } else {
+                validate_json_default(field_name, inner, val)
+            }
+        }
+        TypePlan::Secret(inner) => validate_json_default(field_name, inner, val),
+        TypePlan::Bool => match val {
+            JsonVal::Bool(_) => Ok(()),
+            _ => Err(schema_err(format!(
+                "invalid default value for `{field_name}`: expected bool"
+            ))),
+        },
+        TypePlan::Int(kind) => validate_int_default(field_name, *kind, val),
+        TypePlan::Float(_) => match val {
+            JsonVal::Float(v) if v.is_finite() => Ok(()),
+            JsonVal::Int(_) | JsonVal::Uint(_) => Ok(()),
+            _ => Err(schema_err(format!(
+                "invalid default value for `{field_name}`: expected finite number"
+            ))),
+        },
+        TypePlan::Char => match val {
+            JsonVal::String(s) if s.chars().count() == 1 => Ok(()),
+            _ => Err(schema_err(format!(
+                "invalid default value for `{field_name}`: expected single-character string"
+            ))),
+        },
+        TypePlan::String | TypePlan::Path => match val {
+            JsonVal::String(_) => Ok(()),
+            _ => Err(schema_err(format!(
+                "invalid default value for `{field_name}`: expected string"
+            ))),
+        },
+        TypePlan::Written => match val {
+            JsonVal::String(_) => Ok(()),
+            JsonVal::Object(entries) => {
+                let has_text = entries
+                    .iter()
+                    .any(|(k, v)| k == "text" && matches!(v, JsonVal::String(_)));
+                let valid_folder = entries
+                    .iter()
+                    .all(|(k, v)| k != "folder" || matches!(v, JsonVal::Null | JsonVal::String(_)));
+                if has_text && valid_folder {
+                    Ok(())
+                } else {
+                    Err(schema_err(format!(
+                        "invalid default value for `{field_name}`: expected written string or {{text, folder}}"
+                    )))
+                }
+            }
+            _ => Err(schema_err(format!(
+                "invalid default value for `{field_name}`: expected written value"
+            ))),
+        },
+        TypePlan::Verbosity => validate_pack_default(field_name, PackKind::Verbosity, val),
+        TypePlan::Color => validate_pack_default(field_name, PackKind::Color, val),
+        TypePlan::Format => validate_pack_default(field_name, PackKind::Format, val),
+        TypePlan::List(inner) => match val {
+            JsonVal::Array(items) => {
+                for item in items {
+                    validate_json_default(field_name, inner, item)?;
+                }
+                Ok(())
+            }
+            _ => Err(schema_err(format!(
+                "invalid default value for `{field_name}`: expected array"
+            ))),
+        },
+        TypePlan::Map(inner) => match val {
+            JsonVal::Object(entries) => {
+                for (_, item) in entries {
+                    validate_json_default(field_name, inner, item)?;
+                }
+                Ok(())
+            }
+            _ => Err(schema_err(format!(
+                "invalid default value for `{field_name}`: expected object"
+            ))),
+        },
+        TypePlan::Tuple(elems) => match val {
+            JsonVal::Array(items) if items.len() == elems.len() => {
+                for (elem_ty, item) in elems.iter().zip(items.iter()) {
+                    validate_json_default(field_name, elem_ty, item)?;
+                }
+                Ok(())
+            }
+            _ => Err(schema_err(format!(
+                "invalid default value for `{field_name}`: expected tuple of length {}",
+                elems.len()
+            ))),
+        },
+        TypePlan::Enum { variants, .. } => match val {
+            JsonVal::String(s) => {
+                if variants.iter().any(|v| v.name == s && v.payload.is_none()) {
+                    Ok(())
+                } else {
+                    Err(schema_err(format!(
+                        "invalid default value `{s}` for enum field `{field_name}`"
+                    )))
+                }
+            }
+            JsonVal::Object(entries) => {
+                let vname = entries.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                    ("variant", JsonVal::String(s)) => Some(s.as_str()),
+                    _ => None,
+                });
+                let vval = entries
+                    .iter()
+                    .find_map(|(k, v)| (k == "value").then_some(v));
+                if let (Some(name), Some(payload_val)) = (vname, vval)
+                    && let Some(variant) = variants.iter().find(|v| v.name == name)
+                    && let Some(ref payload_ty) = variant.payload
+                {
+                    return validate_json_default(field_name, payload_ty, payload_val);
+                }
+                Err(schema_err(format!(
+                    "invalid default value for enum field `{field_name}`"
+                )))
+            }
+            _ => Err(schema_err(format!(
+                "invalid default value for enum field `{field_name}`"
+            ))),
+        },
+        TypePlan::Struct(scope) => match val {
+            JsonVal::Object(entries) => {
+                for (k, v) in entries {
+                    for item in &scope.items {
+                        match item {
+                            ScopeItem::Field(f) if f.name == k => {
+                                validate_json_default(k, &f.ty, v)?;
+                            }
+                            ScopeItem::Pack {
+                                field_name: pname,
+                                kind,
+                                ..
+                            } if pname == k => {
+                                validate_pack_default(pname, *kind, v)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(schema_err(format!(
+                "invalid default value for struct field `{field_name}`: expected object"
+            ))),
+        },
     }
 }
 

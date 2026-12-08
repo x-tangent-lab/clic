@@ -789,4 +789,56 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
     assert_eq!(str_field(&resp, "status"), "error");
     assert_eq!(str_field(&resp, "kind"), "validation");
     assert!(str_field(&resp, "message").contains("no response"), "{out}");
+
+    // 4. Custom pack defaults, per-field `default_no_cli`, and strict default type checks.
+    let pack_def_resp = parse_json(&run_json(
+        r#"{
+            "schema": {
+                "name": "packdef",
+                "fields": [
+                    { "name": "verbosity", "pack": "verbosity", "default_value": "debug" },
+                    { "name": "color", "pack": "color", "default_value": "always" },
+                    { "name": "fmt", "pack": "format", "default_value": "json" },
+                    { "name": "hidden_cli", "type": { "kind": "string" }, "has_default": true, "default_value": "ok", "default_no_cli": true }
+                ]
+            },
+            "args": [],
+            "env": []
+        }"#,
+    ));
+    assert_eq!(str_field(&pack_def_resp, "status"), "run");
+    let Node::Table(pvals) = &pack_def_resp["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(str_field(pvals, "verbosity"), "debug");
+    assert_eq!(str_field(pvals, "color"), "always");
+    assert_eq!(str_field(pvals, "fmt"), "json");
+    assert_eq!(str_field(pvals, "hidden_cli"), "ok");
+
+    let no_cli_err = parse_json(&run_json(
+        r#"{
+            "schema": {
+                "name": "packdef",
+                "fields": [
+                    { "name": "hidden_cli", "type": { "kind": "string" }, "has_default": true, "default_value": "ok", "default_no_cli": true }
+                ]
+            },
+            "args": ["--hidden-cli", "nope"],
+            "env": []
+        }"#,
+    ));
+    assert_eq!(str_field(&no_cli_err, "status"), "error");
+    assert_eq!(str_field(&no_cli_err, "kind"), "usage");
+
+    for bad_def in [
+        r#"{ "name": "p", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": "8080" }"#,
+        r#"{ "name": "p", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": 70000 }"#,
+        r#"{ "name": "s", "type": { "kind": "string" }, "has_default": true, "default_value": null }"#,
+    ] {
+        let err = parse_json(&run_json(&format!(
+            r#"{{ "schema": {{ "name": "baddef", "fields": [{bad_def}] }}, "args": [], "env": [] }}"#
+        )));
+        assert_eq!(str_field(&err, "status"), "error", "{bad_def}");
+        assert_eq!(str_field(&err, "kind"), "usage", "{bad_def}");
+    }
 }
