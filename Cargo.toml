@@ -9,7 +9,7 @@ description = "Unified CLI, environment variable, multi-format config file, and 
 members = [".", "derive", "ffi"]
 
 [workspace.package]
-version = "2.0.0"
+version = "2.0.1"
 
 [workspace.dependencies]
 clic-derive = { path = "derive" }
