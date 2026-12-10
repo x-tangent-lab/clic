@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clic"
-version = "2.0.0"
+version = "2.0.1"
 description = "Python bindings for clic: unified CLI, environment variables, config files, and interactive prompts from a single dataclass."
 requires-python = ">=3.11"
 dependencies = []
