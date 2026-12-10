@@ -378,12 +378,18 @@ fn adversarial_fuzz_cli_and_env_never_panics_or_leaks_secrets() {
     // 5,000 mutated CLI + env vectors (including deep dotted keys & non-UTF-8 env bytes).
     for case in 0..5_000usize {
         let mut argv: Vec<OsString> = Vec::new();
-        // Periodically inject secret flags in valid positions to verify CLI secret rejection never leaks.
+        // Periodically inject secret flags in valid and invalid positions (valid flag,
+        // subcommand flag, misplaced dotted flag before subcommand, mistyped flag) to
+        // verify neither secret rejection nor CLI usage errors ever leak `CANARY`.
         if case % 25 == 0 {
             argv.push(OsString::from(format!("--secret={CANARY}")));
         } else if case % 25 == 1 {
             argv.push(OsString::from("run"));
             argv.push(OsString::from(format!("--routes.web.token={CANARY}")));
+        } else if case % 25 == 2 {
+            argv.push(OsString::from(format!("--routes.web.token={CANARY}")));
+        } else if case % 25 == 3 {
+            argv.push(OsString::from(format!("--secert={CANARY}")));
         }
         let argc = rng.range(10);
         for _ in 0..argc {
