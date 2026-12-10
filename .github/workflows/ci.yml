@@ -16,72 +16,72 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CIMPLE_VERSION: v1.0.0
 
 jobs:
   check:
     name: Check
-    runs-on: ubuntu-24.04
+    # A machine of ours, which .github/runner.md describes. It has the key
+    # that fetches pinned cimple releases, and it keeps build targets and venvs
+    # across runs so only what changed is built again.
+    runs-on: self-hosted
     timeout-minutes: 15
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../clic-target
+      CIMPLE_BIN_ROOT: ${{ github.workspace }}/../clic-cimple-bin
     steps:
       - name: Fetch the repository
         uses: actions/checkout@v7
         with:
+          # Depth 2 fetches a pull request merge commit and both parents (`HEAD^1` is `base.sha`),
+          # so `git merge-base <base.sha> HEAD` succeeds without fetching full repository history.
+          fetch-depth: 2
+          # The machine outlives the run, so no access to GitHub stays on it.
           persist-credentials: false
 
-      - name: Install the toolchain that rust-toolchain.toml names
-        run: rustup toolchain install
-
-      - name: Check workspace and binding versions match
+      - name: Ensure toolchains and uv are on PATH
         run: |
-          python3 -c '
-          import tomllib
-          ws = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
-          py = tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"]
-          py_lock = next(p["version"] for p in tomllib.load(open("python/uv.lock", "rb"))["package"] if p["name"] == "clic")
-          mojo = tomllib.load(open("mojo/pyproject.toml", "rb"))["project"]["version"]
-          mojo_lock = next(p["version"] for p in tomllib.load(open("mojo/uv.lock", "rb"))["package"] if p["name"] == "clic-mojo")
-          assert ws == py == py_lock == mojo == mojo_lock, (
-              f"version mismatch: Cargo.toml={ws}, python={py}/{py_lock}, mojo={mojo}/{mojo_lock}"
-          )
-          '
+          set -eu
+          for dir in "$HOME/.cargo/bin" "$HOME/.local/bin"; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "${GITHUB_PATH}"
+            fi
+          done
+          export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+          rustup toolchain install
+          command -v uv >/dev/null
 
-      - name: Check the format
-        run: cargo fmt --check
-
-      - name: Check the lints, and refuse every warning
+      - name: Ensure pinned cimple release
         run: |
-          cargo clippy --workspace --locked --all-targets -- --deny warnings
-          cargo clippy --workspace --locked --all-features --all-targets -- --deny warnings
-          cargo clippy --workspace --locked --no-default-features --all-targets -- --deny warnings
-          cargo clippy --workspace --locked --no-default-features --features json --all-targets -- --deny warnings
-          cargo clippy --workspace --locked --no-default-features --features derive --all-targets -- --deny warnings
-          cargo clippy --workspace --locked --no-default-features --features yaml --all-targets -- --deny warnings
-          cargo clippy --workspace --locked --no-default-features --features serde --all-targets -- --deny warnings
-          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+          set -eu
+          install_dir="${CIMPLE_BIN_ROOT}/${CIMPLE_VERSION}"
+          if [ ! -x "${install_dir}/bin/cimple" ]; then
+            mkdir -p "${CIMPLE_BIN_ROOT}"
+            staging_dir="${install_dir}.tmp.$$"
+            rm -rf "${staging_dir}"
+            trap 'rm -rf "${staging_dir}"' EXIT
+            CARGO_NET_GIT_FETCH_WITH_CLI=true \
+            CARGO_TARGET_DIR="${staging_dir}/target" \
+              cargo install \
+                --git https://github.com/x-tangent-lab/cimple.git \
+                --tag "${CIMPLE_VERSION}" \
+                --locked \
+                --root "${staging_dir}"
+            rm -rf "${staging_dir}/target"
+            rm -rf "${install_dir}"
+            mv "${staging_dir}" "${install_dir}"
+            trap - EXIT
+          fi
+          echo "${install_dir}/bin" >> "${GITHUB_PATH}"
+          "${install_dir}/bin/cimple" --version
 
-      - name: Run the tests
-        run: |
-          cargo test --workspace --locked
-          cargo test --workspace --locked --all-features
-          cargo test --examples --locked --all-features
-          cargo test --workspace --locked --no-default-features
-          cargo test --workspace --locked --no-default-features --features json
-          cargo test --workspace --locked --no-default-features --features derive
-          cargo test --workspace --locked --no-default-features --features yaml
-          cargo test --workspace --locked --no-default-features --features serde
+      - name: Run cimple for pull request
+        if: github.event_name == 'pull_request'
+        run: cimple run -c ci.cimple --base "${{ github.event.pull_request.base.sha }}"
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-
-      - name: Build clic-ffi and run Python and Mojo tests
-        run: |
-          cargo build -p clic-ffi --locked --all-features
-          CLIC_FFI_LIB="$PWD/target/debug/libclic_ffi.so" PYTHONPATH="$PWD/python/src" uv run --project python --frozen pytest -v python/tests
-          uv build --wheel --out-dir /tmp/clic-wheels python
-          uv venv /tmp/clic-wheel-venv
-          uv pip install --python /tmp/clic-wheel-venv/bin/python /tmp/clic-wheels/clic-*.whl
-          (cd /tmp && env -u CLIC_FFI_LIB /tmp/clic-wheel-venv/bin/python -c "from dataclasses import dataclass; import clic; C = clic.command(name='w')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '9']).value.n == 9")
-          CLIC_FFI_LIB="$PWD/target/debug/libclic_ffi.so" uv run --project mojo --frozen mojo -I mojo mojo/tests/test_clic.mojo
+      - name: Run cimple for main
+        if: github.event_name != 'pull_request'
+        run: cimple run -c ci.cimple --everything
 
   macos:
     name: macOS
