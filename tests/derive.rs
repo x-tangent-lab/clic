@@ -541,8 +541,11 @@ fn derive_meta_prefix_and_collision_resolutions() {
     {
         let dir = temp_dir("cfgonly");
         fs::write(dir.join("c.toml"), "interactive = true\n").unwrap();
+        let mut cfg_args = vec!["-c", "c.toml"];
+        #[cfg(feature = "interactive")]
+        cfg_args.push("--no-interactive");
         let res = ConfigOnlyInteractiveCli::parse_with(
-            ["-c", "c.toml", "--no-interactive"],
+            cfg_args,
             Vec::<(&str, &str)>::new(),
             ParseOptions::new().with_cwd(&dir),
         )

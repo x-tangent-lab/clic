@@ -1,0 +1,177 @@
+# CI description for this repository, run by a pinned cimple release.
+
+files:
+  rust-core = [./src/**, ./derive/**, ./Cargo.toml, ./Cargo.lock, ./rust-toolchain.toml]
+  rust-all = [
+    ./src/**,
+    ./derive/**,
+    ./ffi/**,
+    ./tests/**,
+    ./examples/**,
+    ./README.md,
+    ./Cargo.toml,
+    ./Cargo.lock,
+    ./rust-toolchain.toml,
+  ]
+  python-pkg = [./python/**, ./tests/kebab_cases.tsv]
+  mojo-pkg = [./mojo/**, ./tests/kebab_cases.tsv]
+  manifests = [
+    ./Cargo.toml,
+    ./python/pyproject.toml,
+    ./python/uv.lock,
+    ./mojo/pyproject.toml,
+    ./mojo/uv.lock,
+  ]
+
+groups:
+  quick = [version-sync, fmt-rust, fmt-cimple, rustdoc]
+  rust = [clippy, test-rust, test-examples, test-feature-subsets, test-ffi-no-default, test-musl]
+  bindings = [build-ffi, test-python, test-python-wheel, test-mojo]
+  stress = [test-stress-core, test-stress-ffi, test-release, test-python-versions]
+
+defaults:
+  timeout = 10m
+
+step version-sync [manifests]:
+  $:
+    python3 -c '
+    import tomllib
+    ws = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+    py = tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"]
+    py_lock = next(
+        p["version"]
+        for p in tomllib.load(open("python/uv.lock", "rb"))["package"]
+        if p["name"] == "clic"
+    )
+    mojo = tomllib.load(open("mojo/pyproject.toml", "rb"))["project"]["version"]
+    mojo_lock = next(
+        p["version"]
+        for p in tomllib.load(open("mojo/uv.lock", "rb"))["package"]
+        if p["name"] == "clic-mojo"
+    )
+    assert ws == py == py_lock == mojo == mojo_lock, (
+        f"version mismatch: Cargo.toml={ws}, python={py}/{py_lock}, mojo={mojo}/{mojo_lock}"
+    )
+    '
+
+step fmt-rust [rust-all]:
+  $ cargo fmt --check
+
+step fmt-cimple [./ci.cimple]:
+  $ cimple fmt --check ci.cimple
+
+step clippy [rust-all] (fmt-rust):
+  matrix:
+    axes:
+      features:
+        default = ""
+        all = "--all-features"
+        none = "--no-default-features"
+        json = "--no-default-features --features json"
+        derive = "--no-default-features --features derive"
+        yaml = "--no-default-features --features yaml"
+        serde = "--no-default-features --features serde"
+  $ cargo clippy --workspace --locked {{features}} --all-targets -- --deny warnings
+
+step rustdoc [rust-core, ./ffi/src/**, ./README.md] (clippy):
+  env = { RUSTDOCFLAGS = "-D warnings" }
+  $ cargo doc --workspace --all-features --no-deps --locked
+
+step test-rust [rust-all] (clippy):
+  matrix:
+    axes:
+      features:
+        default = ""
+        all = "--all-features"
+        none = "--no-default-features"
+        json = "--no-default-features --features json"
+        derive = "--no-default-features --features derive"
+        yaml = "--no-default-features --features yaml"
+        serde = "--no-default-features --features serde"
+  $ cargo test --workspace --locked {{features}}
+
+step test-examples [rust-core, ./examples/**] (clippy):
+  $ cargo test --examples --locked --all-features
+
+step test-feature-subsets [rust-core, ./tests/**] (clippy):
+  matrix:
+    axes:
+      subset:
+        derive-toml = "derive,toml"
+        derive-json = "derive,json"
+        derive-yaml = "derive,yaml"
+        interactive = "interactive"
+        completions = "completions"
+        toml-serde = "toml,serde"
+  $ cargo test -p clic --locked --no-default-features --features {{subset}}
+
+step test-ffi-no-default [rust-core, ./ffi/**] (clippy):
+  $ cargo test -p clic-ffi --locked --no-default-features
+
+step test-musl [rust-core, ./tests/**] (clippy):
+  $ rustup target add x86_64-unknown-linux-musl
+  $ cargo test -p clic --target x86_64-unknown-linux-musl --locked --all-features
+
+step build-ffi [rust-core, ./ffi/**] (clippy):
+  $ cargo build -p clic-ffi --locked --all-features
+
+step test-python [python-pkg] <(build-ffi)>:
+  $:
+    set -eu
+    target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+    export UV_PROJECT_ENVIRONMENT="${target_dir}/py-venv-default"
+    uv sync --project python --frozen --no-install-project
+    CLIC_FFI_LIB="${target_dir}/debug/libclic_ffi.so" \
+      PYTHONPATH="$PWD/python/src" \
+      uv run --project python --no-sync pytest -v python/tests
+
+step test-python-wheel [rust-core, ./ffi/**, python-pkg] (
+  clippy,
+  test-python,
+  test-python-versions,
+):
+  $:
+    set -eu
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    env -u CLIC_FFI_LIB uv build --wheel --out-dir "$tmp/wheels" python
+    uv venv "$tmp/venv"
+    uv pip install --python "$tmp/venv/bin/python" "$tmp/wheels"/clic-*.whl
+    (
+      cd "$tmp"
+      env -u CLIC_FFI_LIB "$tmp/venv/bin/python" -c \
+        "from dataclasses import dataclass; import clic; C = clic.command(name='w')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '9']).value.n == 9"
+    )
+
+step test-mojo [mojo-pkg] <(build-ffi)>:
+  $:
+    set -eu
+    target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+    UV_PROJECT_ENVIRONMENT="${target_dir}/mojo-venv" \
+      CLIC_FFI_LIB="${target_dir}/debug/libclic_ffi.so" \
+      uv run --project mojo --frozen mojo -I mojo mojo/tests/test_clic.mojo
+
+# Heavy stress and multi-version scenarios: run when their own test files change
+# on a PR, and unconditionally on `main` (`--everything`) or `--only @stress`.
+
+step test-stress-core [./tests/scenarios.rs] (clippy):
+  $ cargo test --locked --all-features --test scenarios -- --ignored --nocapture
+
+step test-stress-ffi [./ffi/tests/stress.rs] (clippy):
+  $ cargo test -p clic-ffi --locked --all-features --test stress -- --ignored --nocapture
+
+step test-release [] (clippy):
+  $ cargo test --workspace --locked --release --all-features
+
+step test-python-versions [] <(build-ffi)>:
+  matrix:
+    axes:
+      py = { py311 = "3.11", py312 = "3.12", py313 = "3.13" }
+  $:
+    set -eu
+    target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+    export UV_PROJECT_ENVIRONMENT="${target_dir}/py-venv-{{py}}"
+    uv sync --project python --python "{{py}}" --frozen --no-install-project
+    CLIC_FFI_LIB="${target_dir}/debug/libclic_ffi.so" \
+      PYTHONPATH="$PWD/python/src" \
+      uv run --project python --python "{{py}}" --no-sync pytest -v python/tests
