@@ -175,12 +175,13 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
 
         if let Some(long_body) = arg.strip_prefix("--") {
             let (flag_part, inline_val) = split_flag_value(long_body);
+            let long_flag = &arg[..2 + flag_part.len()];
 
             // 1. Built-in long flags.
             if flag_part == spec.meta.help {
                 if inline_val.is_some() {
                     return Err(usage_err(
-                        arg,
+                        long_flag,
                         format!("option `--{}` does not take a value", spec.meta.help),
                     ));
                 }
@@ -192,7 +193,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
             if flag_part == spec.meta.version && spec.version.is_some() {
                 if inline_val.is_some() {
                     return Err(usage_err(
-                        arg,
+                        long_flag,
                         format!("option `--{}` does not take a value", spec.meta.version),
                     ));
                 }
@@ -210,7 +211,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
             if spec.discover.any() && spec.meta.no_config == Some(flag_part) {
                 if inline_val.is_some() {
                     return Err(usage_err(
-                        arg,
+                        long_flag,
                         format!("option `--{flag_part}` does not take a value"),
                     ));
                 }
@@ -220,7 +221,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
             if spec.meta.interactive == Some(flag_part) {
                 if inline_val.is_some() {
                     return Err(usage_err(
-                        arg,
+                        long_flag,
                         format!("option `--{flag_part}` does not take a value"),
                     ));
                 }
@@ -230,7 +231,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
             if spec.meta.no_interactive == Some(flag_part) {
                 if inline_val.is_some() {
                     return Err(usage_err(
-                        arg,
+                        long_flag,
                         format!("option `--{flag_part}` does not take a value"),
                     ));
                 }
@@ -301,7 +302,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                         path.push(field.name.to_owned());
                         if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
                             return Err(usage_err(
-                                arg,
+                                long_flag,
                                 format!("option `--{flag_part}` is remapped; use `--{hint}`"),
                             ));
                         }
@@ -323,7 +324,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                         {
                             if inline_val.is_some() {
                                 return Err(usage_err(
-                                    arg,
+                                    long_flag,
                                     format!("negated flag `--{flag_part}` does not take a value"),
                                 ));
                             }
@@ -341,7 +342,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                             path.push(field.name.to_owned());
                             if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
                                 return Err(usage_err(
-                                    arg,
+                                    long_flag,
                                     format!(
                                         "option `--{flag_part}` is remapped; use `--no-{hint}`"
                                     ),
@@ -349,7 +350,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                             }
                             if inline_val.is_some() {
                                 return Err(usage_err(
-                                    arg,
+                                    long_flag,
                                     format!("negated flag `--{flag_part}` does not take a value"),
                                 ));
                             }
@@ -373,7 +374,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     if let Some(matched) = match_cli_remap(spec, &active_subs, &segments) {
                         let Some(resolved) = resolve_remap_match(matched, true) else {
                             return Err(usage_err(
-                                arg,
+                                safe_flag,
                                 format!("option `{safe_flag}` is not enabled on the CLI"),
                             ));
                         };
@@ -407,11 +408,11 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                         if let Some(hint) = suggest(first, candidates.iter().map(String::as_str)) {
                             msg.push_str(&format!("; did you mean `{hint}`?"));
                         }
-                        return Err(usage_err(arg, msg));
+                        return Err(usage_err(safe_flag, msg));
                     };
                     if let Some(hint) = find_exclusive_remap_hint(spec, &resolved.path) {
                         return Err(usage_err(
-                            arg,
+                            safe_flag,
                             format!("option `{safe_flag}` is remapped; use `--{hint}`"),
                         ));
                     }
@@ -443,10 +444,11 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     || resolve_schema_path(spec, &active_subs, &segments, true).is_some())
             {
                 let bare_key = &long_body[..long_body.len() - trailing.len()];
+                let safe_flag = &arg[..2 + bare_key.len()];
                 return Err(usage_err(
-                    arg,
+                    safe_flag,
                     format!(
-                        "unknown option `--{flag_part}`; pass user options as `{bare_key}=<value>`"
+                        "unknown option `{safe_flag}`; pass user options as `{bare_key}=<value>`"
                     ),
                 ));
             }
@@ -457,7 +459,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
             if let Some(hint) = suggest(flag_part, candidates.iter().map(String::as_str)) {
                 message.push_str(&format!("; did you mean `--{hint}`?"));
             }
-            return Err(usage_err(arg, message));
+            return Err(usage_err(long_flag, message));
         }
 
         if let Some(short_body) = arg.strip_prefix('-')
@@ -502,7 +504,8 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                 }
 
                 if !spec.overrides.accepts_flags() {
-                    return Err(usage_err(arg, format!("unknown option `-{ch}`")));
+                    let short_flag = format!("-{ch}");
+                    return Err(usage_err(&short_flag, format!("unknown option `-{ch}`")));
                 }
                 if let Some(matched) = match_cli_remap_short(spec, &active_subs, ch) {
                     let countable = matched.leaf_field.is_some_and(|f| f.countable);
@@ -539,13 +542,15 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     break;
                 }
                 let Some((prefix, field)) = find_short_field(spec, &active_subs, ch) else {
-                    return Err(usage_err(arg, format!("unknown option `-{ch}`")));
+                    let short_flag = format!("-{ch}");
+                    return Err(usage_err(&short_flag, format!("unknown option `-{ch}`")));
                 };
                 let mut path = prefix;
                 path.push(field.name.to_owned());
                 if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
+                    let short_flag = format!("-{ch}");
                     return Err(usage_err(
-                        arg,
+                        &short_flag,
                         format!("option `-{ch}` is remapped; use `--{hint}`"),
                     ));
                 }
@@ -594,7 +599,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
             if let Some(matched) = match_cli_remap(spec, &active_subs, &segments) {
                 let Some(resolved) = resolve_remap_match(matched, true) else {
                     return Err(usage_err(
-                        arg,
+                        safe_flag,
                         format!("option `{safe_flag}` is not enabled on the CLI"),
                     ));
                 };
@@ -621,7 +626,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     } else {
                         format!("option `{safe_flag}` is remapped; use `--{hint}`")
                     };
-                    return Err(usage_err(arg, msg));
+                    return Err(usage_err(safe_flag, msg));
                 }
                 let mut cur = CliCursor {
                     spec,
@@ -648,7 +653,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                 if let Some(hint) = suggest(first, candidates.iter().map(String::as_str)) {
                     msg.push_str(&format!("; did you mean `{hint}`?"));
                 }
-                return Err(usage_err(arg, msg));
+                return Err(usage_err(safe_flag, msg));
             }
         }
 
@@ -844,7 +849,7 @@ fn handle_remap_flag(
     }
     let Some(resolved) = resolve_remap_match(matched, true) else {
         return Err(usage_err(
-            raw_flag,
+            safe_flag,
             format!("option `{safe_flag}` is not enabled on the CLI"),
         ));
     };
@@ -922,7 +927,7 @@ fn push_typed_cli_value(
             &target.path,
             target.type_spec,
             &node,
-            raw_flag,
+            safe_flag,
             target.via_remap,
         )?;
     }

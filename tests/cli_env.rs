@@ -1108,3 +1108,119 @@ fn cli_parser_handles_dotted_values_escaped_keys_and_value_edge_cases() {
     assert_eq!(set_err.kind(), ErrorKind::Operation);
     assert!(set_err.message().contains("depth"), "{set_err:?}");
 }
+
+#[test]
+fn cli_usage_errors_never_echo_inline_values() {
+    use clic::__private::schema::{RemapSegment, RemapSpec, SourceRule};
+
+    const CANARY: &str = "SUPER_SECRET_INLINE_VALUE_999";
+    let cwd = Path::new("/work");
+
+    const DB_FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "password",
+            long: "password",
+            type_spec: TypeSpec::Secret(&TypeSpec::String),
+            secret: true,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "locked",
+            long: "locked",
+            type_spec: TypeSpec::String,
+            source: SourceRule::NoCli,
+            ..FieldSpec::PLACEHOLDER
+        },
+    ];
+    const DB_STRUCT: TypeSpec = TypeSpec::Struct(DB_FIELDS);
+    const FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "secret",
+            long: "secret",
+            short: Some('s'),
+            type_spec: TypeSpec::Secret(&TypeSpec::String),
+            secret: true,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "tls",
+            long: "tls",
+            type_spec: TypeSpec::Bool,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "db",
+            long: "db",
+            type_spec: DB_STRUCT,
+            ..FieldSpec::PLACEHOLDER
+        },
+    ];
+    const REMAPS: &[RemapSpec] = &[RemapSpec {
+        from: &[RemapSegment::Literal("secret")],
+        to: &[RemapSegment::Literal("tok")],
+        short: None,
+        exclusive: true,
+    }];
+
+    let base = CommandSpec {
+        name: "seccli",
+        version: Some("1.0.0"),
+        about: "",
+        env_prefix: EnvPrefix::Auto,
+        strict_env: false,
+        discover: Discover::NONE,
+        config_name: None,
+        interactive: false,
+        overrides: OverrideSyntax::Both,
+        meta: MetaConfig::DEFAULT,
+        redacted: DEFAULT_REDACTED,
+        no_cli: false,
+        no_config: false,
+        no_env: false,
+        remaps: REMAPS,
+        fields: FIELDS,
+        subcommands: &[],
+        subcommand_required: false,
+    };
+
+    let bare_spec = CommandSpec {
+        overrides: OverrideSyntax::Bare,
+        remaps: &[],
+        ..base
+    };
+
+    let cases: &[(&CommandSpec, String)] = &[
+        (&base, format!("--help={CANARY}")),
+        (&base, format!("--version={CANARY}")),
+        (&base, format!("--no-tls={CANARY}")),
+        (&base, format!("--secert={CANARY}")),
+        (&base, format!("--routes.web.token={CANARY}")),
+        (&base, format!("--secret={CANARY}")),
+        (&base, format!("-s{CANARY}")),
+        (&base, format!("-z{CANARY}")),
+        (&base, format!("secret={CANARY}")),
+        (&base, format!("routes.web.token={CANARY}")),
+        (&bare_spec, format!("--secret={CANARY}")),
+        (&bare_spec, format!("-s{CANARY}")),
+        #[cfg(feature = "toml")]
+        (
+            &base,
+            format!("--db={{ password = \"{CANARY}\", locked = \"x\" }}"),
+        ),
+        #[cfg(all(feature = "json", not(feature = "toml")))]
+        (
+            &base,
+            format!("--db={{\"password\":\"{CANARY}\",\"locked\":\"x\"}}"),
+        ),
+    ];
+
+    for (spec, arg) in cases {
+        let err = parse_args(spec, &os_args(&[arg.as_str()]), cwd).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "arg={arg}: {err}");
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains(CANARY),
+            "usage error leaked inline value for `{arg}`:\n{rendered}"
+        );
+    }
+}
