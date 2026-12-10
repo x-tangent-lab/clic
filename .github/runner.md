@@ -1,6 +1,6 @@
 # The runner of the CI
 
-Linux CI runs on a self-hosted machine of the organisation (`runs-on: self-hosted`) via a pinned `cimple` release driving [ci.cimple](../ci.cimple). macOS CI stays on GitHub-hosted `macos-latest` so macOS-specific PTY/`termios` paths are tested on real macOS.
+Linux CI runs on a self-hosted machine of the organisation (`runs-on: self-hosted`) via a pinned `cimple` release driving [ci.cimple](../ci.cimple). macOS CI runs on GitHub-hosted `macos-latest` on pushes to `main` so macOS-specific PTY/`termios` paths are tested on real macOS without blocking PR turnaround.
 
 ## What this repository needs on the Linux runner
 

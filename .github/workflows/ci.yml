@@ -85,8 +85,11 @@ jobs:
 
   macos:
     name: macOS
+    # Run on `main` pushes only so PR turnaround stays fast on `self-hosted`
+    # without blocking on hosted macOS runner queues.
+    if: github.event_name == 'push'
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Fetch the repository
         uses: actions/checkout@v7
