@@ -953,25 +953,15 @@ fn build_scope_view(
             continue;
         }
         if let Some(entry) = table.get(field.name) {
-            if !allows {
-                if let (TypeSpec::Struct(nested), Node::Table(map)) =
-                    (field.type_spec.unwrap_wrappers(), &entry.node)
-                {
-                    let children = build_scope_view(nested, &[], &[], map, true, redacted);
-                    if !children.is_empty() {
-                        items.push((
-                            field.name.to_owned(),
-                            RenderedEntry {
-                                node: RenderedNode::Table(children),
-                                provenance: entry.from.provenance(entry.at, false),
-                            },
-                        ));
-                    }
-                }
+            let Some(rendered) = render_entry_in_scope(
+                entry,
+                Some(&field.type_spec),
+                field.secret,
+                !allows,
+                redacted,
+            ) else {
                 continue;
-            }
-            let rendered =
-                render_entry_with_schema(entry, Some(&field.type_spec), field.secret, redacted);
+            };
             let skip_empty_struct = matches!(&rendered.node, RenderedNode::Table(c) if c.is_empty())
                 && matches!(field.type_spec.unwrap_wrappers(), TypeSpec::Struct(nested) if !nested.is_empty());
             if !skip_empty_struct {
@@ -1039,73 +1029,78 @@ fn build_scope_view(
         if subcommands.iter().any(|s| s.config_key == key) {
             continue;
         }
-        items.push((
-            key.clone(),
-            render_entry_with_schema(entry, None, false, redacted),
-        ));
+        if let Some(rendered) = render_entry_in_scope(entry, None, false, scope_no_config, redacted)
+        {
+            items.push((key.clone(), rendered));
+        }
     }
 
     items
 }
 
-fn render_entry_with_schema(
+fn render_entry_in_scope(
     entry: &Entry,
     ty: Option<&TypeSpec>,
     is_secret: bool,
+    scope_no_config: bool,
     redacted: &'static str,
-) -> RenderedEntry {
+) -> Option<RenderedEntry> {
     let secret = is_secret || ty.is_some_and(TypeSpec::is_secret);
     let prov_secret = secret || ty.is_some_and(TypeSpec::contains_secret);
     let prov = entry.from.provenance(entry.at, prov_secret);
     if secret {
-        return RenderedEntry {
+        if scope_no_config {
+            return None;
+        }
+        return Some(RenderedEntry {
             node: RenderedNode::Value(RenderedValue::String(redacted.to_owned())),
             provenance: prov,
-        };
+        });
     }
 
     let inner_ty = ty.map(TypeSpec::unwrap_wrappers);
     let node = match &entry.node {
         Node::Table(map) => {
-            let children = match inner_ty {
+            let children: Vec<(String, RenderedEntry)> = match inner_ty {
                 Some(TypeSpec::Struct(fields)) => {
-                    build_scope_view(fields, &[], &[], map, false, redacted)
+                    build_scope_view(fields, &[], &[], map, scope_no_config, redacted)
                 }
                 Some(TypeSpec::Map(val_ty)) => map
                     .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            render_entry_with_schema(v, Some(val_ty), false, redacted),
-                        )
+                    .filter_map(|(k, v)| {
+                        render_entry_in_scope(v, Some(val_ty), false, scope_no_config, redacted)
+                            .map(|r| (k.clone(), r))
                     })
                     .collect(),
                 Some(TypeSpec::Enum(variants)) => map
                     .iter()
-                    .map(|(k, v)| {
+                    .filter_map(|(k, v)| {
                         let payload_ty = variants
                             .iter()
                             .find(|var| var.name == k)
                             .and_then(|var| var.payload);
-                        (
-                            k.clone(),
-                            render_entry_with_schema(v, payload_ty, false, redacted),
-                        )
+                        render_entry_in_scope(v, payload_ty, false, scope_no_config, redacted)
+                            .map(|r| (k.clone(), r))
                     })
                     .collect(),
+                _ if scope_no_config => return None,
                 _ => map
                     .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            render_entry_with_schema(v, None, false, redacted),
-                        )
+                    .filter_map(|(k, v)| {
+                        render_entry_in_scope(v, None, false, false, redacted)
+                            .map(|r| (k.clone(), r))
                     })
                     .collect(),
             };
+            if scope_no_config && children.is_empty() {
+                return None;
+            }
             RenderedNode::Table(children)
         }
         Node::List(list) => {
+            if scope_no_config {
+                return None;
+            }
             let values = match inner_ty {
                 Some(TypeSpec::List(elem)) => list
                     .iter()
@@ -1124,14 +1119,17 @@ fn render_entry_with_schema(
             RenderedNode::List(values)
         }
         Node::Scalar(_) | Node::Typed { .. } => {
+            if scope_no_config {
+                return None;
+            }
             RenderedNode::Value(entry_to_rendered_value(entry, inner_ty, redacted))
         }
     };
 
-    RenderedEntry {
+    Some(RenderedEntry {
         node,
         provenance: prov,
-    }
+    })
 }
 
 fn entry_to_rendered_value(
@@ -1217,12 +1215,7 @@ fn resolve_default_entry(field: &FieldSpec, redacted: &'static str) -> Option<Re
                 });
             }
             let entry = Entry::new(node, crate::tree::Origin::default_origin(), None);
-            return Some(render_entry_with_schema(
-                &entry,
-                Some(&field.type_spec),
-                false,
-                redacted,
-            ));
+            return render_entry_in_scope(&entry, Some(&field.type_spec), false, false, redacted);
         }
         if field.type_spec.is_optional() {
             return None;

@@ -975,3 +975,90 @@ def test_python_helper_methods_and_parse_options(tmp_path: pathlib.Path) -> None
     formatted = str(err.value.issues[0])
     assert "unknown" in formatted
     assert "--host" in formatted
+
+
+def test_container_no_config_opt_in_across_maps_structs_and_enums(
+    tmp_path: pathlib.Path,
+) -> None:
+    @dataclass
+    class OptRoute:
+        target: Annotated[str, clic.opt(config=True)] = "127.0.0.1:80"
+        tls: bool = False
+
+    @dataclass
+    class LocalTarget:
+        pass
+
+    @dataclass
+    class SshTarget:
+        host: Annotated[str, clic.opt(config=True)] = "bastion"
+        port: int = 22
+
+    @clic.command(name="softpy", no_config=True)
+    @dataclass
+    class SoftPy:
+        routes: dict[str, OptRoute] = field(default_factory=dict)
+        endpoint: LocalTarget | SshTarget = field(default_factory=LocalTarget)
+        locked: Annotated[dict[str, OptRoute], clic.opt(no_config=True)] = field(
+            default_factory=dict
+        )
+
+    ok_cfg = tmp_path / "ok.toml"
+    ok_cfg.write_text(
+        '[routes.web]\ntarget = "10.0.0.1:80"\n\n[endpoint.ssh-target]\nhost = "prod"\n',
+        encoding="utf-8",
+    )
+    out = SoftPy.parse_from(
+        [
+            "-c",
+            str(ok_cfg),
+            "--routes.web.tls=true",
+            "--endpoint.ssh-target.port=2222",
+            "--locked.admin.target=127.0.0.1:9000",
+        ]
+    )
+    assert isinstance(out, Run)
+    assert out.value.routes["web"] == OptRoute(target="10.0.0.1:80", tls=True)
+    assert out.value.endpoint == SshTarget(host="prod", port=2222)
+    assert out.value.locked["admin"] == OptRoute(target="127.0.0.1:9000", tls=False)
+
+    # `--print-config` omits non-opted-in siblings and hard-locked maps, and reloads cleanly.
+    printed = SoftPy.parse_from(
+        [
+            "-c",
+            str(ok_cfg),
+            "--routes.web.tls=true",
+            "--endpoint.ssh-target.port=2222",
+            "--locked.admin.target=127.0.0.1:9000",
+            "--print-config",
+            "toml",
+        ]
+    )
+    assert isinstance(printed, Exit)
+    assert "10.0.0.1:80" in printed.stdout
+    assert "prod" in printed.stdout
+    assert "tls" not in printed.stdout
+    assert "2222" not in printed.stdout
+    assert "locked" not in printed.stdout
+
+    rt_cfg = tmp_path / "rt.toml"
+    rt_cfg.write_text(printed.stdout, encoding="utf-8")
+    reloaded = SoftPy.parse_from(["-c", str(rt_cfg)])
+    assert isinstance(reloaded, Run)
+    assert reloaded.value.routes["web"] == OptRoute(target="10.0.0.1:80", tls=False)
+    assert reloaded.value.endpoint == SshTarget(host="prod", port=22)
+    assert reloaded.value.locked == {}
+
+    # Non-opted-in siblings, non-opted-in variants, and field-level `no_config` maps are rejected.
+    for bad_text in (
+        '[routes.web]\ntarget = "10.0.0.1:80"\ntls = true\n',
+        '[endpoint.ssh-target]\nhost = "prod"\nport = 2222\n',
+        'endpoint = "local-target"\n',
+        '[endpoint.local-target]\n',
+        '[locked.web]\ntarget = "10.0.0.1:80"\n',
+    ):
+        bad_cfg = tmp_path / "bad.toml"
+        bad_cfg.write_text(bad_text, encoding="utf-8")
+        with pytest.raises(ClicError) as bad_err:
+            SoftPy.parse_from(["-c", str(bad_cfg)])
+        assert bad_err.value.kind == "operation", bad_text

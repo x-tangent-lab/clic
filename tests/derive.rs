@@ -1614,6 +1614,220 @@ fn derive_source_controls_global_scope_opt_ins_and_combinations() {
     }
 }
 
+#[cfg(all(feature = "toml", feature = "json"))]
+#[test]
+fn container_no_config_passes_through_structs_maps_and_enums_while_field_no_config_locks_hard() {
+    #[derive(Debug, PartialEq, Clic)]
+    struct DbCfg {
+        #[clic(config, default = "init")]
+        password: String,
+        #[clic(default = "localhost")]
+        host: String,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct RouteCfg {
+        #[clic(config, default = "127.0.0.1:80")]
+        target: String,
+        tls: bool,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Endpoint {
+        Local,
+        Remote(String),
+        Ssh {
+            #[clic(config, default = "bastion")]
+            host: String,
+            #[clic(default = 22)]
+            port: u16,
+        },
+        Docker {
+            #[clic(default = "alpine")]
+            image: String,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "softcfg", no_config)]
+    struct SoftNoConfigApp {
+        db: DbCfg,
+        #[clic(default)]
+        routes: BTreeMap<String, RouteCfg>,
+        #[clic(default)]
+        regions: BTreeMap<String, BTreeMap<String, RouteCfg>>,
+        #[clic(default = Endpoint::Local)]
+        endpoint: Endpoint,
+        #[clic(no_config, default)]
+        locked_routes: BTreeMap<String, RouteCfg>,
+    }
+
+    let dir = temp_dir("soft-no-config");
+
+    // 1. Container `no_config` passes through nested struct, BTreeMap, nested BTreeMap,
+    //    and struct-payload enum to accept opted-in leaves, merging cleanly with CLI.
+    let ok_cfg = dir.join("ok.toml");
+    fs::write(
+        &ok_cfg,
+        r#"
+[db]
+password = "from-toml"
+
+[routes.web]
+target = "10.0.0.1:80"
+
+[regions.us.api]
+target = "10.0.0.2:443"
+
+[endpoint.ssh]
+host = "prod.internal"
+"#,
+    )
+    .unwrap();
+    let Outcome::Run(parsed) = SoftNoConfigApp::parse_from(
+        [
+            "-c",
+            ok_cfg.to_str().unwrap(),
+            "--db.host=cli-db",
+            "--routes.web.tls=true",
+            "--endpoint.ssh.port=2222",
+            "--locked-routes.admin.target=127.0.0.1:9000",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.db.password, "from-toml");
+    assert_eq!(parsed.value.db.host, "cli-db");
+    assert_eq!(parsed.value.routes["web"].target, "10.0.0.1:80");
+    assert!(parsed.value.routes["web"].tls);
+    assert_eq!(parsed.value.regions["us"]["api"].target, "10.0.0.2:443");
+    assert_eq!(
+        parsed.value.endpoint,
+        Endpoint::Ssh {
+            host: "prod.internal".into(),
+            port: 2222,
+        }
+    );
+    assert_eq!(parsed.value.locked_routes["admin"].target, "127.0.0.1:9000");
+
+    // 2. `--print-config` (TOML + JSON) emits ONLY opted-in leaves, omits non-opted-in
+    //    siblings and hard-locked `locked_routes`, and reloads cleanly via `-c`.
+    for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
+        let Outcome::Exit { stdout, .. } = SoftNoConfigApp::parse_from(
+            [
+                "-c",
+                ok_cfg.to_str().unwrap(),
+                "--db.host=cli-db",
+                "--routes.web.tls=true",
+                "--endpoint.ssh.port=2222",
+                "--locked-routes.admin.target=127.0.0.1:9000",
+                "--print-config",
+                fmt,
+            ],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected print-config exit for {fmt}");
+        };
+        assert!(stdout.contains("from-toml"), "{fmt}:\n{stdout}");
+        assert!(stdout.contains("10.0.0.1:80"), "{fmt}:\n{stdout}");
+        assert!(stdout.contains("10.0.0.2:443"), "{fmt}:\n{stdout}");
+        assert!(stdout.contains("prod.internal"), "{fmt}:\n{stdout}");
+        assert!(
+            !stdout.contains("cli-db"),
+            "{fmt} leaked non-config db.host:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("tls"),
+            "{fmt} leaked non-config tls:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("2222"),
+            "{fmt} leaked non-config ssh.port:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("locked_routes"),
+            "{fmt} leaked hard no_config map:\n{stdout}"
+        );
+
+        let rt_file = dir.join(format!("rt.{ext}"));
+        fs::write(&rt_file, &stdout).unwrap();
+        let Outcome::Run(reloaded) = SoftNoConfigApp::parse_from(
+            ["-c", rt_file.to_str().unwrap()],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected Run reloading {fmt}");
+        };
+        assert_eq!(reloaded.value.db.password, "from-toml");
+        assert_eq!(reloaded.value.db.host, "localhost");
+        assert_eq!(reloaded.value.routes["web"].target, "10.0.0.1:80");
+        assert!(!reloaded.value.routes["web"].tls);
+        assert_eq!(reloaded.value.regions["us"]["api"].target, "10.0.0.2:443");
+        assert_eq!(
+            reloaded.value.endpoint,
+            Endpoint::Ssh {
+                host: "prod.internal".into(),
+                port: 22,
+            }
+        );
+        assert!(reloaded.value.locked_routes.is_empty());
+    }
+
+    // 3. Every non-opted-in sibling, every non-opted-in enum variant, and the hard
+    //    field-level `no_config` map (even when merged with CLI!) are rejected.
+    let bad_configs = [
+        ("non-opted db.host", "[db]\nhost = \"nope\"\n", &[][..]),
+        (
+            "non-opted routes.web.tls",
+            "[routes.web]\ntarget = \"10.0.0.1:80\"\ntls = true\n",
+            &[][..],
+        ),
+        (
+            "non-opted nested map tls",
+            "[regions.us.api]\ntls = true\n",
+            &[][..],
+        ),
+        (
+            "non-opted ssh.port",
+            "[endpoint.ssh]\nhost = \"ok\"\nport = 2222\n",
+            &[][..],
+        ),
+        ("unit enum scalar", "endpoint = \"local\"\n", &[][..]),
+        ("unit enum table", "[endpoint.local]\n", &[][..]),
+        (
+            "newtype enum without opt-in",
+            "[endpoint]\nremote = \"https://example.com\"\n",
+            &[][..],
+        ),
+        ("struct enum without opt-in", "[endpoint.docker]\n", &[][..]),
+        (
+            "hard field-level no_config map",
+            "[locked_routes.web]\ntarget = \"10.0.0.1:80\"\n",
+            &[][..],
+        ),
+        (
+            "hard field-level no_config map merged with CLI",
+            "[locked_routes.web]\ntarget = \"10.0.0.1:80\"\n",
+            &["--locked-routes.web.tls=true"][..],
+        ),
+    ];
+
+    for (label, content, extra_cli) in bad_configs {
+        let path = dir.join("bad.toml");
+        fs::write(&path, content).unwrap();
+        let mut argv = vec!["-c", path.to_str().unwrap()];
+        argv.extend_from_slice(extra_cli);
+        let err = SoftNoConfigApp::parse_from(argv, Vec::<(&str, &str)>::new())
+            .expect_err(&format!("case `{label}` unexpectedly succeeded"));
+        assert_eq!(err.kind(), ErrorKind::Operation, "case `{label}`: {err}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // CLI argument remapping (concrete, prefix, dynamic, reordered, existing
 // namespace, exclusive, inline-table enforcement, help & completions)

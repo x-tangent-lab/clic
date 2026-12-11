@@ -796,7 +796,7 @@ fn emit_value_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
         VariantKind::Unit => {
             writeln!(
                 out,
-                "                {name_lit} => {{\n                    if ::clic::value::check_unit_variant_payload(__entry, __payload, {name_lit}, __ctx) {{\n                        ::core::option::Option::Some(Self::{v_ident})\n                    }} else {{\n                        ::core::option::Option::None\n                    }}\n                }}"
+                "                {name_lit} => {{\n                    if __ctx.check_source(__entry, ::clic::__private::schema::SourceRule::Any)\n                        && ::clic::value::check_unit_variant_payload(__entry, __payload, {name_lit}, __ctx)\n                    {{\n                        ::core::option::Option::Some(Self::{v_ident})\n                    }} else {{\n                        ::core::option::Option::None\n                    }}\n                }}"
             )
             .unwrap();
         }
@@ -805,7 +805,7 @@ fn emit_value_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
                 let ty_s = out.splice(ty);
                 writeln!(
                     out,
-                    "                {name_lit} => {{\n                    let ::core::option::Option::Some(__p) = __payload else {{\n                        __ctx.error(__entry, ::clic::ErrorKind::Deserialize, ::std::format!(\"variant `{{}}` requires a value\", {name_lit}));\n                        return ::core::option::Option::None;\n                    }};\n                    __ctx.push({name_lit});\n                    let __val = <{ty_s} as ::clic::Value>::read(__p, __ctx);\n                    __ctx.pop();\n                    __val.map(Self::{v_ident})\n                }}"
+                    "                {name_lit} => {{\n                    let ::core::option::Option::Some(__p) = __payload else {{\n                        __ctx.error(__entry, ::clic::ErrorKind::Deserialize, ::std::format!(\"variant `{{}}` requires a value\", {name_lit}));\n                        return ::core::option::Option::None;\n                    }};\n                    __ctx.push({name_lit});\n                    let __src_ok = if ::clic::__private::schema::type_has_config_opt_in(&<{ty_s} as ::clic::Value>::TYPE_SPEC) {{\n                        __ctx.check_source_allow_config_container(__p, ::clic::__private::schema::SourceRule::Any)\n                    }} else {{\n                        __ctx.check_source(__p, ::clic::__private::schema::SourceRule::Any)\n                    }};\n                    let __val = if __src_ok {{\n                        <{ty_s} as ::clic::Value>::read(__p, __ctx)\n                    }} else {{\n                        ::core::option::Option::None\n                    }};\n                    __ctx.pop();\n                    __val.map(Self::{v_ident})\n                }}"
                 )
                 .unwrap();
             });
@@ -821,7 +821,12 @@ fn emit_value_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
             writeln!(out, "                    __ctx.push({name_lit});").unwrap();
             writeln!(
                 out,
-                "                    let __out = match ::clic::value::expect_table(__p, __ctx) {{"
+                "                    let __src_ok = if ::clic::__private::schema::type_has_config_opt_in(&::clic::__private::schema::TypeSpec::Struct(__V{idx}_FIELDS)) {{\n                        __ctx.check_source_allow_config_container(__p, ::clic::__private::schema::SourceRule::Any)\n                    }} else {{\n                        __ctx.check_source(__p, ::clic::__private::schema::SourceRule::Any)\n                    }};"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "                    let __out = if !__src_ok {{\n                        ::core::option::Option::None\n                    }} else {{ match ::clic::value::expect_table(__p, __ctx) {{"
             )
             .unwrap();
             writeln!(
@@ -863,7 +868,7 @@ fn emit_value_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
                 "                        ::core::option::Option::None => ::core::option::Option::None,"
             )
             .unwrap();
-            writeln!(out, "                    }};").unwrap();
+            writeln!(out, "                    }} }};").unwrap();
             writeln!(out, "                    __ctx.pop();").unwrap();
             writeln!(out, "                    __out").unwrap();
             writeln!(out, "                }}").unwrap();

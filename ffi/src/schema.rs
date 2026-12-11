@@ -273,6 +273,7 @@ impl FloatKind {
 pub struct VariantPlan {
     pub name: &'static str,
     pub payload: Option<TypePlan>,
+    pub has_config_descendant: bool,
 }
 
 /// Dynamic type tree mirroring [`TypeSpec`] with exact width and struct plans.
@@ -290,7 +291,10 @@ pub enum TypePlan {
     Optional(Box<TypePlan>),
     Secret(Box<TypePlan>),
     List(Box<TypePlan>),
-    Map(Box<TypePlan>),
+    Map {
+        inner: Box<TypePlan>,
+        has_config_descendant: bool,
+    },
     Tuple(Vec<TypePlan>),
     Enum {
         variants: Vec<VariantPlan>,
@@ -810,8 +814,12 @@ fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeS
                 .get("inner")
                 .ok_or_else(|| schema_err("`map` type requires `inner`"))?;
             let (plan, spec) = parse_type(inner, arena)?;
+            let has_config_descendant = type_has_config_opt_in(&spec);
             Ok((
-                TypePlan::Map(Box::new(plan)),
+                TypePlan::Map {
+                    inner: Box::new(plan),
+                    has_config_descendant,
+                },
                 TypeSpec::Map(arena.alloc_box(spec)),
             ))
         }
@@ -854,9 +862,11 @@ fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeS
                         (Some(pp), Some(arena.alloc_box(ps)))
                     }
                 };
+                let has_config_descendant = payload_spec.is_some_and(type_has_config_opt_in);
                 plans.push(VariantPlan {
                     name: vname,
                     payload: payload_plan,
+                    has_config_descendant,
                 });
                 specs.push(VariantSpec {
                     name: vname,
@@ -1569,7 +1579,7 @@ fn validate_json_default(field_name: &str, ty: &TypePlan, val: &JsonVal) -> Resu
                 "invalid default value for `{field_name}`: expected array"
             ))),
         },
-        TypePlan::Map(inner) => match val {
+        TypePlan::Map { inner, .. } => match val {
             JsonVal::Object(entries) => {
                 for (_, item) in entries {
                     validate_json_default(field_name, inner, item)?;
