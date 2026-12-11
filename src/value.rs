@@ -1870,7 +1870,14 @@ impl<T: Value> Value for BTreeMap<String, T> {
                 let mut ok = true;
                 for (key, item) in table {
                     ctx.push(key.clone());
-                    if ctx.has_active_source_rules() && !ctx.check_source(item, SourceRule::Any) {
+                    let src_ok = if !ctx.has_active_source_rules() {
+                        true
+                    } else if crate::schema::type_has_config_opt_in(&T::TYPE_SPEC) {
+                        ctx.check_source_allow_config_container(item, SourceRule::Any)
+                    } else {
+                        ctx.check_source(item, SourceRule::Any)
+                    };
+                    if !src_ok {
                         ok = false;
                         ctx.pop();
                         continue;

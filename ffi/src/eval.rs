@@ -395,13 +395,21 @@ fn read_type(
                 None
             }
         },
-        TypePlan::Map(inner) => match &entry.node {
+        TypePlan::Map {
+            inner,
+            has_config_descendant,
+        } => match &entry.node {
             Node::Table(table) => {
                 let mut out = Vec::with_capacity(table.len());
                 let mut ok = true;
                 for (key, item) in table {
                     ctx.push(key.clone());
-                    if !ctx.check_source(item, SourceRule::Any) {
+                    let src_ok = if *has_config_descendant {
+                        ctx.check_source_allow_config_container(item, SourceRule::Any)
+                    } else {
+                        ctx.check_source(item, SourceRule::Any)
+                    };
+                    if !src_ok {
                         ok = false;
                         ctx.pop();
                         continue;
@@ -482,8 +490,9 @@ fn read_type(
             let (variant_name, payload_entry) = extract_enum_variant(entry, "enum", spec, ctx)?;
             let plan = variants.iter().find(|v| v.name == variant_name)?;
             match &plan.payload {
-                None => check_unit_variant_payload(entry, payload_entry, variant_name, ctx)
-                    .then(|| JsonVal::String(variant_name.to_owned())),
+                None => (ctx.check_source(entry, SourceRule::Any)
+                    && check_unit_variant_payload(entry, payload_entry, variant_name, ctx))
+                .then(|| JsonVal::String(variant_name.to_owned())),
                 Some(payload_ty) => {
                     let Some(p) = payload_entry else {
                         ctx.error(
@@ -494,7 +503,16 @@ fn read_type(
                         return None;
                     };
                     ctx.push(variant_name);
-                    let val = read_type(payload_ty, p, ctx, validator);
+                    let src_ok = if plan.has_config_descendant {
+                        ctx.check_source_allow_config_container(p, SourceRule::Any)
+                    } else {
+                        ctx.check_source(p, SourceRule::Any)
+                    };
+                    let val = if src_ok {
+                        read_type(payload_ty, p, ctx, validator)
+                    } else {
+                        None
+                    };
                     ctx.pop();
                     val.map(|v| {
                         JsonVal::Object(vec![
@@ -703,7 +721,7 @@ fn validate_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx, validator: &mu
                 }
             }
         }
-        TypePlan::Map(inner) => {
+        TypePlan::Map { inner, .. } => {
             if let Node::Table(map) = &entry.node {
                 for (k, v) in map {
                     ctx.push(k.clone());
