@@ -296,6 +296,7 @@ def _parse_error_response(resp: dict[str, Any]) -> ClicError:
         exit_code=int(resp["exit_code"]),
         message=resp["message"],
         issues=issues,
+        help=resp.get("help"),
     )
 
 
@@ -438,6 +439,11 @@ def _run_process(
         )
     except ClicError as err:
         print(f"error: {err}", file=sys.stderr)
+        if err.help:
+            sys.stderr.write(f"\n{err.help}")
+            if not err.help.endswith("\n"):
+                sys.stderr.write("\n")
+            sys.stderr.flush()
         raise SystemExit(err.exit_code) from None
 
     if isinstance(outcome, Exit):

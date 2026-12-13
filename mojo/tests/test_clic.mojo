@@ -828,6 +828,17 @@ def test_process_entrypoint_and_readme_example() raises:
         )
         assert_true(bad_out.startswith("2:"))
         assert_true("did you mean `--port`" in bad_out)
+        assert_true("Usage: echo [OPTIONS]" in bad_out)
+        assert_true("For more information, try 'echo --help'." in bad_out)
+        assert_true("Built-in options:" not in bad_out)
+
+        var bad_val_out = sh_run(
+            "out=$('"
+            + String(bin)
+            + '\' -p 0 2>&1); rc=$?; echo "$rc:$out"'
+        )
+        assert_true(bad_val_out.startswith("1:"))
+        assert_true("Usage:" not in bad_val_out)
 
         # Planting `target/release/libclic_ffi.*` in CWD must NOT be loaded.
         var planted_dir = tmp / "target" / "release"
@@ -1149,13 +1160,52 @@ def test_mojo_uint64_max_and_flattened_no_cli() raises:
     assert_equal(cli_res.value.big.value, UInt64(18446744073709551610))
     assert_equal(cli_res.value.inner.value.exposed.value, "yes")
 
-    # 2. Flattening a `no_cli=True` struct keeps non-opt-in fields off the CLI.
+    # 2. Flattening a `no_cli=True` struct keeps non-opt-in fields off the CLI
+    #    and attaches a short usage hint on CLI usage errors.
     var bad_args = List[String]()
     bad_args.append("--hidden-from-cli")
     bad_args.append("nope")
     var bad_res = clic.parse_from[ParityMojoApp](bad_args)
     assert_true(bad_res.is_err())
     assert_equal(bad_res.err.kind, "usage")
+    assert_true(Bool(bad_res.err.help))
+    assert_equal(
+        bad_res.err.help.value(),
+        "Usage: mparity [OPTIONS]\n\nFor more information, try 'mparity --help'.\n",
+    )
+    assert_true("Usage:" not in String(bad_res.err))
+
+    # 3. Missing/unknown subcommands attach full help at that level; non-CLI errors stay silent.
+    var svc_env = Dict[String, String]()
+    svc_env["API_TOKEN"] = "tok"
+    var help_args = List[String]()
+    help_args.append("--help")
+    var svc_help = clic.parse_from[ServiceCli](help_args, svc_env)
+    assert_true(svc_help.is_exit())
+
+    var missing_sub = clic.parse_from[ServiceCli](List[String](), svc_env)
+    assert_true(missing_sub.is_err())
+    assert_equal(missing_sub.err.exit_code, clic.EXIT_USAGE)
+    assert_true(Bool(missing_sub.err.help))
+    assert_equal(missing_sub.err.help.value(), svc_help.stdout)
+    assert_true("Usage:" not in String(missing_sub.err))
+
+    var unknown_sub_args = List[String]()
+    unknown_sub_args.append("bogus")
+    var unknown_sub = clic.parse_from[ServiceCli](unknown_sub_args, svc_env)
+    assert_true(unknown_sub.is_err())
+    assert_equal(unknown_sub.err.exit_code, clic.EXIT_USAGE)
+    assert_true(Bool(unknown_sub.err.help))
+    assert_equal(unknown_sub.err.help.value(), svc_help.stdout)
+
+    var bad_port_args = List[String]()
+    bad_port_args.append("serve")
+    bad_port_args.append("--port")
+    bad_port_args.append("0")
+    var bad_port = clic.parse_from[ServiceCli](bad_port_args, svc_env)
+    assert_true(bad_port.is_err())
+    assert_equal(bad_port.err.kind, "validation")
+    assert_true(not Bool(bad_port.err.help))
 
 
 def main() raises:

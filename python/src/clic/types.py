@@ -484,12 +484,14 @@ class ClicError(Exception):
         exit_code: int,
         message: str,
         issues: Sequence[Issue] = (),
+        help: str | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
         self.exit_code = exit_code
         self.message = message
         self.issues = tuple(issues)
+        self.help = help
 
 
 @dataclass(frozen=True)

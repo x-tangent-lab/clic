@@ -829,6 +829,37 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
     ));
     assert_eq!(str_field(&no_cli_err, "status"), "error");
     assert_eq!(str_field(&no_cli_err, "kind"), "usage");
+    assert!(
+        str_field(&no_cli_err, "help").contains("For more information, try 'packdef --help'."),
+        "{no_cli_err:?}"
+    );
+
+    // Validation errors omit `help`; missing/unknown subcommands include full level help.
+    assert!(!resp.contains_key("help"), "{resp:?}");
+    let missing_sub = parse_json(&run_json(
+        r#"{
+            "schema": {
+                "name": "grp",
+                "subcommand_required": true,
+                "subcommands": [
+                    { "name": "add", "about": "Add item", "fields": [] },
+                    { "name": "list", "about": "List items", "fields": [] }
+                ]
+            },
+            "args": [],
+            "env": []
+        }"#,
+    ));
+    assert_eq!(str_field(&missing_sub, "status"), "error");
+    assert_eq!(str_field(&missing_sub, "kind"), "usage");
+    assert!(!str_field(&missing_sub, "message").contains("Usage:"));
+    let sub_help = str_field(&missing_sub, "help");
+    assert!(
+        sub_help.contains("Usage: grp [OPTIONS] <COMMAND>"),
+        "{sub_help}"
+    );
+    assert!(sub_help.contains("Commands:"), "{sub_help}");
+    assert!(sub_help.contains("Add item"), "{sub_help}");
 
     for bad_def in [
         r#"{ "name": "p", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": "8080" }"#,
@@ -840,5 +871,6 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
         )));
         assert_eq!(str_field(&err, "status"), "error", "{bad_def}");
         assert_eq!(str_field(&err, "kind"), "usage", "{bad_def}");
+        assert!(!err.contains_key("help"), "{bad_def}: {err:?}");
     }
 }

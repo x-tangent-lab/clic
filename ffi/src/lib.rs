@@ -593,7 +593,7 @@ fn error_to_json(err: &Error) -> JsonVal {
             ])
         })
         .collect();
-    JsonVal::Object(vec![
+    let mut fields = vec![
         ("status".to_owned(), JsonVal::String("error".to_owned())),
         (
             "kind".to_owned(),
@@ -605,7 +605,11 @@ fn error_to_json(err: &Error) -> JsonVal {
         ),
         ("message".to_owned(), JsonVal::String(err.to_string())),
         ("issues".to_owned(), JsonVal::Array(issues)),
-    ])
+    ];
+    if let Some(help) = err.help() {
+        fields.push(("help".to_owned(), JsonVal::String(help.to_owned())));
+    }
+    JsonVal::Object(fields)
 }
 
 #[cfg(feature = "json")]
