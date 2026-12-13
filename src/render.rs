@@ -79,165 +79,250 @@ pub fn render_version(spec: &CommandSpec) -> String {
     }
 }
 
-/// Renders `--help` / `-h` for the root command or a nested subcommand path.
-pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
-    let active = resolve_help_subs(spec, subcommand_path);
-    let mut cmd_display = spec.name.to_owned();
-    for sub in &active {
-        cmd_display.push(' ');
-        cmd_display.push_str(sub.name);
+/// Resolved command or subcommand scope shared by `--help` and short usage
+/// error hints.
+struct ResolvedHelpScope {
+    active: Vec<&'static SubcommandSpec>,
+    cmd_display: String,
+    about: &'static str,
+    fields: &'static [FieldSpec],
+    subcommands: &'static [SubcommandSpec],
+    subcommand_required: bool,
+    remaps: &'static [RemapSpec],
+    active_name: &'static str,
+    active_no_cli: bool,
+    active_no_env: bool,
+}
+
+impl ResolvedHelpScope {
+    fn resolve(spec: &CommandSpec, subcommand_path: &[String]) -> Self {
+        let active = resolve_help_subs(spec, subcommand_path);
+        let mut cmd_display = spec.name.to_owned();
+        for sub in &active {
+            cmd_display.push(' ');
+            cmd_display.push_str(sub.name);
+        }
+
+        let (about, fields, subcommands, subcommand_required, remaps, active_name) =
+            match active.last() {
+                Some(sub) => (
+                    sub.about,
+                    sub.fields,
+                    sub.subcommands,
+                    sub.subcommand_required,
+                    sub.remaps,
+                    sub.name,
+                ),
+                None => (
+                    spec.about,
+                    spec.fields,
+                    spec.subcommands,
+                    spec.subcommand_required,
+                    spec.remaps,
+                    spec.name,
+                ),
+            };
+
+        let active_no_cli = spec.no_cli || active.iter().any(|s| s.no_cli);
+        let active_no_env = spec.root_no_env() || active.iter().any(|s| s.no_env);
+
+        Self {
+            active,
+            cmd_display,
+            about,
+            fields,
+            subcommands,
+            subcommand_required,
+            remaps,
+            active_name,
+            active_no_cli,
+            active_no_env,
+        }
     }
 
-    let (about, fields, subcommands, subcommand_required, active_remaps, active_name) =
-        match active.last() {
-            Some(sub) => (
-                sub.about,
-                sub.fields,
-                sub.subcommands,
-                sub.subcommand_required,
-                sub.remaps,
-                sub.name,
-            ),
-            None => (
-                spec.about,
+    fn collect_options(
+        &self,
+        spec: &CommandSpec,
+        env_prefix: Option<&str>,
+        scope_env_prefix: Option<&str>,
+    ) -> (Vec<HelpOptionRow<'static>>, Vec<HelpOptionRow<'static>>) {
+        let active_canon: Vec<String> = self
+            .active
+            .iter()
+            .map(|s| s.config_key.to_owned())
+            .collect();
+
+        let mut visible_opts: Vec<HelpOptionRow<'static>> = Vec::new();
+        collect_help_options(
+            &HelpWalk {
+                spec,
+                canon_prefix: &active_canon,
+                long_prefix: "",
+                env_prefix: scope_env_prefix,
+                scope_no_cli: self.active_no_cli,
+                scope_no_env: self.active_no_env,
+            },
+            self.fields,
+            &mut visible_opts,
+        );
+        collect_remap_help_options(
+            self.active_name,
+            self.fields,
+            self.subcommands,
+            self.remaps,
+            spec.overrides,
+            &mut visible_opts,
+        );
+
+        let mut globals: Vec<HelpOptionRow<'static>> = Vec::new();
+        if !self.active.is_empty() {
+            let root_env_prefix = build_scope_env_prefix(env_prefix, &[]);
+            collect_help_options(
+                &HelpWalk {
+                    spec,
+                    canon_prefix: &[],
+                    long_prefix: "",
+                    env_prefix: root_env_prefix.as_deref(),
+                    scope_no_cli: spec.no_cli,
+                    scope_no_env: spec.root_no_env(),
+                },
+                spec.fields,
+                &mut globals,
+            );
+            collect_remap_help_options(
+                spec.name,
                 spec.fields,
                 spec.subcommands,
-                spec.subcommand_required,
                 spec.remaps,
-                spec.name,
-            ),
-        };
+                spec.overrides,
+                &mut globals,
+            );
+            let mut parent_canon = Vec::new();
+            let mut parent_no_cli = spec.no_cli;
+            let mut parent_no_env = spec.root_no_env();
+            for depth in 0..self.active.len().saturating_sub(1) {
+                let sub = self.active[depth];
+                parent_canon.push(sub.config_key.to_owned());
+                parent_no_cli = parent_no_cli || sub.no_cli;
+                parent_no_env = parent_no_env || sub.no_env;
+                let pfx = build_scope_env_prefix(env_prefix, &self.active[..=depth]);
+                collect_help_options(
+                    &HelpWalk {
+                        spec,
+                        canon_prefix: &parent_canon,
+                        long_prefix: "",
+                        env_prefix: pfx.as_deref(),
+                        scope_no_cli: parent_no_cli,
+                        scope_no_env: parent_no_env,
+                    },
+                    sub.fields,
+                    &mut globals,
+                );
+                collect_remap_help_options(
+                    sub.name,
+                    sub.fields,
+                    sub.subcommands,
+                    sub.remaps,
+                    spec.overrides,
+                    &mut globals,
+                );
+            }
+        }
 
-    let active_no_cli = spec.no_cli || active.iter().any(|s| s.no_cli);
-    let active_no_env = spec.root_no_env() || active.iter().any(|s| s.no_env);
-    let active_canon: Vec<String> = active.iter().map(|s| s.config_key.to_owned()).collect();
+        (visible_opts, globals)
+    }
+
+    fn write_usage_line(&self, out: &mut String, has_bare_options: bool) {
+        out.push_str("Usage: ");
+        out.push_str(&self.cmd_display);
+        out.push_str(" [OPTIONS]");
+        if has_bare_options {
+            out.push_str(" [KEY=VALUE]...");
+        }
+        for field in self.fields {
+            if field.positional && !field.hidden && field.exposes_on_cli_in(self.active_no_cli) {
+                let upper = field.name.to_ascii_uppercase();
+                if field.variadic {
+                    if field.required {
+                        let _ = write!(out, " <{upper}>...");
+                    } else {
+                        let _ = write!(out, " [{upper}]...");
+                    }
+                } else if field.required {
+                    let _ = write!(out, " <{upper}>");
+                } else {
+                    let _ = write!(out, " [{upper}]");
+                }
+            }
+        }
+        if !self.subcommands.is_empty() {
+            if self.subcommand_required {
+                out.push_str(" <COMMAND>");
+            } else {
+                out.push_str(" [COMMAND]");
+            }
+        }
+        out.push('\n');
+    }
+}
+
+/// Renders a concise usage line and `--help` hint for the root command or a
+/// nested subcommand path after a CLI usage error.
+pub(crate) fn render_usage_hint(spec: &CommandSpec, subcommand_path: &[String]) -> String {
+    let scope = ResolvedHelpScope::resolve(spec, subcommand_path);
+    let has_bare_options = if spec.overrides == OverrideSyntax::Bare {
+        let (visible_opts, globals) = scope.collect_options(spec, None, None);
+        !visible_opts.is_empty() || !globals.is_empty()
+    } else {
+        false
+    };
+
+    let mut out = String::new();
+    scope.write_usage_line(&mut out, has_bare_options);
+    let _ = writeln!(
+        out,
+        "\nFor more information, try '{} --{}'.",
+        scope.cmd_display, spec.meta.help
+    );
+    out
+}
+
+/// Renders `--help` / `-h` for the root command or a nested subcommand path.
+pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
+    let scope = ResolvedHelpScope::resolve(spec, subcommand_path);
 
     let mut out = String::new();
     // Header
-    out.push_str(&cmd_display);
-    if active.is_empty()
+    out.push_str(&scope.cmd_display);
+    if scope.active.is_empty()
         && let Some(ver) = spec.version
     {
         out.push(' ');
         out.push_str(ver);
     }
     out.push('\n');
-    if !about.is_empty() {
-        out.push_str(about);
+    if !scope.about.is_empty() {
+        out.push_str(scope.about);
         out.push('\n');
     }
 
     let env_prefix = spec.resolve_active_env_prefix();
-    let scope_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &active);
+    let scope_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &scope.active);
 
     // Collect options early so Usage can show `[KEY=VALUE]...` in bare mode.
-    let mut visible_opts: Vec<HelpOptionRow<'_>> = Vec::new();
-    collect_help_options(
-        &HelpWalk {
-            spec,
-            canon_prefix: &active_canon,
-            long_prefix: "",
-            env_prefix: scope_env_prefix.as_deref(),
-            scope_no_cli: active_no_cli,
-            scope_no_env: active_no_env,
-        },
-        fields,
-        &mut visible_opts,
-    );
-    collect_remap_help_options(
-        active_name,
-        fields,
-        subcommands,
-        active_remaps,
-        spec.overrides,
-        &mut visible_opts,
-    );
-    let mut globals: Vec<HelpOptionRow<'_>> = Vec::new();
-    if !active.is_empty() {
-        let root_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &[]);
-        collect_help_options(
-            &HelpWalk {
-                spec,
-                canon_prefix: &[],
-                long_prefix: "",
-                env_prefix: root_env_prefix.as_deref(),
-                scope_no_cli: spec.no_cli,
-                scope_no_env: spec.root_no_env(),
-            },
-            spec.fields,
-            &mut globals,
-        );
-        collect_remap_help_options(
-            spec.name,
-            spec.fields,
-            spec.subcommands,
-            spec.remaps,
-            spec.overrides,
-            &mut globals,
-        );
-        let mut parent_canon = Vec::new();
-        let mut parent_no_cli = spec.no_cli;
-        let mut parent_no_env = spec.root_no_env();
-        for depth in 0..active.len().saturating_sub(1) {
-            let sub = active[depth];
-            parent_canon.push(sub.config_key.to_owned());
-            parent_no_cli = parent_no_cli || sub.no_cli;
-            parent_no_env = parent_no_env || sub.no_env;
-            let pfx = build_scope_env_prefix(env_prefix.as_deref(), &active[..=depth]);
-            collect_help_options(
-                &HelpWalk {
-                    spec,
-                    canon_prefix: &parent_canon,
-                    long_prefix: "",
-                    env_prefix: pfx.as_deref(),
-                    scope_no_cli: parent_no_cli,
-                    scope_no_env: parent_no_env,
-                },
-                sub.fields,
-                &mut globals,
-            );
-            collect_remap_help_options(
-                sub.name,
-                sub.fields,
-                sub.subcommands,
-                sub.remaps,
-                spec.overrides,
-                &mut globals,
-            );
-        }
-    }
+    let (visible_opts, globals) =
+        scope.collect_options(spec, env_prefix.as_deref(), scope_env_prefix.as_deref());
 
     // Usage
-    out.push_str("\nUsage: ");
-    out.push_str(&cmd_display);
-    out.push_str(" [OPTIONS]");
-    if spec.overrides == OverrideSyntax::Bare && (!visible_opts.is_empty() || !globals.is_empty()) {
-        out.push_str(" [KEY=VALUE]...");
-    }
-    for field in fields {
-        if field.positional && !field.hidden && field.exposes_on_cli_in(active_no_cli) {
-            let upper = field.name.to_ascii_uppercase();
-            if field.variadic {
-                if field.required {
-                    let _ = write!(out, " <{upper}>...");
-                } else {
-                    let _ = write!(out, " [{upper}]...");
-                }
-            } else if field.required {
-                let _ = write!(out, " <{upper}>");
-            } else {
-                let _ = write!(out, " [{upper}]");
-            }
-        }
-    }
-    if !subcommands.is_empty() {
-        if subcommand_required {
-            out.push_str(" <COMMAND>");
-        } else {
-            out.push_str(" [COMMAND]");
-        }
-    }
     out.push('\n');
+    let has_bare_options =
+        spec.overrides == OverrideSyntax::Bare && (!visible_opts.is_empty() || !globals.is_empty());
+    scope.write_usage_line(&mut out, has_bare_options);
+
+    let fields = scope.fields;
+    let subcommands = scope.subcommands;
+    let active_no_cli = scope.active_no_cli;
+    let active_no_env = scope.active_no_env;
 
     // Arguments (positionals)
     let positionals: Vec<&FieldSpec> = fields
@@ -1779,10 +1864,10 @@ fn format_toml_value(value: &RenderedValue) -> String {
     }
 }
 
-fn resolve_help_subs<'a>(
-    spec: &'a CommandSpec,
+fn resolve_help_subs(
+    spec: &CommandSpec,
     subcommand_path: &[String],
-) -> Vec<&'a SubcommandSpec> {
+) -> Vec<&'static SubcommandSpec> {
     let mut out = Vec::new();
     let mut subs = spec.subcommands;
     for name in subcommand_path {

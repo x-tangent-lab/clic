@@ -161,12 +161,14 @@ struct ClicError(Copyable, Defaultable, Deinitable, Writable):
     var exit_code: Int
     var message: String
     var issues: List[Issue]
+    var help: Optional[String]
 
     def __init__(out self):
         self.kind = String()
         self.exit_code = EXIT_OK
         self.message = String()
         self.issues = List[Issue]()
+        self.help = None
 
     def __init__(
         out self,
@@ -174,11 +176,13 @@ struct ClicError(Copyable, Defaultable, Deinitable, Writable):
         exit_code: Int,
         var message: String,
         var issues: List[Issue] = List[Issue](),
+        var help: Optional[String] = None,
     ):
         self.kind = kind^
         self.exit_code = exit_code
         self.message = message^
         self.issues = issues^
+        self.help = help^
 
     def write_to[W: Writer](self, mut writer: W):
         writer.write(self.message)

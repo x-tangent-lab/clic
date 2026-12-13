@@ -508,6 +508,19 @@ def test_process_entrypoint_and_readme_example(tmp_path: pathlib.Path) -> None:
     )
     assert bad.returncode == clic_exit.USAGE
     assert "did you mean `--port`" in bad.stderr
+    assert "Usage: echo [OPTIONS]" in bad.stderr
+    assert "For more information, try 'echo --help'." in bad.stderr
+    assert "Built-in options:" not in bad.stderr
+
+    bad_val = subprocess.run(
+        [sys.executable, "-c", script, "-p", "0"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_val.returncode == clic_exit.ERROR
+    assert "Usage:" not in bad_val.stderr
 
     # Run both examples directly from `python/README.md`.
     readme_path = pathlib.Path(__file__).resolve().parents[1] / "README.md"
@@ -1062,3 +1075,84 @@ def test_container_no_config_opt_in_across_maps_structs_and_enums(
         with pytest.raises(ClicError) as bad_err:
             SoftPy.parse_from(["-c", str(bad_cfg)])
         assert bad_err.value.kind == "operation", bad_text
+
+
+def test_usage_error_help_nested_subcommands_and_process_stderr() -> None:
+    @dataclass
+    class Add:
+        """Add an entry."""
+
+        name: Annotated[str, clic.opt(positional=True)]
+
+    @dataclass
+    class Remove:
+        """Remove an entry."""
+
+        count: Annotated[int, clic.opt(min=1)] = 1
+
+    @clic.subcommand(name="items")
+    @dataclass
+    class Items:
+        """Manage items."""
+
+        action: Annotated[Add | Remove, clic.opt(subcommand=True)]
+
+    @clic.command(name="pytool")
+    @dataclass
+    class PyTool:
+        cmd: Annotated[Items, clic.opt(subcommand=True)]
+
+    items_help = PyTool.parse_from(["items", "--help"])
+    assert isinstance(items_help, Exit)
+
+    # Missing required nested subcommand attaches full help for that level; `str(err)` stays unchanged.
+    with pytest.raises(ClicError) as missing:
+        PyTool.parse_from(["items"])
+    assert missing.value.exit_code == clic_exit.USAGE
+    assert missing.value.help == items_help.stdout
+    assert "Usage:" not in str(missing.value)
+
+    # Unknown nested subcommand attaches full help for that level.
+    with pytest.raises(ClicError) as unknown:
+        PyTool.parse_from(["items", "bogus"])
+    assert unknown.value.exit_code == clic_exit.USAGE
+    assert unknown.value.help == items_help.stdout
+
+    # Flag typo inside nested subcommand attaches short usage + `--help` hint.
+    with pytest.raises(ClicError) as typo:
+        PyTool.parse_from(["items", "remove", "--cuont", "2"])
+    assert typo.value.exit_code == clic_exit.USAGE
+    assert typo.value.help == (
+        "Usage: pytool items remove [OPTIONS]\n\n"
+        "For more information, try 'pytool items remove --help'.\n"
+    )
+
+    # Non-CLI validation error has no help attached.
+    with pytest.raises(ClicError) as bad_val:
+        PyTool.parse_from(["items", "remove", "--count", "0"])
+    assert bad_val.value.kind == "validation"
+    assert bad_val.value.help is None
+
+    # Process entrypoint prints error followed by blank line and nested help on stderr.
+    script = (
+        "from dataclasses import dataclass\n"
+        "from typing import Annotated\n"
+        "import clic\n"
+        "@dataclass\nclass Add:\n    name: Annotated[str, clic.opt(positional=True)]\n"
+        "@dataclass\nclass ListCmd:\n    pass\n"
+        "@clic.subcommand(name='items')\n@dataclass\nclass Items:\n"
+        "    action: Annotated[Add | ListCmd, clic.opt(subcommand=True)]\n"
+        "@clic.command(name='pytool')\n@dataclass\nclass PyTool:\n"
+        "    cmd: Annotated[Items, clic.opt(subcommand=True)]\n"
+        "PyTool.parse()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script, "items"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == clic_exit.USAGE
+    assert proc.stderr.startswith("error: `items`: missing required subcommand")
+    assert "\n\npytool items\n" in proc.stderr
+    assert "Commands:" in proc.stderr

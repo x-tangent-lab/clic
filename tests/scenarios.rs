@@ -735,16 +735,45 @@ fn main() {
     assert_eq!(ver.status.code(), Some(i32::from(exit::OK)));
     assert_eq!(String::from_utf8_lossy(&ver.stdout), "ext-app 9.9.9\n");
 
-    // 3. Typo exits with USAGE (2).
+    // 3. Typo exits with USAGE (2) and prints short usage + `--help` hint (not full help).
     let typo = Command::new(&bin)
         .current_dir(&work_dir)
         .args(["serve", "--prot", "80"])
         .output()
         .unwrap();
     assert_eq!(typo.status.code(), Some(i32::from(exit::USAGE)));
-    assert!(String::from_utf8_lossy(&typo.stderr).contains("--port"));
+    let typo_err = String::from_utf8_lossy(&typo.stderr);
+    assert!(typo_err.contains("--port"), "{typo_err}");
+    assert!(
+        typo_err.contains("Usage: ext-app serve [OPTIONS]"),
+        "{typo_err}"
+    );
+    assert!(
+        typo_err.contains("For more information, try 'ext-app serve --help'."),
+        "{typo_err}"
+    );
+    assert!(!typo_err.contains("Built-in options:"), "{typo_err}");
 
-    // 4. Out-of-range port exits with ERROR (1).
+    // 3b. Missing required subcommand exits with USAGE (2) and prints full help for that level.
+    let missing_sub = Command::new(&bin)
+        .current_dir(&work_dir)
+        .env("EXT_TOKEN", "live-secret")
+        .output()
+        .unwrap();
+    assert_eq!(missing_sub.status.code(), Some(i32::from(exit::USAGE)));
+    let missing_err = String::from_utf8_lossy(&missing_sub.stderr);
+    assert!(
+        missing_err.contains("missing required subcommand"),
+        "{missing_err}"
+    );
+    assert!(
+        missing_err.contains("Usage: ext-app [OPTIONS] <COMMAND>"),
+        "{missing_err}"
+    );
+    assert!(missing_err.contains("Commands:"), "{missing_err}");
+    assert!(missing_err.contains("Built-in options:"), "{missing_err}");
+
+    // 4. Out-of-range port exits with ERROR (1) and does NOT print CLI help.
     let bad_val = Command::new(&bin)
         .current_dir(&work_dir)
         .env("EXT_TOKEN", "live-secret")
@@ -752,6 +781,12 @@ fn main() {
         .output()
         .unwrap();
     assert_eq!(bad_val.status.code(), Some(i32::from(exit::ERROR)));
+    let bad_val_err = String::from_utf8_lossy(&bad_val.stderr);
+    assert!(!bad_val_err.contains("Usage:"), "{bad_val_err}");
+    assert!(
+        !bad_val_err.contains("For more information"),
+        "{bad_val_err}"
+    );
 
     // 5. `--print-config` never leaks secret.
     let pc = Command::new(&bin)

@@ -277,7 +277,10 @@ def _decode_clic_error(doc: JsonDoc) -> ClicError:
                     for j in range(doc.arr_len(pidx)):
                         ipath.append(doc.as_string(doc.arr_at(pidx, j)))
                 issues.append(Issue(ikind^, imsg^, iorig^, ipath^, iline^))
-        return ClicError(kind^, exit_code, message^, issues^)
+        var help: Optional[String] = None
+        if doc.has_key(r, "help") and not doc.is_null(doc.get(r, "help")):
+            help = Optional[String](doc.as_string(doc.get(r, "help")))
+        return ClicError(kind^, exit_code, message^, issues^, help^)
     except e:
         return ClicError("error", EXIT_ERROR, String(e))
 
@@ -486,6 +489,12 @@ def parse_details[
         exit(Int32(out.code))
     if out.is_err():
         print("error:", out.err.message, file=stderr)
+        if out.err.help:
+            var help_text = out.err.help.value()
+            if help_text.endswith("\n"):
+                print("\n" + help_text, end="", file=stderr)
+            else:
+                print("\n" + help_text, file=stderr)
         exit(Int32(out.err.exit_code))
     for i in range(len(out.warnings)):
         print(out.warnings[i], file=stderr)

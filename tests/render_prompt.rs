@@ -2416,3 +2416,289 @@ fn print_config_roundtrip_property_across_generated_matrix() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn usage_errors_attach_active_scope_help_and_non_cli_errors_stay_silent() {
+    /// Child actions for a subcommand group.
+    #[derive(Debug, PartialEq, Clic)]
+    enum GroupAction {
+        /// Create an entry
+        Add {
+            /// Entry name
+            #[clic(positional)]
+            name: String,
+        },
+        /// Remove an entry
+        Remove {
+            /// Entry count
+            #[clic(min = 1, default = 1)]
+            count: u16,
+        },
+    }
+
+    /// Top-level commands.
+    #[derive(Debug, PartialEq, Clic)]
+    enum RootCmd {
+        /// Manage grouped entries
+        #[clic(name = "my-group")]
+        MyGroup {
+            /// Group scope flag
+            #[clic(default = "default")]
+            scope: String,
+            #[clic(subcommand)]
+            action: GroupAction,
+        },
+        /// Quick status check
+        Status {
+            /// Listening port
+            #[clic(short = 'p', min = 1, default = 8080)]
+            port: u16,
+        },
+    }
+
+    /// Demo CLI with nested subcommands.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "tool", version = "1.0.0", discover(local))]
+    struct ToolCli {
+        /// API access token
+        #[clic(env = "TOOL_TOKEN")]
+        token: Secret<String>,
+        #[clic(subcommand)]
+        cmd: RootCmd,
+    }
+
+    let help_for = |args: &[&str]| -> String {
+        let Outcome::Exit { stdout, code } =
+            ToolCli::parse_from(args.iter().copied(), Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected help Exit for {args:?}");
+        };
+        assert_eq!(code, exit::OK);
+        stdout
+    };
+
+    let root_help = help_for(&["--help"]);
+    let group_help = help_for(&["my-group", "--help"]);
+    let status_help = help_for(&["status", "--help"]);
+
+    // 1. Missing required subcommand at root (even when a required field declared
+    //    earlier is also missing, so primary `kind()` is Deserialize while `exit_code()` is USAGE).
+    let root_missing =
+        ToolCli::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(root_missing.kind(), ErrorKind::Deserialize);
+    assert_eq!(root_missing.exit_code(), exit::USAGE);
+    assert_eq!(root_missing.help(), Some(root_help.as_str()));
+    assert!(
+        !root_missing.to_string().contains("Usage:"),
+        "Display must stay unchanged: {root_missing}"
+    );
+
+    // 2. Missing required subcommand at a nested renamed subcommand level gets that level's full help.
+    let nested_missing = ToolCli::parse_from(["my-group"], [("TOOL_TOKEN", "tok")]).unwrap_err();
+    assert_eq!(nested_missing.kind(), ErrorKind::Usage);
+    assert_eq!(nested_missing.exit_code(), exit::USAGE);
+    assert_eq!(nested_missing.help(), Some(group_help.as_str()));
+    assert!(!nested_missing.to_string().contains("Usage:"));
+
+    // `PartialEq` compares issues only so attaching `help` never breaks error equality.
+    assert_eq!(
+        nested_missing,
+        clic::Error::from_issues(nested_missing.issues().to_vec()).unwrap()
+    );
+
+    // 3. Unknown subcommand at root and nested levels gets full help for that level.
+    let root_unknown = ToolCli::parse_from(["bogus"], [("TOOL_TOKEN", "tok")]).unwrap_err();
+    assert_eq!(root_unknown.kind(), ErrorKind::Usage);
+    assert_eq!(root_unknown.help(), Some(root_help.as_str()));
+    assert!(!root_unknown.to_string().contains("Usage:"));
+
+    let nested_unknown =
+        ToolCli::parse_from(["my-group", "bogus"], [("TOOL_TOKEN", "tok")]).unwrap_err();
+    assert_eq!(nested_unknown.kind(), ErrorKind::Usage);
+    assert_eq!(nested_unknown.help(), Some(group_help.as_str()));
+
+    // 4. Other CLI usage errors get a concise Usage line + `--help` hint at the active level.
+    for (args, expected_usage, expected_try) in [
+        (
+            vec!["--bad-flag"],
+            "Usage: tool [OPTIONS] <COMMAND>\n",
+            "For more information, try 'tool --help'.\n",
+        ),
+        (
+            vec!["my-group", "--scpoe", "x"],
+            "Usage: tool my-group [OPTIONS] <COMMAND>\n",
+            "For more information, try 'tool my-group --help'.\n",
+        ),
+        (
+            vec!["my-group", "add", "--unknown"],
+            "Usage: tool my-group add [OPTIONS] <NAME>\n",
+            "For more information, try 'tool my-group add --help'.\n",
+        ),
+        (
+            vec!["status", "--prot", "80"],
+            "Usage: tool status [OPTIONS]\n",
+            "For more information, try 'tool status --help'.\n",
+        ),
+        (
+            vec!["status", "extra-positional"],
+            "Usage: tool status [OPTIONS]\n",
+            "For more information, try 'tool status --help'.\n",
+        ),
+        (
+            vec!["status", "--print-config=xml"],
+            "Usage: tool status [OPTIONS]\n",
+            "For more information, try 'tool status --help'.\n",
+        ),
+        (
+            vec!["--print-default-config=xml"],
+            "Usage: tool [OPTIONS] <COMMAND>\n",
+            "For more information, try 'tool --help'.\n",
+        ),
+    ] {
+        let err = ToolCli::parse_from(args.clone(), [("TOOL_TOKEN", "tok")]).unwrap_err();
+        assert_eq!(err.exit_code(), exit::USAGE, "args={args:?}");
+        let help = err
+            .help()
+            .unwrap_or_else(|| panic!("expected usage hint for {args:?}"));
+        assert_eq!(
+            help,
+            format!("{expected_usage}\n{expected_try}"),
+            "args={args:?}"
+        );
+        assert!(!help.contains("Built-in options:"), "args={args:?}");
+        assert!(!err.to_string().contains("Usage:"), "args={args:?}");
+    }
+
+    #[cfg(feature = "completions")]
+    {
+        let bad_shell = ToolCli::parse_from(["--completions", "bogus"], Vec::<(&str, &str)>::new())
+            .unwrap_err();
+        assert_eq!(
+            bad_shell.help(),
+            Some("Usage: tool [OPTIONS] <COMMAND>\n\nFor more information, try 'tool --help'.\n")
+        );
+    }
+
+    // 5. Custom renamed help flag and `overrides = "bare"` are respected in the usage hint.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "bare-tool", overrides = "bare", meta(help = "usage"))]
+    struct BareTool {
+        #[clic(default = 8080)]
+        port: u16,
+    }
+    let bare_err = BareTool::parse_from(["bad=1"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(
+        bare_err.help(),
+        Some(
+            "Usage: bare-tool [OPTIONS] [KEY=VALUE]...\n\nFor more information, try 'bare-tool --usage'.\n"
+        )
+    );
+
+    // 6. Non-CLI errors must never attach CLI help text.
+    // Validation failure (`min = 1`):
+    let val_err =
+        ToolCli::parse_from(["status", "--port", "0"], [("TOOL_TOKEN", "tok")]).unwrap_err();
+    assert_eq!(val_err.kind(), ErrorKind::Validation);
+    assert_eq!(val_err.help(), None);
+
+    // Deserialize failure (type mismatch and missing required field with valid subcommand):
+    let type_err =
+        ToolCli::parse_from(["status", "--port", "abc"], [("TOOL_TOKEN", "tok")]).unwrap_err();
+    assert_eq!(type_err.kind(), ErrorKind::Deserialize);
+    assert_eq!(type_err.help(), None);
+
+    let missing_tok = ToolCli::parse_from(["status"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(missing_tok.kind(), ErrorKind::Deserialize);
+    assert_eq!(missing_tok.help(), None);
+
+    // Operation failure (secret passed on CLI):
+    let sec_err =
+        ToolCli::parse_from(["--token", "leak", "status"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(sec_err.kind(), ErrorKind::Operation);
+    assert_eq!(sec_err.help(), None);
+
+    // Config I/O, unsupported extension, and ambiguous discovered config files stay silent.
+    #[cfg(any(feature = "toml", feature = "json"))]
+    {
+        let dir = temp_dir("usage-help-non-cli");
+
+        let missing_name = if cfg!(feature = "toml") {
+            "missing.toml"
+        } else {
+            "missing.json"
+        };
+        let io_err = ToolCli::parse_with(
+            ["-c", missing_name, "status"],
+            [("TOOL_TOKEN", "tok")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(io_err.kind(), ErrorKind::Io);
+        assert_eq!(io_err.help(), None);
+
+        let unsup = dir.join("cfg.unsupported");
+        fs::write(&unsup, "port = 1\n").unwrap();
+        let fmt_err = ToolCli::parse_with(
+            ["-c", "cfg.unsupported", "status"],
+            [("TOOL_TOKEN", "tok")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap_err();
+        assert_eq!(fmt_err.kind(), ErrorKind::Usage);
+        assert_eq!(fmt_err.help(), None);
+
+        #[cfg(all(feature = "toml", feature = "json"))]
+        {
+            fs::write(dir.join("tool.toml"), "").unwrap();
+            fs::write(dir.join("tool.json"), "{}").unwrap();
+            let ambig = ToolCli::parse_with(
+                ["status"],
+                [("TOOL_TOKEN", "tok")],
+                ParseOptions::new().with_cwd(&dir),
+            )
+            .unwrap_err();
+            assert_eq!(ambig.kind(), ErrorKind::Usage);
+            assert_eq!(ambig.help(), None);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 7. Interactive pre-check missing subcommand attaches full help; prompt cancellation stays silent.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "prompt-tool")]
+    struct PromptTool {
+        #[clic(prompt)]
+        name: String,
+        #[clic(subcommand)]
+        cmd: RootCmd,
+    }
+    let (prompter, _log) = MockPrompter::new([]);
+    let precheck_err = PromptTool::parse_with(
+        ["my-group"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(prompter),
+    )
+    .unwrap_err();
+    assert_eq!(precheck_err.exit_code(), exit::USAGE);
+    let Outcome::Exit {
+        stdout: prompt_group_help,
+        ..
+    } = PromptTool::parse_from(["my-group", "--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    assert_eq!(precheck_err.help(), Some(prompt_group_help.as_str()));
+
+    let (cancel_prompter, _log) = MockPrompter::new([None]);
+    let cancel_err = PromptTool::parse_with(
+        ["status"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(cancel_prompter),
+    )
+    .unwrap_err();
+    assert_eq!(cancel_err.kind(), ErrorKind::Cancelled);
+    assert_eq!(cancel_err.help(), None);
+
+    assert!(status_help.contains("Usage: tool status [OPTIONS]"));
+}
