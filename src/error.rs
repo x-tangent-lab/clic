@@ -151,16 +151,26 @@ impl fmt::Display for Issue {
 }
 
 /// One or more issues encountered while parsing or validating a command's input.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Error {
     issues: Vec<Issue>,
+    help: Option<String>,
 }
+
+impl PartialEq for Error {
+    fn eq(&self, other: &Self) -> bool {
+        self.issues == other.issues
+    }
+}
+
+impl Eq for Error {}
 
 impl Error {
     /// Creates a single-issue error.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             issues: vec![Issue::new(kind, message)],
+            help: None,
         }
     }
 
@@ -168,13 +178,14 @@ impl Error {
     pub fn from_issue(issue: Issue) -> Self {
         Self {
             issues: vec![issue],
+            help: None,
         }
     }
 
     /// Wraps a non-empty list of [`Issue`]s into an [`Error`], returning `None`
     /// if the list is empty.
     pub fn from_issues(issues: Vec<Issue>) -> Option<Self> {
-        (!issues.is_empty()).then_some(Self { issues })
+        (!issues.is_empty()).then_some(Self { issues, help: None })
     }
 
     /// The category of the primary (first) issue.
@@ -185,6 +196,25 @@ impl Error {
     /// All collected issues in order.
     pub fn issues(&self) -> &[Issue] {
         &self.issues
+    }
+
+    /// Optional help or usage text for the active command level on CLI usage
+    /// errors.
+    ///
+    /// Process entrypoints ([`crate::Clic::parse`], [`crate::Clic::parse_details`])
+    /// print this text to `stderr` after the error message, while [`fmt::Display`]
+    /// stays concise and unchanged.
+    pub fn help(&self) -> Option<&str> {
+        self.help.as_deref()
+    }
+
+    /// Attaches help or usage text for the active command level.
+    pub(crate) fn with_help(mut self, help: impl Into<String>) -> Self {
+        let help = help.into();
+        if !help.is_empty() {
+            self.help = Some(help);
+        }
+        self
     }
 
     /// Removes raw source-line snippets from all issues while preserving

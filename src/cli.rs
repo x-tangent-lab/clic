@@ -81,6 +81,7 @@ use crate::remap::{
     ExpandedSeg, RemapMatch, TargetCursor, expand_scope_remaps, find_exclusive_remap_hint,
     match_cli_remap, match_cli_remap_short,
 };
+use crate::render::{render_help, render_usage_hint};
 use crate::schema::{CommandSpec, FieldSpec, OverrideSyntax, SubcommandSpec, TypeSpec};
 use crate::tree::{
     Entry, Node, Origin, Scalar, SourceKind, Table, format_path, parse_key_path, set_at, unset_at,
@@ -147,6 +148,24 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
         ops: Vec::new(),
     };
 
+    match parse_args_inner(spec, args, cwd, &mut out) {
+        Ok(()) => Ok(out),
+        Err(err) => {
+            if err.help().is_none() && err.issues().iter().any(|i| i.kind() == ErrorKind::Usage) {
+                Err(err.with_help(render_usage_hint(spec, &out.subcommand_cli_names)))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn parse_args_inner(
+    spec: &CommandSpec,
+    args: &[OsString],
+    cwd: &Path,
+    out: &mut CliParse,
+) -> Result<(), Error> {
     // Active command scope stack: root + entered subcommands.
     let mut active_subs: Vec<&SubcommandSpec> = Vec::new();
     let mut pos_index: usize = 0;
@@ -158,13 +177,13 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
         idx += 1;
 
         if end_of_flags {
-            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, &mut out)?;
+            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
             continue;
         }
 
         let Some(arg) = raw_os.to_str() else {
             // Non-UTF-8 argument can only be a positional value.
-            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, &mut out)?;
+            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
             continue;
         };
 
@@ -188,7 +207,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                 out.meta = Some(MetaAction::Help {
                     subcommand_path: out.subcommand_cli_names.clone(),
                 });
-                return Ok(out);
+                return Ok(());
             }
             if flag_part == spec.meta.version && spec.version.is_some() {
                 if inline_val.is_some() {
@@ -198,7 +217,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     ));
                 }
                 out.meta = Some(MetaAction::Version);
-                return Ok(out);
+                return Ok(());
             }
             if spec.meta.config == Some(flag_part) {
                 let file = match inline_val {
@@ -270,7 +289,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     ),
                 };
                 out.meta = Some(MetaAction::PrintDefaultConfig { format });
-                return Ok(out);
+                return Ok(());
             }
             if spec.meta.completions == Some(flag_part) {
                 let shell = match inline_val {
@@ -278,7 +297,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     None => next_str_arg(args, &mut idx, arg)?,
                 };
                 out.meta = Some(MetaAction::Completions { shell });
-                return Ok(out);
+                return Ok(());
             }
 
             // 2. Declared long flags (including remaps and `--no-<bool>`) and dotted overrides.
@@ -292,7 +311,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                             args,
                             idx: &mut idx,
                             cwd,
-                            out: &mut out,
+                            out,
                         };
                         handle_remap_flag(&mut cur, matched, arg, inline_val)?;
                         continue;
@@ -311,7 +330,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                             args,
                             idx: &mut idx,
                             cwd,
-                            out: &mut out,
+                            out,
                         };
                         handle_field_flag(&mut cur, field, path, arg, inline_val)?;
                         continue;
@@ -383,7 +402,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                             args,
                             idx: &mut idx,
                             cwd,
-                            out: &mut out,
+                            out,
                         };
                         let target = CliValueTarget {
                             path: resolved.path,
@@ -421,7 +440,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                         args,
                         idx: &mut idx,
                         cwd,
-                        out: &mut out,
+                        out,
                     };
                     let target = CliValueTarget {
                         path: resolved.path,
@@ -477,7 +496,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                         && find_short_field(spec, &active_subs, first_ch).is_none()))
                 && has_positional_slot(spec, &active_subs, pos_index)
             {
-                push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, &mut out)?;
+                push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
                 continue;
             }
 
@@ -487,11 +506,11 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     out.meta = Some(MetaAction::Help {
                         subcommand_path: out.subcommand_cli_names.clone(),
                     });
-                    return Ok(out);
+                    return Ok(());
                 }
                 if ch == 'V' && spec.version.is_some() && spec.meta.short_version {
                     out.meta = Some(MetaAction::Version);
-                    return Ok(out);
+                    return Ok(());
                 }
                 if ch == 'c' && spec.meta.config.is_some() && spec.meta.short_config {
                     let file = if !rest.is_empty() {
@@ -536,7 +555,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                         args,
                         idx: &mut idx,
                         cwd,
-                        out: &mut out,
+                        out,
                     };
                     handle_remap_flag(&mut cur, matched, &short_flag, inline)?;
                     break;
@@ -581,7 +600,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     args,
                     idx: &mut idx,
                     cwd,
-                    out: &mut out,
+                    out,
                 };
                 handle_field_flag(&mut cur, field, path, &short_flag, inline)?;
                 break;
@@ -608,7 +627,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     args,
                     idx: &mut idx,
                     cwd,
-                    out: &mut out,
+                    out,
                 };
                 let target = CliValueTarget {
                     path: resolved.path,
@@ -633,7 +652,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
                     args,
                     idx: &mut idx,
                     cwd,
-                    out: &mut out,
+                    out,
                 };
                 let target = CliValueTarget {
                     path: resolved.path,
@@ -671,7 +690,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
         }
 
         if has_positional_slot(spec, &active_subs, pos_index) {
-            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, &mut out)?;
+            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
             continue;
         }
 
@@ -681,13 +700,13 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
             if let Some(hint) = suggest(arg, names.iter().copied()) {
                 msg.push_str(&format!("; did you mean `{hint}`?"));
             }
-            return Err(usage_err(arg, msg));
+            return Err(usage_err(arg, msg).with_help(render_help(spec, &out.subcommand_cli_names)));
         }
 
         return Err(usage_err(arg, format!("unexpected argument `{arg}`")));
     }
 
-    Ok(out)
+    Ok(())
 }
 
 /// Applies parsed CLI operations in order onto `root`.

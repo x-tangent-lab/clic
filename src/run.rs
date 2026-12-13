@@ -84,7 +84,7 @@ use crate::format::{ConfigFormat, FormatRegistry, discover_files_in};
 use crate::prompt::{NoPrompt, PromptRun, Prompter, prompt_missing_with_hook};
 use crate::render::{
     render_completions, render_help, render_print_config, render_print_default_config,
-    render_version,
+    render_usage_hint, render_version,
 };
 use crate::schema::CommandSpec;
 use crate::tree::{
@@ -246,6 +246,13 @@ pub trait Clic: Value {
             Err(error) => {
                 let mut stderr = io::stderr().lock();
                 let _ = writeln!(stderr, "error: {error}");
+                if let Some(help) = error.help() {
+                    let _ = writeln!(stderr);
+                    let _ = stderr.write_all(help.as_bytes());
+                    if !help.ends_with('\n') {
+                        let _ = writeln!(stderr);
+                    }
+                }
                 process::exit(i32::from(error.exit_code()));
             }
         }
@@ -358,13 +365,15 @@ where
             }
             MetaAction::PrintDefaultConfig { format } => {
                 return Ok(Outcome::Exit {
-                    stdout: render_print_default_config(spec, format.as_deref())?,
+                    stdout: render_print_default_config(spec, format.as_deref())
+                        .map_err(|err| attach_usage_hint(err, spec, &cli.subcommand_cli_names))?,
                     code: exit::OK,
                 });
             }
             MetaAction::Completions { shell } => {
                 return Ok(Outcome::Exit {
-                    stdout: render_completions(spec, shell)?,
+                    stdout: render_completions(spec, shell)
+                        .map_err(|err| attach_usage_hint(err, spec, &cli.subcommand_cli_names))?,
                     code: exit::OK,
                 });
             }
@@ -449,7 +458,8 @@ where
             Ok(())
         },
         &mut prompt_validator,
-    )?;
+    )
+    .map_err(|err| attach_subcommand_help(err, spec, &active_subcommands))?;
     validate_no_table_in_list(&tree)?;
 
     // Materialize the typed value and collect all issues in one pass.
@@ -457,7 +467,8 @@ where
     let value = ctx.with_scope_no_config(spec.no_config, |c| {
         materialize(&tree, &active_subcommands, c)
     });
-    ctx.finish()?;
+    ctx.finish()
+        .map_err(|err| attach_subcommand_help(err, spec, &active_subcommands))?;
     let value = value.expect("materialize returned None without recording an issue");
 
     if let Some(MetaAction::PrintConfig { format }) = cli.meta {
@@ -468,7 +479,8 @@ where
                 &tree,
                 &loaded_files,
                 format.as_deref(),
-            )?,
+            )
+            .map_err(|err| attach_usage_hint(err, spec, &active_subcommands))?,
             code: exit::OK,
         });
     }
@@ -505,5 +517,21 @@ fn resolve_config_path(cwd: &Path, path: PathBuf) -> PathBuf {
         cwd.join(path)
     } else {
         path
+    }
+}
+
+fn attach_usage_hint(err: Error, spec: &CommandSpec, subcommands: &[String]) -> Error {
+    if err.help().is_none() && err.issues().iter().any(|i| i.kind() == ErrorKind::Usage) {
+        err.with_help(render_usage_hint(spec, subcommands))
+    } else {
+        err
+    }
+}
+
+fn attach_subcommand_help(err: Error, spec: &CommandSpec, subcommands: &[String]) -> Error {
+    if err.help().is_none() && err.issues().iter().any(|i| i.kind() == ErrorKind::Usage) {
+        err.with_help(render_help(spec, subcommands))
+    } else {
+        err
     }
 }
