@@ -1,6 +1,6 @@
 [project]
 name = "clic-mojo"
-version = "2.1.0"
+version = "0.1.0"
 description = "Mojo bindings for clic backed by libclic_ffi."
 requires-python = ">=3.11"
 dependencies = []
