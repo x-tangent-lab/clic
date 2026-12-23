@@ -58,6 +58,7 @@ from .types import (
     ValueEnum,
     VariantInfo,
     Verbosity,
+    Warning,
     Written,
     _join,
     _remaps_to_json,
@@ -311,11 +312,40 @@ def _decode_outcome[
             for i in range(doc.arr_len(f_idx)):
                 files.append(doc.as_string(doc.arr_at(f_idx, i)))
 
-        var warnings = List[String]()
+        var warnings = List[Warning]()
         if doc.has_key(r, "warnings"):
             var w_idx = doc.get(r, "warnings")
             for i in range(doc.arr_len(w_idx)):
-                warnings.append(doc.as_string(doc.arr_at(w_idx, i)))
+                var item = doc.arr_at(w_idx, i)
+                var wkind = doc.as_string(doc.get(item, "kind"))
+                var wmsg = doc.as_string(doc.get(item, "message"))
+                var worig: Optional[String] = None
+                if doc.has_key(item, "origin") and not doc.is_null(
+                    doc.get(item, "origin")
+                ):
+                    worig = Optional[String](
+                        doc.as_string(doc.get(item, "origin"))
+                    )
+                var wline: Optional[String] = None
+                if doc.has_key(item, "line") and not doc.is_null(
+                    doc.get(item, "line")
+                ):
+                    wline = Optional[String](
+                        doc.as_string(doc.get(item, "line"))
+                    )
+                var wpath = List[String]()
+                if doc.has_key(item, "path"):
+                    var pidx = doc.get(item, "path")
+                    for j in range(doc.arr_len(pidx)):
+                        wpath.append(doc.as_string(doc.arr_at(pidx, j)))
+                var wfmt = String()
+                if doc.has_key(item, "formatted") and not doc.is_null(
+                    doc.get(item, "formatted")
+                ):
+                    wfmt = doc.as_string(doc.get(item, "formatted"))
+                warnings.append(
+                    Warning(wkind^, wmsg^, worig^, wpath^, wline^, wfmt^)
+                )
 
         var obj = S()
         decode_struct(obj, doc, doc.get(r, "values"), active_subs)

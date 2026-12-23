@@ -31,6 +31,7 @@ from .types import (
     Prompter,
     Remap,
     Run,
+    Warning,
 )
 
 C = TypeVar("C", bound=type[Any])
@@ -416,7 +417,17 @@ def _run_pure(
         scope_plan, resp["values"], list(resp.get("subcommands", ()))
     )
     files = tuple(pathlib.Path(p) for p in resp.get("files", ()))
-    warnings = tuple(resp.get("warnings", ()))
+    warnings = tuple(
+        Warning(
+            kind=item["kind"],
+            message=item["message"],
+            origin=item.get("origin"),
+            path=tuple(item.get("path", ())),
+            line=item.get("line"),
+            formatted=item.get("formatted"),
+        )
+        for item in resp.get("warnings", ())
+    )
     return Run(Parsed(value=instance, files=files, warnings=warnings))
 
 

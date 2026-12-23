@@ -188,19 +188,67 @@ struct ClicError(Copyable, Defaultable, Deinitable, Writable):
         writer.write(self.message)
 
 
+struct Warning(Copyable, Defaultable, Deinitable, Writable):
+    """One non-fatal diagnostic emitted during parsing."""
+
+    var kind: String
+    var message: String
+    var origin: Optional[String]
+    var path: List[String]
+    var line: Optional[String]
+    var formatted: String
+
+    def __init__(out self):
+        self.kind = String()
+        self.message = String()
+        self.origin = None
+        self.path = List[String]()
+        self.line = None
+        self.formatted = String()
+
+    def __init__(
+        out self,
+        var kind: String,
+        var message: String,
+        var origin: Optional[String] = None,
+        var path: List[String] = List[String](),
+        var line: Optional[String] = None,
+        var formatted: String = String(),
+    ):
+        self.kind = kind^
+        self.message = message^
+        self.origin = origin^
+        self.path = path^
+        self.line = line^
+        self.formatted = formatted^
+
+    def write_to[W: Writer](self, mut writer: W):
+        if self.formatted.byte_length() > 0:
+            writer.write(self.formatted)
+            return
+        writer.write("warning: ")
+        if self.origin:
+            writer.write(self.origin.value(), ": ")
+        if len(self.path) > 0:
+            writer.write("`", _join(self.path, "."), "`: ")
+        writer.write(self.message)
+        if self.line:
+            writer.write("\n", self.line.value())
+
+
 struct Parsed[T: Copyable & Deinitable & Defaultable](Copyable, Deinitable):
     """Successful parse result containing the typed value, loaded files, and warnings.
     """
 
     var value: Self.T
     var files: List[String]
-    var warnings: List[String]
+    var warnings: List[Warning]
 
     def __init__(
         out self,
         var value: Self.T,
         var files: List[String] = List[String](),
-        var warnings: List[String] = List[String](),
+        var warnings: List[Warning] = List[Warning](),
     ):
         self.value = value^
         self.files = files^
@@ -216,14 +264,14 @@ struct Outcome[T: Copyable & Deinitable & Defaultable](Copyable, Deinitable):
     var stdout: String
     var code: Int
     var files: List[String]
-    var warnings: List[String]
+    var warnings: List[Warning]
     var err: ClicError
 
     def __init__(
         out self,
         var value: Self.T,
         var files: List[String],
-        var warnings: List[String],
+        var warnings: List[Warning],
     ):
         self._state = 0
         self.value = value^
@@ -235,7 +283,7 @@ struct Outcome[T: Copyable & Deinitable & Defaultable](Copyable, Deinitable):
 
     @staticmethod
     def exit(var stdout: String, code: Int) -> Self:
-        var out = Self(Self.T(), List[String](), List[String]())
+        var out = Self(Self.T(), List[String](), List[Warning]())
         out._state = 1
         out.stdout = stdout^
         out.code = code
@@ -243,7 +291,7 @@ struct Outcome[T: Copyable & Deinitable & Defaultable](Copyable, Deinitable):
 
     @staticmethod
     def error(var err: ClicError) -> Self:
-        var out = Self(Self.T(), List[String](), List[String]())
+        var out = Self(Self.T(), List[String](), List[Warning]())
         out._state = 2
         out.code = err.exit_code
         out.err = err^

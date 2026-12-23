@@ -171,7 +171,11 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions() raises:
         assert_true(Bool(cli.unset))
         assert_equal(cli.unset.value(), "draft")
         assert_equal(len(out.warnings), 1)
-        assert_true("SVC_SERVE__PORT" in out.warnings[0])
+        assert_equal(out.warnings[0].kind, "unknown_env")
+        assert_true(Bool(out.warnings[0].origin))
+        assert_equal(out.warnings[0].origin.value(), "env SVC_SERVE__PROT")
+        assert_true("SVC_SERVE__PORT" in out.warnings[0].message)
+        assert_true("SVC_SERVE__PORT" in String(out.warnings[0]))
 
         assert_true(cli.cmd.is_a[Serve]())
         var serve = cli.cmd.get[Serve]()

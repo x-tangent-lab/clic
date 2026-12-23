@@ -495,12 +495,36 @@ class ClicError(Exception):
 
 
 @dataclass(frozen=True)
+class Warning:
+    """One non-fatal diagnostic emitted during parsing."""
+
+    kind: str
+    message: str
+    origin: str | None = None
+    path: tuple[str, ...] = ()
+    line: str | None = None
+    formatted: str | None = None
+
+    def __str__(self) -> str:
+        if self.formatted is not None:
+            return self.formatted
+        keys = f"`{'.'.join(self.path)}`: " if self.path else ""
+        if self.origin:
+            out = f"warning: {self.origin}: {keys}{self.message}"
+        else:
+            out = f"warning: {keys}{self.message}"
+        if self.line:
+            out = f"{out}\n{self.line}"
+        return out
+
+
+@dataclass(frozen=True)
 class Parsed(Generic[T]):
     """Successful parse result containing the typed value, loaded files, and warnings."""
 
     value: T
     files: tuple[pathlib.Path, ...] = ()
-    warnings: tuple[str, ...] = ()
+    warnings: tuple[Warning, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -518,7 +542,7 @@ class Run(Generic[T]):
         return self.parsed.files
 
     @property
-    def warnings(self) -> tuple[str, ...]:
+    def warnings(self) -> tuple[Warning, ...]:
         return self.parsed.warnings
 
 
