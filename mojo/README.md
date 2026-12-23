@@ -152,7 +152,7 @@ Directly instantiated structs run all declarative, enum, cross-field, and custom
 - **Wrappers & containers:** `Secret[T]` (`.expose()`, redacted `Writable`), `Path`, `Written` (`.text`, `.folder`, `.resolve()`), `Map[V]`, `Seq[T]`, `Maybe[T]`, `Tup[*Ts]`, `ValueEnum[*Variants]`, `Subcommand[*Variants, required=True]`, `Flatten[S]`, `ordered(map, order)`.
 - **Option packs:** `Verbosity` + ordered `LogLevel` (`QUIET`..`TRACE`), `Color` (`.use_color(is_terminal, env)`), `Format` (`TEXT`, `JSON`).
 - **Config & hooks:** `Discover`, `Remap(source, target, *, short="", exclusive=False)`, `Meta` + `MetaFlag` (`MetaFlag.default()`, `MetaFlag.disabled()`, `MetaFlag.rename("...")`), `ParseOptions`, `FormatSpec`, `PrompterSpec`.
-- **Errors & exit codes:** `ClicError` (`.kind`, `.exit_code`, `.message`, `.issues`), `Issue`, `EXIT_OK`, `EXIT_ERROR`, `EXIT_USAGE`, `EXIT_FAILED`, `exit_exited(code)`, `exit_signaled(sig)`.
+- **Errors & exit codes:** `ClicError` (`.kind`, `.exit_code`, `.message`, `.issues`, `.help`), `Issue`, `Warning` (`.kind`, `.message`, `.origin`, `.path`, `.line`), `EXIT_OK`, `EXIT_ERROR`, `EXIT_USAGE`, `EXIT_FAILED`, `exit_exited(code)`, `exit_signaled(sig)`.
 
 ## Build & test
 

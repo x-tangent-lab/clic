@@ -62,7 +62,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, ErrorKind, Issue, Warning, suggest};
+use crate::error::{Error, ErrorKind, Issue, Warning, WarningKind, suggest};
 use crate::format::parse_inline_value;
 use crate::schema::{CommandSpec, EnvBinding, FieldSpec, SubcommandSpec, TypeSpec};
 use crate::tree::{Entry, Node, Origin, Scalar, SourceKind, Table, set_at};
@@ -195,8 +195,10 @@ pub fn parse_env(
                         Issue::new(ErrorKind::Deserialize, msg).with_origin(format!("env {name}")),
                     );
                 } else {
-                    out.warnings
-                        .push(Warning::new(msg).with_origin(format!("env {name}")));
+                    out.warnings.push(
+                        Warning::typed(WarningKind::UnknownEnv, msg)
+                            .with_origin(format!("env {name}")),
+                    );
                 }
             }
         }

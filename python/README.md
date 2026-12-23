@@ -135,7 +135,7 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 - **Wrappers:** `Secret[T]` (`.expose()`, redacted `str`/`repr`/`--print-config`), `Path` (relative to the config file or cwd where written), `Written` (`.text`, `.folder`, `.resolve()`).
 - **Option packs:** `Verbosity` + ordered `LogLevel` (`QUIET`..`TRACE`), `Color` (`.use_color(is_terminal, env)`), `Format` (`TEXT`, `JSON`).
 - **Config & hooks:** `Discover`, `Remap(source, target, short=None, exclusive=False)`, `Meta(prefix=..., help=..., version=..., config=..., no_config=..., unset=..., interactive=..., no_interactive=..., print_config=..., print_default_config=..., completions=..., short_help=..., short_version=..., short_config=...)`, `ParseOptions`, `ConfigFormat` protocol, `Prompter` protocol, `ordered(mapping, order)`.
-- **Errors & exit codes:** `ClicError` (`.kind`, `.exit_code`, `.message`, `.issues`), `Issue`, `clic.exit` (`OK`, `ERROR`, `USAGE`, `FAILED`, `exited(code)`, `signaled(sig)`).
+- **Errors & exit codes:** `ClicError` (`.kind`, `.exit_code`, `.message`, `.issues`, `.help`), `Issue`, `Warning` (`.kind`, `.message`, `.origin`, `.path`, `.line`), `clic.exit` (`OK`, `ERROR`, `USAGE`, `FAILED`, `exited(code)`, `signaled(sig)`).
 
 ## Build & test
 

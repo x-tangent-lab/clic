@@ -46,7 +46,7 @@
 //!     port: u16,
 //! }
 //!
-//! let Outcome::Exit { stdout, code } =
+//! let Outcome::Exit { stdout, code, .. } =
 //!     Toy::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
 //! else {
 //!     panic!("expected Exit");

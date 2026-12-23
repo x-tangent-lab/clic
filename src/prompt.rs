@@ -77,7 +77,7 @@ use crate::tree::{Entry, Node, Origin, Scalar, SourceKind, Table, set_at};
 /// Abstraction for interactive line and secret prompting.
 ///
 /// `clic` provides [`NoPrompt`] (used by [`crate::Clic::parse_from`]) and,
-/// when the `interactive` feature is enabled, [`TerminalPrompter`] (used by
+/// when the `interactive` feature is enabled, `TerminalPrompter` (used by
 /// [`crate::Clic::parse`]). Callers can inject a custom implementation via
 /// [`crate::ParseOptions::with_prompter`] for tests or third-party TUIs.
 pub trait Prompter {

@@ -35,12 +35,18 @@ use crate::value::{Flatten, ReadCtx, Value, check_unknown_keys, read_unit_enum};
 /// detailed (`Trace`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LogLevel {
+    /// Suppress all log output.
     Quiet,
+    /// Only errors.
     Error,
+    /// Warnings and errors (default).
     #[default]
     Warn,
+    /// Informational messages.
     Info,
+    /// Debug diagnostics.
     Debug,
+    /// Verbose trace output.
     Trace,
 }
 
@@ -122,10 +128,14 @@ impl Value for LogLevel {
 /// [`LogLevel::Trace`]), `-q`/`--quiet` ([`LogLevel::Quiet`]), and
 /// `verbosity = "quiet"|"error"|"warn"|"info"|"debug"|"trace"` (default
 /// [`LogLevel::Warn`]).
+#[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Verbosity {
+    /// Resolved effective log level.
     pub level: LogLevel,
 }
+
+impl crate::__private::Sealed for Verbosity {}
 
 impl Verbosity {
     /// Flattened schema fields contributed when embedded via `#[clic(flatten)]`.
@@ -219,6 +229,11 @@ impl Verbosity {
             default_no_env: false,
         },
     ];
+
+    /// Constructs a [`Verbosity`] pack with an explicit [`LogLevel`].
+    pub const fn new(level: LogLevel) -> Self {
+        Self { level }
+    }
 
     /// Effective log level.
     pub const fn level(self) -> LogLevel {
@@ -343,7 +358,7 @@ fn resolve_verbosity_winner<'a>(
     // breaking ties within the same layer by quiet > verbose > verbosity.
     let mut best: Option<((u8, u8), LogLevel, &'a Entry)> = None;
     if let (Some(level), Some(entry)) = (explicit, verbosity_entry) {
-        let key = (source_rank(entry.from.kind), 0);
+        let key = (source_rank(entry.from.kind()), 0);
         if best.is_none_or(|(k, _, _)| key > k) {
             best = Some((key, level, entry));
         }
@@ -356,13 +371,13 @@ fn resolve_verbosity_winner<'a>(
             2 => LogLevel::Debug,
             _ => LogLevel::Trace,
         };
-        let key = (source_rank(entry.from.kind), 1);
+        let key = (source_rank(entry.from.kind()), 1);
         if best.is_none_or(|(k, _, _)| key > k) {
             best = Some((key, level, entry));
         }
     }
     if quiet && let Some(entry) = quiet_entry {
-        let key = (source_rank(entry.from.kind), 2);
+        let key = (source_rank(entry.from.kind()), 2);
         if best.is_none_or(|(k, _, _)| key > k) {
             best = Some((key, LogLevel::Quiet, entry));
         }
@@ -433,11 +448,16 @@ impl Flatten for Verbosity {
 /// `NO_COLOR` and `CLICOLOR_FORCE`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Color {
+    /// Emit ANSI colors when connected to a terminal (honoring `NO_COLOR` / `CLICOLOR_FORCE`).
     #[default]
     Auto,
+    /// Always emit ANSI colors.
     Always,
+    /// Never emit ANSI colors.
     Never,
 }
+
+impl crate::__private::Sealed for Color {}
 
 impl Color {
     /// Static variant descriptors for schema rendering and completions.
@@ -461,6 +481,7 @@ impl Color {
     ];
 
     /// Flattened schema field contributed when embedded via `#[clic(flatten)]`.
+    #[doc(hidden)]
     pub const FIELDS: &'static [FieldSpec] = &[FieldSpec {
         name: "color",
         long: "color",
@@ -591,12 +612,17 @@ impl Flatten for Color {
 }
 
 /// Standard output format preference (`text`, `json`).
+#[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
+    /// Human-readable plain text (default).
     #[default]
     Text,
+    /// Machine-readable JSON.
     Json,
 }
+
+impl crate::__private::Sealed for Format {}
 
 impl Format {
     /// Static variant descriptors for schema rendering and completions.
@@ -615,6 +641,7 @@ impl Format {
     ];
 
     /// Flattened schema field contributed when embedded via `#[clic(flatten)]`.
+    #[doc(hidden)]
     pub const FIELDS: &'static [FieldSpec] = &[FieldSpec {
         name: "format",
         long: "format",

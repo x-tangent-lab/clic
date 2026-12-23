@@ -39,7 +39,7 @@ impl ConfigFormat for JsonFormat {
 
 /// Parses an inline JSON value when the `toml` feature is disabled.
 #[cfg(not(feature = "toml"))]
-pub fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Error> {
+pub(crate) fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Error> {
     if !value.starts_with(['{', '[', '"']) {
         return Ok(Node::typed(value));
     }
@@ -99,7 +99,7 @@ impl<'a> Parser<'a> {
 
     fn syntax_at(&self, at: usize, message: impl Into<String>) -> Error {
         let mut issue =
-            Issue::new(ErrorKind::Syntax, message).with_origin(self.origin.name.clone());
+            Issue::new(ErrorKind::Syntax, message).with_origin(self.origin.name().to_owned());
         if self.placed
             && let Some(line) = self.origin.line(at)
         {

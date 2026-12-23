@@ -28,7 +28,7 @@ impl ConfigFormat for KvFormat {
             if !trimmed.is_empty() && !trimmed.starts_with('#') {
                 let Some((key, val)) = trimmed.split_once('=') else {
                     let mut issue = Issue::new(ErrorKind::Syntax, "expected `key = value` syntax")
-                        .with_origin(origin.name.clone());
+                        .with_origin(origin.name().to_owned());
                     if let Some(loc) = origin.line(offset) {
                         issue = issue.with_line(loc);
                     }
@@ -106,7 +106,7 @@ mod tests {
         assert_eq!(parsed.value.greeting, None);
 
         // Built-in `--clic-print-config` coexists with user's `--interactive`.
-        let Outcome::Exit { stdout, code } = KvTool::parse_with(
+        let Outcome::Exit { stdout, code, .. } = KvTool::parse_with(
             ["-c", "app.kv", "--interactive", "--clic-print-config"],
             Vec::<(&str, &str)>::new(),
             ParseOptions::new().with_cwd(&dir).with_format(KvFormat),

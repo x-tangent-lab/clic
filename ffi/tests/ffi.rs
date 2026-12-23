@@ -148,6 +148,28 @@ fn ffi_runs_full_pipeline_packs_secrets_meta_renames_and_print_config() {
             panic!("expected warnings list");
         };
         assert_eq!(warnings.len(), 1);
+        let Node::Table(warn_obj) = &warnings[0].node else {
+            panic!("expected structured warning object");
+        };
+        assert_eq!(
+            warn_obj["kind"].node,
+            Node::Scalar(Scalar::String("unknown_env".into()))
+        );
+        assert_eq!(
+            warn_obj["origin"].node,
+            Node::Scalar(Scalar::String("env SVC_SERVE__PROT".into()))
+        );
+        let Node::Scalar(Scalar::String(warn_msg)) = &warn_obj["message"].node else {
+            panic!("expected warning message");
+        };
+        assert!(warn_msg.contains("SVC_SERVE__PORT"), "{warn_msg}");
+        let Node::Scalar(Scalar::String(warn_fmt)) = &warn_obj["formatted"].node else {
+            panic!("expected formatted warning");
+        };
+        assert!(
+            warn_fmt.starts_with("warning: env SVC_SERVE__PROT:"),
+            "{warn_fmt}"
+        );
 
         // `--clic-print-config` exits cleanly with redacted secret.
         let print_req = format!(

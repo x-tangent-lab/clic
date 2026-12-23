@@ -293,7 +293,7 @@ route_order = ["web", "api"]
             .with_prompter(ScriptedPrompter::new(["prompted-cluster-secret"])),
     )
     .unwrap();
-    let Outcome::Exit { stdout, code } = printed else {
+    let Outcome::Exit { stdout, code, .. } = printed else {
         panic!("expected Exit");
     };
     assert_eq!(code, 0);
@@ -726,7 +726,8 @@ to = "127.0.0.1:80"
     // `--clic-print-config json` redacts secrets and expands nested structs as tables.
     let mut print_args = vec!["--clic-print-config", "json"];
     print_args.extend(cli_args);
-    let Outcome::Exit { stdout, code } = MeshCli::parse_with(print_args, env_vars, opts()).unwrap()
+    let Outcome::Exit { stdout, code, .. } =
+        MeshCli::parse_with(print_args, env_vars, opts()).unwrap()
     else {
         panic!("expected Exit");
     };

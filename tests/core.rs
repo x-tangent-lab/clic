@@ -2760,3 +2760,162 @@ fn kebab_case_matches_shared_corpus_and_invariants() {
         assert_eq!(names, ["http-server", "parse-json2-yaml", "École-serve"]);
     }
 }
+
+#[test]
+fn public_api_hygiene_origin_error_source_warnings_and_write_outcome() {
+    use std::path::Path;
+
+    use clic::tree::{Origin, SourceKind};
+    use clic::{Format, LogLevel, Verbosity, Warning, WarningKind};
+
+    // 1. Origin read-only accessors preserve precomputed line offsets.
+    let file_origin = Origin::file(
+        "app.toml",
+        PathBuf::from("/etc/app"),
+        "a = 1\nb = 2\n".into(),
+    );
+    assert_eq!(file_origin.kind(), SourceKind::File);
+    assert_eq!(file_origin.name(), "app.toml");
+    assert_eq!(file_origin.folder(), Some(Path::new("/etc/app")));
+    assert_eq!(file_origin.text(), Some("a = 1\nb = 2\n"));
+    assert_eq!(file_origin.line(6).as_deref(), Some("2 | b = 2"));
+
+    // 2. Error::source() forwards wrapped std::io::Error without changing equality.
+    #[cfg(feature = "toml")]
+    {
+        use std::error::Error as _;
+
+        use clic::ErrorKind;
+        use clic::format::FormatRegistry;
+
+        let missing = PathBuf::from("/nonexistent-clic-test-dir/missing.toml");
+        let err = FormatRegistry::defaults().parse_file(&missing).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        let io_err = err
+            .source()
+            .expect("missing file error should expose io::Error source")
+            .downcast_ref::<std::io::Error>()
+            .expect("source should downcast to std::io::Error");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(err, clic::Error::from_issue(err.issues()[0].clone()));
+    }
+
+    // 3. Structured Warning metadata and formatting across origin/path/line combinations.
+    let w_plain = Warning::new("heads up");
+    assert_eq!(w_plain.kind(), WarningKind::Other);
+    assert_eq!(w_plain.kind().as_str(), "other");
+    assert_eq!(w_plain.to_string(), "warning: heads up");
+
+    let w_dep = Warning::typed(WarningKind::Deprecated, "use `listen` instead")
+        .with_origin("app.toml:4")
+        .with_path(vec!["server".into(), "bind".into()])
+        .with_line("4 | bind = \":80\"");
+    assert_eq!(w_dep.kind(), WarningKind::Deprecated);
+    assert_eq!(w_dep.kind().as_str(), "deprecated");
+    assert_eq!(w_dep.origin(), Some("app.toml:4"));
+    assert_eq!(w_dep.path(), ["server", "bind"]);
+    assert_eq!(w_dep.line(), Some("4 | bind = \":80\""));
+    assert_eq!(
+        w_dep.to_string(),
+        "warning: app.toml:4: `server.bind`: use `listen` instead\n4 | bind = \":80\""
+    );
+
+    // 4. Verbosity::new and non-exhaustive Format wildcard matching.
+    let verb = Verbosity::new(LogLevel::Debug);
+    assert_eq!(verb.level(), LogLevel::Debug);
+    let fmt_label = match Format::Json {
+        Format::Text => "text",
+        Format::Json => "json",
+        _ => "other",
+    };
+    assert_eq!(fmt_label, "json");
+
+    // 5. Custom leaf Value needs only public TYPE_NAME + read + to_node (no TypeSpec),
+    //    and write_outcome routes Run warnings, Exit stdout, and Error+help cleanly.
+    #[cfg(feature = "derive")]
+    {
+        use clic::tree::{Entry, Node, Scalar};
+        use clic::value::{ReadCtx, Value};
+        use clic::{Clic, Outcome, write_outcome};
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct Label(String);
+
+        impl Value for Label {
+            const TYPE_NAME: &'static str = "label";
+
+            fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
+                String::read(entry, ctx).map(Self)
+            }
+
+            fn to_node(&self) -> Option<Node> {
+                Some(Node::Scalar(Scalar::String(self.0.clone())))
+            }
+        }
+
+        #[derive(Debug, PartialEq, Clic)]
+        #[clic(name = "hygiene", version = "0.1.0")]
+        struct HygieneCli {
+            #[clic(default = Label("prod".into()))]
+            env_label: Label,
+        }
+
+        // Default renders via public `Value::to_node` and `--help` uses `TYPE_NAME`.
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let code = write_outcome(
+            HygieneCli::parse_from(["--help"], Vec::<(&str, &str)>::new()),
+            &mut out_buf,
+            &mut err_buf,
+        )
+        .unwrap_err();
+        assert_eq!(code, clic::exit::OK);
+        assert!(err_buf.is_empty());
+        let help = String::from_utf8(out_buf).unwrap();
+        assert!(help.contains("--env-label <label>"), "{help}");
+        assert!(help.contains("[default: prod"), "{help}");
+
+        let Outcome::Exit {
+            stdout: tpl, code, ..
+        } = HygieneCli::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected Exit");
+        };
+        assert_eq!(code, clic::exit::OK);
+        assert!(tpl.contains("env_label = \"prod\""), "{tpl}");
+
+        // write_outcome prints UnknownEnv warnings to stderr on Run.
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let parsed = write_outcome(
+            HygieneCli::parse_from(Vec::<&str>::new(), [("HYGIENE_ENV_LABL", "staging")]),
+            &mut out_buf,
+            &mut err_buf,
+        )
+        .expect("expected Run");
+        assert!(out_buf.is_empty());
+        assert_eq!(parsed.value.env_label, Label("prod".into()));
+        assert_eq!(parsed.warnings.len(), 1);
+        assert_eq!(parsed.warnings[0].kind(), WarningKind::UnknownEnv);
+        let stderr_str = String::from_utf8(err_buf).unwrap();
+        assert!(
+            stderr_str.contains("warning: env HYGIENE_ENV_LABL:"),
+            "{stderr_str}"
+        );
+
+        // write_outcome prints error + usage help to stderr and returns exit code 2.
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let err_code = write_outcome(
+            HygieneCli::parse_from(["--env-labl", "dev"], Vec::<(&str, &str)>::new()),
+            &mut out_buf,
+            &mut err_buf,
+        )
+        .unwrap_err();
+        assert_eq!(err_code, clic::exit::USAGE);
+        assert!(out_buf.is_empty());
+        let stderr_str = String::from_utf8(err_buf).unwrap();
+        assert!(stderr_str.contains("error: `--env-labl`:"), "{stderr_str}");
+        assert!(stderr_str.contains("Usage: hygiene"), "{stderr_str}");
+    }
+}

@@ -311,7 +311,7 @@ struct Tool {
     key: Secret<String>,
 }
 
-let Outcome::Exit { stdout, code } = Tool::parse_from(
+let Outcome::Exit { stdout, code, .. } = Tool::parse_from(
     ["--interactive", "--unset", "draft", "--clic-print-config"],
     [("TOOL_KEY", "raw-secret")],
 )

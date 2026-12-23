@@ -436,20 +436,18 @@ fn run_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<JsonVa
             ),
             (
                 "warnings".to_owned(),
-                JsonVal::Array(
-                    parsed
-                        .warnings
-                        .into_iter()
-                        .map(|w| JsonVal::String(w.to_string()))
-                        .collect(),
-                ),
+                JsonVal::Array(parsed.warnings.iter().map(warning_to_json).collect()),
             ),
         ])),
-        Outcome::Exit { stdout, code } => Ok(JsonVal::Object(vec![
+        Outcome::Exit { stdout, code, .. } => Ok(JsonVal::Object(vec![
             ("status".to_owned(), JsonVal::String("exit".to_owned())),
             ("stdout".to_owned(), JsonVal::String(stdout)),
             ("code".to_owned(), JsonVal::Uint(u128::from(code))),
         ])),
+        _ => Err(Error::new(
+            ErrorKind::Operation,
+            "unsupported parse outcome variant",
+        )),
     }
 }
 
@@ -549,6 +547,45 @@ fn parse_env_pairs(entry: Option<&clic::tree::Entry>) -> Result<Vec<(String, Str
             "`env` must be a JSON object or array of [key, value] pairs",
         )),
     }
+}
+
+#[cfg(feature = "json")]
+fn warning_to_json(warning: &clic::Warning) -> JsonVal {
+    JsonVal::Object(vec![
+        (
+            "kind".to_owned(),
+            JsonVal::String(warning.kind().as_str().to_owned()),
+        ),
+        (
+            "origin".to_owned(),
+            match warning.origin() {
+                Some(o) => JsonVal::String(o.to_owned()),
+                None => JsonVal::Null,
+            },
+        ),
+        (
+            "path".to_owned(),
+            JsonVal::Array(
+                warning
+                    .path()
+                    .iter()
+                    .map(|p| JsonVal::String(p.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "line".to_owned(),
+            match warning.line() {
+                Some(l) => JsonVal::String(l.to_owned()),
+                None => JsonVal::Null,
+            },
+        ),
+        (
+            "message".to_owned(),
+            JsonVal::String(warning.message().to_owned()),
+        ),
+        ("formatted".to_owned(), JsonVal::String(warning.to_string())),
+    ])
 }
 
 #[cfg(feature = "json")]
@@ -741,13 +778,16 @@ impl ConfigFormat for FfiFormat {
     fn parse(&self, origin: &Rc<Origin>, text: &str) -> Result<Table, Error> {
         let req = JsonVal::Object(vec![
             ("id".to_owned(), JsonVal::String(self.id.clone())),
-            ("name".to_owned(), JsonVal::String(origin.name.clone())),
+            ("name".to_owned(), JsonVal::String(origin.name().to_owned())),
             ("text".to_owned(), JsonVal::String(text.to_owned())),
         ]);
         let raw = invoke_callback(self.cb, self.user_data, &req);
         let file_origin = Origin::file(
-            origin.name.clone(),
-            origin.folder.clone().unwrap_or_default(),
+            origin.name().to_owned(),
+            origin
+                .folder()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default(),
             String::new(),
         );
         let resp = JsonFormat.parse(&file_origin, &raw).map_err(|e| {
@@ -758,7 +798,7 @@ impl ConfigFormat for FfiFormat {
         })?;
         if let Some(err) = schema::opt_str(&resp, "err")? {
             return Err(Error::from_issue(
-                clic::Issue::new(ErrorKind::Syntax, err).with_origin(origin.name.clone()),
+                clic::Issue::new(ErrorKind::Syntax, err).with_origin(origin.name().to_owned()),
             ));
         }
         let ok_entry = resp.get("ok").ok_or_else(|| {
@@ -778,7 +818,7 @@ impl ConfigFormat for FfiFormat {
                         other.type_name()
                     ),
                 )
-                .with_origin(origin.name.clone()),
+                .with_origin(origin.name().to_owned()),
             )),
         }
     }

@@ -90,16 +90,14 @@ struct ServiceCli {
 #[test]
 fn help_and_version_render_root_subcommand_hidden_and_meta_prefix() {
     let ver = ServiceCli::parse_from(["--version"], Vec::<(&str, &str)>::new()).unwrap();
-    assert_eq!(
-        ver,
-        Outcome::Exit {
-            stdout: "svc 1.2.3\n".into(),
-            code: exit::OK,
-        }
-    );
+    let Outcome::Exit { stdout, code, .. } = ver else {
+        panic!("expected Exit, got {ver:?}");
+    };
+    assert_eq!(stdout, "svc 1.2.3\n");
+    assert_eq!(code, exit::OK);
 
     let root_help = ServiceCli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap();
-    let Outcome::Exit { stdout, code } = root_help else {
+    let Outcome::Exit { stdout, code, .. } = root_help else {
         panic!("expected Exit");
     };
     assert_eq!(code, exit::OK);
@@ -162,7 +160,7 @@ port = 9090
             ParseOptions::new().with_cwd(&dir),
         )
         .unwrap();
-        let Outcome::Exit { stdout, code } = toml_out else {
+        let Outcome::Exit { stdout, code, .. } = toml_out else {
             panic!("expected Exit");
         };
         assert_eq!(code, exit::OK);
@@ -233,7 +231,7 @@ fn print_default_config_generates_toml_template_and_valid_json() {
     let toml_tpl =
         ServiceCli::parse_from(["--clic-print-default-config"], Vec::<(&str, &str)>::new())
             .unwrap();
-    let Outcome::Exit { stdout, code } = toml_tpl else {
+    let Outcome::Exit { stdout, code, .. } = toml_tpl else {
         panic!("expected Exit");
     };
     assert_eq!(code, exit::OK);
@@ -297,7 +295,7 @@ fn completions_generate_bash_zsh_and_fish_respecting_meta_prefix() {
             let res =
                 ServiceCli::parse_from(["--clic-completions", shell], Vec::<(&str, &str)>::new())
                     .unwrap();
-            let Outcome::Exit { stdout, code } = res else {
+            let Outcome::Exit { stdout, code, .. } = res else {
                 panic!("expected Exit for {shell}");
             };
             assert_eq!(code, exit::OK);
@@ -461,7 +459,7 @@ fn interactive_prompting_handles_missing_fields_reprompting_secrets_subcommands_
         ParseOptions::new().with_prompter(prompter),
     )
     .unwrap();
-    let Outcome::Exit { stdout, code } = piped else {
+    let Outcome::Exit { stdout, code, .. } = piped else {
         panic!("expected Exit");
     };
     assert_eq!(code, exit::OK);
@@ -746,7 +744,7 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
 
     #[cfg(feature = "toml")]
     {
-        let Outcome::Exit { stdout, code } = VaultCli::parse_from(
+        let Outcome::Exit { stdout, code, .. } = VaultCli::parse_from(
             [
                 "--keys",
                 "K1_SECRET",
@@ -1090,7 +1088,7 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
     for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
         let mut print_args = vec!["--print-config", fmt];
         print_args.extend(args);
-        let Outcome::Exit { stdout, code } = RoundTripCli::parse_from(print_args, env).unwrap()
+        let Outcome::Exit { stdout, code, .. } = RoundTripCli::parse_from(print_args, env).unwrap()
         else {
             panic!("expected Exit for {fmt}");
         };
@@ -1176,7 +1174,7 @@ fn secret_redaction_configurable_marker_and_placeholder_detection() {
     ];
 
     for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
-        let Outcome::Exit { stdout, code } =
+        let Outcome::Exit { stdout, code, .. } =
             DefaultMarkerCli::parse_from(["-vv", "--print-config", fmt], env).unwrap()
         else {
             panic!("expected Exit for {fmt}");
@@ -2063,8 +2061,9 @@ fn readme_shell_transcripts_match_actual_output() {
     assert_eq!(blocks.len(), 6, "expected 6 ```text blocks in README.md");
 
     // Block 0: `$ svc --help`
-    let Outcome::Exit { stdout: help, code } =
-        Cli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    let Outcome::Exit {
+        stdout: help, code, ..
+    } = Cli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
     else {
         panic!("expected help Exit");
     };
@@ -2079,8 +2078,9 @@ fn readme_shell_transcripts_match_actual_output() {
     );
 
     // Block 1: `$ svc --print-default-config`
-    let Outcome::Exit { stdout: tpl, code } =
-        Cli::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
+    let Outcome::Exit {
+        stdout: tpl, code, ..
+    } = Cli::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
     else {
         panic!("expected print-default-config Exit");
     };
@@ -2104,7 +2104,9 @@ fn readme_shell_transcripts_match_actual_output() {
          [serve.routes.old]\ntarget = \"127.0.0.1:1\"\n",
     )
     .unwrap();
-    let Outcome::Exit { stdout: pc, code } = Cli::parse_with(
+    let Outcome::Exit {
+        stdout: pc, code, ..
+    } = Cli::parse_with(
         [
             "-c",
             "base.toml",
@@ -2123,7 +2125,8 @@ fn readme_shell_transcripts_match_actual_output() {
         ],
         ParseOptions::new().with_cwd(&dir),
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected print-config Exit");
     };
     assert_eq!(code, exit::OK);
@@ -2205,6 +2208,7 @@ fn readme_shell_transcripts_match_actual_output() {
     let Outcome::Exit {
         stdout: tool_pc,
         code,
+        ..
     } = Tool::parse_from(
         ["--interactive", "--unset", "draft", "--clic-print-config"],
         [("TOOL_KEY", "raw-secret")],
@@ -2365,7 +2369,7 @@ fn print_config_roundtrip_property_across_generated_matrix() {
             let mut print_args = args.clone();
             print_args.push("--print-config".into());
             print_args.push(fmt.into());
-            let Outcome::Exit { stdout, code } = MatrixApp::parse_from(
+            let Outcome::Exit { stdout, code, .. } = MatrixApp::parse_from(
                 print_args.iter().map(String::as_str),
                 Vec::<(&str, &str)>::new(),
             )
@@ -2468,7 +2472,7 @@ fn usage_errors_attach_active_scope_help_and_non_cli_errors_stay_silent() {
     }
 
     let help_for = |args: &[&str]| -> String {
-        let Outcome::Exit { stdout, code } =
+        let Outcome::Exit { stdout, code, .. } =
             ToolCli::parse_from(args.iter().copied(), Vec::<(&str, &str)>::new()).unwrap()
         else {
             panic!("expected help Exit for {args:?}");

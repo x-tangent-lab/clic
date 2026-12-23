@@ -1383,13 +1383,13 @@ fn resolve_unset_path(
     let Some((segments, trailing)) = parse_key_path(raw_path) else {
         return Err(Error::from_issue(
             Issue::new(ErrorKind::Usage, format!("invalid key path `{raw_path}`"))
-                .with_origin(origin.name.clone()),
+                .with_origin(origin.name().to_owned()),
         ));
     };
     if !trailing.is_empty() {
         return Err(Error::from_issue(
             Issue::new(ErrorKind::Usage, format!("invalid key path `{raw_path}`"))
-                .with_origin(origin.name.clone()),
+                .with_origin(origin.name().to_owned()),
         ));
     }
     if let Some(matched) = match_cli_remap(spec, active_subs, &segments)

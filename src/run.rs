@@ -59,7 +59,7 @@
 //! assert!(App { port: 0 }.validate().is_err());
 //!
 //! // Meta-actions return `Outcome::Exit` instead of terminating the process.
-//! let Outcome::Exit { stdout, code } =
+//! let Outcome::Exit { stdout, code, .. } =
 //!     App::parse_with(["--version"], Vec::<(&str, &str)>::new(), ParseOptions::new()).unwrap()
 //! else {
 //!     panic!("expected Exit");
@@ -167,11 +167,14 @@ impl ParseOptions {
 
 /// Root command interface implemented by `#[derive(Clic)]` structs.
 ///
+/// Sealed so only `#[derive(Clic)]` structs implement it.
+///
 /// Provides zero-boilerplate process entrypoints ([`Clic::parse`],
 /// [`Clic::parse_details`], [`Clic::parse_with_options`],
-/// [`Clic::parse_details_with`]) alongside pure, testable library entrypoints
-/// ([`Clic::parse_from`], [`Clic::parse_with`]).
-pub trait Clic: Value {
+/// [`Clic::parse_details_with`]), non-exiting process entrypoints
+/// ([`Clic::try_parse`], [`Clic::try_parse_with`]), and pure library
+/// entrypoints ([`Clic::parse_from`], [`Clic::parse_with`]).
+pub trait Clic: Value + crate::__private::Sealed {
     /// Complete validated static command specification.
     #[doc(hidden)]
     const SPEC: CommandSpec;
@@ -220,6 +223,27 @@ pub trait Clic: Value {
 
     /// Like [`Clic::parse_details`], applying custom [`ParseOptions`].
     fn parse_details_with(options: ParseOptions) -> Parsed<Self> {
+        let result = Self::try_parse_with(options);
+        let mut stdout = io::stdout().lock();
+        let mut stderr = io::stderr().lock();
+        match write_outcome(result, &mut stdout, &mut stderr) {
+            Ok(parsed) => parsed,
+            Err(code) => process::exit(i32::from(code)),
+        }
+    }
+
+    /// Reads process arguments and environment variables (attaching
+    /// `TerminalPrompter` when the `interactive` feature is enabled) without
+    /// printing or calling `process::exit`.
+    ///
+    /// Pair with [`write_outcome`] inside `fn main() -> std::process::ExitCode`
+    /// so Rust destructors run cleanly on `--help`, `--version`, and errors.
+    fn try_parse() -> Result<Outcome<Self>, Error> {
+        Self::try_parse_with(ParseOptions::default())
+    }
+
+    /// Like [`Clic::try_parse`], applying custom [`ParseOptions`].
+    fn try_parse_with(options: ParseOptions) -> Result<Outcome<Self>, Error> {
         let args: Vec<OsString> = env::args_os().skip(1).collect();
         let vars: Vec<(OsString, OsString)> = env::vars_os().collect();
         #[cfg(feature = "interactive")]
@@ -228,34 +252,7 @@ pub trait Clic: Value {
         } else {
             options
         };
-
-        match Self::parse_with(args, vars, options) {
-            Ok(Outcome::Run(parsed)) => {
-                let mut stderr = io::stderr().lock();
-                for warning in &parsed.warnings {
-                    let _ = writeln!(stderr, "{warning}");
-                }
-                parsed
-            }
-            Ok(Outcome::Exit { stdout, code }) => {
-                let mut out = io::stdout().lock();
-                let _ = out.write_all(stdout.as_bytes());
-                let _ = out.flush();
-                process::exit(i32::from(code));
-            }
-            Err(error) => {
-                let mut stderr = io::stderr().lock();
-                let _ = writeln!(stderr, "error: {error}");
-                if let Some(help) = error.help() {
-                    let _ = writeln!(stderr);
-                    let _ = stderr.write_all(help.as_bytes());
-                    if !help.ends_with('\n') {
-                        let _ = writeln!(stderr);
-                    }
-                }
-                process::exit(i32::from(error.exit_code()));
-            }
-        }
+        Self::parse_with(args, vars, options)
     }
 
     /// Pure, non-exiting parse from explicit CLI arguments (without `argv[0]`)
@@ -285,6 +282,47 @@ pub trait Clic: Value {
         V: Into<OsString>,
     {
         run_spec(&Self::SPEC, args, env, options, Self::from_merged)
+    }
+}
+
+/// Writes the CLI-facing output of a [`Clic::try_parse`] / [`Clic::parse_with`]
+/// result to `stdout` and `stderr` without terminating the process.
+///
+/// - On [`Outcome::Run`], writes any warnings to `stderr` and returns `Ok(parsed)`.
+/// - On [`Outcome::Exit`], writes `stdout` text to `stdout`, flushes it, and
+///   returns `Err(code)`.
+/// - On [`Err`], writes `error: ...` (plus optional usage help) to `stderr` and
+///   returns `Err(error.exit_code())`.
+pub fn write_outcome<T>(
+    result: Result<Outcome<T>, Error>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Parsed<T>, u8> {
+    match result {
+        Ok(Outcome::Run(parsed)) => {
+            for warning in &parsed.warnings {
+                let _ = writeln!(stderr, "{warning}");
+            }
+            Ok(parsed)
+        }
+        Ok(Outcome::Exit {
+            stdout: text, code, ..
+        }) => {
+            let _ = stdout.write_all(text.as_bytes());
+            let _ = stdout.flush();
+            Err(code)
+        }
+        Err(error) => {
+            let _ = writeln!(stderr, "error: {error}");
+            if let Some(help) = error.help() {
+                let _ = writeln!(stderr);
+                let _ = stderr.write_all(help.as_bytes());
+                if !help.ends_with('\n') {
+                    let _ = writeln!(stderr);
+                }
+            }
+            Err(error.exit_code())
+        }
     }
 }
 
@@ -339,6 +377,7 @@ where
                 ErrorKind::Io,
                 format!("could not determine working directory: {error}"),
             ))
+            .with_source(error)
         })?,
     };
     let system_dir = options
@@ -501,7 +540,7 @@ fn merge_env_below_cli(dst: &mut Table, src: Table) {
                 }
             }
             (Some(existing), _)
-                if matches!(existing.from.kind, SourceKind::Cli | SourceKind::Prompt) =>
+                if matches!(existing.from.kind(), SourceKind::Cli | SourceKind::Prompt) =>
             {
                 // Preserve higher-precedence CLI and prompt entries.
             }

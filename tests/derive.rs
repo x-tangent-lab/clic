@@ -179,13 +179,11 @@ target = "ignored-while-serving.txt"
         ParseOptions::new().with_cwd(&dir),
     )
     .unwrap();
-    assert_eq!(
-        ver,
-        Outcome::Exit {
-            stdout: "app 2.1.0\n".into(),
-            code: 0,
-        }
-    );
+    let Outcome::Exit { stdout, code, .. } = ver else {
+        panic!("expected Exit, got {ver:?}");
+    };
+    assert_eq!(stdout, "app 2.1.0\n");
+    assert_eq!(code, 0);
 
     // Full merge across local TOML + explicit JSON + env + CLI.
     #[cfg(all(feature = "toml", feature = "json"))]

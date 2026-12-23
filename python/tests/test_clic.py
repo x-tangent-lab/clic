@@ -128,7 +128,10 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions(
     assert str(cli.token) == "<redacted>"
     assert cli.unset == "draft"
     assert len(out.warnings) == 1
-    assert "SVC_SERVE__PORT" in out.warnings[0]
+    assert out.warnings[0].kind == "unknown_env"
+    assert out.warnings[0].origin == "env SVC_SERVE__PROT"
+    assert "SVC_SERVE__PORT" in out.warnings[0].message
+    assert "SVC_SERVE__PORT" in str(out.warnings[0])
 
     assert isinstance(cli.cmd, Serve)
     assert cli.cmd.port == 7000
