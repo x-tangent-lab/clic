@@ -381,6 +381,7 @@ class Opt:
     conflicts_with: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()
     hidden: bool = False
+    no_negate: bool = False
     bits: str | None = None
 
 
@@ -412,6 +413,7 @@ def opt(
     conflicts_with: str | Sequence[str] = (),
     requires: str | Sequence[str] = (),
     hidden: bool = False,
+    no_negate: bool = False,
     bits: str | None = None,
 ) -> Opt:
     """Constructs field metadata for `Annotated[T, clic.opt(...)]`."""
@@ -448,6 +450,7 @@ def opt(
         conflicts_with=_norm(conflicts_with),
         requires=_norm(requires),
         hidden=hidden,
+        no_negate=no_negate,
         bits=bits,
     )
 
