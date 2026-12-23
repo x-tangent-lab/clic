@@ -189,6 +189,45 @@ fn tree_merges_unsets_with_null_and_rejects_lists_of_tables() {
         "from base.toml:3"
     );
 
+    // `set_at` with `Node::Table` merges onto an existing table instead of clobbering siblings,
+    // and inner `Scalar::Null` entries unset only those specific keys.
+    let mut seed = Table::new();
+    seed.insert(
+        "extra".into(),
+        Entry::new(Node::Scalar(Scalar::String("x".into())), cli.clone(), None),
+    );
+    set_at(
+        &mut base,
+        &["forwards".into(), "web".into()],
+        Entry::new(Node::Table(seed), cli.clone(), None),
+    )
+    .unwrap();
+    let mut patch = Table::new();
+    patch.insert(
+        "extra".into(),
+        Entry::new(Node::Scalar(Scalar::Null), cli.clone(), None),
+    );
+    patch.insert(
+        "tls".into(),
+        Entry::new(Node::Scalar(Scalar::Bool(true)), cli.clone(), None),
+    );
+    set_at(
+        &mut base,
+        &["forwards".into(), "web".into()],
+        Entry::new(Node::Table(patch), cli.clone(), None),
+    )
+    .unwrap();
+    let Node::Table(forwards) = &base["forwards"].node else {
+        panic!("expected forwards table");
+    };
+    let Node::Table(web) = &forwards["web"].node else {
+        panic!("expected web table");
+    };
+    assert_eq!(web["listen"].node, Node::Scalar(Scalar::String("a".into())));
+    assert_eq!(web["to"].node, Node::Scalar(Scalar::String("c".into())));
+    assert!(!web.contains_key("extra"));
+    assert_eq!(web["tls"].node, Node::Scalar(Scalar::Bool(true)));
+
     // Unset removes an existing key and fails on missing or non-table intermediates.
     unset_at(
         &mut base,

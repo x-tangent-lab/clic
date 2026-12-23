@@ -164,6 +164,22 @@ fn yaml_parser_supports_anchors_null_unsets_and_line_errors() {
     let list_tables = dir.write("tables.yaml", "items:\n  - a: 1\n");
     let err = registry.parse_file(&list_tables).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Deserialize);
+
+    // Duplicate YAML keys (identical, mixed scalar/string types, and nested) are rejected.
+    for (name, doc) in [
+        ("dup_same.yaml", "port: 80\nport: 90\n"),
+        ("dup_mixed_int.yaml", "\"1\": a\n1: b\n"),
+        ("dup_mixed_bool.yaml", "\"true\": a\ntrue: b\n"),
+        ("dup_nested.yaml", "nested:\n  k: 1\n  k: 2\n"),
+    ] {
+        let dup_path = dir.write(name, doc);
+        let dup_err = registry.parse_file(&dup_path).unwrap_err();
+        assert_eq!(dup_err.kind(), ErrorKind::Syntax, "{name}: {dup_err}");
+        assert!(
+            dup_err.to_string().contains("duplicate"),
+            "{name}: {dup_err}"
+        );
+    }
 }
 
 #[test]

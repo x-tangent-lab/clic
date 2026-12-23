@@ -74,6 +74,15 @@ fn convert_yaml(yaml: &MarkedYaml<'_>, origin: &Rc<Origin>, depth: usize) -> Res
             for (key, value) in map {
                 let key_text = yaml_key_string(key, origin)?;
                 let at = origin.line_start(key.span.start.line());
+                if table.contains_key(&key_text) {
+                    let mut issue =
+                        Issue::new(ErrorKind::Syntax, format!("duplicate key `{key_text}`"))
+                            .with_origin(origin.name().to_owned());
+                    if let Some(line) = at.and_then(|offset| origin.line(offset)) {
+                        issue = issue.with_line(line);
+                    }
+                    return Err(Error::from_issue(issue));
+                }
                 let node = convert_yaml(value, origin, depth + 1)?;
                 table.insert(key_text, Entry::new(node, Rc::clone(origin), at));
             }
