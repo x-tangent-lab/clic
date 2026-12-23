@@ -126,7 +126,7 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 - **`cli.validate()` / `clic.validate(cli)`**: Runs all declarative bounds, enum checks, cross-field relations, and custom `validate` callbacks on a directly instantiated command.
 
 ### Field options (`Annotated[T, clic.opt(...)]`)
-- **CLI & naming:** `short`, `long`, `doc`, `positional`, `subcommand`, `flatten` (`Verbosity`/`Color`/`Format` auto-flatten unless `flatten=False`), `count`, `hidden`, `bits` (`"u8"`..`"u128"`, `"i8"`..`"i128"`, `"f32"`, `"f64"`).
+- **CLI & naming:** `short`, `long`, `doc`, `positional`, `subcommand`, `flatten` (`Verbosity`/`Color`/`Format` auto-flatten unless `flatten=False`), `count`, `hidden`, `no_negate` (disable `--no-<flag>` on a `bool` field), `bits` (`"u8"`..`"u128"`, `"i8"`..`"i128"`, `"f32"`, `"f64"`).
 - **Environment & sources:** `cli`, `config`, `env` (`True` to opt into prefixed env or `"VAR"` for a custom name), `no_env`, `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `allow_cli` (opt-in CLI secret passing); individual disables combine freely.
 - **Prompting:** `prompt` (`True` or custom label string), `no_prompt`.
 - **Validation & relations:** `min`, `max`, `non_empty`, `validate` (`fn(value)` raising or returning an error string; runs live during interactive prompting, parsing, and `.validate()`), `conflicts_with`, `requires`.

@@ -159,6 +159,7 @@ impl Verbosity {
             secret: false,
             allow_cli: false,
             hidden: false,
+            no_negate: false,
             constraints: &[],
             conflicts_with: &["quiet"],
             requires: &[],
@@ -188,6 +189,7 @@ impl Verbosity {
             secret: false,
             allow_cli: false,
             hidden: false,
+            no_negate: false,
             constraints: &[],
             conflicts_with: &["verbose"],
             requires: &[],
@@ -217,6 +219,7 @@ impl Verbosity {
             secret: false,
             allow_cli: false,
             hidden: false,
+            no_negate: false,
             constraints: &[],
             conflicts_with: &[],
             requires: &[],
@@ -290,16 +293,18 @@ impl Verbosity {
             0
         };
 
-        if verbose > 0 && quiet {
-            if let Some(entry) = verbose_entry {
-                ctx.push("verbose");
-                ctx.error(
-                    entry,
-                    ErrorKind::Validation,
-                    "`verbose` cannot be used together with `quiet`",
-                );
-                ctx.pop();
-            }
+        if verbose > 0
+            && quiet
+            && let (Some(v_entry), Some(q_entry)) = (verbose_entry, quiet_entry)
+            && v_entry.from.kind() == q_entry.from.kind()
+        {
+            ctx.push("verbose");
+            ctx.error(
+                v_entry,
+                ErrorKind::Validation,
+                "`verbose` cannot be used together with `quiet`",
+            );
+            ctx.pop();
             ok = false;
         }
 
@@ -500,6 +505,7 @@ impl Color {
         secret: false,
         allow_cli: false,
         hidden: false,
+        no_negate: false,
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
@@ -660,6 +666,7 @@ impl Format {
         secret: false,
         allow_cli: false,
         hidden: false,
+        no_negate: false,
         constraints: &[],
         conflicts_with: &[],
         requires: &[],

@@ -1159,3 +1159,95 @@ def test_usage_error_help_nested_subcommands_and_process_stderr() -> None:
     assert proc.stderr.startswith("error: `items`: missing required subcommand")
     assert "\n\npytool items\n" in proc.stderr
     assert "Commands:" in proc.stderr
+
+
+def test_no_negate_dotted_bools_inline_merge_and_inactive_subcommand() -> None:
+    @dataclass
+    class Nested:
+        host: str = "localhost"
+        tls: bool = False
+
+    @dataclass
+    class Serve:
+        port: int = 8080
+
+    @dataclass
+    class Status:
+        pass
+
+    @clic.command(name="pypr12")
+    @dataclass
+    class App:
+        proxy: Annotated[bool, clic.opt(no_negate=True)] = False
+        no_proxy: str | None = None
+        no_cache: Annotated[bool, clic.opt(no_negate=True)] = False
+        nested: Nested = field(default_factory=Nested)
+        tag: Annotated[str | None, clic.opt(conflicts_with="other")] = None
+        other: str | None = None
+        cmd: Annotated[Serve | Status | None, clic.opt(subcommand=True)] = None
+
+    res = App.parse_from(
+        [
+            "--proxy",
+            "--no-proxy",
+            "local",
+            "--no-cache",
+            "--nested.host=db",
+            "--nested={ tls = true }",
+            "status",
+        ]
+    )
+    assert isinstance(res, Run)
+    assert res.value.proxy is True
+    assert res.value.no_proxy == "local"
+    assert res.value.no_cache is True
+    assert res.value.nested == Nested(host="db", tls=True)
+    assert isinstance(res.value.cmd, Status)
+
+    # Bare dotted boolean & negation.
+    bare = App.parse_from(["--nested.tls"])
+    assert isinstance(bare, Run)
+    assert bare.value.nested.tls is True
+    neg = App.parse_from(["--nested.tls", "--no-nested.tls"])
+    assert isinstance(neg, Run)
+    assert neg.value.nested.tls is False
+
+    # `no_negate` blocks `--no-no-cache`.
+    with pytest.raises(ClicError) as bad_neg:
+        App.parse_from(["--no-no-cache"])
+    assert bad_neg.value.kind == "usage"
+
+    # Inactive subcommand CLI override rejected.
+    with pytest.raises(ClicError) as bad_sub:
+        App.parse_from(["--serve.port=9000", "status"])
+    assert bad_sub.value.kind == "usage"
+
+    # Non-bool `"false"` string counts as active for `conflicts_with`.
+    with pytest.raises(ClicError) as bad_rel:
+        App.parse_from(["--tag", "false", "--other", "x"])
+    assert bad_rel.value.kind == "validation"
+
+    # `no_negate` on a non-bool field is rejected by schema validation.
+    @clic.command(name="badnoneg")
+    @dataclass
+    class BadNoNeg:
+        name: Annotated[str, clic.opt(no_negate=True)] = "x"
+
+    with pytest.raises(ClicError) as bad_schema:
+        BadNoNeg.parse_from([])
+    assert bad_schema.value.kind == "usage"
+
+    # Remaps on a nested struct are rejected.
+    @clic.subcommand(remaps=(clic.Remap("port", "p"),))
+    @dataclass
+    class BadNestedRemap:
+        port: int = 8080
+
+    @clic.command(name="badnested")
+    @dataclass
+    class BadNestedApp:
+        inner: BadNestedRemap = field(default_factory=BadNestedRemap)
+
+    with pytest.raises(ClicError) as bad_nested:
+        BadNestedApp.parse_from([])
+    assert bad_nested.value.kind == "usage"

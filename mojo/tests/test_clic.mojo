@@ -1212,6 +1212,60 @@ def test_mojo_uint64_max_and_flattened_no_cli() raises:
     assert_true(not Bool(bad_port.err.help))
 
 
+struct NoNegNested(Copyable, Defaultable, Deinitable):
+    var host: Opt[String, default = Optional[String]("localhost")]
+    var tls: Bool
+
+    def __init__(out self):
+        self.host = Opt[String, default = Optional[String]("localhost")]()
+        self.tls = False
+
+
+struct NoNegMojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
+    var proxy: Opt[Bool, no_negate=True]
+    var no_proxy: Optional[String]
+    var no_cache: Opt[Bool, no_negate=True]
+    var nested: NoNegNested
+
+    def __init__(out self):
+        self.proxy = Opt[Bool, no_negate=True]()
+        self.no_proxy = None
+        self.no_cache = Opt[Bool, no_negate=True]()
+        self.nested = NoNegNested()
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="mnoneg")
+
+
+def test_mojo_no_negate_dotted_bool_and_inline_merge() raises:
+    var args: List[String] = [
+        "--proxy",
+        "--no-proxy",
+        "local",
+        "--no-cache",
+        "--nested.host=db",
+        "--nested={ tls = true }",
+    ]
+    var ok = clic.parse_from[NoNegMojoApp](args)
+    assert_true(ok.is_run())
+    assert_true(ok.value.proxy.value)
+    assert_equal(ok.value.no_proxy.value(), "local")
+    assert_true(ok.value.no_cache.value)
+    assert_equal(ok.value.nested.host.value, "db")
+    assert_true(ok.value.nested.tls)
+
+    var bare_args: List[String] = ["--nested.tls"]
+    var bare = clic.parse_from[NoNegMojoApp](bare_args)
+    assert_true(bare.is_run())
+    assert_true(bare.value.nested.tls)
+
+    var bad_neg_args: List[String] = ["--no-no-cache"]
+    var bad_neg = clic.parse_from[NoNegMojoApp](bad_neg_args)
+    assert_true(bad_neg.is_err())
+    assert_equal(bad_neg.err.kind, "usage")
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -1223,4 +1277,5 @@ def main() raises:
     test_source_controls_and_remaps()
     test_kebab_case_matches_shared_corpus()
     test_mojo_uint64_max_and_flattened_no_cli()
-    print("all 10 full-parity mojo clic test suites passed")
+    test_mojo_no_negate_dotted_bool_and_inline_merge()
+    print("all 11 full-parity mojo clic test suites passed")

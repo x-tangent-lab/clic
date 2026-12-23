@@ -70,8 +70,10 @@
 //! # fn main() {}
 //! ```
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -160,6 +162,84 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
     }
 }
 
+#[derive(Clone, Copy)]
+enum InlineVal<'a> {
+    Str(&'a str),
+    Bytes(&'a [u8]),
+}
+
+impl<'a> InlineVal<'a> {
+    fn as_str(self) -> Option<&'a str> {
+        match self {
+            Self::Str(s) => Some(s),
+            Self::Bytes(b) => std::str::from_utf8(b).ok(),
+        }
+    }
+
+    fn to_os_string(self) -> OsString {
+        match self {
+            Self::Str(s) => OsString::from(s),
+            Self::Bytes(b) => OsString::from_vec(b.to_vec()),
+        }
+    }
+
+    fn to_path_buf(self) -> PathBuf {
+        match self {
+            Self::Str(s) => PathBuf::from(s),
+            Self::Bytes(b) => PathBuf::from(OsStr::from_bytes(b)),
+        }
+    }
+
+    fn lossy(self) -> Cow<'a, str> {
+        match self {
+            Self::Str(s) => Cow::Borrowed(s),
+            Self::Bytes(b) => String::from_utf8_lossy(b),
+        }
+    }
+}
+
+/// Splits raw Unix bytes on the first unquoted ASCII `=`, returning a UTF-8
+/// left-hand key/flag and lossless raw right-hand bytes.
+fn split_raw_eq(bytes: &[u8]) -> Option<(&str, InlineVal<'_>)> {
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'=' => {
+                let lhs = std::str::from_utf8(&bytes[..idx]).ok()?;
+                let rhs = &bytes[idx + 1..];
+                let val = match std::str::from_utf8(rhs) {
+                    Ok(s) => InlineVal::Str(s),
+                    Err(_) => InlineVal::Bytes(rhs),
+                };
+                return Some((lhs, val));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn leading_utf8_prefix(bytes: &[u8]) -> &str {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or(""),
+    }
+}
+
 fn parse_args_inner(
     spec: &CommandSpec,
     args: &[OsString],
@@ -181,20 +261,41 @@ fn parse_args_inner(
             continue;
         }
 
-        let Some(arg) = raw_os.to_str() else {
-            // Non-UTF-8 argument can only be a positional value.
-            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
-            continue;
-        };
-
-        if arg == "--" {
+        let raw_bytes = raw_os.as_bytes();
+        if raw_bytes == b"--" {
             end_of_flags = true;
             continue;
         }
 
-        if let Some(long_body) = arg.strip_prefix("--") {
-            let (flag_part, inline_val) = split_flag_value(long_body);
-            let long_flag = &arg[..2 + flag_part.len()];
+        // Long flags (`--flag`, `--flag=val`, `--a.b=val`, including non-UTF-8 values after `=`).
+        if let Some(after_dashes) = raw_bytes.strip_prefix(b"--") {
+            let parsed_long: Option<(&str, &str, Option<InlineVal<'_>>, String, String)> =
+                if let Some(arg) = raw_os.to_str() {
+                    let long_body = &arg[2..];
+                    let (flag_part, iv) = split_flag_value(long_body);
+                    Some((
+                        long_body,
+                        flag_part,
+                        iv.map(InlineVal::Str),
+                        arg[..2 + flag_part.len()].to_owned(),
+                        arg.to_owned(),
+                    ))
+                } else if let Some((lhs, rhs)) = split_raw_eq(after_dashes) {
+                    let safe = format!("--{lhs}");
+                    let disp = format!("--{lhs}={}", rhs.lossy());
+                    Some((lhs, lhs, Some(rhs), safe, disp))
+                } else {
+                    None
+                };
+
+            let Some((long_body, flag_part, inline_val, long_flag_owned, raw_arg_display)) =
+                parsed_long
+            else {
+                push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
+                continue;
+            };
+            let long_flag = long_flag_owned.as_str();
+            let arg = raw_arg_display.as_str();
 
             // 1. Built-in long flags.
             if flag_part == spec.meta.help {
@@ -221,8 +322,8 @@ fn parse_args_inner(
             }
             if spec.meta.config == Some(flag_part) {
                 let file = match inline_val {
-                    Some(v) => PathBuf::from(v),
-                    None => next_os_arg(args, &mut idx, arg)?.into(),
+                    Some(v) => v.to_path_buf(),
+                    None => next_os_arg(args, &mut idx, long_flag)?.into(),
                 };
                 out.config_files.push(file);
                 continue;
@@ -259,8 +360,16 @@ fn parse_args_inner(
             }
             if spec.meta.unset == Some(flag_part) {
                 let raw_path = match inline_val {
-                    Some(v) => v.to_owned(),
-                    None => next_str_arg(args, &mut idx, arg)?,
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| {
+                            usage_err(
+                                long_flag,
+                                format!("value for `{long_flag}` must be valid UTF-8"),
+                            )
+                        })?
+                        .to_owned(),
+                    None => next_str_arg(args, &mut idx, long_flag)?,
                 };
                 let origin = Origin::cli(format!("--{flag_part} {raw_path}"), cwd.to_path_buf());
                 let path = resolve_unset_path(spec, &active_subs, &raw_path, &origin)?;
@@ -269,7 +378,16 @@ fn parse_args_inner(
             }
             if spec.meta.print_config == Some(flag_part) {
                 let format = match inline_val {
-                    Some(v) => Some(v.to_owned()),
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| {
+                                usage_err(
+                                    long_flag,
+                                    format!("value for `{long_flag}` must be valid UTF-8"),
+                                )
+                            })?
+                            .to_owned(),
+                    ),
                     None => take_optional_format_arg(
                         args,
                         &mut idx,
@@ -281,7 +399,16 @@ fn parse_args_inner(
             }
             if spec.meta.print_default_config == Some(flag_part) {
                 let format = match inline_val {
-                    Some(v) => Some(v.to_owned()),
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| {
+                                usage_err(
+                                    long_flag,
+                                    format!("value for `{long_flag}` must be valid UTF-8"),
+                                )
+                            })?
+                            .to_owned(),
+                    ),
                     None => take_optional_format_arg(
                         args,
                         &mut idx,
@@ -293,8 +420,16 @@ fn parse_args_inner(
             }
             if spec.meta.completions == Some(flag_part) {
                 let shell = match inline_val {
-                    Some(v) => v.to_owned(),
-                    None => next_str_arg(args, &mut idx, arg)?,
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| {
+                            usage_err(
+                                long_flag,
+                                format!("value for `{long_flag}` must be valid UTF-8"),
+                            )
+                        })?
+                        .to_owned(),
+                    None => next_str_arg(args, &mut idx, long_flag)?,
                 };
                 out.meta = Some(MetaAction::Completions { shell });
                 return Ok(());
@@ -313,7 +448,7 @@ fn parse_args_inner(
                             cwd,
                             out,
                         };
-                        handle_remap_flag(&mut cur, matched, arg, inline_val)?;
+                        handle_remap_flag(&mut cur, matched, long_flag, arg, inline_val)?;
                         continue;
                     }
                     if let Some((prefix, field)) = find_long_field(spec, &active_subs, flag_part) {
@@ -332,7 +467,7 @@ fn parse_args_inner(
                             cwd,
                             out,
                         };
-                        handle_field_flag(&mut cur, field, path, arg, inline_val)?;
+                        handle_field_flag(&mut cur, field, path, long_flag, arg, inline_val)?;
                         continue;
                     }
                     if let Some(base) = flag_part.strip_prefix("no-") {
@@ -340,6 +475,7 @@ fn parse_args_inner(
                             match_cli_remap(spec, &active_subs, &[base.to_owned()])
                             && matched.extra_tail.is_empty()
                             && matched.cursor.is_bool()
+                            && matched.leaf_field.is_none_or(|f| !f.no_negate)
                         {
                             if inline_val.is_some() {
                                 return Err(usage_err(
@@ -347,7 +483,7 @@ fn parse_args_inner(
                                     format!("negated flag `--{flag_part}` does not take a value"),
                                 ));
                             }
-                            let origin = Origin::cli(arg, cwd.to_path_buf());
+                            let origin = Origin::cli(long_flag, cwd.to_path_buf());
                             out.ops.push(CliOp::Set {
                                 path: matched.canonical_prefix,
                                 entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
@@ -355,7 +491,7 @@ fn parse_args_inner(
                             continue;
                         }
                         if let Some((prefix, field)) = find_long_field(spec, &active_subs, base)
-                            && field.type_spec.is_bool()
+                            && field.allows_negation()
                         {
                             let mut path = prefix;
                             path.push(field.name.to_owned());
@@ -373,7 +509,7 @@ fn parse_args_inner(
                                     format!("negated flag `--{flag_part}` does not take a value"),
                                 ));
                             }
-                            let origin = Origin::cli(arg, cwd.to_path_buf());
+                            let origin = Origin::cli(long_flag, cwd.to_path_buf());
                             out.ops.push(CliOp::Set {
                                 path,
                                 entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
@@ -383,58 +519,34 @@ fn parse_args_inner(
                     }
                 }
 
-                // 3. Dotted remaps and dotted nested overrides (`--a.b.c=val` or `--a.b.c val`).
-                if flag_part.contains('.')
-                    && let Some((segments, trailing)) = parse_key_path(long_body)
-                    && segments.len() >= 2
-                    && (trailing.is_empty() || trailing.starts_with('='))
-                {
-                    let safe_flag = &arg[..arg.len() - trailing.len()];
-                    if let Some(matched) = match_cli_remap(spec, &active_subs, &segments) {
-                        let Some(resolved) = resolve_remap_match(matched, true) else {
-                            return Err(usage_err(
-                                safe_flag,
-                                format!("option `{safe_flag}` is not enabled on the CLI"),
-                            ));
-                        };
-                        let mut cur = CliCursor {
-                            spec,
-                            args,
-                            idx: &mut idx,
-                            cwd,
-                            out,
-                        };
-                        let target = CliValueTarget {
-                            path: resolved.path,
-                            type_spec: resolved.type_spec,
-                            is_secret: resolved.is_secret,
-                            via_remap: true,
-                        };
-                        push_typed_cli_value(
-                            &mut cur,
-                            target,
-                            safe_flag,
-                            arg,
-                            trailing.strip_prefix('='),
-                        )?;
-                        continue;
-                    }
-                    let Some(resolved) = resolve_schema_path(spec, &active_subs, &segments, true)
-                    else {
-                        let first = &segments[0];
-                        let candidates = all_visible_long_flags(spec, &active_subs);
-                        let mut msg = format!("unknown option root `{first}`");
-                        if let Some(hint) = suggest(first, candidates.iter().map(String::as_str)) {
-                            msg.push_str(&format!("; did you mean `{hint}`?"));
+                // 3. Dotted remaps, dotted bool/count/negation, and dotted nested overrides
+                //    (`--a.b.c`, `--no-a.b.c`, `--a.b.no-c`, `--a.b.c=val`, `--a.b.c val`).
+                let dotted_parsed: Option<(Vec<String>, String, Option<InlineVal<'_>>)> =
+                    if flag_part.contains('.') {
+                        if let Some(InlineVal::Bytes(_)) = inline_val {
+                            parse_key_path(long_body)
+                                .filter(|(segs, trailing)| segs.len() >= 2 && trailing.is_empty())
+                                .map(|(segs, _)| (segs, long_flag.to_owned(), inline_val))
+                        } else {
+                            parse_key_path(long_body)
+                                .filter(|(segs, trailing)| {
+                                    segs.len() >= 2
+                                        && (trailing.is_empty() || trailing.starts_with('='))
+                                })
+                                .map(|(segs, trailing)| {
+                                    let safe = format!(
+                                        "--{}",
+                                        &long_body[..long_body.len() - trailing.len()]
+                                    );
+                                    let val = trailing.strip_prefix('=').map(InlineVal::Str);
+                                    (segs, safe, val)
+                                })
                         }
-                        return Err(usage_err(safe_flag, msg));
+                    } else {
+                        None
                     };
-                    if let Some(hint) = find_exclusive_remap_hint(spec, &resolved.path) {
-                        return Err(usage_err(
-                            safe_flag,
-                            format!("option `{safe_flag}` is remapped; use `--{hint}`"),
-                        ));
-                    }
+
+                if let Some((segments, safe_flag, dotted_val)) = dotted_parsed {
                     let mut cur = CliCursor {
                         spec,
                         args,
@@ -442,18 +554,13 @@ fn parse_args_inner(
                         cwd,
                         out,
                     };
-                    let target = CliValueTarget {
-                        path: resolved.path,
-                        type_spec: resolved.type_spec,
-                        is_secret: resolved.is_secret,
-                        via_remap: false,
-                    };
-                    push_typed_cli_value(
+                    handle_dotted_long_flag(
                         &mut cur,
-                        target,
-                        safe_flag,
+                        &active_subs,
+                        &segments,
+                        &safe_flag,
                         arg,
-                        trailing.strip_prefix('='),
+                        dotted_val,
                     )?;
                     continue;
                 }
@@ -463,9 +570,9 @@ fn parse_args_inner(
                     || resolve_schema_path(spec, &active_subs, &segments, true).is_some())
             {
                 let bare_key = &long_body[..long_body.len() - trailing.len()];
-                let safe_flag = &arg[..2 + bare_key.len()];
+                let safe_flag = format!("--{bare_key}");
                 return Err(usage_err(
-                    safe_flag,
+                    &safe_flag,
                     format!(
                         "unknown option `{safe_flag}`; pass user options as `{bare_key}=<value>`"
                     ),
@@ -481,15 +588,26 @@ fn parse_args_inner(
             return Err(usage_err(long_flag, message));
         }
 
-        if let Some(short_body) = arg.strip_prefix('-')
-            && !short_body.is_empty()
+        // Short flags (`-p 8080`, `-p8080`, `-vq`, `-w<non-utf8>`, `-c<non-utf8>`).
+        if let Some(short_bytes) = raw_bytes.strip_prefix(b"-")
+            && !short_bytes.is_empty()
         {
+            let short_prefix = leading_utf8_prefix(short_bytes);
+            if short_prefix.is_empty() {
+                push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
+                continue;
+            }
+
             // Negative numeric literal (e.g. `-5`, `-3.14`, `-.5`) goes to an
             // open positional slot unless a short flag matches its first char.
-            let first_ch = short_body.chars().next().unwrap();
-            let looks_negative_number = first_ch.is_ascii_digit()
-                || (first_ch == '.'
-                    && short_body.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+            let first_ch = short_prefix.chars().next().unwrap();
+            let looks_negative_number = raw_os.to_str().is_some()
+                && (first_ch.is_ascii_digit()
+                    || (first_ch == '.'
+                        && short_prefix
+                            .as_bytes()
+                            .get(1)
+                            .is_some_and(u8::is_ascii_digit)));
             if looks_negative_number
                 && (!spec.overrides.accepts_flags()
                     || (match_cli_remap_short(spec, &active_subs, first_ch).is_none()
@@ -500,8 +618,20 @@ fn parse_args_inner(
                 continue;
             }
 
-            for (byte_idx, ch) in short_body.char_indices() {
-                let rest = &short_body[byte_idx + ch.len_utf8()..];
+            let mut consumed_rest = false;
+            for (byte_idx, ch) in short_prefix.char_indices() {
+                let rest_bytes = &short_bytes[byte_idx + ch.len_utf8()..];
+                fn rest_inline(bytes: &[u8]) -> Option<InlineVal<'_>> {
+                    if bytes.is_empty() {
+                        return None;
+                    }
+                    let stripped = bytes.strip_prefix(b"=").unwrap_or(bytes);
+                    Some(match std::str::from_utf8(stripped) {
+                        Ok(s) => InlineVal::Str(s),
+                        Err(_) => InlineVal::Bytes(stripped),
+                    })
+                }
+
                 if ch == 'h' && spec.meta.short_help {
                     out.meta = Some(MetaAction::Help {
                         subcommand_path: out.subcommand_cli_names.clone(),
@@ -513,12 +643,12 @@ fn parse_args_inner(
                     return Ok(());
                 }
                 if ch == 'c' && spec.meta.config.is_some() && spec.meta.short_config {
-                    let file = if !rest.is_empty() {
-                        PathBuf::from(rest.strip_prefix('=').unwrap_or(rest))
-                    } else {
-                        next_os_arg(args, &mut idx, arg)?.into()
+                    let file = match rest_inline(rest_bytes) {
+                        Some(v) => v.to_path_buf(),
+                        None => next_os_arg(args, &mut idx, "-c")?.into(),
                     };
                     out.config_files.push(file);
+                    consumed_rest = true;
                     break;
                 }
 
@@ -544,11 +674,7 @@ fn parse_args_inner(
                         });
                         continue;
                     }
-                    let inline = if !rest.is_empty() {
-                        Some(rest.strip_prefix('=').unwrap_or(rest))
-                    } else {
-                        None
-                    };
+                    let inline = rest_inline(rest_bytes);
                     let short_flag = format!("-{ch}");
                     let mut cur = CliCursor {
                         spec,
@@ -557,7 +683,8 @@ fn parse_args_inner(
                         cwd,
                         out,
                     };
-                    handle_remap_flag(&mut cur, matched, &short_flag, inline)?;
+                    handle_remap_flag(&mut cur, matched, &short_flag, &short_flag, inline)?;
+                    consumed_rest = true;
                     break;
                 }
                 let Some((prefix, field)) = find_short_field(spec, &active_subs, ch) else {
@@ -589,11 +716,7 @@ fn parse_args_inner(
                 }
 
                 // Value-taking short flag consumes remainder of this token or next argument.
-                let inline = if !rest.is_empty() {
-                    Some(rest.strip_prefix('=').unwrap_or(rest))
-                } else {
-                    None
-                };
+                let inline = rest_inline(rest_bytes);
                 let short_flag = format!("-{ch}");
                 let mut cur = CliCursor {
                     spec,
@@ -602,79 +725,112 @@ fn parse_args_inner(
                     cwd,
                     out,
                 };
-                handle_field_flag(&mut cur, field, path, &short_flag, inline)?;
+                handle_field_flag(&mut cur, field, path, &short_flag, &short_flag, inline)?;
+                consumed_rest = true;
                 break;
+            }
+            if !consumed_rest && short_prefix.len() < short_bytes.len() {
+                let bad = String::from_utf8_lossy(&short_bytes[short_prefix.len()..]);
+                return Err(usage_err(
+                    &format!("-{bad}"),
+                    format!("unknown option `-{bad}`"),
+                ));
             }
             continue;
         }
 
-        // Bare `key=value` / `a.b.c=value` overrides (when `overrides` is `"bare"` or `"both"`).
-        if spec.overrides.accepts_bare()
-            && arg.contains('=')
-            && let Some((segments, trailing)) = parse_key_path(arg)
-            && let Some(val) = trailing.strip_prefix('=')
-        {
-            let safe_flag = &arg[..arg.len() - trailing.len()];
-            if let Some(matched) = match_cli_remap(spec, &active_subs, &segments) {
-                let Some(resolved) = resolve_remap_match(matched, true) else {
-                    return Err(usage_err(
-                        safe_flag,
-                        format!("option `{safe_flag}` is not enabled on the CLI"),
-                    ));
-                };
-                let mut cur = CliCursor {
-                    spec,
-                    args,
-                    idx: &mut idx,
-                    cwd,
-                    out,
-                };
-                let target = CliValueTarget {
-                    path: resolved.path,
-                    type_spec: resolved.type_spec,
-                    is_secret: resolved.is_secret,
-                    via_remap: true,
-                };
-                push_typed_cli_value(&mut cur, target, safe_flag, arg, Some(val))?;
-                continue;
-            }
-            if let Some(resolved) = resolve_schema_path(spec, &active_subs, &segments, true) {
-                if let Some(hint) = find_exclusive_remap_hint(spec, &resolved.path) {
-                    let msg = if spec.overrides == OverrideSyntax::Bare {
-                        format!("option `{safe_flag}` is remapped; use `{hint}=<value>`")
+        // Bare `key=value` / `a.b.c=value` overrides (when `overrides` is `"bare"` or `"both"`,
+        // including lossless non-UTF-8 Unix bytes after `=`).
+        if spec.overrides.accepts_bare() {
+            let bare_parsed: Option<(Vec<String>, String, String, InlineVal<'_>)> =
+                if let Some(arg) = raw_os.to_str() {
+                    if arg.contains('=') {
+                        parse_key_path(arg).and_then(|(segs, trailing)| {
+                            let val = trailing.strip_prefix('=')?;
+                            let safe = arg[..arg.len() - trailing.len()].to_owned();
+                            Some((segs, safe, arg.to_owned(), InlineVal::Str(val)))
+                        })
                     } else {
-                        format!("option `{safe_flag}` is remapped; use `--{hint}`")
+                        None
+                    }
+                } else {
+                    split_raw_eq(raw_bytes).and_then(|(lhs, rhs)| {
+                        let (segs, trailing) = parse_key_path(lhs)?;
+                        if !trailing.is_empty() {
+                            return None;
+                        }
+                        let disp = format!("{lhs}={}", rhs.lossy());
+                        Some((segs, lhs.to_owned(), disp, rhs))
+                    })
+                };
+
+            if let Some((segments, safe_flag, raw_disp, val)) = bare_parsed {
+                if let Some(matched) = match_cli_remap(spec, &active_subs, &segments) {
+                    let Some(resolved) = resolve_remap_match(matched, true) else {
+                        return Err(usage_err(
+                            &safe_flag,
+                            format!("option `{safe_flag}` is not enabled on the CLI"),
+                        ));
                     };
-                    return Err(usage_err(safe_flag, msg));
+                    let mut cur = CliCursor {
+                        spec,
+                        args,
+                        idx: &mut idx,
+                        cwd,
+                        out,
+                    };
+                    let target = CliValueTarget {
+                        path: resolved.path,
+                        type_spec: resolved.type_spec,
+                        is_secret: resolved.is_secret,
+                        via_remap: true,
+                    };
+                    push_typed_cli_value(&mut cur, target, &safe_flag, &raw_disp, Some(val))?;
+                    continue;
                 }
-                let mut cur = CliCursor {
-                    spec,
-                    args,
-                    idx: &mut idx,
-                    cwd,
-                    out,
-                };
-                let target = CliValueTarget {
-                    path: resolved.path,
-                    type_spec: resolved.type_spec,
-                    is_secret: resolved.is_secret,
-                    via_remap: false,
-                };
-                push_typed_cli_value(&mut cur, target, safe_flag, arg, Some(val))?;
-                continue;
-            }
-            if !(spec.overrides == OverrideSyntax::Both
-                && has_positional_slot(spec, &active_subs, pos_index))
-            {
-                let first = &segments[0];
-                let candidates = all_visible_bare_keys(spec, &active_subs, segments.len() >= 2);
-                let mut msg = format!("unknown option `{first}`");
-                if let Some(hint) = suggest(first, candidates.iter().map(String::as_str)) {
-                    msg.push_str(&format!("; did you mean `{hint}`?"));
+                if let Some(resolved) = resolve_schema_path(spec, &active_subs, &segments, true) {
+                    if let Some(hint) = find_exclusive_remap_hint(spec, &resolved.path) {
+                        let msg = if spec.overrides == OverrideSyntax::Bare {
+                            format!("option `{safe_flag}` is remapped; use `{hint}=<value>`")
+                        } else {
+                            format!("option `{safe_flag}` is remapped; use `--{hint}`")
+                        };
+                        return Err(usage_err(&safe_flag, msg));
+                    }
+                    let mut cur = CliCursor {
+                        spec,
+                        args,
+                        idx: &mut idx,
+                        cwd,
+                        out,
+                    };
+                    let target = CliValueTarget {
+                        path: resolved.path,
+                        type_spec: resolved.type_spec,
+                        is_secret: resolved.is_secret,
+                        via_remap: false,
+                    };
+                    push_typed_cli_value(&mut cur, target, &safe_flag, &raw_disp, Some(val))?;
+                    continue;
                 }
-                return Err(usage_err(safe_flag, msg));
+                if !(spec.overrides == OverrideSyntax::Both
+                    && has_positional_slot(spec, &active_subs, pos_index))
+                {
+                    let first = &segments[0];
+                    let candidates = all_visible_bare_keys(spec, &active_subs, segments.len() >= 2);
+                    let mut msg = format!("unknown option `{first}`");
+                    if let Some(hint) = suggest(first, candidates.iter().map(String::as_str)) {
+                        msg.push_str(&format!("; did you mean `{hint}`?"));
+                    }
+                    return Err(usage_err(&safe_flag, msg));
+                }
             }
         }
+
+        let Some(arg) = raw_os.to_str() else {
+            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
+            continue;
+        };
 
         // Plain word: subcommand or positional argument.
         let subcommands = active_subcommands(spec, &active_subs);
@@ -707,6 +863,104 @@ fn parse_args_inner(
     }
 
     Ok(())
+}
+
+/// Rejects explicit CLI options (such as `--serve.port=9000` or root remaps
+/// targeting `serve.port`) that landed inside an inactive subcommand section.
+pub(crate) fn check_inactive_subcommand_cli_entries(
+    subcommands: &[SubcommandSpec],
+    table: &Table,
+    active_subcommands: &[String],
+) -> Result<(), Error> {
+    let mut issues = Vec::new();
+    collect_inactive_subcommand_cli_issues(subcommands, table, active_subcommands, &mut issues);
+    match Error::from_issues(issues) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn collect_inactive_subcommand_cli_issues(
+    subcommands: &[SubcommandSpec],
+    table: &Table,
+    active_subcommands: &[String],
+    issues: &mut Vec<Issue>,
+) {
+    let active_head = active_subcommands.first().map(String::as_str);
+    let active_cli_name = active_head.and_then(|key| {
+        subcommands
+            .iter()
+            .find(|s| s.config_key == key)
+            .map(|s| s.name)
+    });
+    for sub in subcommands {
+        let Some(entry) = table.get(sub.config_key) else {
+            continue;
+        };
+        if active_head == Some(sub.config_key) {
+            if let Node::Table(inner) = &entry.node {
+                collect_inactive_subcommand_cli_issues(
+                    sub.subcommands,
+                    inner,
+                    &active_subcommands[1..],
+                    issues,
+                );
+            }
+        } else {
+            collect_cli_entries_in_inactive_sub(sub.name, active_cli_name, entry, issues);
+        }
+    }
+}
+
+fn collect_cli_entries_in_inactive_sub(
+    sub_name: &str,
+    active_cli_name: Option<&str>,
+    entry: &Entry,
+    issues: &mut Vec<Issue>,
+) {
+    let push_issue = |raw_origin: &str, issues: &mut Vec<Issue>| {
+        let safe_origin = sanitize_cli_usage_origin(raw_origin);
+        let msg = match active_cli_name {
+            Some(active) => format!(
+                "option belongs to subcommand `{sub_name}`, which is not active \
+                 (active subcommand is `{active}`)"
+            ),
+            None => format!("option belongs to subcommand `{sub_name}`, which is not active"),
+        };
+        issues.push(Issue::new(ErrorKind::Usage, msg).with_origin(safe_origin));
+    };
+
+    match &entry.node {
+        Node::Table(map) => {
+            if map.is_empty() && entry.from.kind() == SourceKind::Cli {
+                push_issue(entry.from.name(), issues);
+            } else {
+                for child in map.values() {
+                    collect_cli_entries_in_inactive_sub(sub_name, active_cli_name, child, issues);
+                }
+            }
+        }
+        Node::List(items) => {
+            if let Some(first_cli) = items.iter().find(|e| e.from.kind() == SourceKind::Cli) {
+                push_issue(first_cli.from.name(), issues);
+            }
+        }
+        _ => {
+            if entry.from.kind() == SourceKind::Cli {
+                push_issue(entry.from.name(), issues);
+            }
+        }
+    }
+}
+
+fn sanitize_cli_usage_origin(raw_origin: &str) -> String {
+    let inner = raw_origin
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(raw_origin);
+    let trimmed = inner.split_once(' ').map_or(inner, |(flag, _)| flag);
+    let trimmed = trimmed.split_once('=').map_or(trimmed, |(flag, _)| flag);
+    format!("`{trimmed}`")
 }
 
 /// Applies parsed CLI operations in order onto `root`.
@@ -799,20 +1053,207 @@ struct CliValueTarget<'a> {
     via_remap: bool,
 }
 
+fn handle_dotted_long_flag(
+    cur: &mut CliCursor<'_>,
+    active_subs: &[&SubcommandSpec],
+    segments: &[String],
+    safe_flag: &str,
+    raw_flag: &str,
+    inline_val: Option<InlineVal<'_>>,
+) -> Result<(), Error> {
+    let mut fallback: Option<(ResolvedPath<'_>, bool)> = None;
+    if let Some(matched) = match_cli_remap(cur.spec, active_subs, segments) {
+        let Some(resolved) = resolve_remap_match(matched, true) else {
+            return Err(usage_err(
+                safe_flag,
+                format!("option `{safe_flag}` is not enabled on the CLI"),
+            ));
+        };
+        if resolved.type_spec.is_some() {
+            return emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, true);
+        }
+        fallback = Some((resolved, true));
+    } else if let Some(resolved) = resolve_schema_path(cur.spec, active_subs, segments, true) {
+        if let Some(hint) = find_exclusive_remap_hint(cur.spec, &resolved.path) {
+            return Err(usage_err(
+                safe_flag,
+                format!("option `{safe_flag}` is remapped; use `--{hint}`"),
+            ));
+        }
+        if resolved.type_spec.is_some() {
+            return emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, false);
+        }
+        fallback = Some((resolved, false));
+    }
+
+    // Dotted boolean negation: `--no-nested.tls` / `--no-routes.web.tls` or
+    // `--nested.no-tls` / `--routes.web.no-tls`.
+    match resolve_dotted_negation(cur.spec, active_subs, segments) {
+        Some(DottedNegation::Allowed {
+            resolved,
+            via_remap,
+        }) => {
+            if !via_remap && let Some(hint) = find_exclusive_remap_hint(cur.spec, &resolved.path) {
+                return Err(usage_err(
+                    safe_flag,
+                    format!("option `{safe_flag}` is remapped; use `--no-{hint}`"),
+                ));
+            }
+            if inline_val.is_some() {
+                return Err(usage_err(
+                    safe_flag,
+                    format!("negated flag `{safe_flag}` does not take a value"),
+                ));
+            }
+            let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
+            cur.out.ops.push(CliOp::Set {
+                path: resolved.path,
+                entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
+            });
+            return Ok(());
+        }
+        Some(DottedNegation::Disabled) => {
+            return Err(usage_err(
+                safe_flag,
+                format!("unknown option `{safe_flag}`"),
+            ));
+        }
+        None => {}
+    }
+
+    if let Some((resolved, via_remap)) = fallback {
+        return emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, via_remap);
+    }
+
+    let first = &segments[0];
+    let candidates = all_visible_long_flags(cur.spec, active_subs);
+    let mut msg = format!("unknown option root `{first}`");
+    if let Some(hint) = suggest(first, candidates.iter().map(String::as_str)) {
+        msg.push_str(&format!("; did you mean `{hint}`?"));
+    }
+    Err(usage_err(safe_flag, msg))
+}
+
+fn emit_dotted_resolved(
+    cur: &mut CliCursor<'_>,
+    resolved: ResolvedPath<'_>,
+    safe_flag: &str,
+    raw_flag: &str,
+    inline_val: Option<InlineVal<'_>>,
+    via_remap: bool,
+) -> Result<(), Error> {
+    if inline_val.is_none() {
+        if resolved.leaf_field.is_some_and(|f| f.countable) {
+            let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
+            cur.out.ops.push(CliOp::Count {
+                path: resolved.path,
+                origin,
+            });
+            return Ok(());
+        }
+        if resolved.type_spec.is_some_and(TypeSpec::is_bool) {
+            let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
+            cur.out.ops.push(CliOp::Set {
+                path: resolved.path,
+                entry: Entry::new(Node::Scalar(Scalar::Bool(true)), origin, None),
+            });
+            return Ok(());
+        }
+    }
+    let target = CliValueTarget {
+        path: resolved.path,
+        type_spec: resolved.type_spec,
+        is_secret: resolved.is_secret,
+        via_remap,
+    };
+    push_typed_cli_value(cur, target, safe_flag, raw_flag, inline_val)
+}
+
+enum DottedNegation<'a> {
+    Allowed {
+        resolved: ResolvedPath<'a>,
+        via_remap: bool,
+    },
+    Disabled,
+}
+
+fn resolve_dotted_negation<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+    segments: &[String],
+) -> Option<DottedNegation<'a>> {
+    // 1. Leading `--no-<seg0>.<seg1>...`
+    if let Some(stripped) = segments.first().and_then(|s| s.strip_prefix("no-"))
+        && !stripped.is_empty()
+    {
+        let mut cand = segments.to_vec();
+        cand[0] = stripped.to_owned();
+        if let Some(neg) = try_negatable_dotted(spec, active_subs, &cand) {
+            return Some(neg);
+        }
+    }
+    // 2. Leaf `--<seg0>...no-<leaf>`
+    if let Some(stripped) = segments.last().and_then(|s| s.strip_prefix("no-"))
+        && !stripped.is_empty()
+    {
+        let mut cand = segments.to_vec();
+        let last = cand.len() - 1;
+        cand[last] = stripped.to_owned();
+        if let Some(neg) = try_negatable_dotted(spec, active_subs, &cand) {
+            return Some(neg);
+        }
+    }
+    None
+}
+
+fn try_negatable_dotted<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+    cand: &[String],
+) -> Option<DottedNegation<'a>> {
+    if let Some(matched) = match_cli_remap(spec, active_subs, cand)
+        && let Some(resolved) = resolve_remap_match(matched, true)
+        && resolved.type_spec.is_some_and(TypeSpec::is_bool)
+    {
+        return Some(if resolved.leaf_field.is_none_or(|f| !f.no_negate) {
+            DottedNegation::Allowed {
+                resolved,
+                via_remap: true,
+            }
+        } else {
+            DottedNegation::Disabled
+        });
+    }
+    if let Some(resolved) = resolve_schema_path(spec, active_subs, cand, true)
+        && resolved.type_spec.is_some_and(TypeSpec::is_bool)
+    {
+        return Some(if resolved.leaf_field.is_none_or(|f| !f.no_negate) {
+            DottedNegation::Allowed {
+                resolved,
+                via_remap: false,
+            }
+        } else {
+            DottedNegation::Disabled
+        });
+    }
+    None
+}
+
 fn handle_field_flag(
     cur: &mut CliCursor<'_>,
     field: &FieldSpec,
     path: Vec<String>,
+    safe_flag: &str,
     raw_flag: &str,
-    inline_val: Option<&str>,
+    inline_val: Option<InlineVal<'_>>,
 ) -> Result<(), Error> {
     if field.countable && inline_val.is_none() {
-        let origin = Origin::cli(raw_flag, cur.cwd.to_path_buf());
+        let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
         cur.out.ops.push(CliOp::Count { path, origin });
         return Ok(());
     }
     if field.type_spec.is_bool() && inline_val.is_none() {
-        let origin = Origin::cli(raw_flag, cur.cwd.to_path_buf());
+        let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
         cur.out.ops.push(CliOp::Set {
             path,
             entry: Entry::new(Node::Scalar(Scalar::Bool(true)), origin, None),
@@ -820,7 +1261,6 @@ fn handle_field_flag(
         return Ok(());
     }
 
-    let safe_flag = raw_flag.split_once('=').map_or(raw_flag, |(f, _)| f);
     let target = CliValueTarget {
         path,
         type_spec: Some(&field.type_spec),
@@ -833,16 +1273,16 @@ fn handle_field_flag(
 fn handle_remap_flag(
     cur: &mut CliCursor<'_>,
     matched: RemapMatch,
+    safe_flag: &str,
     raw_flag: &str,
-    inline_val: Option<&str>,
+    inline_val: Option<InlineVal<'_>>,
 ) -> Result<(), Error> {
-    let safe_flag = raw_flag.split_once('=').map_or(raw_flag, |(f, _)| f);
     if matched.extra_tail.is_empty() {
         if let Some(field) = matched.leaf_field
             && matched.cursor.type_spec() == Some(&field.type_spec)
         {
             if field.countable && inline_val.is_none() {
-                let origin = Origin::cli(raw_flag, cur.cwd.to_path_buf());
+                let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
                 cur.out.ops.push(CliOp::Count {
                     path: matched.canonical_prefix,
                     origin,
@@ -850,7 +1290,7 @@ fn handle_remap_flag(
                 return Ok(());
             }
             if field.type_spec.is_bool() && inline_val.is_none() {
-                let origin = Origin::cli(raw_flag, cur.cwd.to_path_buf());
+                let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
                 cur.out.ops.push(CliOp::Set {
                     path: matched.canonical_prefix,
                     entry: Entry::new(Node::Scalar(Scalar::Bool(true)), origin, None),
@@ -858,7 +1298,7 @@ fn handle_remap_flag(
                 return Ok(());
             }
         } else if matched.cursor.is_bool() && inline_val.is_none() {
-            let origin = Origin::cli(raw_flag, cur.cwd.to_path_buf());
+            let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
             cur.out.ops.push(CliOp::Set {
                 path: matched.canonical_prefix,
                 entry: Entry::new(Node::Scalar(Scalar::Bool(true)), origin, None),
@@ -886,19 +1326,23 @@ fn push_typed_cli_value(
     target: CliValueTarget<'_>,
     safe_flag: &str,
     raw_flag: &str,
-    inline_val: Option<&str>,
+    inline_val: Option<InlineVal<'_>>,
 ) -> Result<(), Error> {
     let raw_os: OsString;
-    let (text_opt, origin) = match inline_val {
+    let (text_opt, raw_non_utf8, origin) = match inline_val {
         Some(v) => {
             let label = if target.is_secret {
                 safe_flag.to_owned()
             } else if raw_flag.contains('=') || raw_flag.starts_with("--") {
                 raw_flag.to_owned()
             } else {
-                format!("{raw_flag}{v}")
+                format!("{raw_flag}{}", v.lossy())
             };
-            (Some(v), Origin::cli(label, cur.cwd.to_path_buf()))
+            let origin = Origin::cli(label, cur.cwd.to_path_buf());
+            match v.as_str() {
+                Some(text) => (Some(text), None, origin),
+                None => (None, Some(v.to_os_string()), origin),
+            }
         }
         None => {
             raw_os = next_os_arg(cur.args, cur.idx, safe_flag)?;
@@ -907,7 +1351,11 @@ fn push_typed_cli_value(
             } else {
                 format!("{safe_flag} {}", raw_os.to_string_lossy())
             };
-            (raw_os.to_str(), Origin::cli(label, cur.cwd.to_path_buf()))
+            let origin = Origin::cli(label, cur.cwd.to_path_buf());
+            match raw_os.to_str() {
+                Some(text) => (Some(text), None, origin),
+                None => (None, Some(cur.args[*cur.idx - 1].clone()), origin),
+            }
         }
     };
 
@@ -924,10 +1372,7 @@ fn push_typed_cli_value(
         }
         let node = match text_opt {
             Some(text) => parse_scalar_or_inline(text, Some(elem), &origin)?,
-            None => Node::Scalar(Scalar::OsString(
-                // `inline_val` is `None` when `text_opt` is `None`.
-                cur.args[*cur.idx - 1].clone(),
-            )),
+            None => Node::Scalar(Scalar::OsString(raw_non_utf8.expect("non-UTF-8 value"))),
         };
         cur.out.ops.push(CliOp::Push {
             path: target.path,
@@ -938,7 +1383,7 @@ fn push_typed_cli_value(
 
     let node = match text_opt {
         Some(text) => parse_scalar_or_inline(text, target.type_spec, &origin)?,
-        None => Node::Scalar(Scalar::OsString(cur.args[*cur.idx - 1].clone())),
+        None => Node::Scalar(Scalar::OsString(raw_non_utf8.expect("non-UTF-8 value"))),
     };
     if matches!(node, Node::Table(_)) {
         validate_cli_inline_node(
@@ -1208,6 +1653,7 @@ fn find_short_field<'a>(
 struct ResolvedPath<'a> {
     path: Vec<String>,
     type_spec: Option<&'a TypeSpec>,
+    leaf_field: Option<&'a FieldSpec>,
     is_secret: bool,
 }
 
@@ -1220,6 +1666,7 @@ fn resolve_remap_match(
         return Some(ResolvedPath {
             path,
             type_spec: matched.cursor.type_spec(),
+            leaf_field: matched.leaf_field,
             is_secret: matched.is_secret
                 || matched
                     .cursor
@@ -1229,8 +1676,9 @@ fn resolve_remap_match(
     }
     match matched.cursor {
         TargetCursor::Type(ty) => {
-            let (resolved_ty, secret) = normalize_tail(
+            let (resolved_ty, leaf_field, secret) = normalize_tail(
                 ty,
+                None,
                 &matched.extra_tail,
                 &mut path,
                 matched.is_secret,
@@ -1240,6 +1688,7 @@ fn resolve_remap_match(
             Some(ResolvedPath {
                 path,
                 type_spec: resolved_ty,
+                leaf_field,
                 is_secret: secret,
             })
         }
@@ -1247,7 +1696,7 @@ fn resolve_remap_match(
             fields,
             subcommands,
         } => {
-            let (resolved_ty, secret) = normalize_scope_tail(
+            let (resolved_ty, leaf_field, secret) = normalize_scope_tail(
                 fields,
                 subcommands,
                 &matched.extra_tail,
@@ -1258,6 +1707,7 @@ fn resolve_remap_match(
             Some(ResolvedPath {
                 path,
                 type_spec: resolved_ty,
+                leaf_field,
                 is_secret: secret || matched.is_secret,
             })
         }
@@ -1287,8 +1737,9 @@ fn resolve_schema_path<'a>(
                 .collect();
             out.push(field.name.to_owned());
             let child_no_cli = !field.exposes_on_cli_in(scope_no_cli);
-            let (ty, secret) = normalize_tail(
+            let (ty, leaf_field, secret) = normalize_tail(
                 &field.type_spec,
+                Some(field),
                 &segments[1..],
                 &mut out,
                 field.secret || field.type_spec.is_secret(),
@@ -1298,6 +1749,7 @@ fn resolve_schema_path<'a>(
             return Some(ResolvedPath {
                 path: out,
                 type_spec: ty,
+                leaf_field,
                 is_secret: secret,
             });
         }
@@ -1312,7 +1764,7 @@ fn resolve_schema_path<'a>(
                 .map(|s| s.config_key.to_owned())
                 .collect();
             out.push(sub.config_key.to_owned());
-            let (ty, secret) = normalize_subcommand_tail(
+            let (ty, leaf_field, secret) = normalize_subcommand_tail(
                 sub,
                 &segments[1..],
                 &mut out,
@@ -1322,6 +1774,7 @@ fn resolve_schema_path<'a>(
             return Some(ResolvedPath {
                 path: out,
                 type_spec: ty,
+                leaf_field,
                 is_secret: secret,
             });
         }
@@ -1336,8 +1789,9 @@ fn resolve_schema_path<'a>(
     ) {
         let mut out = vec![field.name.to_owned()];
         let child_no_cli = !field.exposes_on_cli_in(spec.no_cli);
-        let (ty, secret) = normalize_tail(
+        let (ty, leaf_field, secret) = normalize_tail(
             &field.type_spec,
+            Some(field),
             &segments[1..],
             &mut out,
             field.secret || field.type_spec.is_secret(),
@@ -1347,6 +1801,7 @@ fn resolve_schema_path<'a>(
         return Some(ResolvedPath {
             path: out,
             type_spec: ty,
+            leaf_field,
             is_secret: secret,
         });
     }
@@ -1358,7 +1813,7 @@ fn resolve_schema_path<'a>(
             .find(|s| s.name == first || s.config_key == first)
     {
         let mut out = vec![sub.config_key.to_owned()];
-        let (ty, secret) = normalize_subcommand_tail(
+        let (ty, leaf_field, secret) = normalize_subcommand_tail(
             sub,
             &segments[1..],
             &mut out,
@@ -1368,6 +1823,7 @@ fn resolve_schema_path<'a>(
         return Some(ResolvedPath {
             path: out,
             type_spec: ty,
+            leaf_field,
             is_secret: secret,
         });
     }
@@ -1439,7 +1895,7 @@ fn normalize_subcommand_tail<'a>(
     out: &mut Vec<String>,
     scope_no_cli: bool,
     require_cli_exposed: bool,
-) -> Option<(Option<&'a TypeSpec>, bool)> {
+) -> Option<(Option<&'a TypeSpec>, Option<&'a FieldSpec>, bool)> {
     normalize_scope_tail(
         sub.fields,
         sub.subcommands,
@@ -1457,9 +1913,9 @@ fn normalize_scope_tail<'a>(
     out: &mut Vec<String>,
     scope_no_cli: bool,
     require_cli_exposed: bool,
-) -> Option<(Option<&'a TypeSpec>, bool)> {
+) -> Option<(Option<&'a TypeSpec>, Option<&'a FieldSpec>, bool)> {
     let Some((head, tail)) = rest.split_first() else {
-        return Some((None, false));
+        return Some((None, None, false));
     };
     if let Some(field) = fields
         .iter()
@@ -1472,6 +1928,7 @@ fn normalize_scope_tail<'a>(
         out.push(field.name.to_owned());
         normalize_tail(
             &field.type_spec,
+            Some(field),
             tail,
             out,
             field.secret || field.type_spec.is_secret(),
@@ -1494,24 +1951,25 @@ fn normalize_scope_tail<'a>(
         None
     } else {
         out.extend(rest.iter().cloned());
-        Some((None, false))
+        Some((None, None, false))
     }
 }
 
 fn normalize_tail<'a>(
     ty: &'a TypeSpec,
+    current_field: Option<&'a FieldSpec>,
     rest: &[String],
     out: &mut Vec<String>,
     secret: bool,
     scope_no_cli: bool,
     require_cli_exposed: bool,
-) -> Option<(Option<&'a TypeSpec>, bool)> {
+) -> Option<(Option<&'a TypeSpec>, Option<&'a FieldSpec>, bool)> {
     let secret = secret || ty.is_secret();
     let Some((head, tail)) = rest.split_first() else {
         if require_cli_exposed && scope_no_cli {
             return None;
         }
-        return Some((Some(ty), secret || ty.contains_secret()));
+        return Some((Some(ty), current_field, secret || ty.contains_secret()));
     };
     match ty.unwrap_wrappers() {
         TypeSpec::Struct(fields) => {
@@ -1528,6 +1986,7 @@ fn normalize_tail<'a>(
                 out.push(field.name.to_owned());
                 normalize_tail(
                     &field.type_spec,
+                    Some(field),
                     tail,
                     out,
                     secret || field.secret || field.type_spec.is_secret(),
@@ -1538,13 +1997,21 @@ fn normalize_tail<'a>(
                 None
             } else {
                 out.extend(rest.iter().cloned());
-                Some((None, secret))
+                Some((None, None, secret))
             }
         }
         TypeSpec::Map(inner) => {
             // Dynamic BTreeMap key keeps exact spelling.
             out.push(head.clone());
-            normalize_tail(inner, tail, out, secret, scope_no_cli, require_cli_exposed)
+            normalize_tail(
+                inner,
+                None,
+                tail,
+                out,
+                secret,
+                scope_no_cli,
+                require_cli_exposed,
+            )
         }
         TypeSpec::Enum(variants) => {
             if let Some(v) = variants.iter().find(|v| v.name == head) {
@@ -1552,6 +2019,7 @@ fn normalize_tail<'a>(
                 if let Some(payload) = v.payload {
                     normalize_tail(
                         payload,
+                        None,
                         tail,
                         out,
                         secret,
@@ -1562,13 +2030,13 @@ fn normalize_tail<'a>(
                     None
                 } else {
                     out.extend(tail.iter().cloned());
-                    Some((None, secret))
+                    Some((None, None, secret))
                 }
             } else if require_cli_exposed && scope_no_cli {
                 None
             } else {
                 out.extend(rest.iter().cloned());
-                Some((None, secret))
+                Some((None, None, secret))
             }
         }
         _ => {
@@ -1576,7 +2044,7 @@ fn normalize_tail<'a>(
                 return None;
             }
             out.extend(rest.iter().cloned());
-            Some((None, secret))
+            Some((None, None, secret))
         }
     }
 }

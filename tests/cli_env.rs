@@ -791,6 +791,55 @@ fn standard_option_packs_resolve_verbosity_color_and_format() {
     );
     assert!(ctx.finish().is_ok());
 
+    // CLI `-v` overrides config/env `quiet = true` across layers, while CLI `-v -q` still errors.
+    for lower_origin in [
+        file_origin.clone(),
+        Origin::env("APP_QUIET", PathBuf::from("/work")),
+    ] {
+        let mut override_tbl = Table::new();
+        override_tbl.insert(
+            "quiet".into(),
+            Entry::new(Node::Scalar(Scalar::Bool(true)), lower_origin, None),
+        );
+        override_tbl.insert(
+            "verbose".into(),
+            Entry::new(
+                Node::Scalar(Scalar::Uint(2)),
+                Origin::cli("-vv", PathBuf::from("/work")),
+                None,
+            ),
+        );
+        let mut ctx = ReadCtx::new();
+        assert_eq!(
+            Verbosity::read_flattened(&override_tbl, &mut ctx)
+                .unwrap()
+                .level(),
+            LogLevel::Debug
+        );
+        assert!(ctx.finish().is_ok());
+    }
+
+    let mut same_layer_conflict = Table::new();
+    same_layer_conflict.insert(
+        "quiet".into(),
+        Entry::new(
+            Node::Scalar(Scalar::Bool(true)),
+            Origin::cli("-q", PathBuf::from("/work")),
+            None,
+        ),
+    );
+    same_layer_conflict.insert(
+        "verbose".into(),
+        Entry::new(
+            Node::Scalar(Scalar::Uint(1)),
+            Origin::cli("-v", PathBuf::from("/work")),
+            None,
+        ),
+    );
+    let mut ctx = ReadCtx::new();
+    assert!(Verbosity::read_flattened(&same_layer_conflict, &mut ctx).is_none());
+    assert_eq!(ctx.finish().unwrap_err().kind(), ErrorKind::Validation);
+
     let mut bad_file_verbose = Table::new();
     bad_file_verbose.insert(
         "verbose".into(),
@@ -1223,4 +1272,89 @@ fn cli_usage_errors_never_echo_inline_values() {
             "usage error leaked inline value for `{arg}`:\n{rendered}"
         );
     }
+}
+
+#[test]
+fn cli_preserves_non_utf8_inline_values_and_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cwd = Path::new("/work");
+    const PATH_FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "work_dir",
+            long: "work-dir",
+            short: Some('w'),
+            type_spec: TypeSpec::Path,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "label",
+            long: "label",
+            type_spec: TypeSpec::String,
+            ..FieldSpec::PLACEHOLDER
+        },
+    ];
+    let spec = CommandSpec {
+        name: "rawbytes",
+        version: None,
+        about: "",
+        env_prefix: EnvPrefix::Auto,
+        strict_env: false,
+        discover: Discover::NONE,
+        config_name: None,
+        interactive: false,
+        overrides: OverrideSyntax::Both,
+        meta: MetaConfig::DEFAULT,
+        redacted: DEFAULT_REDACTED,
+        no_cli: false,
+        no_config: false,
+        no_env: false,
+        remaps: &[],
+        fields: PATH_FIELDS,
+        subcommands: &[],
+        subcommand_required: false,
+    };
+
+    let raw_suffix: &[u8] = b"dir-\xff-end";
+    let expected_os = OsStr::from_bytes(raw_suffix);
+    let expected_path = PathBuf::from(expected_os);
+
+    let make_arg = |prefix: &[u8]| -> OsString {
+        let mut buf = prefix.to_vec();
+        buf.extend_from_slice(raw_suffix);
+        OsStr::from_bytes(&buf).to_os_string()
+    };
+
+    // Long `--flag=<bytes>`, short attached `-w<bytes>` and `-w=<bytes>`, bare `work_dir=<bytes>`.
+    for arg in [
+        make_arg(b"--work-dir="),
+        make_arg(b"-w"),
+        make_arg(b"-w="),
+        make_arg(b"work_dir="),
+    ] {
+        let parsed = parse_args(&spec, &[arg], cwd).unwrap();
+        let mut tree = Table::new();
+        apply_cli_ops(&mut tree, parsed.ops).unwrap();
+        let mut ctx = ReadCtx::new();
+        assert_eq!(
+            PathBuf::read(&tree["work_dir"], &mut ctx),
+            Some(expected_path.clone())
+        );
+        assert!(ctx.finish().is_ok());
+    }
+
+    // `--config=<bytes>` and `-c<bytes>` preserve non-UTF-8 config file paths.
+    for arg in [make_arg(b"--config="), make_arg(b"-c")] {
+        let parsed = parse_args(&spec, &[arg], cwd).unwrap();
+        assert_eq!(parsed.config_files, vec![expected_path.clone()]);
+    }
+
+    // Non-UTF-8 bytes targeting a UTF-8 `String` field fail cleanly during deserialization.
+    let parsed = parse_args(&spec, &[make_arg(b"--label=")], cwd).unwrap();
+    let mut tree = Table::new();
+    apply_cli_ops(&mut tree, parsed.ops).unwrap();
+    let mut ctx = ReadCtx::new();
+    assert!(String::read(&tree["label"], &mut ctx).is_none());
+    assert_eq!(ctx.finish().unwrap_err().kind(), ErrorKind::Deserialize);
 }

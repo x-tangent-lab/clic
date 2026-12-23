@@ -647,7 +647,7 @@ fn format_remap_label(
         s.push_str("    ");
     }
     let _ = write!(s, "--{alias}");
-    if !countable && (!is_bool || alias.contains('.')) {
+    if !countable && !is_bool {
         let placeholder = ty.map_or("value", field_value_placeholder);
         let _ = write!(s, " <{placeholder}>");
     }
@@ -727,7 +727,7 @@ fn render_field_help_line(
     if !field.positional && advertised {
         let neg_name = single_alias.unwrap_or(field.long);
         if overrides.accepts_flags()
-            && field.type_spec.is_bool()
+            && field.allows_negation()
             && !field.countable
             && long_prefix.is_empty()
         {
@@ -1927,7 +1927,7 @@ struct CompletionOpt {
     doc: &'static str,
     type_spec: Option<&'static TypeSpec>,
     countable: bool,
-    is_bool: bool,
+    allows_negation: bool,
 }
 
 #[cfg(feature = "completions")]
@@ -1963,7 +1963,7 @@ fn collect_scope_completion_opts(
             doc: f.doc,
             type_spec: Some(&f.type_spec),
             countable: f.countable,
-            is_bool: f.type_spec.is_bool(),
+            allows_negation: f.allows_negation(),
         });
     }
     if !remaps.is_empty() {
@@ -2008,7 +2008,7 @@ fn collect_remap_completion_opts(exp: &ExpandedRemap, out: &mut Vec<CompletionOp
         doc,
         type_spec: ty,
         countable,
-        is_bool: exp.cursor.is_bool(),
+        allows_negation: exp.allows_negation(),
     });
 }
 
@@ -2036,7 +2036,7 @@ fn collect_remap_struct_completion_opts(
             doc: f.doc,
             type_spec: Some(&f.type_spec),
             countable: f.countable,
-            is_bool: f.type_spec.is_bool(),
+            allows_negation: f.allows_negation(),
         });
     }
 }
@@ -2116,7 +2116,7 @@ fn collect_scope_flags(
             scope.no_cli,
         ) {
             flags.push(format!("--{}", opt.long));
-            if opt.is_bool && !opt.long.contains('.') {
+            if opt.allows_negation && !opt.long.contains('.') {
                 flags.push(format!("--no-{}", opt.long));
             }
             if let Some(ch) = opt.short {
@@ -2572,7 +2572,7 @@ fn emit_zsh_opt_specs(out: &mut String, opts: &[CompletionOpt]) {
         let desc = sanitize_shell_desc(opt.doc);
         let label_name = opt.long.rsplit('.').next().unwrap_or(&opt.long);
         let suffix = match opt.type_spec.map(TypeSpec::unwrap_wrappers) {
-            Some(TypeSpec::Bool) if !opt.long.contains('.') => String::new(),
+            Some(TypeSpec::Bool) => String::new(),
             Some(TypeSpec::Enum(variants)) => {
                 let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
                 format!(":{label_name}:({})", vals.join(" "))
@@ -2583,7 +2583,7 @@ fn emit_zsh_opt_specs(out: &mut String, opts: &[CompletionOpt]) {
             None => ":value: ".to_owned(),
         };
         let _ = writeln!(out, "        '--{}[{desc}]{suffix}'", opt.long);
-        if opt.is_bool && !opt.long.contains('.') {
+        if opt.allows_negation && !opt.long.contains('.') {
             let _ = writeln!(out, "        '--no-{}[Disable {}]'", opt.long, opt.long);
         }
         if let Some(ch) = opt.short {
@@ -2807,7 +2807,7 @@ fn emit_fish_fields(
             None => String::new(),
         };
         let extra = match opt.type_spec.map(TypeSpec::unwrap_wrappers) {
-            Some(TypeSpec::Bool) if !opt.long.contains('.') => String::new(),
+            Some(TypeSpec::Bool) => String::new(),
             Some(TypeSpec::Enum(variants)) => {
                 let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
                 format!(" -x -a '{}'", vals.join(" "))
@@ -2821,7 +2821,7 @@ fn emit_fish_fields(
             "complete -c {cmd}{cond_arg}{short} -l {}{extra} -d '{desc}'",
             opt.long
         );
-        if opt.is_bool && !opt.long.contains('.') {
+        if opt.allows_negation && !opt.long.contains('.') {
             let _ = writeln!(
                 out,
                 "complete -c {cmd}{cond_arg} -l no-{} -d 'Disable {}'",

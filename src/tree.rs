@@ -671,10 +671,23 @@ pub fn set_at(root: &mut Table, path: &[String], mut entry: Entry) -> Result<(),
     if is_null {
         inside.remove(last);
     } else {
-        if let Node::Table(inner) = entry.node {
-            entry.node = Node::Table(strip_nulls(inner));
+        match (inside.get_mut(last), entry.node) {
+            (
+                Some(Entry {
+                    node: Node::Table(below),
+                    ..
+                }),
+                Node::Table(above),
+            ) => lay(below, above),
+            (_, Node::Table(above)) => {
+                entry.node = Node::Table(strip_nulls(above));
+                inside.insert(last.clone(), entry);
+            }
+            (_, node) => {
+                entry.node = node;
+                inside.insert(last.clone(), entry);
+            }
         }
-        inside.insert(last.clone(), entry);
     }
     Ok(())
 }

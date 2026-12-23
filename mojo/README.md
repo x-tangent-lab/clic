@@ -143,7 +143,7 @@ Directly instantiated structs run all declarative, enum, cross-field, and custom
 - **`clic.validate(cli, *, command=None) raises`**: Runs all declarative bounds, enum checks, cross-field relations, and custom `validate` callbacks on a directly instantiated struct, raising `Error` on failure.
 
 ### Field wrapper `Opt[T, ...]`
-- **CLI & naming:** `short`, `long`, `doc`, `positional`, `count`, `hidden`, `choices` (comma-separated unit choice enum shorthand).
+- **CLI & naming:** `short`, `long`, `doc`, `positional`, `count`, `hidden`, `no_negate` (disable `--no-<flag>` on a `Bool` field), `choices` (comma-separated unit choice enum shorthand).
 - **Environment & sources:** `cli`, `config`, `env`, `env_opt_in`, `no_env`, `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `allow_cli` (opt-in CLI secret passing); individual disables combine freely.
 - **Prompting:** `prompt=True` (default label), `prompt_label="..."`, `no_prompt=True`.
 - **Defaults & validation:** `default`, `default_empty`, `min`, `max`, `min_float`, `max_float`, `non_empty`, `validate=my_fn` (`def(T) raises -> None`; runs live during interactive prompting, parsing, and `clic.validate`), `conflicts_with`, `requires`.

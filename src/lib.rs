@@ -181,6 +181,9 @@ use std::path::PathBuf;
 ///   (repeatable).
 /// - `hidden` — Omits the option from `--help` and completions while still
 ///   accepting it.
+/// - `no_negate` — Disables automatic `--no-<flag>` negation on a `bool` field
+///   (useful for flags like `no_cache: bool` or when pairing `proxy: bool`
+///   with a custom `no_proxy` option).
 ///
 /// # Variant attributes (`#[clic(...)]` on enum variants)
 ///
@@ -542,6 +545,51 @@ use std::path::PathBuf;
 /// struct Bad {
 ///     #[clic(default = "ok")]
 ///     name: String,
+/// }
+/// ```
+///
+/// `#[clic(no_negate)]` is only valid on boolean fields:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// struct Bad {
+///     #[clic(no_negate, default = "x")]
+///     name: String,
+/// }
+/// ```
+///
+/// `#[clic(remap(...))]` is only supported on root commands and subcommands,
+/// not on nested or flattened structs:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Default, Clic)]
+/// #[clic(remap("port" => "p"))]
+/// struct Inner {
+///     #[clic(default = 8080)]
+///     port: u16,
+/// }
+///
+/// #[derive(Clic)]
+/// struct Bad {
+///     inner: Inner,
+/// }
+/// ```
+///
+/// A user field cannot collide with the active `<PREFIX>_CONFIG` environment
+/// variable unless `meta(config = ...)` renames/disables it or the field
+/// disables/renames its env binding:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// #[clic(name = "svc", overrides = "bare")]
+/// struct Bad {
+///     config: Option<String>,
 /// }
 /// ```
 ///

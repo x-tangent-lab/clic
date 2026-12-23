@@ -253,6 +253,7 @@ pub struct FieldAttrs {
     pub conflicts_with: Vec<String>,
     pub requires: Vec<String>,
     pub hidden: bool,
+    pub no_negate: bool,
 }
 
 impl Default for FieldAttrs {
@@ -279,6 +280,7 @@ impl Default for FieldAttrs {
             conflicts_with: Vec::new(),
             requires: Vec::new(),
             hidden: false,
+            no_negate: false,
         }
     }
 }
@@ -1156,6 +1158,7 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 attrs.requires.push(other);
             }
             "hidden" => attrs.hidden = true,
+            "no_negate" => attrs.no_negate = true,
             other => {
                 return Err(DeriveError::new(
                     key.span(),

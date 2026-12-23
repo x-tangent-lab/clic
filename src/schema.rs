@@ -462,6 +462,26 @@ impl CommandSpec {
             EnvPrefix::Auto | EnvPrefix::Disabled => EnvPrefix::Auto.resolve(self.name),
         }
     }
+
+    /// Resolves the built-in config-file list environment variable name (such
+    /// as `<PREFIX>_CONFIG`, or `<PREFIX>_<CFG>` when `meta(config = "...")`
+    /// renames `--config`), returning `None` when automatic env binding or
+    /// `--config` is disabled.
+    pub fn config_env_var(&self) -> Option<String> {
+        if self.root_no_env() {
+            return None;
+        }
+        let cfg_flag = self.meta.config?;
+        let prefix = self.resolve_active_env_prefix()?;
+        let suffix: String = cfg_flag
+            .chars()
+            .map(|c| match c {
+                '-' => '_',
+                other => other.to_ascii_uppercase(),
+            })
+            .collect();
+        (!suffix.is_empty()).then(|| format!("{prefix}_{suffix}"))
+    }
 }
 
 /// Whether `field` or any descendant inside its type accepts config file values
@@ -1034,6 +1054,8 @@ pub struct FieldSpec {
     pub secret: bool,
     pub allow_cli: bool,
     pub hidden: bool,
+    /// Disables automatic `--no-<flag>` boolean negation for this field.
+    pub no_negate: bool,
     pub constraints: &'static [Constraint],
     pub conflicts_with: &'static [&'static str],
     pub requires: &'static [&'static str],
@@ -1079,6 +1101,7 @@ impl PartialEq for FieldSpec {
             && self.secret == other.secret
             && self.allow_cli == other.allow_cli
             && self.hidden == other.hidden
+            && self.no_negate == other.no_negate
             && self.constraints == other.constraints
             && self.conflicts_with == other.conflicts_with
             && self.requires == other.requires
@@ -1113,6 +1136,7 @@ impl FieldSpec {
         secret: false,
         allow_cli: false,
         hidden: false,
+        no_negate: false,
         constraints: &[],
         conflicts_with: &[],
         requires: &[],
@@ -1159,6 +1183,11 @@ impl FieldSpec {
             return true;
         }
         !scope_no_env && !self.default_no_env
+    }
+
+    /// Whether this boolean field accepts automatic `--no-<flag>` negation.
+    pub const fn allows_negation(&self) -> bool {
+        self.type_spec.is_bool() && !self.no_negate
     }
 
     /// Whether this field should be advertised as a CLI flag in `--help`,
@@ -1271,6 +1300,19 @@ pub const fn assert_valid_field_constraints(ty: &TypeSpec, constraints: &[Constr
     }
 }
 
+/// Compile-time guard rejecting `#[clic(remap(...))]` declared on structs
+/// embedded as nested or flattened fields (remaps are only active on root
+/// commands and subcommand scopes).
+#[doc(hidden)]
+pub const fn assert_no_nested_remaps(remaps: &[RemapSpec]) {
+    if !remaps.is_empty() {
+        panic!(
+            "clic: `#[clic(remap(...))]` is only allowed on root commands and subcommand structs, \
+             not nested or flattened field structs"
+        );
+    }
+}
+
 const fn const_check_type_constraints(ty: &TypeSpec) {
     match ty {
         TypeSpec::Optional(inner)
@@ -1287,6 +1329,9 @@ const fn const_check_type_constraints(ty: &TypeSpec) {
         TypeSpec::Struct(fields) => {
             let mut i = 0;
             while i < fields.len() {
+                if fields[i].no_negate && !fields[i].type_spec.is_bool() {
+                    panic!("clic: `#[clic(no_negate)]` is only valid on boolean fields");
+                }
                 assert_valid_field_constraints(&fields[i].type_spec, fields[i].constraints);
                 const_check_type_constraints(&fields[i].type_spec);
                 i += 1;
@@ -1487,6 +1532,9 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
     while i < fields.len() {
         let field = &fields[i];
 
+        if field.no_negate && !field.type_spec.is_bool() {
+            panic!("clic: `#[clic(no_negate)]` is only valid on boolean fields");
+        }
         assert_valid_field_constraints(&field.type_spec, field.constraints);
         const_check_type_constraints(&field.type_spec);
 
@@ -1558,7 +1606,7 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
                              or use #[clic(overrides = \"bare\")]"
                         );
                     }
-                    if field.type_spec.is_bool()
+                    if field.allows_negation()
                         && has_builtin_negated(
                             ctx.meta,
                             ctx.has_version,
@@ -1569,7 +1617,8 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
                         panic!(
                             "clic: boolean flag's `--no-<flag>` negation collides with a built-in flag; \
                              configure #[clic(meta(...))], rename with #[clic(long = \"...\")], \
-                             mark #[clic(config_only)], or use #[clic(overrides = \"bare\")]"
+                             add #[clic(no_negate)], mark #[clic(config_only)], \
+                             or use #[clic(overrides = \"bare\")]"
                         );
                     }
                 }
@@ -1594,7 +1643,7 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
                                 panic!("clic: duplicate CLI long flag in command scope");
                             }
                             if accepts_flags
-                                && field.type_spec.is_bool()
+                                && field.allows_negation()
                                 && str_eq_no_prefix(other.long, field.long)
                             {
                                 panic!(
@@ -1819,9 +1868,28 @@ const fn const_active_env_prefix(spec: &CommandSpec) -> Option<EnvBuf> {
     }
 }
 
+const fn const_config_env_var(spec: &CommandSpec) -> Option<EnvBuf> {
+    if spec.root_no_env() {
+        return None;
+    }
+    let Some(cfg_flag) = spec.meta.config else {
+        return None;
+    };
+    let Some(prefix) = const_active_env_prefix(spec) else {
+        return None;
+    };
+    if cfg_flag.is_empty() {
+        return None;
+    }
+    Some(prefix.push_byte(b'_').push_prefix_upper(cfg_flag))
+}
+
 const fn const_check_env_collisions(spec: &CommandSpec) {
     let prefix = const_active_env_prefix(spec);
     let mut seen = EnvSet::EMPTY;
+    if let Some(cfg_var) = const_config_env_var(spec) {
+        let _ = seen.insert(cfg_var);
+    }
     let root_no_env = spec.root_no_env();
     let base = match prefix {
         Some(pfx) => Some(pfx.push_byte(b'_')),
@@ -2139,6 +2207,15 @@ impl RuntimeSchemaValidator<'_> {
 
         let mut variadic_seen = false;
         for field in fields {
+            if field.no_negate && !field.type_spec.is_bool() {
+                self.issues.push(Issue::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "`{scope}`: field `{}`: `no_negate` is only valid on boolean fields",
+                        field.name
+                    ),
+                ));
+            }
             if let Some(msg) = field_constraint_error(&field.type_spec, field.constraints) {
                 self.issues.push(Issue::new(
                     ErrorKind::Usage,
@@ -2259,7 +2336,7 @@ impl RuntimeSchemaValidator<'_> {
                         format!("`{scope}`: duplicate option `--{}`", field.long),
                     ));
                 }
-                if accepts_flags && field.type_spec.is_bool() {
+                if accepts_flags && field.allows_negation() {
                     let negated = format!("no-{}", field.long);
                     if self.builtin_longs.contains(negated.as_str()) {
                         self.issues.push(Issue::new(
@@ -2317,6 +2394,15 @@ impl RuntimeSchemaValidator<'_> {
             }
             TypeSpec::Struct(fields) => {
                 for field in *fields {
+                    if field.no_negate && !field.type_spec.is_bool() {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: field `{}`: `no_negate` is only valid on boolean fields",
+                                field.name
+                            ),
+                        ));
+                    }
                     if let Some(msg) = field_constraint_error(&field.type_spec, field.constraints) {
                         self.issues.push(Issue::new(
                             ErrorKind::Usage,
@@ -2391,6 +2477,9 @@ impl RuntimeSchemaValidator<'_> {
 fn validate_env_collisions(spec: &CommandSpec, issues: &mut Vec<Issue>) {
     let prefix = spec.resolve_active_env_prefix();
     let mut seen = BTreeSet::new();
+    if let Some(cfg_var) = spec.config_env_var() {
+        seen.insert(cfg_var);
+    }
     let root_no_env = spec.root_no_env();
     let base = prefix.map(|pfx| format!("{pfx}_"));
     collect_runtime_scope_envs(

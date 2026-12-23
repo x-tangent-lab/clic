@@ -1779,6 +1779,7 @@ struct Opt[
     no_prompt: Bool = False,
     allow_cli: Bool = False,
     hidden: Bool = False,
+    no_negate: Bool = False,
     non_empty: Bool = False,
     min: Optional[Int] = None,
     max: Optional[Int] = None,
@@ -1881,6 +1882,8 @@ struct Opt[
             parts.append('"allow_cli":true')
         comptime if Self.hidden:
             parts.append('"hidden":true')
+        comptime if Self.no_negate:
+            parts.append('"no_negate":true')
 
         var constraints = List[String]()
         comptime if Self.min:
@@ -2316,6 +2319,8 @@ def type_schema_of[T: AnyType](mut validators: _ValidatorRegistry) -> String:
                 sparts.append('"no_config":true')
             if info.no_env:
                 sparts.append('"no_env":true')
+            if len(info.remaps) > 0:
+                sparts.append('"remaps":' + _remaps_to_json(info.remaps))
         sparts.append('"fields":[' + _join(fields, ",") + "]")
         return "{" + _join(sparts, ",") + "}"
 

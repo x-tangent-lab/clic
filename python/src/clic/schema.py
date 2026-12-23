@@ -374,6 +374,11 @@ def _build_scope(
                     raise ValueError(
                         f"cannot flatten dataclass `{base_tp.__name__}` containing a subcommand"
                     )
+                if sub_schema.get("remaps"):
+                    raise ValueError(
+                        f"cannot flatten dataclass `{base_tp.__name__}` containing `remaps`; "
+                        "declare remaps on the enclosing command or subcommand instead"
+                    )
                 flat_defaults: dict[str, Any] | None = None
                 if f.default is not MISSING or f.default_factory is not MISSING:
                     raw_flat_def = (
@@ -436,6 +441,8 @@ def _build_scope(
             "allow_cli": opt_meta.allow_cli,
             "hidden": opt_meta.hidden,
         }
+        if opt_meta.no_negate:
+            f_schema["no_negate"] = True
         if opt_meta.short is not None:
             f_schema["short"] = opt_meta.short
         if opt_meta.long is not None:
@@ -892,6 +899,8 @@ def _build_type(
             struct_obj["no_config"] = True
         if sub_schema.get("no_env"):
             struct_obj["no_env"] = True
+        if sub_schema.get("remaps"):
+            struct_obj["remaps"] = sub_schema["remaps"]
         return (
             struct_obj,
             TypePlan(kind="struct", py_type=tp, struct_plan=sub_plan),

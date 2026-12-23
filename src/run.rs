@@ -77,7 +77,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
-use crate::cli::{MetaAction, apply_cli_ops, parse_args};
+use crate::cli::{MetaAction, apply_cli_ops, check_inactive_subcommand_cli_entries, parse_args};
 use crate::env::parse_env;
 use crate::error::{Error, ErrorKind, Issue, exit};
 use crate::format::{ConfigFormat, FormatRegistry, discover_files_in};
@@ -500,6 +500,8 @@ where
     )
     .map_err(|err| attach_subcommand_help(err, spec, &active_subcommands))?;
     validate_no_table_in_list(&tree)?;
+    check_inactive_subcommand_cli_entries(spec.subcommands, &tree, &active_subcommands)
+        .map_err(|err| attach_usage_hint(err, spec, &active_subcommands))?;
 
     // Materialize the typed value and collect all issues in one pass.
     let mut ctx = ReadCtx::new().with_redacted_marker(spec.redacted);
