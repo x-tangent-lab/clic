@@ -105,6 +105,14 @@ impl ConstExpanded {
     pub const fn canonical_slice(&self) -> &[ExpandedSeg] {
         self.canonical.split_at(self.canonical_len).0
     }
+
+    pub const fn allows_negation(&self) -> bool {
+        self.cursor.is_bool()
+            && match self.leaf_field {
+                Some(f) => !f.no_negate,
+                None => true,
+            }
+    }
 }
 
 /// Runtime expanded remap rule shared by schema validation, CLI parsing,
@@ -144,6 +152,11 @@ impl ExpandedRemap {
     /// Formats `self.canonical` for diagnostics and `--help`.
     pub fn format_canonical(&self) -> String {
         format_expanded_segs(&self.canonical)
+    }
+
+    /// Whether this boolean remap accepts automatic `--no-<flag>` negation.
+    pub fn allows_negation(&self) -> bool {
+        self.cursor.is_bool() && self.leaf_field.is_none_or(|f| !f.no_negate)
     }
 
     /// Whether this remap is a concrete single-segment flag (such as `--to`).
@@ -873,7 +886,7 @@ const fn check_expanded_header(
             return Some("clic: remap alias collides with a built-in meta-flag");
         }
         if alias.len() == 1
-            && exp.cursor.is_bool()
+            && exp.allows_negation()
             && has_builtin_negated(ctx.meta, ctx.has_version, ctx.has_discover, root_seg)
         {
             return Some(
@@ -1010,12 +1023,12 @@ const fn check_expanded_against_fields_only(
                     return Some("clic: remap short flag collides with a CLI short flag");
                 }
                 if accepts_flags && alias.len() == 1 {
-                    if exp.cursor.is_bool() && str_eq_no_prefix(f.long, root_seg) {
+                    if exp.allows_negation() && str_eq_no_prefix(f.long, root_seg) {
                         return Some(
                             "clic: boolean remap's `--no-<flag>` negation collides with a CLI option",
                         );
                     }
-                    if f.type_spec.is_bool() && str_eq_no_prefix(root_seg, f.long) {
+                    if f.allows_negation() && str_eq_no_prefix(root_seg, f.long) {
                         return Some(
                             "clic: remap alias collides with a boolean option's `--no-<flag>` negation",
                         );
@@ -1349,8 +1362,8 @@ pub(crate) const fn const_pair_collision_reason(
         && a_alias.len() == 1
         && b_alias.len() == 1
         && let (ExpandedSeg::Literal(la), ExpandedSeg::Literal(lb)) = (a_alias[0], b_alias[0])
-        && ((a.cursor.is_bool() && str_eq_no_prefix(lb, la))
-            || (b.cursor.is_bool() && str_eq_no_prefix(la, lb)))
+        && ((a.allows_negation() && str_eq_no_prefix(lb, la))
+            || (b.allows_negation() && str_eq_no_prefix(la, lb)))
     {
         return Some("clic: boolean remap's `--no-<flag>` negation collides with another remap");
     }

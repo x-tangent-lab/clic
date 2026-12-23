@@ -588,6 +588,61 @@ impl ReadCtx {
         ok
     }
 
+    /// Schema-aware variant of [`Self::check_relations`] used by derived
+    /// readers and FFI evaluation so CLI/env `"false"` strings are treated as
+    /// inactive only on boolean fields (leaving non-boolean fields set to
+    /// `"false"` active).
+    #[doc(hidden)]
+    pub fn check_relations_in_scope(
+        &mut self,
+        table: &Table,
+        fields: &[FieldSpec],
+        field: &str,
+        conflicts_with: &[&str],
+        requires: &[&str],
+    ) -> bool {
+        let Some(entry) = table.get(field) else {
+            return true;
+        };
+        if !entry_is_active_for(entry, field_is_bool(fields, field)) {
+            return true;
+        }
+        let mut ok = true;
+        for other in conflicts_with {
+            let other_is_bool = field_is_bool(fields, other);
+            if table
+                .get(*other)
+                .is_some_and(|e| entry_is_active_for(e, other_is_bool))
+            {
+                self.push(field);
+                self.error(
+                    entry,
+                    ErrorKind::Validation,
+                    format!("`{field}` cannot be used together with `{other}`"),
+                );
+                self.pop();
+                ok = false;
+            }
+        }
+        for needed in requires {
+            let needed_is_bool = field_is_bool(fields, needed);
+            if !table
+                .get(*needed)
+                .is_some_and(|e| entry_is_active_for(e, needed_is_bool))
+            {
+                self.push(field);
+                self.error(
+                    entry,
+                    ErrorKind::Validation,
+                    format!("`{field}` requires `{needed}` to be set"),
+                );
+                self.pop();
+                ok = false;
+            }
+        }
+        ok
+    }
+
     /// Converts collected issues into `Err(Error)`, or `Ok(())` if none occurred.
     pub fn finish(self) -> Result<(), Error> {
         match Error::from_issues(self.issues) {
@@ -1002,10 +1057,21 @@ pub trait CheckConstraints {
     ) -> bool;
 }
 
+fn field_is_bool(fields: &[FieldSpec], name: &str) -> bool {
+    fields
+        .iter()
+        .find(|f| f.name == name)
+        .is_some_and(|f| f.type_spec.is_bool())
+}
+
 fn entry_is_active(entry: &Entry) -> bool {
+    entry_is_active_for(entry, true)
+}
+
+fn entry_is_active_for(entry: &Entry, is_bool: bool) -> bool {
     match &entry.node {
         Node::Scalar(Scalar::Bool(false)) | Node::Scalar(Scalar::Null) => false,
-        Node::Typed { value, .. } if value == "false" => false,
+        Node::Typed { value, .. } if is_bool && value == "false" => false,
         _ => true,
     }
 }
@@ -1672,6 +1738,7 @@ impl Value for Written {
 impl<T: Value> Value for Secret<T> {
     const TYPE_SPEC: TypeSpec = TypeSpec::Secret(&T::TYPE_SPEC);
     const IS_SECRET: bool = true;
+    const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
         ctx.with_secret(true, |ctx| {
@@ -1743,6 +1810,7 @@ impl<T: Value> Value for Option<T> {
     const TYPE_SPEC: TypeSpec = TypeSpec::Optional(&T::TYPE_SPEC);
     const HAS_IMPLICIT_DEFAULT: bool = true;
     const IS_SECRET: bool = T::IS_SECRET;
+    const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
 
     fn implicit_default() -> Option<Self> {
         Some(None)
@@ -1779,6 +1847,10 @@ impl<T: Value> Value for Box<T> {
     const SCOPE_FIELDS: &'static [FieldSpec] = T::SCOPE_FIELDS;
     const SCOPE_SUBCOMMANDS: &'static [SubcommandSpec] = T::SCOPE_SUBCOMMANDS;
     const SCOPE_SUBCOMMAND_REQUIRED: bool = T::SCOPE_SUBCOMMAND_REQUIRED;
+    const SCOPE_NO_CLI: bool = T::SCOPE_NO_CLI;
+    const SCOPE_NO_CONFIG: bool = T::SCOPE_NO_CONFIG;
+    const SCOPE_NO_ENV: bool = T::SCOPE_NO_ENV;
+    const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
 
     fn implicit_default() -> Option<Self> {
         T::implicit_default().map(Box::new)
@@ -1812,6 +1884,7 @@ impl<T: Value> Value for Box<T> {
 
 impl<T: Value> Value for Vec<T> {
     const TYPE_SPEC: TypeSpec = TypeSpec::List(&T::TYPE_SPEC);
+    const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
 
     fn to_node(&self) -> Option<Node> {
         let origin = crate::tree::Origin::default_origin();
@@ -1868,6 +1941,7 @@ impl<T: Value> Value for Vec<T> {
 
 impl<T: Value> Value for BTreeMap<String, T> {
     const TYPE_SPEC: TypeSpec = TypeSpec::Map(&T::TYPE_SPEC);
+    const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
 
     fn to_node(&self) -> Option<Node> {
         let origin = crate::tree::Origin::default_origin();
@@ -1936,6 +2010,11 @@ impl<T: Value> Value for BTreeMap<String, T> {
 
 impl<A: Value, B: Value> Value for (A, B) {
     const TYPE_SPEC: TypeSpec = TypeSpec::Tuple(&[A::TYPE_SPEC, B::TYPE_SPEC]);
+    const SCOPE_REMAPS: &'static [RemapSpec] = if !A::SCOPE_REMAPS.is_empty() {
+        A::SCOPE_REMAPS
+    } else {
+        B::SCOPE_REMAPS
+    };
 
     fn to_node(&self) -> Option<Node> {
         let origin = crate::tree::Origin::default_origin();
@@ -1972,6 +2051,13 @@ impl<A: Value, B: Value> Value for (A, B) {
 
 impl<A: Value, B: Value, C: Value> Value for (A, B, C) {
     const TYPE_SPEC: TypeSpec = TypeSpec::Tuple(&[A::TYPE_SPEC, B::TYPE_SPEC, C::TYPE_SPEC]);
+    const SCOPE_REMAPS: &'static [RemapSpec] = if !A::SCOPE_REMAPS.is_empty() {
+        A::SCOPE_REMAPS
+    } else if !B::SCOPE_REMAPS.is_empty() {
+        B::SCOPE_REMAPS
+    } else {
+        C::SCOPE_REMAPS
+    };
 
     fn to_node(&self) -> Option<Node> {
         let origin = crate::tree::Origin::default_origin();

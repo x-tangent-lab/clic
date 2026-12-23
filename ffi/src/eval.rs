@@ -83,7 +83,13 @@ fn materialize_scope_inner(
     for item in &scope.items {
         if let ScopeItem::Field(f) = item
             && (!f.conflicts_with.is_empty() || !f.requires.is_empty())
-            && !ctx.check_relations(table, f.name, f.conflicts_with, f.requires)
+            && !ctx.check_relations_in_scope(
+                table,
+                scope.fields_spec,
+                f.name,
+                f.conflicts_with,
+                f.requires,
+            )
         {
             ok = false;
         }

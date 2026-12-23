@@ -669,6 +669,7 @@ fn parse_field(
     let secret = opt_bool(table, "secret")?.unwrap_or(false) || ty.is_secret();
     let allow_cli = opt_bool(table, "allow_cli")?.unwrap_or(false);
     let hidden = opt_bool(table, "hidden")?.unwrap_or(false);
+    let no_negate = opt_bool(table, "no_negate")?.unwrap_or(false);
     let constraints = arena.alloc_slice(parse_constraints(table.get("constraints"))?);
     let conflicts = parse_str_list(table.get("conflicts_with"), arena)?;
     let conflicts_with = arena.alloc_slice(conflicts);
@@ -709,6 +710,7 @@ fn parse_field(
         secret,
         allow_cli,
         hidden,
+        no_negate,
         constraints,
         conflicts_with,
         requires,
@@ -885,6 +887,13 @@ fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeS
         }
         "struct" => {
             let scope = parse_scope(table, false, arena)?;
+            if !scope.remaps_spec.is_empty() {
+                return Err(schema_err(
+                    "`remaps` are only supported on root commands and subcommands, \
+                     not on nested structs; declare the remap on the enclosing command \
+                     or subcommand instead",
+                ));
+            }
             let fields_spec = scope.fields_spec;
             Ok((TypePlan::Struct(scope), TypeSpec::Struct(fields_spec)))
         }

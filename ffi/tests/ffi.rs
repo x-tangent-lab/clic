@@ -895,4 +895,83 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
         assert_eq!(str_field(&err, "kind"), "usage", "{bad_def}");
         assert!(!err.contains_key("help"), "{bad_def}: {err:?}");
     }
+
+    // 5. `no_negate`, dotted bools, inline table merge, inactive subcommand CLI rejection,
+    //    non-bool `"false"` conflicts, and nested-struct `remaps` rejection.
+    let pr12_schema = r#"{
+        "name": "pr12ffi",
+        "fields": [
+            { "name": "proxy", "type": { "kind": "bool" }, "no_negate": true },
+            { "name": "no_proxy", "type": { "kind": "optional", "inner": { "kind": "string" } } },
+            { "name": "tag", "type": { "kind": "optional", "inner": { "kind": "string" } }, "conflicts_with": ["other"] },
+            { "name": "other", "type": { "kind": "optional", "inner": { "kind": "string" } } },
+            {
+                "name": "nested",
+                "type": {
+                    "kind": "struct",
+                    "fields": [
+                        { "name": "host", "type": { "kind": "string" }, "has_default": true, "default_value": "localhost" },
+                        { "name": "tls", "type": { "kind": "bool" } }
+                    ]
+                }
+            }
+        ],
+        "subcommands": [
+            { "name": "serve", "fields": [{ "name": "port", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": 8080 }] },
+            { "name": "status", "fields": [] }
+        ]
+    }"#;
+    let nested_tls_arg = if cfg!(feature = "toml") {
+        "--nested={ tls = true }"
+    } else if cfg!(feature = "json") {
+        r#"--nested={"tls": true}"#
+    } else {
+        "--nested.tls"
+    };
+    let ok = parse_json(&run_json(&format!(
+        r#"{{ "schema": {pr12_schema}, "args": ["--proxy", "--no-proxy=local", "--nested.host=db", {nested_tls_arg:?}, "status"], "env": [] }}"#
+    )));
+    assert_eq!(str_field(&ok, "status"), "run", "{ok:?}");
+    let Node::Table(vals) = &ok["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(vals["proxy"].node, Node::Scalar(Scalar::Bool(true)));
+    assert_eq!(str_field(vals, "no_proxy"), "local");
+    let Node::Table(nested) = &vals["nested"].node else {
+        panic!("expected nested");
+    };
+    assert_eq!(str_field(nested, "host"), "db");
+    assert_eq!(nested["tls"].node, Node::Scalar(Scalar::Bool(true)));
+
+    let str_false_conflict = parse_json(&run_json(&format!(
+        r#"{{ "schema": {pr12_schema}, "args": ["--tag", "false", "--other", "x"], "env": [] }}"#
+    )));
+    assert_eq!(str_field(&str_false_conflict, "status"), "error");
+    assert_eq!(str_field(&str_false_conflict, "kind"), "validation");
+
+    let inactive_sub = parse_json(&run_json(&format!(
+        r#"{{ "schema": {pr12_schema}, "args": ["--serve.port=9000", "status"], "env": [] }}"#
+    )));
+    assert_eq!(str_field(&inactive_sub, "status"), "error");
+    assert_eq!(str_field(&inactive_sub, "kind"), "usage");
+
+    let nested_remap_err = parse_json(&run_json(
+        r#"{
+            "schema": {
+                "name": "badnestedremap",
+                "fields": [{
+                    "name": "inner",
+                    "type": {
+                        "kind": "struct",
+                        "remaps": [{ "from": "port", "to": "p" }],
+                        "fields": [{ "name": "port", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": 8080 }]
+                    }
+                }]
+            },
+            "args": [],
+            "env": []
+        }"#,
+    ));
+    assert_eq!(str_field(&nested_remap_err, "status"), "error");
+    assert_eq!(str_field(&nested_remap_err, "kind"), "usage");
 }

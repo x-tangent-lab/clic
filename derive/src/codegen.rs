@@ -210,7 +210,7 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
             )
             .unwrap();
         }
-        emit_read_fields_body(&mut out, "Self", &item.fields, false);
+        emit_read_fields_body(&mut out, "Self", "__FIELDS", &item.fields, false);
         if item.attrs.no_config {
             writeln!(out, "            }})").unwrap();
         }
@@ -328,7 +328,13 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
         )
         .unwrap();
     }
-    emit_read_fields_body(&mut out, "Self", &item.fields, subcommand.is_some());
+    emit_read_fields_body(
+        &mut out,
+        "Self",
+        "__FIELDS",
+        &item.fields,
+        subcommand.is_some(),
+    );
     if item.attrs.no_config {
         writeln!(out, "            }})").unwrap();
     }
@@ -862,7 +868,13 @@ fn emit_value_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
                 )
                 .unwrap();
             }
-            emit_read_fields_body(out, &format!("Self::{v_ident}"), fields, has_sub);
+            emit_read_fields_body(
+                out,
+                &format!("Self::{v_ident}"),
+                &format!("__V{idx}_FIELDS"),
+                fields,
+                has_sub,
+            );
             if v.no_config {
                 writeln!(out, "                            }})").unwrap();
             }
@@ -932,7 +944,13 @@ fn emit_subcommand_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
                 )
                 .unwrap();
             }
-            emit_read_fields_body(out, &format!("Self::{v_ident}"), fields, has_sub);
+            emit_read_fields_body(
+                out,
+                &format!("Self::{v_ident}"),
+                &format!("__V{idx}_FIELDS"),
+                fields,
+                has_sub,
+            );
             if v.no_config {
                 writeln!(out, "                    }})").unwrap();
             }
@@ -963,8 +981,29 @@ fn emit_default_checks(out: &mut CodeBuf, fields: &[FieldDef]) {
 
 fn emit_constraint_checks(out: &mut CodeBuf, fields: &[FieldDef]) {
     for field in fields {
-        if field.attrs.subcommand || field.attrs.flatten {
+        if field.attrs.subcommand {
             continue;
+        }
+        out.with_span(field.span, |out| {
+            let ty_s = out.splice(&field.ty);
+            writeln!(
+                out,
+                "    const _: () = ::clic::__private::schema::assert_no_nested_remaps(<{ty_s} as ::clic::Value>::SCOPE_REMAPS);"
+            )
+            .unwrap();
+        });
+        if field.attrs.flatten {
+            continue;
+        }
+        if field.attrs.no_negate {
+            out.with_span(field.span, |out| {
+                let ty_s = out.splice(&field.ty);
+                writeln!(
+                    out,
+                    "    const _: () = if !<{ty_s} as ::clic::Value>::TYPE_SPEC.is_bool() {{\n        ::core::panic!(\"clic: `#[clic(no_negate)]` is only valid on boolean fields\");\n    }};"
+                )
+                .unwrap();
+            });
         }
         let has_constraints =
             field.attrs.min.is_some() || field.attrs.max.is_some() || field.attrs.non_empty;
@@ -1295,6 +1334,7 @@ fn emit_field_spec(
         .unwrap();
         writeln!(out, "{indent}    allow_cli: {},", field.attrs.allow_cli).unwrap();
         writeln!(out, "{indent}    hidden: {},", field.attrs.hidden).unwrap();
+        writeln!(out, "{indent}    no_negate: {},", field.attrs.no_negate).unwrap();
         writeln!(out, "{indent}    constraints: {constraints_expr},").unwrap();
         writeln!(out, "{indent}    conflicts_with: {conflicts_expr},").unwrap();
         writeln!(out, "{indent}    requires: {requires_expr},").unwrap();
@@ -1525,6 +1565,7 @@ fn emit_field_validator_expr(
 fn emit_read_fields_body(
     out: &mut CodeBuf,
     ctor: &str,
+    fields_const: &str,
     fields: &[FieldDef],
     include_subcommand: bool,
 ) {
@@ -1541,7 +1582,7 @@ fn emit_read_fields_body(
         if !f.attrs.conflicts_with.is_empty() || !f.attrs.requires.is_empty() {
             writeln!(
                 out,
-                "            if !__ctx.check_relations(__table, {}, {}, {}) {{ __ok = false; }}",
+                "            if !__ctx.check_relations_in_scope(__table, {fields_const}, {}, {}, {}) {{ __ok = false; }}",
                 rust_str(&f.key),
                 str_slice_expr(&f.attrs.conflicts_with),
                 str_slice_expr(&f.attrs.requires)

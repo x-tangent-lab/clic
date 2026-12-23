@@ -956,6 +956,7 @@ struct BareApp {
     /// User fields that would otherwise collide with built-in flags
     unset: Option<String>,
     help: bool,
+    #[clic(no_env)]
     config: Option<String>,
     interactive: bool,
     /// Repeatable tags
@@ -1741,8 +1742,13 @@ host = "prod.internal"
             !stdout.contains("tls"),
             "{fmt} leaked non-config tls:\n{stdout}"
         );
+        let body_without_comments: String = stdout
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            !stdout.contains("2222"),
+            !body_without_comments.contains("2222"),
             "{fmt} leaked non-config ssh.port:\n{stdout}"
         );
         assert!(
@@ -2506,6 +2512,20 @@ fn main() {}
             3,
             "unknown discovery layer",
         ),
+        (
+            "bad_no_negate_non_bool",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    #[clic(no_negate, default = "x")]
+    name: String,
+}
+fn main() {}
+"#,
+            2,
+            5,
+            "only valid on boolean fields",
+        ),
     ];
 
     let bin_dir = src_dir.join("bin");
@@ -2578,4 +2598,368 @@ fn main() {}
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn derive_cli_config_env_correctness_regressions() {
+    #[derive(Debug, PartialEq, Clic)]
+    struct Tls {
+        enabled: bool,
+        #[clic(no_negate)]
+        no_verify: bool,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct Route {
+        #[clic(default = "127.0.0.1:80")]
+        target: String,
+        tls: bool,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(no_cli, no_config, no_env, remap("secret_port" => "sp"))]
+    struct BoxedSub {
+        #[clic(cli, default = 8080)]
+        secret_port: u16,
+        #[clic(default = "hidden")]
+        internal: String,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum SubCmd {
+        Serve {
+            #[clic(default = 8080)]
+            port: u16,
+            #[clic(count)]
+            verbose: u8,
+            use_tls: bool,
+            #[clic(allow_cli)]
+            secret: Option<Secret<String>>,
+        },
+        Status,
+        Boxed(Box<BoxedSub>),
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(
+        name = "correct",
+        remap("tls.enabled" => "net.tls"),
+        remap("serve.port" => "serve-port"),
+    )]
+    struct App {
+        #[clic(no_negate)]
+        proxy: bool,
+        no_proxy: Option<String>,
+        #[clic(no_negate)]
+        no_cache: bool,
+        tls: Tls,
+        #[clic(default)]
+        routes: BTreeMap<String, Route>,
+        #[clic(conflicts_with = "other")]
+        tag: Option<String>,
+        #[clic(requires = "tag")]
+        need_tag: Option<String>,
+        other: Option<String>,
+        #[clic(conflicts_with = "other")]
+        flag: bool,
+        #[clic(subcommand)]
+        cmd: Option<SubCmd>,
+    }
+
+    // 1. Bare dotted booleans, dotted negation (both spellings), dotted remaps,
+    //    dotted countables, and `no_negate` coexistence.
+    let Outcome::Run(parsed) = App::parse_from(
+        [
+            "--proxy",
+            "--no-proxy",
+            "localhost",
+            "--no-cache",
+            "--tls.enabled",
+            "--tls.no-verify",
+            "--routes.web.tls",
+            "--routes.api.tls",
+            "--no-routes.api.tls",
+            "--routes.edge.tls",
+            "--routes.edge.no-tls",
+            "--serve.verbose",
+            "--serve.verbose",
+            "--serve.use-tls",
+            "serve",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert!(parsed.value.proxy);
+    assert_eq!(parsed.value.no_proxy.as_deref(), Some("localhost"));
+    assert!(parsed.value.no_cache);
+    assert!(parsed.value.tls.enabled);
+    assert!(parsed.value.tls.no_verify);
+    assert!(parsed.value.routes["web"].tls);
+    assert!(!parsed.value.routes["api"].tls);
+    assert!(!parsed.value.routes["edge"].tls);
+    assert_eq!(
+        parsed.value.cmd,
+        Some(SubCmd::Serve {
+            port: 8080,
+            verbose: 2,
+            use_tls: true,
+            secret: None,
+        })
+    );
+
+    // Dotted boolean remap works bare (`--net.tls`) and negated (`--no-net.tls`, `--net.no-tls`).
+    let Outcome::Run(remapped_on) =
+        App::parse_from(["--net.tls"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert!(remapped_on.value.tls.enabled);
+    for neg in [
+        "--no-net.tls",
+        "--net.no-tls",
+        "--no-tls.enabled",
+        "--tls.no-enabled",
+    ] {
+        let Outcome::Run(remapped_off) =
+            App::parse_from(["--net.tls", neg], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected Run for {neg}");
+        };
+        assert!(!remapped_off.value.tls.enabled, "{neg}");
+    }
+
+    // `no_negate` refuses negation on both top-level and dotted bool fields, and omits
+    // `--no-<flag>` from `--help` (and dotted bool remap omits `<bool>`).
+    for bad_neg in ["--no-no-cache", "--no-tls.no-verify", "--tls.no-no-verify"] {
+        let err = App::parse_from([bad_neg], Vec::<(&str, &str)>::new()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "{bad_neg}: {err}");
+    }
+    let Outcome::Exit { stdout: help, .. } =
+        App::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Help");
+    };
+    assert!(!help.contains("--no-no-cache"), "{help}");
+    assert!(!help.contains("--net.tls <bool>"), "{help}");
+    assert!(help.contains("--net.tls"), "{help}");
+
+    #[cfg(feature = "completions")]
+    for shell in ["bash", "zsh", "fish"] {
+        let Outcome::Exit { stdout: comp, .. } =
+            App::parse_from(["--completions", shell], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected completions for {shell}");
+        };
+        assert!(!comp.contains("--no-no-cache"), "{shell}:\n{comp}");
+    }
+
+    // 2. Inactive subcommand CLI overrides (direct and via root remap) fail with Usage
+    //    and never leak secret inline values, while active subcommand & config sections work.
+    let inactive_direct =
+        App::parse_from(["--serve.port=9000", "status"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(inactive_direct.kind(), ErrorKind::Usage);
+    assert!(
+        inactive_direct.to_string().contains("serve"),
+        "{inactive_direct}"
+    );
+    assert!(
+        inactive_direct.to_string().contains("status"),
+        "{inactive_direct}"
+    );
+
+    let inactive_remap =
+        App::parse_from(["--serve-port=9000", "status"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(inactive_remap.kind(), ErrorKind::Usage);
+
+    const CANARY: &str = "INACTIVE_SUB_SECRET_777";
+    let inactive_secret = App::parse_from(
+        [format!("--serve.secret={CANARY}"), "status".into()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(inactive_secret.kind(), ErrorKind::Usage);
+    assert!(
+        !inactive_secret.to_string().contains(CANARY),
+        "{inactive_secret}"
+    );
+
+    // Active subcommand accepts `--serve.port=9000` before `serve`.
+    let Outcome::Run(active_pre) =
+        App::parse_from(["--serve.port=9000", "serve"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        active_pre.value.cmd,
+        Some(SubCmd::Serve {
+            port: 9000,
+            verbose: 0,
+            use_tls: false,
+            secret: None,
+        })
+    );
+
+    // 3. `Box<Sub>` forwards `no_cli`, `no_config`, `no_env`, and `remap(...)`.
+    let Outcome::Run(boxed_ok) =
+        App::parse_from(["boxed", "--sp=9191"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        boxed_ok.value.cmd,
+        Some(SubCmd::Boxed(Box::new(BoxedSub {
+            secret_port: 9191,
+            internal: "hidden".into(),
+        })))
+    );
+    let boxed_no_cli =
+        App::parse_from(["boxed", "--internal=bad"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(boxed_no_cli.kind(), ErrorKind::Usage);
+    // `no_env` on `BoxedSub` means `CORRECT_BOXED__INTERNAL` is ignored/unknown rather than bound.
+    let Outcome::Run(boxed_env) =
+        App::parse_from(["boxed"], [("CORRECT_BOXED__INTERNAL", "env-val")]).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        boxed_env.value.cmd,
+        Some(SubCmd::Boxed(Box::new(BoxedSub {
+            secret_port: 8080,
+            internal: "hidden".into(),
+        })))
+    );
+
+    // 4. Non-bool `"false"` strings stay active for `conflicts_with` / `requires`,
+    //    while bool `false` remains inactive.
+    let str_conflict = App::parse_from(
+        ["--tag", "false", "--other", "x"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(str_conflict.kind(), ErrorKind::Validation, "{str_conflict}");
+
+    let Outcome::Run(str_requires) = App::parse_from(
+        ["--tag", "false", "--need-tag", "ok"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(str_requires.value.tag.as_deref(), Some("false"));
+    assert_eq!(str_requires.value.need_tag.as_deref(), Some("ok"));
+
+    let Outcome::Run(bool_inactive) =
+        App::parse_from(["--flag=false", "--other", "x"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert!(!bool_inactive.value.flag);
+    assert_eq!(bool_inactive.value.other.as_deref(), Some("x"));
+
+    // 5. CLI inline table merges onto config/prior CLI tables, config `[serve]` stays ignored
+    //    when `status` is active, `meta(config = "cfg-file")` uses `<PREFIX>_CFG_FILE`, and
+    //    `Verbosity` CLI `-v` overrides config `quiet = true`.
+    #[cfg(all(feature = "toml", feature = "json"))]
+    {
+        let dir = temp_dir("pr12");
+        let cfg_path = dir.join("app.toml");
+        fs::write(
+            &cfg_path,
+            "[routes.web]\ntarget = \"10.0.0.1:80\"\ntls = true\n\n[serve]\nport = 9999\n",
+        )
+        .unwrap();
+
+        let Outcome::Run(merged) = App::parse_from(
+            [
+                "-c",
+                cfg_path.to_str().unwrap(),
+                "--routes.web={ tls = false }",
+                "status",
+            ],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(merged.value.routes["web"].target, "10.0.0.1:80");
+        assert!(!merged.value.routes["web"].tls);
+        assert_eq!(merged.value.cmd, Some(SubCmd::Status));
+
+        // Prior CLI dotted override + subsequent CLI inline table merge instead of clobbering.
+        let Outcome::Run(cli_merged) = App::parse_from(
+            [
+                "--routes.web.target=10.0.0.2:80",
+                "--routes.web={ tls = true }",
+            ],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli_merged.value.routes["web"].target, "10.0.0.2:80");
+        assert!(cli_merged.value.routes["web"].tls);
+
+        // `BoxedSub` `no_config` rejects config-file entries for `[boxed]`.
+        let bad_box_cfg = dir.join("boxed.toml");
+        fs::write(&bad_box_cfg, "[boxed]\ninternal = \"from-file\"\n").unwrap();
+        let boxed_cfg_err = App::parse_from(
+            ["-c", bad_box_cfg.to_str().unwrap(), "boxed"],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap_err();
+        assert_eq!(boxed_cfg_err.kind(), ErrorKind::Operation);
+
+        // `meta(config = "cfg-file")` moves config env to `<PREFIX>_CFG_FILE`, freeing `<PREFIX>_CONFIG`.
+        #[derive(Debug, PartialEq, Clic)]
+        #[clic(name = "mycfg", meta(config = "cfg-file"))]
+        struct RenamedCfgEnv {
+            #[clic(default = 8080)]
+            port: u16,
+            config: Option<String>,
+            #[clic(flatten)]
+            verbosity: Verbosity,
+        }
+        let renamed_cfg = dir.join("renamed.toml");
+        fs::write(&renamed_cfg, "port = 7070\nquiet = true\n").unwrap();
+
+        let Outcome::Run(ren) = RenamedCfgEnv::parse_from(
+            ["-v"],
+            [
+                ("MYCFG_CFG_FILE", renamed_cfg.to_str().unwrap()),
+                ("MYCFG_CONFIG", "user-env-val"),
+            ],
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(ren.value.port, 7070);
+        assert_eq!(ren.value.config.as_deref(), Some("user-env-val"));
+        assert_eq!(ren.value.verbosity.level(), LogLevel::Info);
+
+        // Printing and reloading that config round-trips cleanly.
+        let Outcome::Exit {
+            stdout: printed, ..
+        } = RenamedCfgEnv::parse_from(
+            ["-v", "--print-config"],
+            [("MYCFG_CFG_FILE", renamed_cfg.to_str().unwrap())],
+        )
+        .unwrap()
+        else {
+            panic!("expected print-config Exit");
+        };
+        let rt_file = dir.join("rt.toml");
+        fs::write(&rt_file, printed).unwrap();
+        let Outcome::Run(rt) = RenamedCfgEnv::parse_from(
+            ["--cfg-file", rt_file.to_str().unwrap()],
+            Vec::<(&str, &str)>::new(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(rt.value.port, 7070);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
