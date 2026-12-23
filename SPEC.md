@@ -21,7 +21,6 @@ Detailed references live in their single canonical homes rather than being resta
 - Application-specific domain logic or knowledge of downstream projects.
 - List-of-tables merging (`[[items]]` / `[{...}]` is forbidden across all formats; named tables use `BTreeMap<String, T>` with explicit ordering via `clic::ordered`).
 - Non-Unix platforms (`clic` enforces `#[cfg(unix)]` at compile time and targets Linux and macOS).
-- Backwards compatibility with `0.2` (`1.0+` is a clean major-version design).
 
 ## 3. Cross-Cutting Design Contracts
 

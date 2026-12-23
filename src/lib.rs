@@ -32,7 +32,7 @@ pub mod tree;
 pub mod value;
 
 /// Internal plumbing shared with `clic-derive` and `clic-ffi`. Not part of the
-/// stable `1.0` public API.
+/// public API.
 #[doc(hidden)]
 pub mod __private {
     pub mod cli {
