@@ -393,36 +393,36 @@ fn json_and_yaml_unicode_escape_and_depth_edge_cases() {
             .unwrap();
         assert_eq!(tbl["face"].node, Node::Scalar(Scalar::String("😀".into())));
 
-        // Direct `json::parse_inline_value` when compiled with `--no-default-features --features json`.
+        // JSON inline value fallback when compiled with `--no-default-features --features json`.
         #[cfg(not(feature = "toml"))]
         {
-            use clic::format::json;
+            use clic::format::parse_inline_value;
             let cli = Origin::cli("--x", PathBuf::from("/work"));
             assert_eq!(
-                json::parse_inline_value("true", &cli).unwrap(),
+                parse_inline_value("true", &cli).unwrap(),
                 Node::typed("true")
             );
             assert_eq!(
-                json::parse_inline_value("\"hi\"", &cli).unwrap(),
+                parse_inline_value("\"hi\"", &cli).unwrap(),
                 Node::Scalar(Scalar::String("hi".into()))
             );
             assert!(matches!(
-                json::parse_inline_value("[1, \"a\"]", &cli).unwrap(),
+                parse_inline_value("[1, \"a\"]", &cli).unwrap(),
                 Node::List(_)
             ));
             assert!(matches!(
-                json::parse_inline_value("{\"a\": 1}", &cli).unwrap(),
+                parse_inline_value("{\"a\": 1}", &cli).unwrap(),
                 Node::Table(_)
             ));
             assert!(matches!(
-                json::parse_inline_value("[1, 2] extra", &cli).unwrap(),
+                parse_inline_value("[1, 2] extra", &cli).unwrap(),
                 Node::Typed {
                     parse_error: Some(_),
                     ..
                 }
             ));
             assert!(matches!(
-                json::parse_inline_value("[1, 2", &cli).unwrap(),
+                parse_inline_value("[1, 2", &cli).unwrap(),
                 Node::Typed {
                     parse_error: Some(_),
                     ..

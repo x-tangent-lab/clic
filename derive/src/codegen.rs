@@ -188,6 +188,8 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
         writeln!(out, "    const __SUB_VALID: bool = true;").unwrap();
     }
 
+    writeln!(out, "    impl ::clic::__private::Sealed for {ident} {{}}").unwrap();
+
     // `impl Flatten` for structs without a subcommand field.
     if subcommand.is_none() {
         writeln!(out, "    impl ::clic::Flatten for {ident} {{").unwrap();
@@ -687,6 +689,8 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
         scope_checks.join(" && ")
     )
     .unwrap();
+
+    writeln!(out, "    impl ::clic::__private::Sealed for {ident} {{}}").unwrap();
 
     // `impl Value` for the enum.
     writeln!(out, "    impl ::clic::Value for {ident} {{").unwrap();

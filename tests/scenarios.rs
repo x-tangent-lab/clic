@@ -194,7 +194,7 @@ fn shell_completion_scripts_pass_available_shell_syntax_checkers() {
     }
 
     for shell in ["bash", "zsh", "fish"] {
-        let Outcome::Exit { stdout, code } = CompCli::parse_from(
+        let Outcome::Exit { stdout, code, .. } = CompCli::parse_from(
             ["--clic-completions", shell],
             [("COMP_SECRET", "DO_NOT_LEAK_COMP")],
         )
@@ -448,6 +448,7 @@ fn adversarial_fuzz_cli_and_env_never_panics_or_leaks_secrets() {
                     "CLI fuzz case {case}: Exit stdout leaked secret:\n{stdout}"
                 );
             }
+            Ok(_) => unreachable!("unexpected Outcome variant"),
             Err(err) => {
                 let rendered = err.to_string();
                 assert!(
@@ -591,6 +592,7 @@ fn adversarial_fuzz_config_formats_never_panics_or_leaks_secrets() {
                         "{ext} fuzz {i}: Exit leaked secret:\n{stdout}"
                     );
                 }
+                Ok(_) => unreachable!("unexpected Outcome variant"),
                 Err(err) => {
                     let rendered = err.to_string();
                     assert!(

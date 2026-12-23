@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn demo_supports_interactive_prompt_and_print_config() {
-        let Outcome::Exit { stdout, code } = DemoCli::parse_with(
+        let Outcome::Exit { stdout, code, .. } = DemoCli::parse_with(
             ["--no-config", "--print-config"],
             Vec::<(&str, &str)>::new(),
             ParseOptions::new().with_prompter(MockPrompter(

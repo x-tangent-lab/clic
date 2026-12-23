@@ -6,7 +6,7 @@ use std::collections::btree_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::error::{Error, ErrorKind, Issue};
@@ -34,15 +34,10 @@ pub enum SourceKind {
 /// Where an entry in the merged tree came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
-    /// Input layer kind.
-    pub kind: SourceKind,
-    /// Display name for errors and provenance comments.
-    pub name: String,
-    /// Base directory for relative path resolution (the file's absolute parent
-    /// directory for files, or the working directory for env, CLI, and prompts).
-    pub folder: Option<PathBuf>,
-    /// Source text of a config file for formatting `line_number | line`.
-    pub text: Option<String>,
+    kind: SourceKind,
+    name: String,
+    folder: Option<PathBuf>,
+    text: Option<String>,
     /// Precomputed byte offsets of each 1-based line start in `text`.
     line_starts: Vec<usize>,
     /// 1-based line numbers containing at least one secret value whose raw
@@ -140,6 +135,27 @@ impl Origin {
         self.secret_lines.borrow().contains(&line)
     }
 
+    /// Input layer kind that produced this origin.
+    pub fn kind(&self) -> SourceKind {
+        self.kind
+    }
+
+    /// Display name for diagnostics and provenance comments.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Base directory for relative path resolution (the file's absolute parent
+    /// directory for files, or the working directory for env, CLI, and prompts).
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// Source text of a config file for formatting `line_number | line`, if known.
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+
     /// Byte offset of the start of a 1-based line number inside [`Self::text`].
     pub fn line_start(&self, line_1based: usize) -> Option<usize> {
         let idx = line_1based.checked_sub(1)?;
@@ -218,9 +234,11 @@ pub(crate) fn sanitize_comment(raw: &str) -> String {
 /// One value in the merged tree together with its origin and optional byte offset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
+    /// Parsed tree node value.
     pub node: Node,
+    /// Origin describing where this entry came from.
     pub from: Rc<Origin>,
-    /// Byte offset inside `from.text` for file entries.
+    /// Byte offset inside [`Origin::text`] for file entries.
     pub at: Option<usize>,
 }
 
@@ -369,13 +387,19 @@ fn mark_entry_secret_lines(entry: &Entry) {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Scalar {
+    /// UTF-8 string value.
     String(String),
     /// Lossless non-UTF-8 operating-system string (from CLI arguments or env vars).
     OsString(OsString),
+    /// Signed 128-bit integer value.
     Int(i128),
+    /// Unsigned 128-bit integer value.
     Uint(u128),
+    /// IEEE-754 double-precision floating-point value.
     Float(f64),
+    /// Boolean value.
     Bool(bool),
+    /// Explicit null (unsets inherited values or materializes `Option::None`).
     Null,
 }
 
@@ -408,7 +432,9 @@ pub enum Node {
     /// inline TOML (`{`, `[`, `"`, `'`) and failed to parse, `parse_error`
     /// keeps the syntax error so table/list/enum targets can surface it.
     Typed {
+        /// Raw UTF-8 text received from CLI, environment, or prompt.
         value: String,
+        /// Optional inline syntax error preserved for structured target types.
         parse_error: Option<String>,
     },
 }

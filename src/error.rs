@@ -37,6 +37,7 @@
 //! ```
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::tree::format_path;
 
@@ -155,6 +156,7 @@ impl fmt::Display for Issue {
 pub struct Error {
     issues: Vec<Issue>,
     help: Option<String>,
+    source: Option<Arc<dyn std::error::Error + Send + Sync>>,
 }
 
 impl PartialEq for Error {
@@ -171,6 +173,7 @@ impl Error {
         Self {
             issues: vec![Issue::new(kind, message)],
             help: None,
+            source: None,
         }
     }
 
@@ -179,13 +182,24 @@ impl Error {
         Self {
             issues: vec![issue],
             help: None,
+            source: None,
         }
     }
 
     /// Wraps a non-empty list of [`Issue`]s into an [`Error`], returning `None`
     /// if the list is empty.
     pub fn from_issues(issues: Vec<Issue>) -> Option<Self> {
-        (!issues.is_empty()).then_some(Self { issues, help: None })
+        (!issues.is_empty()).then_some(Self {
+            issues,
+            help: None,
+            source: None,
+        })
+    }
+
+    /// Attaches an underlying error cause returned by [`std::error::Error::source`].
+    pub fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        self.source = Some(Arc::new(source));
+        self
     }
 
     /// The category of the primary (first) issue.
@@ -260,7 +274,13 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
 
 impl From<Error> for String {
     fn from(error: Error) -> Self {
@@ -268,24 +288,64 @@ impl From<Error> for String {
     }
 }
 
+/// The category of a non-fatal [`Warning`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WarningKind {
+    /// An unrecognized `<PREFIX>_*` environment variable was ignored.
+    UnknownEnv,
+    /// A deprecated flag, config key, environment variable, or subcommand was used.
+    Deprecated,
+    /// Any other non-fatal diagnostic warning.
+    Other,
+}
+
+impl WarningKind {
+    /// Stable lowercase identifier for this warning category.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownEnv => "unknown_env",
+            Self::Deprecated => "deprecated",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// A non-fatal diagnostic emitted during parsing (such as an unknown prefixed
 /// environment variable).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warning {
+    kind: WarningKind,
     origin: Option<String>,
+    path: Vec<String>,
+    line: Option<String>,
     message: String,
 }
 
 impl Warning {
-    /// Creates a warning with a message.
+    /// Creates a warning with category [`WarningKind::Other`].
     pub fn new(message: impl Into<String>) -> Self {
+        Self::typed(WarningKind::Other, message)
+    }
+
+    /// Creates a warning with an explicit [`WarningKind`].
+    pub fn typed(kind: WarningKind, message: impl Into<String>) -> Self {
         Self {
+            kind,
             origin: None,
+            path: Vec::new(),
+            line: None,
             message: message.into(),
         }
     }
 
-    /// Attaches the origin of the warning (such as `env APP_LITSEN`).
+    /// Sets the warning's [`WarningKind`].
+    pub fn with_kind(mut self, kind: WarningKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    /// Attaches the origin of the warning (such as `env APP_LITSEN` or `app.toml:4`).
     pub fn with_origin(mut self, origin: impl Into<String>) -> Self {
         let origin = origin.into();
         if !origin.is_empty() {
@@ -294,9 +354,39 @@ impl Warning {
         self
     }
 
+    /// Attaches the dotted key path associated with this warning.
+    pub fn with_path(mut self, path: Vec<String>) -> Self {
+        self.path = path;
+        self
+    }
+
+    /// Attaches a formatted source line snippet (such as `4 | old_key = 1`).
+    pub fn with_line(mut self, line: impl Into<String>) -> Self {
+        let line = line.into();
+        if !line.is_empty() {
+            self.line = Some(line);
+        }
+        self
+    }
+
+    /// The category of this warning.
+    pub fn kind(&self) -> WarningKind {
+        self.kind
+    }
+
     /// Where the warning came from, if known.
     pub fn origin(&self) -> Option<&str> {
         self.origin.as_deref()
+    }
+
+    /// The dotted key path associated with this warning, if any.
+    pub fn path(&self) -> &[String] {
+        &self.path
+    }
+
+    /// The formatted source line of a config file, if known.
+    pub fn line(&self) -> Option<&str> {
+        self.line.as_deref()
     }
 
     /// The warning message without prefix.
@@ -307,9 +397,26 @@ impl Warning {
 
 impl fmt::Display for Warning {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.origin {
-            Some(origin) => write!(formatter, "warning: {origin}: {}", self.message),
-            None => write!(formatter, "warning: {}", self.message),
+        let keys = if self.path.is_empty() {
+            String::new()
+        } else {
+            format!("`{}`: ", format_path(self.path.iter().map(String::as_str)))
+        };
+        match (&self.origin, &self.line) {
+            (Some(origin), Some(line)) => {
+                write!(
+                    formatter,
+                    "warning: {origin}: {keys}{}\n{line}",
+                    self.message
+                )
+            }
+            (Some(origin), None) => {
+                write!(formatter, "warning: {origin}: {keys}{}", self.message)
+            }
+            (None, Some(line)) => {
+                write!(formatter, "warning: {keys}{}\n{line}", self.message)
+            }
+            (None, None) => write!(formatter, "warning: {keys}{}", self.message),
         }
     }
 }

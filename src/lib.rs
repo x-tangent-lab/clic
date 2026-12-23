@@ -10,21 +10,29 @@
     not(all(feature = "derive", feature = "toml", feature = "json")),
     doc = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework."
 )]
+#![warn(missing_docs)]
 
 #[cfg(not(unix))]
 compile_error!("clic only supports Unix platforms (Linux and macOS)");
 
+#[allow(missing_docs)]
 mod cli;
+#[allow(missing_docs)]
 mod env;
 pub mod error;
 pub mod format;
+#[allow(missing_docs)]
 mod kebab;
 pub mod packs;
 pub mod prompt;
+#[allow(missing_docs)]
 mod remap;
+#[allow(missing_docs)]
 mod remap_pattern;
+#[allow(missing_docs)]
 mod render;
 pub mod run;
+#[allow(missing_docs)]
 mod schema;
 #[cfg(feature = "serde")]
 pub mod serde_bridge;
@@ -34,7 +42,12 @@ pub mod value;
 /// Internal plumbing shared with `clic-derive` and `clic-ffi`. Not part of the
 /// public API.
 #[doc(hidden)]
+#[allow(missing_docs)]
 pub mod __private {
+    /// Internal marker sealing derive-only traits (`Clic`, `Flatten`,
+    /// `Subcommand`) so external callers cannot hand-implement them.
+    pub trait Sealed {}
+
     pub mod cli {
         pub use crate::cli::*;
     }
@@ -531,16 +544,33 @@ use std::path::PathBuf;
 ///     name: String,
 /// }
 /// ```
+///
+/// Derive-only traits ([`Clic`], [`Flatten`], [`Subcommand`]) are sealed and
+/// cannot be hand-implemented outside `#[derive(Clic)]`:
+///
+/// ```compile_fail
+/// use clic::{Flatten, Subcommand};
+///
+/// struct Manual;
+/// impl Flatten for Manual {}
+/// ```
+///
+/// ```compile_fail
+/// use clic::Subcommand;
+///
+/// enum ManualCmd { Run }
+/// impl Subcommand for ManualCmd {}
+/// ```
 #[cfg(feature = "derive")]
 pub use clic_derive::Clic;
 
-pub use crate::error::{Error, ErrorKind, Issue, Warning, exit, suggest};
+pub use crate::error::{Error, ErrorKind, Issue, Warning, WarningKind, exit, suggest};
 pub use crate::format::{ConfigFormat, FormatRegistry};
 pub use crate::packs::{Color, Format, LogLevel, Verbosity};
 #[cfg(feature = "interactive")]
 pub use crate::prompt::TerminalPrompter;
 pub use crate::prompt::{NoPrompt, Prompter};
-pub use crate::run::{Clic, ParseOptions};
+pub use crate::run::{Clic, ParseOptions, write_outcome};
 #[cfg(feature = "serde")]
 pub use crate::serde_bridge::Serde;
 #[doc(hidden)]
@@ -552,13 +582,17 @@ pub use crate::value::{Flatten, Path, Secret, Subcommand, Value, Written};
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parsed<T> {
+    /// Materialized command value.
     pub value: T,
+    /// Configuration file paths loaded in precedence order (lowest to highest).
     pub files: Vec<PathBuf>,
+    /// Non-fatal warnings emitted during parsing.
     pub warnings: Vec<Warning>,
 }
 
 /// Pure parsing outcome returned by non-exiting entrypoints (`parse_from`,
-/// `parse_with`).
+/// `parse_with`, `try_parse`, `try_parse_with`).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome<T> {
     /// Parsing succeeded and the application should run with this value.
@@ -566,7 +600,13 @@ pub enum Outcome<T> {
     /// A built-in meta-action (`--help`, `--version`, `--print-config`,
     /// `--print-default-config`, `--completions`) produced output and should
     /// exit with `code`.
-    Exit { stdout: String, code: u8 },
+    #[non_exhaustive]
+    Exit {
+        /// Rendered text to write to `stdout`.
+        stdout: String,
+        /// Process exit code (`0` on success).
+        code: u8,
+    },
 }
 
 /// Orders entries from a `BTreeMap` according to an optional list of names.

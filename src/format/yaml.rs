@@ -20,7 +20,7 @@ impl ConfigFormat for YamlFormat {
         let docs = MarkedYaml::load_from_str(text).map_err(|error| {
             let at = origin.line_start(error.marker().line());
             let mut issue =
-                Issue::new(ErrorKind::Syntax, error.info()).with_origin(origin.name.clone());
+                Issue::new(ErrorKind::Syntax, error.info()).with_origin(origin.name().to_owned());
             if let Some(line) = at.and_then(|offset| origin.line(offset)) {
                 issue = issue.with_line(line);
             }
@@ -40,7 +40,7 @@ impl ConfigFormat for YamlFormat {
                             other.type_name()
                         ),
                     )
-                    .with_origin(origin.name.clone());
+                    .with_origin(origin.name().to_owned());
                     if let Some(line) = at.and_then(|offset| origin.line(offset)) {
                         issue = issue.with_line(line);
                     }
@@ -52,7 +52,7 @@ impl ConfigFormat for YamlFormat {
                     ErrorKind::Syntax,
                     "multiple YAML documents in one config file are not supported",
                 )
-                .with_origin(origin.name.clone()),
+                .with_origin(origin.name().to_owned()),
             )),
         }
     }
@@ -62,7 +62,7 @@ fn convert_yaml(yaml: &MarkedYaml<'_>, origin: &Rc<Origin>, depth: usize) -> Res
     if depth > MAX_TREE_DEPTH {
         let at = origin.line_start(yaml.span.start.line());
         let mut issue = Issue::new(ErrorKind::Syntax, "YAML nesting exceeds maximum depth")
-            .with_origin(origin.name.clone());
+            .with_origin(origin.name().to_owned());
         if let Some(line) = at.and_then(|offset| origin.line(offset)) {
             issue = issue.with_line(line);
         }
@@ -94,7 +94,7 @@ fn convert_yaml(yaml: &MarkedYaml<'_>, origin: &Rc<Origin>, depth: usize) -> Res
         YamlData::Alias(_) | YamlData::BadValue => {
             let at = origin.line_start(yaml.span.start.line());
             let mut issue = Issue::new(ErrorKind::Syntax, "invalid YAML value")
-                .with_origin(origin.name.clone());
+                .with_origin(origin.name().to_owned());
             if let Some(line) = at.and_then(|offset| origin.line(offset)) {
                 issue = issue.with_line(line);
             }
@@ -121,7 +121,7 @@ fn yaml_key_string(key: &MarkedYaml<'_>, origin: &Rc<Origin>) -> Result<String, 
         _ => {
             let at = origin.line_start(key.span.start.line());
             let mut issue = Issue::new(ErrorKind::Syntax, "YAML mapping key must be a string")
-                .with_origin(origin.name.clone());
+                .with_origin(origin.name().to_owned());
             if let Some(line) = at.and_then(|offset| origin.line(offset)) {
                 issue = issue.with_line(line);
             }

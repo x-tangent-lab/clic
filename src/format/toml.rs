@@ -19,8 +19,8 @@ impl ConfigFormat for TomlFormat {
 
     fn parse(&self, origin: &Rc<Origin>, text: &str) -> Result<Table, Error> {
         let parsed = DeTable::parse(text).map_err(|error| {
-            let mut issue =
-                Issue::new(ErrorKind::Syntax, error.message()).with_origin(origin.name.clone());
+            let mut issue = Issue::new(ErrorKind::Syntax, error.message())
+                .with_origin(origin.name().to_owned());
             if let Some(line) = error.span().and_then(|sp| origin.line(sp.start)) {
                 issue = issue.with_line(line);
             }
@@ -33,7 +33,7 @@ impl ConfigFormat for TomlFormat {
 /// Parses an inline CLI/env value starting with `{`, `[`, `"`, or `'` as TOML.
 /// Falls back to [`Node::Typed`] (retaining the TOML syntax error) if parsing
 /// fails, and validates that no inline list contains a table.
-pub fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Error> {
+pub(crate) fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Error> {
     if !value.starts_with(['{', '[', '"', '\'']) {
         return Ok(Node::typed(value));
     }
@@ -92,7 +92,7 @@ fn convert_value(
                 let at = placed.then_some(value.span().start);
                 let mut issue =
                     Issue::new(ErrorKind::Syntax, format!("integer `{int}` overflowed"))
-                        .with_origin(origin.name.clone());
+                        .with_origin(origin.name().to_owned());
                 if let Some(line) = at.and_then(|offset| origin.line(offset)) {
                     issue = issue.with_line(line);
                 }
@@ -109,7 +109,7 @@ fn convert_value(
                     let at = placed.then_some(value.span().start);
                     let mut issue =
                         Issue::new(ErrorKind::Syntax, format!("float `{float}` overflowed"))
-                            .with_origin(origin.name.clone());
+                            .with_origin(origin.name().to_owned());
                     if let Some(line) = at.and_then(|offset| origin.line(offset)) {
                         issue = issue.with_line(line);
                     }

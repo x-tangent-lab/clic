@@ -144,11 +144,12 @@ impl FormatRegistry {
 
     /// Reads, parses, and validates a config file at `path`.
     pub fn parse_file(&self, path: &Path) -> Result<Table, Error> {
-        let io_err = |error: &dyn std::fmt::Display| {
+        let io_err = |error: std::io::Error| {
             Error::from_issue(
                 Issue::new(ErrorKind::Io, error.to_string().trim_end())
                     .with_origin(path.display().to_string()),
             )
+            .with_source(error)
         };
         let ext = path
             .extension()
@@ -165,11 +166,11 @@ impl FormatRegistry {
                 Issue::new(ErrorKind::Usage, message).with_origin(path.display().to_string()),
             ));
         };
-        let text = fs::read_to_string(path).map_err(|error| io_err(&error))?;
-        let whole = path::absolute(path).map_err(|error| io_err(&error))?;
+        let text = fs::read_to_string(path).map_err(&io_err)?;
+        let whole = path::absolute(path).map_err(&io_err)?;
         let folder = whole.parent().unwrap_or(&whole).to_path_buf();
         let origin = Origin::file(path.display().to_string(), folder, text);
-        let text = origin.text.as_deref().unwrap_or_default();
+        let text = origin.text().unwrap_or_default();
         let table = format.parse(&origin, text)?;
         validate_no_table_in_list(&table)?;
         Ok(table)

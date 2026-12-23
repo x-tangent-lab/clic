@@ -53,9 +53,9 @@ use std::path::{self, PathBuf};
 use std::str::FromStr;
 
 use crate::error::{Error, ErrorKind, Issue, suggest};
-pub use crate::schema::TypeSpec;
 use crate::schema::{
-    Constraint, DEFAULT_REDACTED, FieldSpec, RemapSpec, SourceRule, SubcommandSpec, VariantSpec,
+    Constraint, DEFAULT_REDACTED, FieldSpec, RemapSpec, SourceRule, SubcommandSpec, TypeSpec,
+    VariantSpec,
 };
 use crate::tree::{Entry, Node, Scalar, SourceKind, Table};
 
@@ -107,7 +107,7 @@ impl ReadCtx {
     /// refuses CLI arguments unless `allow_cli_secret()` is active, and
     /// rejects values equal to the command's redaction placeholder sentinel.
     pub fn check_secret_entry(&mut self, entry: &Entry) -> bool {
-        if entry.from.kind == SourceKind::Cli && !self.allow_cli_secret {
+        if entry.from.kind() == SourceKind::Cli && !self.allow_cli_secret {
             self.error(
                 entry,
                 ErrorKind::Operation,
@@ -209,6 +209,7 @@ impl ReadCtx {
     /// Runs `read` with `rule` pushed onto the active source-rule stack so
     /// nested structs, maps, lists, and tuples inherit enclosing source
     /// restrictions (`config_only`, `no_cli`, etc.).
+    #[doc(hidden)]
     pub fn with_source_rule<T>(
         &mut self,
         rule: SourceRule,
@@ -310,6 +311,7 @@ impl ReadCtx {
 
     /// Checks whether `entry`'s source layer is permitted by `rule` and any
     /// active enclosing source rules.
+    #[doc(hidden)]
     pub fn check_source(&mut self, entry: &Entry, rule: SourceRule) -> bool {
         self.check_source_inner(entry, rule, false)
     }
@@ -331,7 +333,7 @@ impl ReadCtx {
         if let Some(&violated) = self
             .source_rules
             .iter()
-            .find(|active| !active.allows(entry.from.kind))
+            .find(|active| !active.allows(entry.from.kind()))
         {
             self.error(
                 entry,
@@ -340,7 +342,7 @@ impl ReadCtx {
             );
             return false;
         }
-        if !rule.allows(entry.from.kind) {
+        if !rule.allows(entry.from.kind()) {
             self.error(
                 entry,
                 ErrorKind::Operation,
@@ -348,7 +350,7 @@ impl ReadCtx {
             );
             return false;
         }
-        if self.scope_no_config && entry.from.kind == SourceKind::File {
+        if self.scope_no_config && entry.from.kind() == SourceKind::File {
             if allow_config_table && matches!(entry.node, Node::Table(_)) {
                 return true;
             }
@@ -363,6 +365,7 @@ impl ReadCtx {
     }
 
     /// Validates signed/unsigned integer constraints (`MinI128`, `MaxI128`).
+    #[doc(hidden)]
     pub fn check_int_constraints(
         &mut self,
         entry: &Entry,
@@ -398,6 +401,7 @@ impl ReadCtx {
 
     /// Validates floating-point constraints (`MinF64`, `MaxF64`, `MinI128`,
     /// `MaxI128`). Rejects `NaN` whenever any bound is present.
+    #[doc(hidden)]
     pub fn check_float_constraints(
         &mut self,
         entry: &Entry,
@@ -450,6 +454,7 @@ impl ReadCtx {
     }
 
     /// Validates `NonEmpty` on a string or collection length.
+    #[doc(hidden)]
     pub fn check_non_empty(
         &mut self,
         entry: &Entry,
@@ -682,7 +687,9 @@ impl PartialEq<&path::Path> for Path {
 /// fields that may hold either a path or a non-path string.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub struct Written {
+    /// Raw string as written in the config file, environment variable, or CLI argument.
     pub text: String,
+    /// Base directory of the source that wrote [`Self::text`], if known.
     pub folder: Option<PathBuf>,
 }
 
@@ -734,8 +741,13 @@ impl<T> From<T> for Secret<T> {
 /// A type that can be materialized directly from an entry in `clic`'s merged
 /// tree while recording diagnostics in [`ReadCtx`].
 pub trait Value: Sized {
+    /// Short human-readable type name shown in `--help` placeholders and
+    /// `--print-default-config` templates for custom leaf types.
+    const TYPE_NAME: &'static str = "value";
+
     /// Static schema shape describing this type.
-    const TYPE_SPEC: TypeSpec;
+    #[doc(hidden)]
+    const TYPE_SPEC: TypeSpec = TypeSpec::Custom(Self::TYPE_NAME);
 
     /// Whether omitting this field from all sources yields a valid default
     /// value without an explicit `#[clic(default)]` (`Option<T>` -> `None`,
@@ -822,7 +834,6 @@ pub trait Value: Sized {
     /// Converts a Rust value back into an intermediate [`Node`] for rendering
     /// evaluated schema defaults in `--print-config`, `--print-default-config`,
     /// `--help`, and interactive prompt hints.
-    #[doc(hidden)]
     fn to_node(&self) -> Option<Node> {
         None
     }
@@ -830,7 +841,9 @@ pub trait Value: Sized {
 
 /// A struct or option pack whose fields can be flattened into an enclosing
 /// `#[derive(Clic)]` struct via `#[clic(flatten)]`.
-pub trait Flatten: Sized {
+///
+/// Sealed so only `#[derive(Clic)]` and built-in option packs implement it.
+pub trait Flatten: Sized + crate::__private::Sealed {
     /// Static field descriptors contributed to the enclosing scope.
     #[doc(hidden)]
     const FIELDS: &'static [FieldSpec];
@@ -857,7 +870,9 @@ pub trait Flatten: Sized {
 }
 
 /// An enum whose variants act as CLI subcommands (`#[clic(subcommand)]`).
-pub trait Subcommand: Sized {
+///
+/// Sealed so only `#[derive(Clic)]` enums implement it.
+pub trait Subcommand: Sized + crate::__private::Sealed {
     /// Static subcommand descriptors for CLI parsing, env mapping, help, and
     /// completions.
     #[doc(hidden)]
@@ -1250,7 +1265,7 @@ where
 macro_rules! impl_value_from_str {
     ($ty:ty, $label:expr) => {
         impl $crate::value::Value for $ty {
-            const TYPE_SPEC: $crate::value::TypeSpec = $crate::value::TypeSpec::Custom($label);
+            const TYPE_NAME: &'static str = $label;
 
             fn read(entry: &$crate::tree::Entry, ctx: &mut $crate::value::ReadCtx) -> Option<Self> {
                 $crate::value::from_str_value(entry, $label, ctx)
@@ -1616,7 +1631,7 @@ impl Value for Path {
                 if raw.is_empty() {
                     PathBuf::new()
                 } else {
-                    match &entry.from.folder {
+                    match entry.from.folder() {
                         Some(folder) => folder.join(raw),
                         None => PathBuf::from(raw),
                     }
@@ -1627,7 +1642,7 @@ impl Value for Path {
                 if raw.is_empty() {
                     PathBuf::new()
                 } else {
-                    match &entry.from.folder {
+                    match entry.from.folder() {
                         Some(folder) => folder.join(raw),
                         None => PathBuf::from(raw),
                     }
@@ -1649,7 +1664,7 @@ impl Value for Written {
         let raw = read_string_ref(entry, "a string", ctx)?;
         Some(Written {
             text: raw.to_owned(),
-            folder: entry.from.folder.clone(),
+            folder: entry.from.folder().map(path::Path::to_path_buf),
         })
     }
 }
