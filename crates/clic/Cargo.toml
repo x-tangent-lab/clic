@@ -55,3 +55,7 @@ required-features = ["derive", "toml", "json"]
 [[example]]
 name = "custom_format"
 required-features = ["derive"]
+
+[[example]]
+name = "famous"
+required-features = ["derive", "toml", "json"]
