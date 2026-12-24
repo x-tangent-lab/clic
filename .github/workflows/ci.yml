@@ -16,27 +16,21 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CIMPLE_VERSION: v1.0.0
 
 jobs:
   check:
     name: Check
-    # A machine of ours, which .github/runner.md describes. It has the key
-    # that fetches pinned cimple releases, and it keeps build targets and venvs
-    # across runs so only what changed is built again.
+    # Runs on a sandboxed self-hosted runner (no SSH keys or private repos)
+    # configured with Collaborators-only PRs and fork PR workflows disabled.
+    # See .github/runner.md for runner requirements and cache directories.
     runs-on: self-hosted
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../clic-target
-      CIMPLE_BIN_ROOT: ${{ github.workspace }}/../clic-cimple-bin
     steps:
       - name: Fetch the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Depth 2 fetches a pull request merge commit and both parents (`HEAD^1` is `base.sha`),
-          # so `git merge-base <base.sha> HEAD` succeeds without fetching full repository history.
-          fetch-depth: 2
-          # The machine outlives the run, so no access to GitHub stays on it.
           persist-credentials: false
 
       - name: Ensure toolchains and uv are on PATH
@@ -51,48 +45,29 @@ jobs:
           rustup toolchain install
           command -v uv >/dev/null
 
-      - name: Ensure pinned cimple release
-        run: |
-          set -eu
-          install_dir="${CIMPLE_BIN_ROOT}/${CIMPLE_VERSION}"
-          if [ ! -x "${install_dir}/bin/cimple" ]; then
-            mkdir -p "${CIMPLE_BIN_ROOT}"
-            staging_dir="${install_dir}.tmp.$$"
-            rm -rf "${staging_dir}"
-            trap 'rm -rf "${staging_dir}"' EXIT
-            CARGO_NET_GIT_FETCH_WITH_CLI=true \
-            CARGO_TARGET_DIR="${staging_dir}/target" \
-              cargo install \
-                --git https://github.com/x-tangent-lab/cimple.git \
-                --tag "${CIMPLE_VERSION}" \
-                --locked \
-                --root "${staging_dir}"
-            rm -rf "${staging_dir}/target"
-            rm -rf "${install_dir}"
-            mv "${staging_dir}" "${install_dir}"
-            trap - EXIT
-          fi
-          echo "${install_dir}/bin" >> "${GITHUB_PATH}"
-          "${install_dir}/bin/cimple" --version
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-deny
 
-      - name: Run cimple for pull request
+      - name: Run pull request checks
         if: github.event_name == 'pull_request'
-        run: cimple run -c ci.cimple --base "${{ github.event.pull_request.base.sha }}"
+        run: ./scripts/ci.sh
 
-      - name: Run cimple for main
+      - name: Run full main checks
         if: github.event_name != 'pull_request'
-        run: cimple run -c ci.cimple --everything
+        run: ./scripts/ci.sh --full
 
   macos:
     name: macOS
-    # Run on `main` pushes only so PR turnaround stays fast on `self-hosted`
+    # Run on `main` pushes only so PR turnaround stays fast on Linux
     # without blocking on hosted macOS runner queues.
     if: github.event_name == 'push'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - name: Fetch the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
