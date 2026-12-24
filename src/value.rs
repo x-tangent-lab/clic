@@ -5,15 +5,18 @@
 //!
 //! - **Primitives:** `bool`, `i8`..`i128`, `isize`, `u8`..`u128`, `usize`,
 //!   `f32`, `f64`, `char`, `String`.
-//! - **Standard library:** `Option<T>`, `Box<T>`, `Vec<T>`, `BTreeMap<String, T>`,
-//!   tuples `(A, B)` and `(A, B, C)`, `PathBuf`, `OsString`, `IpAddr`, `Ipv4Addr`,
-//!   `Ipv6Addr`, `SocketAddr`, and all `NonZero*` integers.
+//! - **Standard library:** `Option<T>`, `Box<T>`, `Arc<T>`, `Cow<'static, str>`,
+//!   `Vec<T>`, `BTreeSet<T>`, `HashSet<T>`, `[T; N]`, `BTreeMap<K, V>`,
+//!   `HashMap<K, V>` (for any `K: MapKey`), tuples `(A, B)` and `(A, B, C)`,
+//!   `PathBuf`, `OsString`, `IpAddr`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, and
+//!   all `NonZero*` integers.
 //! - **`clic` wrappers:** [`Path`] (resolves relative paths against the file or
 //!   working directory where the value was written), [`Written`] (retains the
 //!   raw text plus origin folder), and [`Secret<T>`] (redacts `Debug` and
 //!   `--print-config`, refuses CLI arguments unless `#[clic(allow_cli)]`).
-//! - **Custom leaves:** implement [`Value`] directly or via
-//!   [`crate::impl_value_from_str!`] for any [`FromStr`] type.
+//! - **Custom leaves:** implement [`Value`] directly, use `#[clic(from_str)]`
+//!   or `#[clic(parse = path::to::fn)]` on fields, or use
+//!   [`crate::impl_value_from_str!`] / [`crate::impl_map_key_from_str!`].
 //!
 //! ```rust
 //! use std::path::PathBuf;
@@ -39,10 +42,11 @@
 //! assert!(ctx.finish().is_ok());
 //! ```
 
-use std::borrow::Borrow;
-use std::collections::BTreeMap;
+use std::borrow::{Borrow, Cow};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display};
+use std::hash::{BuildHasher, Hash};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::{
     NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
@@ -51,6 +55,7 @@ use std::num::{
 use std::ops::Deref;
 use std::path::{self, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use crate::error::{Error, ErrorKind, Issue, suggest};
 use crate::schema::{
@@ -1304,6 +1309,195 @@ pub fn check_unit_variant_payload(
     }
 }
 
+/// A map key type that can be parsed from string table keys in configuration
+/// files, environment variables, and dotted CLI overrides (used by
+/// `BTreeMap<K, V>` and `HashMap<K, V>`).
+pub trait MapKey: Sized {
+    /// Short human-readable key type label used in parse diagnostics.
+    const KEY_NAME: &'static str = "key";
+
+    /// Parses a single string table key segment into `Self`.
+    fn parse_key(raw: &str) -> Result<Self, String>;
+
+    /// Formats `self` back into its canonical string table key for
+    /// `--print-default-config`, `--help`, and validation diagnostics.
+    fn format_key(&self) -> String;
+}
+
+/// Helper used by `#[derive(Clic)]` to parse a pure unit enum as a [`MapKey`]
+/// with nearest-match typo suggestions.
+#[doc(hidden)]
+pub fn parse_unit_enum_key<T>(
+    raw: &str,
+    expected: &str,
+    variants: &[VariantSpec],
+    parse: impl Fn(&str) -> Option<T>,
+) -> Result<T, String> {
+    if let Some(value) = parse(raw) {
+        return Ok(value);
+    }
+    let names: Vec<&str> = variants.iter().map(|v| v.name).collect();
+    let mut msg = format!(
+        "unknown {expected} `{raw}` (expected one of: {})",
+        names.join(", ")
+    );
+    if let Some(hint) = suggest(raw, names.iter().copied()) {
+        msg.push_str(&format!("; did you mean `{hint}`?"));
+    }
+    Err(msg)
+}
+
+/// Implements [`MapKey`] for a custom type implementing [`FromStr`] and
+/// [`Display`].
+#[macro_export]
+macro_rules! impl_map_key_from_str {
+    ($ty:ty, $label:expr) => {
+        impl $crate::value::MapKey for $ty {
+            const KEY_NAME: &'static str = $label;
+
+            fn parse_key(raw: &str) -> ::core::result::Result<Self, ::std::string::String> {
+                raw.parse::<Self>()
+                    .map_err(|err| ::std::format!("invalid {}: {err}", $label))
+            }
+
+            fn format_key(&self) -> ::std::string::String {
+                ::std::string::ToString::to_string(self)
+            }
+        }
+    };
+}
+
+impl MapKey for String {
+    const KEY_NAME: &'static str = "string";
+
+    fn parse_key(raw: &str) -> Result<Self, String> {
+        Ok(raw.to_owned())
+    }
+
+    fn format_key(&self) -> String {
+        self.clone()
+    }
+}
+
+impl MapKey for Cow<'static, str> {
+    const KEY_NAME: &'static str = "string";
+
+    fn parse_key(raw: &str) -> Result<Self, String> {
+        Ok(Cow::Owned(raw.to_owned()))
+    }
+
+    fn format_key(&self) -> String {
+        self.as_ref().to_owned()
+    }
+}
+
+impl MapKey for PathBuf {
+    const KEY_NAME: &'static str = "path";
+
+    fn parse_key(raw: &str) -> Result<Self, String> {
+        Ok(PathBuf::from(raw))
+    }
+
+    fn format_key(&self) -> String {
+        self.to_string_lossy().into_owned()
+    }
+}
+
+impl MapKey for OsString {
+    const KEY_NAME: &'static str = "string";
+
+    fn parse_key(raw: &str) -> Result<Self, String> {
+        Ok(OsString::from(raw))
+    }
+
+    fn format_key(&self) -> String {
+        self.to_string_lossy().into_owned()
+    }
+}
+
+macro_rules! impl_builtin_map_keys {
+    ($($ty:ty => $label:expr,)*) => {$(
+        impl MapKey for $ty {
+            const KEY_NAME: &'static str = $label;
+
+            fn parse_key(raw: &str) -> Result<Self, String> {
+                raw.parse::<Self>()
+                    .map_err(|err| format!("invalid {}: {err}", $label))
+            }
+
+            fn format_key(&self) -> String {
+                self.to_string()
+            }
+        }
+    )*};
+}
+
+impl_builtin_map_keys! {
+    char => "character",
+    i8 => "i8",
+    i16 => "i16",
+    i32 => "i32",
+    i64 => "i64",
+    i128 => "i128",
+    isize => "isize",
+    u8 => "u8",
+    u16 => "u16",
+    u32 => "u32",
+    u64 => "u64",
+    u128 => "u128",
+    usize => "usize",
+    NonZeroI8 => "non-zero i8",
+    NonZeroI16 => "non-zero i16",
+    NonZeroI32 => "non-zero i32",
+    NonZeroI64 => "non-zero i64",
+    NonZeroI128 => "non-zero i128",
+    NonZeroIsize => "non-zero isize",
+    NonZeroU8 => "non-zero u8",
+    NonZeroU16 => "non-zero u16",
+    NonZeroU32 => "non-zero u32",
+    NonZeroU64 => "non-zero u64",
+    NonZeroU128 => "non-zero u128",
+    NonZeroUsize => "non-zero usize",
+    IpAddr => "IP address",
+    Ipv4Addr => "IPv4 address",
+    Ipv6Addr => "IPv6 address",
+    SocketAddr => "socket address",
+}
+
+/// Helper used by `#[clic(parse = ...)]` to parse a string leaf while
+/// preserving secret redaction on error diagnostics.
+#[doc(hidden)]
+pub fn read_parsed_leaf<T, E: Display>(
+    entry: &Entry,
+    ctx: &mut ReadCtx,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> Option<T> {
+    let raw = read_string_ref(entry, "a string", ctx)?;
+    match parse(raw) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let msg = if ctx.in_secret() {
+                "invalid value".to_owned()
+            } else {
+                format!("invalid value {raw:?}: {error}")
+            };
+            ctx.error(entry, ErrorKind::Deserialize, msg);
+            None
+        }
+    }
+}
+
+/// Helper used by `#[clic(from_str)]` to parse a `FromStr` leaf while
+/// preserving secret redaction on error diagnostics.
+#[doc(hidden)]
+pub fn read_from_str_leaf<T>(entry: &Entry, ctx: &mut ReadCtx) -> Option<T>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    read_parsed_leaf(entry, ctx, str::parse::<T>)
+}
+
 /// Helper for implementing [`Value`] on any `FromStr` leaf type.
 #[doc(hidden)]
 pub fn from_str_value<T>(entry: &Entry, expected: &str, ctx: &mut ReadCtx) -> Option<T>
@@ -1316,7 +1510,7 @@ where
         Ok(value) => Some(value),
         Err(error) => {
             let msg = if ctx.in_secret() {
-                format!("invalid {expected}: {error}")
+                format!("invalid {expected}")
             } else {
                 format!("invalid {expected} {raw:?}: {error}")
             };
@@ -1652,6 +1846,18 @@ impl Value for String {
     }
 }
 
+impl Value for Cow<'static, str> {
+    const TYPE_SPEC: TypeSpec = TypeSpec::String;
+
+    fn to_node(&self) -> Option<Node> {
+        Some(Node::Scalar(Scalar::String(self.as_ref().to_owned())))
+    }
+
+    fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
+        read_string_ref(entry, "a string", ctx).map(|s| Cow::Owned(s.to_owned()))
+    }
+}
+
 impl Value for OsString {
     const TYPE_SPEC: TypeSpec = TypeSpec::String;
 
@@ -1882,6 +2088,145 @@ impl<T: Value> Value for Box<T> {
     }
 }
 
+impl<T: Value> Value for Arc<T> {
+    const TYPE_SPEC: TypeSpec = T::TYPE_SPEC;
+    const HAS_IMPLICIT_DEFAULT: bool = T::HAS_IMPLICIT_DEFAULT;
+    const IMPLICIT_DEFAULT_DISPLAY: Option<&'static str> = T::IMPLICIT_DEFAULT_DISPLAY;
+    const IS_SECRET: bool = T::IS_SECRET;
+    const IS_SCOPE: bool = T::IS_SCOPE;
+    const SCOPE_FIELDS: &'static [FieldSpec] = T::SCOPE_FIELDS;
+    const SCOPE_SUBCOMMANDS: &'static [SubcommandSpec] = T::SCOPE_SUBCOMMANDS;
+    const SCOPE_SUBCOMMAND_REQUIRED: bool = T::SCOPE_SUBCOMMAND_REQUIRED;
+    const SCOPE_NO_CLI: bool = T::SCOPE_NO_CLI;
+    const SCOPE_NO_CONFIG: bool = T::SCOPE_NO_CONFIG;
+    const SCOPE_NO_ENV: bool = T::SCOPE_NO_ENV;
+    const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
+
+    fn implicit_default() -> Option<Self> {
+        T::implicit_default().map(Arc::new)
+    }
+
+    fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
+        T::read(entry, ctx).map(Arc::new)
+    }
+
+    fn read_scope(
+        table: &Table,
+        active_subcommands: &[String],
+        container: Option<&Entry>,
+        ctx: &mut ReadCtx,
+    ) -> Option<Self> {
+        T::read_scope(table, active_subcommands, container, ctx).map(Arc::new)
+    }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        (**self).validate_into(ctx);
+    }
+
+    fn is_active(&self) -> bool {
+        (**self).is_active()
+    }
+
+    fn to_node(&self) -> Option<Node> {
+        (**self).to_node()
+    }
+}
+
+/// Helper shared by list-like [`Value`] readers and `#[clic(from_str)]` /
+/// `#[clic(parse = ...)]` adapters.
+#[doc(hidden)]
+pub fn read_list_with<T>(
+    entry: &Entry,
+    ctx: &mut ReadCtx,
+    mut read_elem: impl FnMut(&Entry, &mut ReadCtx) -> Option<T>,
+) -> Option<Vec<T>> {
+    match &entry.node {
+        Node::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            let mut ok = true;
+            for item in items {
+                if ctx.has_active_source_rules() && !ctx.check_source(item, SourceRule::Any) {
+                    ok = false;
+                    continue;
+                }
+                match read_elem(item, ctx) {
+                    Some(value) => out.push(value),
+                    None => ok = false,
+                }
+            }
+            ok.then_some(out)
+        }
+        Node::Typed {
+            value,
+            parse_error: Some(err),
+        } if value.starts_with('[') => {
+            ctx.error(entry, ErrorKind::Syntax, err.clone());
+            None
+        }
+        other => {
+            ctx.error(
+                entry,
+                ErrorKind::Deserialize,
+                format!("invalid type: {}, expected list", other.type_name()),
+            );
+            None
+        }
+    }
+}
+
+/// Helper shared by fixed-size array [`Value`] readers and `#[clic(from_str)]`
+/// / `#[clic(parse = ...)]` adapters.
+#[doc(hidden)]
+pub fn read_array_with<T, const N: usize>(
+    entry: &Entry,
+    ctx: &mut ReadCtx,
+    mut read_elem: impl FnMut(&Entry, &mut ReadCtx) -> Option<T>,
+) -> Option<[T; N]> {
+    match &entry.node {
+        Node::List(items) if items.len() == N => {
+            let mut out = Vec::with_capacity(N);
+            let mut ok = true;
+            for item in items {
+                if ctx.has_active_source_rules() && !ctx.check_source(item, SourceRule::Any) {
+                    ok = false;
+                    continue;
+                }
+                match read_elem(item, ctx) {
+                    Some(value) => out.push(value),
+                    None => ok = false,
+                }
+            }
+            if ok { out.try_into().ok() } else { None }
+        }
+        Node::List(items) => {
+            ctx.error(
+                entry,
+                ErrorKind::Deserialize,
+                format!("expected list of length {N}, found {}", items.len()),
+            );
+            None
+        }
+        Node::Typed {
+            value,
+            parse_error: Some(err),
+        } if value.starts_with('[') => {
+            ctx.error(entry, ErrorKind::Syntax, err.clone());
+            None
+        }
+        other => {
+            ctx.error(
+                entry,
+                ErrorKind::Deserialize,
+                format!(
+                    "invalid type: {}, expected list of length {N}",
+                    other.type_name()
+                ),
+            );
+            None
+        }
+    }
+}
+
 impl<T: Value> Value for Vec<T> {
     const TYPE_SPEC: TypeSpec = TypeSpec::List(&T::TYPE_SPEC);
     const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
@@ -1896,38 +2241,7 @@ impl<T: Value> Value for Vec<T> {
     }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
-        match &entry.node {
-            Node::List(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                let mut ok = true;
-                for item in items {
-                    if ctx.has_active_source_rules() && !ctx.check_source(item, SourceRule::Any) {
-                        ok = false;
-                        continue;
-                    }
-                    match T::read(item, ctx) {
-                        Some(value) => out.push(value),
-                        None => ok = false,
-                    }
-                }
-                ok.then_some(out)
-            }
-            Node::Typed {
-                value,
-                parse_error: Some(err),
-            } if value.starts_with('[') => {
-                ctx.error(entry, ErrorKind::Syntax, err.clone());
-                None
-            }
-            other => {
-                ctx.error(
-                    entry,
-                    ErrorKind::Deserialize,
-                    format!("invalid type: {}, expected list", other.type_name()),
-                );
-                None
-            }
-        }
+        read_list_with(entry, ctx, T::read)
     }
 
     fn validate_into(&self, ctx: &mut ReadCtx) {
@@ -1939,7 +2253,199 @@ impl<T: Value> Value for Vec<T> {
     }
 }
 
-impl<T: Value> Value for BTreeMap<String, T> {
+impl<T: Value + Ord> Value for BTreeSet<T> {
+    const TYPE_SPEC: TypeSpec = TypeSpec::List(&T::TYPE_SPEC);
+    const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
+
+    fn to_node(&self) -> Option<Node> {
+        let origin = crate::tree::Origin::default_origin();
+        let mut out = Vec::with_capacity(self.len());
+        for item in self {
+            out.push(Entry::new(item.to_node()?, origin.clone(), None));
+        }
+        Some(Node::List(out))
+    }
+
+    fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
+        read_list_with(entry, ctx, T::read).map(|items| items.into_iter().collect())
+    }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        for (i, item) in self.iter().enumerate() {
+            ctx.push(i.to_string());
+            item.validate_into(ctx);
+            ctx.pop();
+        }
+    }
+}
+
+impl<T: Value + Eq + Hash, S: BuildHasher + Default> Value for HashSet<T, S> {
+    const TYPE_SPEC: TypeSpec = TypeSpec::List(&T::TYPE_SPEC);
+    const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
+
+    fn to_node(&self) -> Option<Node> {
+        let origin = crate::tree::Origin::default_origin();
+        let mut out = Vec::with_capacity(self.len());
+        for item in self {
+            out.push(Entry::new(item.to_node()?, origin.clone(), None));
+        }
+        Some(Node::List(out))
+    }
+
+    fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
+        read_list_with(entry, ctx, T::read).map(|items| items.into_iter().collect())
+    }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        for (i, item) in self.iter().enumerate() {
+            ctx.push(i.to_string());
+            item.validate_into(ctx);
+            ctx.pop();
+        }
+    }
+}
+
+impl<T: Value, const N: usize> Value for [T; N] {
+    const TYPE_SPEC: TypeSpec = TypeSpec::List(&T::TYPE_SPEC);
+    const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
+
+    fn to_node(&self) -> Option<Node> {
+        let origin = crate::tree::Origin::default_origin();
+        let mut out = Vec::with_capacity(N);
+        for item in self {
+            out.push(Entry::new(item.to_node()?, origin.clone(), None));
+        }
+        Some(Node::List(out))
+    }
+
+    fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
+        read_array_with(entry, ctx, T::read)
+    }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        for (i, item) in self.iter().enumerate() {
+            ctx.push(i.to_string());
+            item.validate_into(ctx);
+            ctx.pop();
+        }
+    }
+}
+
+fn read_map_entries_with<K, V>(
+    entry: &Entry,
+    ctx: &mut ReadCtx,
+    value_spec: &TypeSpec,
+    mut read_val: impl FnMut(&Entry, &mut ReadCtx) -> Option<V>,
+    mut insert: impl FnMut(K, V) -> bool,
+) -> bool
+where
+    K: MapKey,
+{
+    match &entry.node {
+        Node::Table(table) => {
+            let mut ok = true;
+            for (raw_key, item) in table {
+                let path_seg = if ctx.in_secret() {
+                    ctx.redacted().to_owned()
+                } else {
+                    raw_key.clone()
+                };
+                ctx.push(path_seg);
+                let src_ok = if !ctx.has_active_source_rules() {
+                    true
+                } else if crate::schema::type_has_config_opt_in(value_spec) {
+                    ctx.check_source_allow_config_container(item, SourceRule::Any)
+                } else {
+                    ctx.check_source(item, SourceRule::Any)
+                };
+                if !src_ok {
+                    ok = false;
+                    ctx.pop();
+                    continue;
+                }
+                let parsed_key = match K::parse_key(raw_key) {
+                    Ok(k) => Some(k),
+                    Err(err) => {
+                        let msg = if ctx.in_secret() {
+                            format!("invalid map key, expected {}", K::KEY_NAME)
+                        } else {
+                            format!("invalid map key {raw_key:?}: {err}")
+                        };
+                        ctx.error(item, ErrorKind::Deserialize, msg);
+                        ok = false;
+                        None
+                    }
+                };
+                let parsed_val = read_val(item, ctx);
+                if parsed_val.is_none() {
+                    ok = false;
+                }
+                if let (Some(k), Some(v)) = (parsed_key, parsed_val)
+                    && !insert(k, v)
+                {
+                    let msg = if ctx.in_secret() {
+                        "duplicate map key after parsing".to_owned()
+                    } else {
+                        format!("duplicate map key `{raw_key}` after parsing")
+                    };
+                    ctx.error(item, ErrorKind::Deserialize, msg);
+                    ok = false;
+                }
+                ctx.pop();
+            }
+            ok
+        }
+        Node::Typed {
+            value,
+            parse_error: Some(err),
+        } if value.starts_with('{') => {
+            ctx.error(entry, ErrorKind::Syntax, err.clone());
+            false
+        }
+        other => {
+            ctx.error(
+                entry,
+                ErrorKind::Deserialize,
+                format!("invalid type: {}, expected table", other.type_name()),
+            );
+            false
+        }
+    }
+}
+
+/// Helper shared by [`BTreeMap`] [`Value`] readers and `#[clic(from_str)]` /
+/// `#[clic(parse = ...)]` adapters.
+#[doc(hidden)]
+pub fn read_btreemap_with<K: MapKey + Ord, V>(
+    entry: &Entry,
+    ctx: &mut ReadCtx,
+    value_spec: &TypeSpec,
+    read_val: impl FnMut(&Entry, &mut ReadCtx) -> Option<V>,
+) -> Option<BTreeMap<K, V>> {
+    let mut out = BTreeMap::new();
+    let ok = read_map_entries_with(entry, ctx, value_spec, read_val, |k, v| {
+        out.insert(k, v).is_none()
+    });
+    ok.then_some(out)
+}
+
+/// Helper shared by [`HashMap`] [`Value`] readers and `#[clic(from_str)]` /
+/// `#[clic(parse = ...)]` adapters.
+#[doc(hidden)]
+pub fn read_hashmap_with<K: MapKey + Eq + Hash, V, S: BuildHasher + Default>(
+    entry: &Entry,
+    ctx: &mut ReadCtx,
+    value_spec: &TypeSpec,
+    read_val: impl FnMut(&Entry, &mut ReadCtx) -> Option<V>,
+) -> Option<HashMap<K, V, S>> {
+    let mut out = HashMap::default();
+    let ok = read_map_entries_with(entry, ctx, value_spec, read_val, |k, v| {
+        out.insert(k, v).is_none()
+    });
+    ok.then_some(out)
+}
+
+impl<K: MapKey + Ord, T: Value> Value for BTreeMap<K, T> {
     const TYPE_SPEC: TypeSpec = TypeSpec::Map(&T::TYPE_SPEC);
     const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
 
@@ -1947,61 +2453,63 @@ impl<T: Value> Value for BTreeMap<String, T> {
         let origin = crate::tree::Origin::default_origin();
         let mut out = Table::new();
         for (k, v) in self {
-            out.insert(k.clone(), Entry::new(v.to_node()?, origin.clone(), None));
+            out.insert(
+                k.format_key(),
+                Entry::new(v.to_node()?, origin.clone(), None),
+            );
         }
         Some(Node::Table(out))
     }
 
     fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
-        match &entry.node {
-            Node::Table(table) => {
-                let mut out = BTreeMap::new();
-                let mut ok = true;
-                for (key, item) in table {
-                    ctx.push(key.clone());
-                    let src_ok = if !ctx.has_active_source_rules() {
-                        true
-                    } else if crate::schema::type_has_config_opt_in(&T::TYPE_SPEC) {
-                        ctx.check_source_allow_config_container(item, SourceRule::Any)
-                    } else {
-                        ctx.check_source(item, SourceRule::Any)
-                    };
-                    if !src_ok {
-                        ok = false;
-                        ctx.pop();
-                        continue;
-                    }
-                    match T::read(item, ctx) {
-                        Some(value) => {
-                            out.insert(key.clone(), value);
-                        }
-                        None => ok = false,
-                    }
-                    ctx.pop();
-                }
-                ok.then_some(out)
-            }
-            Node::Typed {
-                value,
-                parse_error: Some(err),
-            } if value.starts_with('{') => {
-                ctx.error(entry, ErrorKind::Syntax, err.clone());
-                None
-            }
-            other => {
-                ctx.error(
-                    entry,
-                    ErrorKind::Deserialize,
-                    format!("invalid type: {}, expected table", other.type_name()),
-                );
-                None
-            }
-        }
+        read_btreemap_with(entry, ctx, &T::TYPE_SPEC, T::read)
     }
 
     fn validate_into(&self, ctx: &mut ReadCtx) {
         for (key, value) in self {
-            ctx.push(key.clone());
+            let seg = if ctx.in_secret() {
+                ctx.redacted().to_owned()
+            } else {
+                key.format_key()
+            };
+            ctx.push(seg);
+            value.validate_into(ctx);
+            ctx.pop();
+        }
+    }
+}
+
+impl<K: MapKey + Eq + Hash, T: Value, S: BuildHasher + Default> Value for HashMap<K, T, S> {
+    const TYPE_SPEC: TypeSpec = TypeSpec::Map(&T::TYPE_SPEC);
+    const SCOPE_REMAPS: &'static [RemapSpec] = T::SCOPE_REMAPS;
+
+    fn to_node(&self) -> Option<Node> {
+        let origin = crate::tree::Origin::default_origin();
+        let mut out = Table::new();
+        for (k, v) in self {
+            out.insert(
+                k.format_key(),
+                Entry::new(v.to_node()?, origin.clone(), None),
+            );
+        }
+        Some(Node::Table(out))
+    }
+
+    fn read(entry: &Entry, ctx: &mut ReadCtx) -> Option<Self> {
+        read_hashmap_with(entry, ctx, &T::TYPE_SPEC, T::read)
+    }
+
+    fn validate_into(&self, ctx: &mut ReadCtx) {
+        let mut entries: Vec<(String, &T)> =
+            self.iter().map(|(k, v)| (k.format_key(), v)).collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, value) in entries {
+            let seg = if ctx.in_secret() {
+                ctx.redacted().to_owned()
+            } else {
+                key
+            };
+            ctx.push(seg);
             value.validate_into(ctx);
             ctx.pop();
         }
@@ -2238,6 +2746,17 @@ impl CheckConstraints for String {
     }
 }
 
+impl CheckConstraints for Cow<'static, str> {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.is_empty(), constraints)
+    }
+}
+
 impl CheckConstraints for OsString {
     fn check_constraints(
         &self,
@@ -2293,7 +2812,51 @@ impl<T> CheckConstraints for Vec<T> {
     }
 }
 
-impl<T> CheckConstraints for BTreeMap<String, T> {
+impl<T> CheckConstraints for BTreeSet<T> {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.is_empty(), constraints)
+    }
+}
+
+impl<T, S> CheckConstraints for HashSet<T, S> {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.is_empty(), constraints)
+    }
+}
+
+impl<T, const N: usize> CheckConstraints for [T; N] {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.is_empty(), constraints)
+    }
+}
+
+impl<K, T> CheckConstraints for BTreeMap<K, T> {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        ctx.check_non_empty(entry, self.is_empty(), constraints)
+    }
+}
+
+impl<K, T, S> CheckConstraints for HashMap<K, T, S> {
     fn check_constraints(
         &self,
         entry: &Entry,
@@ -2330,6 +2893,17 @@ impl<T: CheckConstraints> CheckConstraints for Secret<T> {
 }
 
 impl<T: CheckConstraints> CheckConstraints for Box<T> {
+    fn check_constraints(
+        &self,
+        entry: &Entry,
+        constraints: &[Constraint],
+        ctx: &mut ReadCtx,
+    ) -> bool {
+        (**self).check_constraints(entry, constraints, ctx)
+    }
+}
+
+impl<T: CheckConstraints> CheckConstraints for Arc<T> {
     fn check_constraints(
         &self,
         entry: &Entry,

@@ -3057,3 +3057,204 @@ fn secret_serde_redacts_deserialization_and_syntax_errors() {
     let plain_err = ctx.finish().unwrap_err();
     assert!(plain_err.to_string().contains("bogus-mode"), "{plain_err}");
 }
+
+#[test]
+fn std_collections_arc_cow_and_map_keys() {
+    use std::borrow::Cow;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::fmt;
+    use std::net::{IpAddr, Ipv6Addr};
+    use std::num::NonZeroU16;
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    use clic::__private::schema::Constraint;
+    use clic::CheckConstraints;
+    use clic::tree::{Entry, Node, Origin, Scalar, Table};
+    use clic::value::{MapKey, ReadCtx, Value};
+    use clic::{ErrorKind, Secret};
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct TagKey(String);
+
+    impl FromStr for TagKey {
+        type Err = &'static str;
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            if s.starts_with("k-") && s.len() > 2 {
+                Ok(Self(s.to_ascii_lowercase()))
+            } else {
+                Err("expected `k-<name>`")
+            }
+        }
+    }
+
+    impl fmt::Display for TagKey {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    clic::impl_map_key_from_str!(TagKey, "tag-key");
+
+    let origin = Origin::file("app.toml", PathBuf::from("/work"), String::new());
+    let mk = |n: Node| Entry::new(n, origin.clone(), None);
+
+    // 1. `BTreeSet<u16>` and `HashSet<String>` deduplicate, check `non_empty`, and collect errors.
+    let list_entry = mk(Node::List(vec![
+        mk(Node::Scalar(Scalar::Int(443))),
+        mk(Node::Scalar(Scalar::Int(80))),
+        mk(Node::Scalar(Scalar::Int(443))),
+    ]));
+    let mut ctx = ReadCtx::new();
+    let bset = BTreeSet::<u16>::read(&list_entry, &mut ctx).unwrap();
+    assert!(ctx.finish().is_ok());
+    assert_eq!(bset, BTreeSet::from([80u16, 443u16]));
+    assert!(bset.check_constraints(&list_entry, &[Constraint::NonEmpty], &mut ReadCtx::new()));
+    assert!(bset.to_node().is_some());
+
+    let str_list = mk(Node::List(vec![
+        mk(Node::Scalar(Scalar::String("a".into()))),
+        mk(Node::Scalar(Scalar::String("b".into()))),
+        mk(Node::Scalar(Scalar::String("a".into()))),
+    ]));
+    let mut ctx = ReadCtx::new();
+    let hset = HashSet::<String>::read(&str_list, &mut ctx).unwrap();
+    assert!(ctx.finish().is_ok());
+    assert_eq!(hset, HashSet::from(["a".to_owned(), "b".to_owned()]));
+    let mut empty_ctx = ReadCtx::new();
+    assert!(!HashSet::<String>::new().check_constraints(
+        &str_list,
+        &[Constraint::NonEmpty],
+        &mut empty_ctx
+    ));
+    assert!(empty_ctx.finish().is_err());
+
+    // 2. Fixed-size array `[u16; 3]` checks exact length, element types, `non_empty`, and `to_node`.
+    let mut ctx = ReadCtx::new();
+    let arr = <[u16; 3]>::read(&list_entry, &mut ctx).unwrap();
+    assert!(ctx.finish().is_ok());
+    assert_eq!(arr, [443, 80, 443]);
+    assert!(arr.to_node().is_some());
+
+    let mut bad_len_ctx = ReadCtx::new();
+    assert!(<[u16; 2]>::read(&list_entry, &mut bad_len_ctx).is_none());
+    let len_err = bad_len_ctx.finish().unwrap_err();
+    assert_eq!(len_err.kind(), ErrorKind::Deserialize);
+    assert!(len_err.to_string().contains("length 2"), "{len_err}");
+
+    // 3. `Arc<T>` forwards implicit default, `CheckConstraints`, and `to_node`.
+    const { assert!(<Arc<Option<u16>> as Value>::HAS_IMPLICIT_DEFAULT) };
+    assert_eq!(
+        <Arc<Option<u16>> as Value>::implicit_default(),
+        Some(Arc::new(None))
+    );
+    let mut ctx = ReadCtx::new();
+    let arc_num = Arc::<u16>::read(&mk(Node::Scalar(Scalar::Int(8080))), &mut ctx).unwrap();
+    assert_eq!(*arc_num, 8080);
+    assert_eq!(arc_num.to_node(), Some(Node::Scalar(Scalar::Uint(8080))));
+    let mut bound_ctx = ReadCtx::new();
+    assert!(!arc_num.check_constraints(
+        &mk(Node::Scalar(Scalar::Int(8080))),
+        &[Constraint::MaxI128(1024)],
+        &mut bound_ctx
+    ));
+    assert!(bound_ctx.finish().is_err());
+
+    // 4. `Cow<'static, str>` reads, round-trips `to_node`, enforces `non_empty`, and works as `MapKey`.
+    let mut ctx = ReadCtx::new();
+    let cow = Cow::<'static, str>::read(&mk(Node::Scalar(Scalar::String("hi".into()))), &mut ctx)
+        .unwrap();
+    assert_eq!(cow, Cow::Borrowed("hi"));
+    assert_eq!(
+        cow.to_node(),
+        Some(Node::Scalar(Scalar::String("hi".into())))
+    );
+    assert_eq!(Cow::<'static, str>::parse_key("k").unwrap(), "k");
+    assert_eq!(cow.format_key(), "hi");
+
+    // 5. Generalized `MapKey` on `BTreeMap<K, V>` and `HashMap<K, V>`:
+    //    `u16`, `IpAddr`, `NonZeroU16`, `char`, and custom `TagKey`.
+    let mut tbl = Table::new();
+    tbl.insert("80".into(), mk(Node::Scalar(Scalar::String("http".into()))));
+    tbl.insert(
+        "443".into(),
+        mk(Node::Scalar(Scalar::String("https".into()))),
+    );
+    let mut ctx = ReadCtx::new();
+    let port_map = BTreeMap::<u16, String>::read(&mk(Node::Table(tbl)), &mut ctx).unwrap();
+    assert!(ctx.finish().is_ok());
+    assert_eq!(port_map[&80], "http");
+    assert_eq!(port_map[&443], "https");
+    assert!(port_map.to_node().is_some());
+
+    let mut ip_tbl = Table::new();
+    ip_tbl.insert("127.0.0.1".into(), mk(Node::Scalar(Scalar::Int(1))));
+    ip_tbl.insert("::1".into(), mk(Node::Scalar(Scalar::Int(2))));
+    let mut ctx = ReadCtx::new();
+    let ip_map = HashMap::<IpAddr, u16>::read(&mk(Node::Table(ip_tbl)), &mut ctx).unwrap();
+    assert!(ctx.finish().is_ok());
+    assert_eq!(ip_map[&"127.0.0.1".parse::<IpAddr>().unwrap()], 1);
+    assert_eq!(ip_map[&"::1".parse::<IpAddr>().unwrap()], 2);
+
+    assert_eq!(
+        NonZeroU16::parse_key("80").unwrap(),
+        NonZeroU16::new(80).unwrap()
+    );
+    assert!(NonZeroU16::parse_key("0").is_err());
+    assert_eq!(char::parse_key("x").unwrap(), 'x');
+    assert!(char::parse_key("xy").is_err());
+
+    // 6. Duplicate normalized map keys (`"08"` vs `"8"`, `"::1"` vs `"0:0:0:0:0:0:0:1"`,
+    //    `"k-A"` vs `"k-a"`) are rejected cleanly instead of silently overwriting.
+    let mut dup_u16 = Table::new();
+    dup_u16.insert("08".into(), mk(Node::Scalar(Scalar::String("a".into()))));
+    dup_u16.insert("8".into(), mk(Node::Scalar(Scalar::String("b".into()))));
+    let mut ctx = ReadCtx::new();
+    assert!(BTreeMap::<u16, String>::read(&mk(Node::Table(dup_u16)), &mut ctx).is_none());
+    let dup_err = ctx.finish().unwrap_err();
+    assert_eq!(dup_err.kind(), ErrorKind::Deserialize);
+    assert!(
+        dup_err.to_string().contains("duplicate map key"),
+        "{dup_err}"
+    );
+
+    let mut dup_v6 = Table::new();
+    dup_v6.insert("::1".into(), mk(Node::Scalar(Scalar::Int(1))));
+    dup_v6.insert("0:0:0:0:0:0:0:1".into(), mk(Node::Scalar(Scalar::Int(2))));
+    let mut ctx = ReadCtx::new();
+    assert!(HashMap::<Ipv6Addr, u16>::read(&mk(Node::Table(dup_v6)), &mut ctx).is_none());
+    assert_eq!(ctx.finish().unwrap_err().kind(), ErrorKind::Deserialize);
+
+    let mut dup_tag = Table::new();
+    dup_tag.insert("k-A".into(), mk(Node::Scalar(Scalar::Int(1))));
+    dup_tag.insert("k-a".into(), mk(Node::Scalar(Scalar::Int(2))));
+    let mut ctx = ReadCtx::new();
+    assert!(BTreeMap::<TagKey, u16>::read(&mk(Node::Table(dup_tag)), &mut ctx).is_none());
+    assert_eq!(ctx.finish().unwrap_err().kind(), ErrorKind::Deserialize);
+
+    // 7. Invalid map key + invalid map value both collected in one pass; secret redacts key text.
+    let mut bad_tbl = Table::new();
+    bad_tbl.insert(
+        "not-a-port".into(),
+        mk(Node::Scalar(Scalar::String("bad-num".into()))),
+    );
+    let mut ctx = ReadCtx::new();
+    assert!(BTreeMap::<u16, u16>::read(&mk(Node::Table(bad_tbl)), &mut ctx).is_none());
+    let multi_err = ctx.finish().unwrap_err();
+    assert_eq!(multi_err.issues().len(), 2, "{multi_err}");
+
+    let mut sec_tbl = Table::new();
+    sec_tbl.insert(
+        "SECRET_KEY_CANARY".into(),
+        mk(Node::Scalar(Scalar::String("val".into()))),
+    );
+    let mut sec_ctx = ReadCtx::new();
+    assert!(
+        Secret::<BTreeMap<u16, String>>::read(&mk(Node::Table(sec_tbl)), &mut sec_ctx).is_none()
+    );
+    let sec_err = sec_ctx.finish().unwrap_err();
+    assert!(
+        !sec_err.to_string().contains("SECRET_KEY_CANARY"),
+        "{sec_err}"
+    );
+}
