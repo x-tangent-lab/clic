@@ -73,7 +73,7 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -85,9 +85,10 @@ use crate::error::{
     Error, ErrorKind, Issue, Warning, WarningKind, exit, format_deprecated_message,
 };
 use crate::format::{ConfigFormat, FormatRegistry, discover_files_in};
+use crate::packs::Color;
 use crate::prompt::{NoPrompt, PromptRun, Prompter, prompt_missing_with_hook};
 use crate::render::{
-    render_completions, render_help, render_print_config_with_formats,
+    colorize_help, render_completions, render_help, render_print_config_with_formats,
     render_print_default_config_with_formats, render_usage_hint, render_version,
 };
 use crate::schema::{CommandSpec, FieldSpec, SubcommandSpec, TypeSpec};
@@ -383,10 +384,19 @@ pub trait Clic: Value + crate::__private::Sealed {
 
     /// Like [`Clic::parse_details`], applying custom [`ParseOptions`].
     fn parse_details_with(options: ParseOptions) -> Parsed<Self> {
+        let color = detect_process_color(&Self::SPEC);
         let result = Self::try_parse_with(options);
+        let stdout_is_tty = io::stdout().is_terminal();
+        let stderr_is_tty = io::stderr().is_terminal();
         let mut stdout = io::stdout().lock();
         let mut stderr = io::stderr().lock();
-        match write_outcome(result, &mut stdout, &mut stderr) {
+        match write_outcome_colored(
+            result,
+            &mut stdout,
+            &mut stderr,
+            color.use_color(stdout_is_tty),
+            color.use_color(stderr_is_tty),
+        ) {
             Ok(parsed) => parsed,
             Err(code) => process::exit(i32::from(code)),
         }
@@ -446,7 +456,8 @@ pub trait Clic: Value + crate::__private::Sealed {
 }
 
 /// Writes the CLI-facing output of a [`Clic::try_parse`] / [`Clic::parse_with`]
-/// result to `stdout` and `stderr` without terminating the process.
+/// result to `stdout` and `stderr` without ANSI color codes and without
+/// terminating the process.
 ///
 /// - On [`Outcome::Run`], writes any warnings to `stderr` and returns `Ok(parsed)`.
 /// - On [`Outcome::Exit`], writes `stdout` text to `stdout`, flushes it, and
@@ -458,31 +469,122 @@ pub fn write_outcome<T>(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<Parsed<T>, u8> {
+    write_outcome_colored(result, stdout, stderr, false, false)
+}
+
+/// Like [`write_outcome`], optionally applying zero-dependency ANSI terminal
+/// colors to help output on `stdout` (`color_stdout`) and warnings/errors on
+/// `stderr` (`color_stderr`).
+///
+/// Machine-readable outputs such as `--print-config`, `--print-default-config`,
+/// `--completions`, and `--version` are never altered even when `color_stdout`
+/// is `true`.
+pub fn write_outcome_colored<T>(
+    result: Result<Outcome<T>, Error>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    color_stdout: bool,
+    color_stderr: bool,
+) -> Result<Parsed<T>, u8> {
     match result {
         Ok(Outcome::Run(parsed)) => {
             for warning in &parsed.warnings {
-                let _ = writeln!(stderr, "{warning}");
+                if color_stderr {
+                    let _ = writeln!(stderr, "{}", warning.display_colored());
+                } else {
+                    let _ = writeln!(stderr, "{warning}");
+                }
             }
             Ok(parsed)
         }
         Ok(Outcome::Exit {
             stdout: text, code, ..
         }) => {
-            let _ = stdout.write_all(text.as_bytes());
+            if color_stdout && is_help_output(&text) {
+                let colored = colorize_help(&text);
+                let _ = stdout.write_all(colored.as_bytes());
+            } else {
+                let _ = stdout.write_all(text.as_bytes());
+            }
             let _ = stdout.flush();
             Err(code)
         }
         Err(error) => {
-            let _ = writeln!(stderr, "error: {error}");
+            if color_stderr {
+                let _ = writeln!(stderr, "{}", error.display_colored());
+            } else {
+                let _ = writeln!(stderr, "error: {error}");
+            }
             if let Some(help) = error.help() {
                 let _ = writeln!(stderr);
-                let _ = stderr.write_all(help.as_bytes());
-                if !help.ends_with('\n') {
-                    let _ = writeln!(stderr);
+                if color_stderr {
+                    let colored = colorize_help(help);
+                    let _ = stderr.write_all(colored.as_bytes());
+                    if !colored.ends_with('\n') {
+                        let _ = writeln!(stderr);
+                    }
+                } else {
+                    let _ = stderr.write_all(help.as_bytes());
+                    if !help.ends_with('\n') {
+                        let _ = writeln!(stderr);
+                    }
                 }
             }
             Err(error.exit_code())
         }
+    }
+}
+
+fn is_help_output(text: &str) -> bool {
+    text.starts_with("Usage: ") || text.contains("\n\nUsage: ")
+}
+
+fn detect_process_color(spec: &CommandSpec) -> Color {
+    let has_color = spec.fields.iter().any(|f| f.name == "color");
+    if !has_color {
+        return Color::Auto;
+    }
+    let mut resolved = Color::Auto;
+    if let Some(prefix) = spec.resolve_active_env_prefix()
+        && let Some(raw) = env::var_os(format!("{prefix}_COLOR"))
+        && let Some(c) = parse_color_choice(raw.to_str())
+    {
+        resolved = c;
+    }
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let Some(s) = arg.to_str() else {
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if let Some(val) = s.strip_prefix("--color=") {
+            if let Some(c) = parse_color_choice(Some(val)) {
+                resolved = c;
+            }
+        } else if s == "--color" {
+            if let Some(next) = args.next()
+                && let Some(c) = parse_color_choice(next.to_str())
+            {
+                resolved = c;
+            }
+        } else if let Some(val) = s.strip_prefix("color=")
+            && spec.overrides.accepts_bare()
+            && let Some(c) = parse_color_choice(Some(val))
+        {
+            resolved = c;
+        }
+    }
+    resolved
+}
+
+fn parse_color_choice(raw: Option<&str>) -> Option<Color> {
+    match raw?.to_ascii_lowercase().as_str() {
+        "auto" => Some(Color::Auto),
+        "always" => Some(Color::Always),
+        "never" => Some(Color::Never),
+        _ => None,
     }
 }
 

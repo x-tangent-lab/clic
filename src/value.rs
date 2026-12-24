@@ -369,7 +369,8 @@ impl ReadCtx {
         true
     }
 
-    /// Validates signed/unsigned integer constraints (`MinI128`, `MaxI128`).
+    /// Validates signed/unsigned integer constraints (`MinI128`, `MaxI128`,
+    /// `MinU128`, `MaxU128`, `GtI128`, `LtI128`, `GtU128`, `LtU128`).
     #[doc(hidden)]
     pub fn check_int_constraints(
         &mut self,
@@ -398,14 +399,69 @@ impl ReadCtx {
                     self.error(entry, ErrorKind::Validation, msg);
                     ok = false;
                 }
+                Constraint::MinU128(min) if value < 0 || (value as u128) < min => {
+                    let msg = if self.in_secret {
+                        format!("value must be at least {min}")
+                    } else {
+                        format!("value {value} must be at least {min}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::MaxU128(max) if value >= 0 && (value as u128) > max => {
+                    let msg = if self.in_secret {
+                        format!("value must be at most {max}")
+                    } else {
+                        format!("value {value} must be at most {max}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::GtI128(gt) if value <= gt => {
+                    let msg = if self.in_secret {
+                        format!("value must be greater than {gt}")
+                    } else {
+                        format!("value {value} must be greater than {gt}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::LtI128(lt) if value >= lt => {
+                    let msg = if self.in_secret {
+                        format!("value must be less than {lt}")
+                    } else {
+                        format!("value {value} must be less than {lt}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::GtU128(gt) if value < 0 || (value as u128) <= gt => {
+                    let msg = if self.in_secret {
+                        format!("value must be greater than {gt}")
+                    } else {
+                        format!("value {value} must be greater than {gt}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::LtU128(lt) if value >= 0 && (value as u128) >= lt => {
+                    let msg = if self.in_secret {
+                        format!("value must be less than {lt}")
+                    } else {
+                        format!("value {value} must be less than {lt}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
                 _ => {}
             }
         }
         ok
     }
 
-    /// Validates floating-point constraints (`MinF64`, `MaxF64`, `MinI128`,
-    /// `MaxI128`). Rejects `NaN` whenever any bound is present.
+    /// Validates floating-point constraints (`MinF64`, `MaxF64`, `GtF64`,
+    /// `LtF64`, `MinI128`, `MaxI128`, `GtI128`, `LtI128`). Rejects `NaN`
+    /// whenever any bound is present.
     #[doc(hidden)]
     pub fn check_float_constraints(
         &mut self,
@@ -434,6 +490,24 @@ impl ReadCtx {
                     self.error(entry, ErrorKind::Validation, msg);
                     ok = false;
                 }
+                Constraint::GtF64(gt) if value.is_nan() || value <= gt => {
+                    let msg = if self.in_secret {
+                        format!("value must be greater than {gt}")
+                    } else {
+                        format!("value {value} must be greater than {gt}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::LtF64(lt) if value.is_nan() || value >= lt => {
+                    let msg = if self.in_secret {
+                        format!("value must be less than {lt}")
+                    } else {
+                        format!("value {value} must be less than {lt}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
                 Constraint::MinI128(min) if value.is_nan() || value < min as f64 => {
                     let msg = if self.in_secret {
                         format!("value must be at least {min}")
@@ -448,6 +522,63 @@ impl ReadCtx {
                         format!("value must be at most {max}")
                     } else {
                         format!("value {value} must be at most {max}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::GtI128(gt) if value.is_nan() || value <= gt as f64 => {
+                    let msg = if self.in_secret {
+                        format!("value must be greater than {gt}")
+                    } else {
+                        format!("value {value} must be greater than {gt}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::LtI128(lt) if value.is_nan() || value >= lt as f64 => {
+                    let msg = if self.in_secret {
+                        format!("value must be less than {lt}")
+                    } else {
+                        format!("value {value} must be less than {lt}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                _ => {}
+            }
+        }
+        ok
+    }
+
+    /// Validates `NonEmpty`, `MinLen`, and `MaxLen` on a string or collection length.
+    #[doc(hidden)]
+    pub fn check_len_constraints(
+        &mut self,
+        entry: &Entry,
+        len: usize,
+        constraints: &[Constraint],
+    ) -> bool {
+        let mut ok = true;
+        for constraint in constraints {
+            match *constraint {
+                Constraint::NonEmpty if len == 0 => {
+                    self.error(entry, ErrorKind::Validation, "value must not be empty");
+                    ok = false;
+                }
+                Constraint::MinLen(min) if len < min => {
+                    let msg = if self.in_secret {
+                        format!("length must be at least {min}")
+                    } else {
+                        format!("length {len} must be at least {min}")
+                    };
+                    self.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::MaxLen(max) if len > max => {
+                    let msg = if self.in_secret {
+                        format!("length must be at most {max}")
+                    } else {
+                        format!("length {len} must be at most {max}")
                     };
                     self.error(entry, ErrorKind::Validation, msg);
                     ok = false;
@@ -472,6 +603,34 @@ impl ReadCtx {
         } else {
             true
         }
+    }
+
+    /// Validates `Unique` against a parsed entry.
+    #[doc(hidden)]
+    pub fn check_unique<T: CheckUnique>(&mut self, entry: &Entry, value: &T) -> bool {
+        value.check_unique(entry, self)
+    }
+
+    /// Validates `Unique` against a schema default value.
+    #[doc(hidden)]
+    pub fn check_default_unique<T: CheckUnique>(&mut self, value: &T) -> bool {
+        let entry = Entry::new(
+            Node::Scalar(Scalar::Null),
+            crate::tree::Origin::default_origin(),
+            None,
+        );
+        value.check_unique(&entry, self)
+    }
+
+    /// Validates `Unique` against a directly constructed Rust value.
+    #[doc(hidden)]
+    pub fn check_value_unique<T: CheckUnique>(&mut self, value: &T) -> bool {
+        let entry = Entry::new(
+            Node::Scalar(Scalar::Null),
+            crate::tree::Origin::untracked(),
+            None,
+        );
+        value.check_unique(&entry, self)
     }
 
     /// Validates declarative constraints against a fallback default value.
@@ -503,6 +662,65 @@ impl ReadCtx {
             None,
         );
         value.check_constraints(&entry, constraints, self)
+    }
+
+    /// Checks `conflicts_with` and `requires` against an active-field predicate
+    /// when validating a directly constructed Rust value, skipping relation
+    /// edges that involve non-optional defaulted fields whose explicit-vs-default
+    /// provenance only exists during parsing.
+    #[doc(hidden)]
+    pub fn check_value_relations_in_scope(
+        &mut self,
+        fields: &[FieldSpec],
+        field: &str,
+        conflicts_with: &[&str],
+        requires: &[&str],
+        is_active: impl Fn(&str) -> bool,
+    ) {
+        if crate::schema::resolve_relation_target(fields, field)
+            .is_some_and(crate::schema::field_has_active_default)
+        {
+            return;
+        }
+        if !is_active(field) {
+            return;
+        }
+        for other in conflicts_with {
+            if crate::schema::resolve_relation_target(fields, other)
+                .is_some_and(crate::schema::field_has_active_default)
+            {
+                continue;
+            }
+            if is_active(other) {
+                self.push(field);
+                self.push_issue(
+                    Issue::new(
+                        ErrorKind::Validation,
+                        format!("`{field}` cannot be used together with `{other}`"),
+                    )
+                    .with_path(self.path.clone()),
+                );
+                self.pop();
+            }
+        }
+        for needed in requires {
+            if crate::schema::resolve_relation_target(fields, needed)
+                .is_some_and(crate::schema::field_has_active_default)
+            {
+                continue;
+            }
+            if !is_active(needed) {
+                self.push(field);
+                self.push_issue(
+                    Issue::new(
+                        ErrorKind::Validation,
+                        format!("`{field}` requires `{needed}` to be set"),
+                    )
+                    .with_path(self.path.clone()),
+                );
+                self.pop();
+            }
+        }
     }
 
     /// Checks `conflicts_with` and `requires` against an active-field predicate
@@ -596,7 +814,8 @@ impl ReadCtx {
     /// Schema-aware variant of [`Self::check_relations`] used by derived
     /// readers and FFI evaluation so CLI/env `"false"` strings are treated as
     /// inactive only on boolean fields (leaving non-boolean fields set to
-    /// `"false"` active).
+    /// `"false"` active), defaulted entries are ignored unless explicitly
+    /// provided, and dotted sibling paths (`tls.cert`) are supported.
     #[doc(hidden)]
     pub fn check_relations_in_scope(
         &mut self,
@@ -609,16 +828,17 @@ impl ReadCtx {
         let Some(entry) = table.get(field) else {
             return true;
         };
-        if !entry_is_active_for(entry, field_is_bool(fields, field)) {
+        if entry.from.kind() == SourceKind::Default
+            || !entry_is_active_for(entry, relation_target_is_bool(fields, field))
+        {
             return true;
         }
         let mut ok = true;
         for other in conflicts_with {
-            let other_is_bool = field_is_bool(fields, other);
-            if table
-                .get(*other)
-                .is_some_and(|e| entry_is_active_for(e, other_is_bool))
-            {
+            let other_is_bool = relation_target_is_bool(fields, other);
+            if lookup_table_path(table, other).is_some_and(|e| {
+                e.from.kind() != SourceKind::Default && entry_is_active_for(e, other_is_bool)
+            }) {
                 self.push(field);
                 self.error(
                     entry,
@@ -630,11 +850,10 @@ impl ReadCtx {
             }
         }
         for needed in requires {
-            let needed_is_bool = field_is_bool(fields, needed);
-            if !table
-                .get(*needed)
-                .is_some_and(|e| entry_is_active_for(e, needed_is_bool))
-            {
+            let needed_is_bool = relation_target_is_bool(fields, needed);
+            if !lookup_table_path(table, needed).is_some_and(|e| {
+                e.from.kind() != SourceKind::Default && entry_is_active_for(e, needed_is_bool)
+            }) {
                 self.push(field);
                 self.error(
                     entry,
@@ -891,6 +1110,14 @@ pub trait Value: Sized {
         true
     }
 
+    /// Resolves whether a nested field at dotted `path` inside `self` counts as
+    /// active for direct `.validate()` cross-field relation checks.
+    #[doc(hidden)]
+    fn field_active(&self, path: &str) -> bool {
+        let _ = path;
+        false
+    }
+
     /// Converts a Rust value back into an intermediate [`Node`] for rendering
     /// evaluated schema defaults in `--print-config`, `--print-default-config`,
     /// `--help`, and interactive prompt hints.
@@ -1062,11 +1289,52 @@ pub trait CheckConstraints {
     ) -> bool;
 }
 
-fn field_is_bool(fields: &[FieldSpec], name: &str) -> bool {
-    fields
-        .iter()
-        .find(|f| f.name == name)
-        .is_some_and(|f| f.type_spec.is_bool())
+/// Validates `#[clic(unique)]` on list and array fields without adding a
+/// `PartialEq` bound to fields that do not opt into `unique`.
+#[doc(hidden)]
+pub trait CheckUnique {
+    /// Checks that all elements in `self` are distinct, recording a
+    /// [`ErrorKind::Validation`] issue into `ctx` on the first duplicate pair.
+    fn check_unique(&self, entry: &Entry, ctx: &mut ReadCtx) -> bool;
+}
+
+/// Validates that a slice contains no duplicate items (used by [`CheckUnique`]
+/// and generated custom-leaf adapters).
+#[doc(hidden)]
+pub fn check_slice_unique<T: PartialEq>(items: &[T], entry: &Entry, ctx: &mut ReadCtx) -> bool {
+    for i in 1..items.len() {
+        for j in 0..i {
+            if items[i] == items[j] {
+                ctx.error(
+                    entry,
+                    ErrorKind::Validation,
+                    format!("duplicate item in list at index {i} (matches index {j})"),
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn relation_target_is_bool(fields: &[FieldSpec], path: &str) -> bool {
+    crate::schema::resolve_relation_target(fields, path).is_some_and(|f| f.type_spec.is_bool())
+}
+
+fn lookup_table_path<'a>(mut table: &'a Table, path: &str) -> Option<&'a Entry> {
+    let mut iter = path.split('.');
+    let first = iter.next()?;
+    let mut entry = table.get(first)?;
+    for seg in iter {
+        match &entry.node {
+            Node::Table(next) => {
+                table = next;
+                entry = table.get(seg)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(entry)
 }
 
 fn entry_is_active(entry: &Entry) -> bool {
@@ -1962,6 +2230,10 @@ impl<T: Value> Value for Secret<T> {
     fn is_active(&self) -> bool {
         self.expose().is_active()
     }
+
+    fn field_active(&self, path: &str) -> bool {
+        self.expose().field_active(path)
+    }
 }
 
 impl Value for IpAddr {
@@ -2042,6 +2314,10 @@ impl<T: Value> Value for Option<T> {
     fn is_active(&self) -> bool {
         self.as_ref().is_some_and(Value::is_active)
     }
+
+    fn field_active(&self, path: &str) -> bool {
+        self.as_ref().is_some_and(|inner| inner.field_active(path))
+    }
 }
 
 impl<T: Value> Value for Box<T> {
@@ -2081,6 +2357,10 @@ impl<T: Value> Value for Box<T> {
 
     fn is_active(&self) -> bool {
         (**self).is_active()
+    }
+
+    fn field_active(&self, path: &str) -> bool {
+        (**self).field_active(path)
     }
 
     fn to_node(&self) -> Option<Node> {
@@ -2125,6 +2405,10 @@ impl<T: Value> Value for Arc<T> {
 
     fn is_active(&self) -> bool {
         (**self).is_active()
+    }
+
+    fn field_active(&self, path: &str) -> bool {
+        (**self).field_active(path)
     }
 
     fn to_node(&self) -> Option<Node> {
@@ -2676,6 +2960,60 @@ impl CheckConstraints for u128 {
                     ctx.error(entry, ErrorKind::Validation, msg);
                     ok = false;
                 }
+                Constraint::MinU128(min) if *self < min => {
+                    let msg = if ctx.in_secret() {
+                        format!("value must be at least {min}")
+                    } else {
+                        format!("value {self} must be at least {min}")
+                    };
+                    ctx.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::MaxU128(max) if *self > max => {
+                    let msg = if ctx.in_secret() {
+                        format!("value must be at most {max}")
+                    } else {
+                        format!("value {self} must be at most {max}")
+                    };
+                    ctx.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::GtI128(gt) if gt >= 0 && *self <= gt as u128 => {
+                    let msg = if ctx.in_secret() {
+                        format!("value must be greater than {gt}")
+                    } else {
+                        format!("value {self} must be greater than {gt}")
+                    };
+                    ctx.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::LtI128(lt) if lt <= 0 || *self >= lt as u128 => {
+                    let msg = if ctx.in_secret() {
+                        format!("value must be less than {lt}")
+                    } else {
+                        format!("value {self} must be less than {lt}")
+                    };
+                    ctx.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::GtU128(gt) if *self <= gt => {
+                    let msg = if ctx.in_secret() {
+                        format!("value must be greater than {gt}")
+                    } else {
+                        format!("value {self} must be greater than {gt}")
+                    };
+                    ctx.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
+                Constraint::LtU128(lt) if *self >= lt => {
+                    let msg = if ctx.in_secret() {
+                        format!("value must be less than {lt}")
+                    } else {
+                        format!("value {self} must be less than {lt}")
+                    };
+                    ctx.error(entry, ErrorKind::Validation, msg);
+                    ok = false;
+                }
                 _ => {}
             }
         }
@@ -2742,7 +3080,7 @@ impl CheckConstraints for String {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.chars().count(), constraints)
     }
 }
 
@@ -2753,7 +3091,7 @@ impl CheckConstraints for Cow<'static, str> {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.chars().count(), constraints)
     }
 }
 
@@ -2764,7 +3102,8 @@ impl CheckConstraints for OsString {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.is_empty(), constraints)
+        let len = self.to_str().map_or(self.len(), |s| s.chars().count());
+        ctx.check_len_constraints(entry, len, constraints)
     }
 }
 
@@ -2775,7 +3114,7 @@ impl CheckConstraints for PathBuf {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.as_os_str().is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.as_os_str().len(), constraints)
     }
 }
 
@@ -2786,7 +3125,7 @@ impl CheckConstraints for Path {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.0.as_os_str().is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.0.as_os_str().len(), constraints)
     }
 }
 
@@ -2797,7 +3136,7 @@ impl CheckConstraints for Written {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.text.is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.text.chars().count(), constraints)
     }
 }
 
@@ -2808,7 +3147,7 @@ impl<T> CheckConstraints for Vec<T> {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.len(), constraints)
     }
 }
 
@@ -2819,7 +3158,7 @@ impl<T> CheckConstraints for BTreeSet<T> {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.len(), constraints)
     }
 }
 
@@ -2830,7 +3169,7 @@ impl<T, S> CheckConstraints for HashSet<T, S> {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.len(), constraints)
     }
 }
 
@@ -2841,7 +3180,7 @@ impl<T, const N: usize> CheckConstraints for [T; N] {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.len(), constraints)
     }
 }
 
@@ -2852,7 +3191,7 @@ impl<K, T> CheckConstraints for BTreeMap<K, T> {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.len(), constraints)
     }
 }
 
@@ -2863,7 +3202,58 @@ impl<K, T, S> CheckConstraints for HashMap<K, T, S> {
         constraints: &[Constraint],
         ctx: &mut ReadCtx,
     ) -> bool {
-        ctx.check_non_empty(entry, self.is_empty(), constraints)
+        ctx.check_len_constraints(entry, self.len(), constraints)
+    }
+}
+
+impl<T: PartialEq> CheckUnique for Vec<T> {
+    fn check_unique(&self, entry: &Entry, ctx: &mut ReadCtx) -> bool {
+        check_slice_unique(self, entry, ctx)
+    }
+}
+
+impl<T: PartialEq, const N: usize> CheckUnique for [T; N] {
+    fn check_unique(&self, entry: &Entry, ctx: &mut ReadCtx) -> bool {
+        check_slice_unique(self, entry, ctx)
+    }
+}
+
+impl<T> CheckUnique for BTreeSet<T> {
+    fn check_unique(&self, _entry: &Entry, _ctx: &mut ReadCtx) -> bool {
+        true
+    }
+}
+
+impl<T, S> CheckUnique for HashSet<T, S> {
+    fn check_unique(&self, _entry: &Entry, _ctx: &mut ReadCtx) -> bool {
+        true
+    }
+}
+
+impl<T: CheckUnique> CheckUnique for Option<T> {
+    fn check_unique(&self, entry: &Entry, ctx: &mut ReadCtx) -> bool {
+        match self {
+            Some(inner) => inner.check_unique(entry, ctx),
+            None => true,
+        }
+    }
+}
+
+impl<T: CheckUnique> CheckUnique for Secret<T> {
+    fn check_unique(&self, entry: &Entry, ctx: &mut ReadCtx) -> bool {
+        ctx.with_secret(true, |c| self.expose().check_unique(entry, c))
+    }
+}
+
+impl<T: CheckUnique> CheckUnique for Box<T> {
+    fn check_unique(&self, entry: &Entry, ctx: &mut ReadCtx) -> bool {
+        (**self).check_unique(entry, ctx)
+    }
+}
+
+impl<T: CheckUnique> CheckUnique for Arc<T> {
+    fn check_unique(&self, entry: &Entry, ctx: &mut ReadCtx) -> bool {
+        (**self).check_unique(entry, ctx)
     }
 }
 

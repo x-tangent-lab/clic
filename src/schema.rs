@@ -924,9 +924,20 @@ pub enum PromptMode {
 pub enum Constraint {
     MinI128(i128),
     MaxI128(i128),
+    MinU128(u128),
+    MaxU128(u128),
+    GtI128(i128),
+    LtI128(i128),
+    GtU128(u128),
+    LtU128(u128),
     MinF64(f64),
     MaxF64(f64),
+    GtF64(f64),
+    LtF64(f64),
     NonEmpty,
+    MinLen(usize),
+    MaxLen(usize),
+    Unique,
 }
 
 /// Description of one enum variant in a value enum.
@@ -1298,8 +1309,68 @@ impl FieldSpec {
     }
 }
 
+#[derive(Clone, Copy)]
+enum IntBound {
+    Signed(i128),
+    Unsigned(u128),
+}
+
+impl IntBound {
+    const fn cmp(self, other: Self) -> i8 {
+        match (self, other) {
+            (Self::Signed(a), Self::Signed(b)) => {
+                if a < b {
+                    -1
+                } else if a > b {
+                    1
+                } else {
+                    0
+                }
+            }
+            (Self::Unsigned(a), Self::Unsigned(b)) => {
+                if a < b {
+                    -1
+                } else if a > b {
+                    1
+                } else {
+                    0
+                }
+            }
+            (Self::Signed(a), Self::Unsigned(b)) => {
+                if a < 0 {
+                    -1
+                } else {
+                    let au = a as u128;
+                    if au < b {
+                        -1
+                    } else if au > b {
+                        1
+                    } else {
+                        0
+                    }
+                }
+            }
+            (Self::Unsigned(a), Self::Signed(b)) => {
+                if b < 0 {
+                    1
+                } else {
+                    let bu = b as u128;
+                    if a < bu {
+                        -1
+                    } else if a > bu {
+                        1
+                    } else {
+                        0
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Validates that every declarative constraint in `constraints` is supported
-/// by `ty` and that `min <= max`. Returns a static diagnostic on failure.
+/// by `ty` and that numeric and length bounds are consistent. Returns a static
+/// diagnostic on failure.
 pub const fn field_constraint_error(
     ty: &TypeSpec,
     constraints: &[Constraint],
@@ -1308,9 +1379,12 @@ pub const fn field_constraint_error(
         return None;
     }
     let inner = ty.unwrap_wrappers();
-    let is_int = matches!(inner, TypeSpec::Integer(_));
+    let (is_int, is_u128) = match inner {
+        TypeSpec::Integer(name) => (true, str_eq(name, "u128")),
+        _ => (false, false),
+    };
     let is_float = matches!(inner, TypeSpec::Float(_));
-    let is_non_empty_target = matches!(
+    let is_len_target = matches!(
         inner,
         TypeSpec::String
             | TypeSpec::Path
@@ -1318,10 +1392,19 @@ pub const fn field_constraint_error(
             | TypeSpec::List(_)
             | TypeSpec::Map(_)
     );
-    let mut min_i: Option<i128> = None;
-    let mut max_i: Option<i128> = None;
+    let is_list = matches!(inner, TypeSpec::List(_));
+
+    let mut min_i: Option<IntBound> = None;
+    let mut max_i: Option<IntBound> = None;
+    let mut gt_i: Option<IntBound> = None;
+    let mut lt_i: Option<IntBound> = None;
     let mut min_f: Option<f64> = None;
     let mut max_f: Option<f64> = None;
+    let mut gt_f: Option<f64> = None;
+    let mut lt_f: Option<f64> = None;
+    let mut min_len: Option<usize> = None;
+    let mut max_len: Option<usize> = None;
+
     let mut i = 0;
     while i < constraints.len() {
         match constraints[i] {
@@ -1329,7 +1412,7 @@ pub const fn field_constraint_error(
                 if !is_int && !is_float {
                     return Some("clic: `min` is only valid on integer or float fields");
                 }
-                min_i = Some(v);
+                min_i = Some(IntBound::Signed(v));
                 if is_float {
                     min_f = Some(v as f64);
                 }
@@ -1338,10 +1421,60 @@ pub const fn field_constraint_error(
                 if !is_int && !is_float {
                     return Some("clic: `max` is only valid on integer or float fields");
                 }
-                max_i = Some(v);
+                max_i = Some(IntBound::Signed(v));
                 if is_float {
                     max_f = Some(v as f64);
                 }
+            }
+            Constraint::MinU128(v) => {
+                if !is_int || (v > i128::MAX as u128 && !is_u128) {
+                    return Some(
+                        "clic: `u128` `min` bound above `i128::MAX` is only valid on `u128` fields",
+                    );
+                }
+                min_i = Some(IntBound::Unsigned(v));
+            }
+            Constraint::MaxU128(v) => {
+                if !is_int || (v > i128::MAX as u128 && !is_u128) {
+                    return Some(
+                        "clic: `u128` `max` bound above `i128::MAX` is only valid on `u128` fields",
+                    );
+                }
+                max_i = Some(IntBound::Unsigned(v));
+            }
+            Constraint::GtI128(v) => {
+                if !is_int && !is_float {
+                    return Some("clic: `gt` is only valid on integer or float fields");
+                }
+                gt_i = Some(IntBound::Signed(v));
+                if is_float {
+                    gt_f = Some(v as f64);
+                }
+            }
+            Constraint::LtI128(v) => {
+                if !is_int && !is_float {
+                    return Some("clic: `lt` is only valid on integer or float fields");
+                }
+                lt_i = Some(IntBound::Signed(v));
+                if is_float {
+                    lt_f = Some(v as f64);
+                }
+            }
+            Constraint::GtU128(v) => {
+                if !is_int || (v > i128::MAX as u128 && !is_u128) {
+                    return Some(
+                        "clic: `u128` `gt` bound above `i128::MAX` is only valid on `u128` fields",
+                    );
+                }
+                gt_i = Some(IntBound::Unsigned(v));
+            }
+            Constraint::LtU128(v) => {
+                if !is_int || (v > i128::MAX as u128 && !is_u128) {
+                    return Some(
+                        "clic: `u128` `lt` bound above `i128::MAX` is only valid on `u128` fields",
+                    );
+                }
+                lt_i = Some(IntBound::Unsigned(v));
             }
             Constraint::MinF64(v) => {
                 if !is_float {
@@ -1361,25 +1494,100 @@ pub const fn field_constraint_error(
                 }
                 max_f = Some(v);
             }
+            Constraint::GtF64(v) => {
+                if !is_float {
+                    return Some("clic: floating-point `gt` is only valid on float fields");
+                }
+                if v.is_nan() {
+                    return Some("clic: `gt` bound must not be NaN");
+                }
+                gt_f = Some(v);
+            }
+            Constraint::LtF64(v) => {
+                if !is_float {
+                    return Some("clic: floating-point `lt` is only valid on float fields");
+                }
+                if v.is_nan() {
+                    return Some("clic: `lt` bound must not be NaN");
+                }
+                lt_f = Some(v);
+            }
             Constraint::NonEmpty => {
-                if !is_non_empty_target {
+                if !is_len_target {
                     return Some(
                         "clic: `non_empty` is only valid on string, path, list, or map fields",
                     );
                 }
             }
+            Constraint::MinLen(n) => {
+                if !is_len_target {
+                    return Some(
+                        "clic: `min_len` is only valid on string, path, list, or map fields",
+                    );
+                }
+                min_len = Some(n);
+            }
+            Constraint::MaxLen(n) => {
+                if !is_len_target {
+                    return Some(
+                        "clic: `max_len` is only valid on string, path, list, or map fields",
+                    );
+                }
+                max_len = Some(n);
+            }
+            Constraint::Unique => {
+                if !is_list {
+                    return Some("clic: `unique` is only valid on list, set, or array fields");
+                }
+            }
         }
         i += 1;
     }
+
     if let (Some(lo), Some(hi)) = (min_i, max_i)
-        && lo > hi
+        && lo.cmp(hi) > 0
     {
         return Some("clic: `min` must not exceed `max`");
+    }
+    if let (Some(lo), Some(hi)) = (gt_i, max_i)
+        && lo.cmp(hi) >= 0
+    {
+        return Some("clic: `gt` must be less than `max`");
+    }
+    if let (Some(lo), Some(hi)) = (min_i, lt_i)
+        && lo.cmp(hi) >= 0
+    {
+        return Some("clic: `min` must be less than `lt`");
+    }
+    if let (Some(lo), Some(hi)) = (gt_i, lt_i)
+        && lo.cmp(hi) >= 0
+    {
+        return Some("clic: `gt` must be less than `lt`");
     }
     if let (Some(lo), Some(hi)) = (min_f, max_f)
         && lo > hi
     {
         return Some("clic: `min` must not exceed `max`");
+    }
+    if let (Some(lo), Some(hi)) = (gt_f, max_f)
+        && lo >= hi
+    {
+        return Some("clic: `gt` must be less than `max`");
+    }
+    if let (Some(lo), Some(hi)) = (min_f, lt_f)
+        && lo >= hi
+    {
+        return Some("clic: `min` must be less than `lt`");
+    }
+    if let (Some(lo), Some(hi)) = (gt_f, lt_f)
+        && lo >= hi
+    {
+        return Some("clic: `gt` must be less than `lt`");
+    }
+    if let (Some(lo), Some(hi)) = (min_len, max_len)
+        && lo > hi
+    {
+        return Some("clic: `min_len` must not exceed `max_len`");
     }
     None
 }
@@ -1866,37 +2074,25 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
             s += 1;
         }
 
-        // Validate `conflicts_with` and `requires` target existing fields in this scope
-        // and never involve non-optional defaulted fields whose presence differs between
-        // parsing and direct `validate()`.
-        if (!field.conflicts_with.is_empty() || !field.requires.is_empty())
-            && field_has_active_default(field)
-        {
-            panic!(
-                "clic: `conflicts_with`/`requires` cannot be placed on a field with an active default value (use `Option<T>` or `bool` without `default = true`)"
-            );
-        }
+        // Validate `conflicts_with` and `requires` target existing fields (or
+        // dotted nested struct sibling paths) in this scope, and forbid self-references.
         let mut c = 0;
         while c < field.conflicts_with.len() {
-            let Some(target) = scope_find_field(fields, field.conflicts_with[c]) else {
+            if relation_is_self_ref(field.name, field.conflicts_with[c]) {
+                panic!("clic: `conflicts_with` cannot reference the declaring field itself");
+            }
+            if resolve_relation_target(fields, field.conflicts_with[c]).is_none() {
                 panic!("clic: `conflicts_with` references an unknown field in this scope");
-            };
-            if field_has_active_default(target) {
-                panic!(
-                    "clic: `conflicts_with` cannot target a field with an active default value (use `Option<T>` or `bool` without `default = true`)"
-                );
             }
             c += 1;
         }
         let mut r = 0;
         while r < field.requires.len() {
-            let Some(target) = scope_find_field(fields, field.requires[r]) else {
+            if relation_is_self_ref(field.name, field.requires[r]) {
+                panic!("clic: `requires` cannot reference the declaring field itself");
+            }
+            if resolve_relation_target(fields, field.requires[r]).is_none() {
                 panic!("clic: `requires` references an unknown field in this scope");
-            };
-            if field_has_active_default(target) {
-                panic!(
-                    "clic: `requires` cannot target a field with an active default value (use `Option<T>` or `bool` without `default = true`)"
-                );
             }
             r += 1;
         }
@@ -2020,7 +2216,10 @@ const fn scope_has_secrets(fields: &[FieldSpec], subcommands: &[SubcommandSpec])
     false
 }
 
-const fn field_has_active_default(field: &FieldSpec) -> bool {
+/// Whether `field` carries an active non-optional/non-`false` default value
+/// (used by direct `.validate()` where explicit-vs-default provenance is absent).
+#[doc(hidden)]
+pub const fn field_has_active_default(field: &FieldSpec) -> bool {
     if field.required || field.countable {
         return false;
     }
@@ -2039,15 +2238,81 @@ const fn field_has_active_default(field: &FieldSpec) -> bool {
     true
 }
 
-const fn scope_find_field<'a>(fields: &'a [FieldSpec], name: &str) -> Option<&'a FieldSpec> {
+const fn relation_is_self_ref(field_name: &str, target: &str) -> bool {
+    if str_eq(field_name, target) {
+        return true;
+    }
+    let fb = field_name.as_bytes();
+    let tb = target.as_bytes();
+    if tb.len() <= fb.len() || tb[fb.len()] != b'.' {
+        return false;
+    }
     let mut i = 0;
-    while i < fields.len() {
-        if str_eq(fields[i].name, name) {
-            return Some(&fields[i]);
+    while i < fb.len() {
+        if tb[i] != fb[i] {
+            return false;
         }
         i += 1;
     }
-    None
+    true
+}
+
+/// Resolves a flat (`"port"`) or dotted (`"tls.cert"`) sibling relation target
+/// within `fields` by descending through `TypeSpec::Struct` wrappers.
+#[doc(hidden)]
+pub const fn resolve_relation_target<'a>(
+    mut fields: &'a [FieldSpec],
+    path: &str,
+) -> Option<&'a FieldSpec> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut start = 0;
+    loop {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'.' {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        let seg_len = end - start;
+        let mut found: Option<&'a FieldSpec> = None;
+        let mut i = 0;
+        while i < fields.len() {
+            let fb = fields[i].name.as_bytes();
+            if fb.len() == seg_len {
+                let mut eq = true;
+                let mut k = 0;
+                while k < seg_len {
+                    if fb[k] != bytes[start + k] {
+                        eq = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                if eq {
+                    found = Some(&fields[i]);
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let Some(field) = found else {
+            return None;
+        };
+        if end == bytes.len() {
+            return Some(field);
+        }
+        match field.type_spec.unwrap_wrappers() {
+            TypeSpec::Struct(nested) => {
+                fields = nested;
+                start = end + 1;
+            }
+            _ => return None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2654,57 +2919,42 @@ impl RuntimeSchemaValidator<'_> {
                     ),
                 ));
             }
-            if (!field.conflicts_with.is_empty() || !field.requires.is_empty())
-                && field_has_active_default(field)
-            {
-                self.issues.push(Issue::new(
-                    ErrorKind::Usage,
-                    format!(
-                        "`{scope}`: field `{}` cannot declare `conflicts_with`/`requires` with an active default value",
-                        field.name
-                    ),
-                ));
-            }
             for other in field.conflicts_with {
-                match scope_find_field(fields, other) {
-                    None => self.issues.push(Issue::new(
+                if relation_is_self_ref(field.name, other) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{scope}`: field `{}` `conflicts_with` cannot reference itself (`{other}`)",
+                            field.name
+                        ),
+                    ));
+                } else if resolve_relation_target(fields, other).is_none() {
+                    self.issues.push(Issue::new(
                         ErrorKind::Usage,
                         format!(
                             "`{scope}`: field `{}` `conflicts_with` references unknown field `{other}`",
                             field.name
                         ),
-                    )),
-                    Some(target) if field_has_active_default(target) => {
-                        self.issues.push(Issue::new(
-                            ErrorKind::Usage,
-                            format!(
-                                "`{scope}`: field `{}` `conflicts_with` cannot target defaulted field `{other}`",
-                                field.name
-                            ),
-                        ));
-                    }
-                    Some(_) => {}
+                    ));
                 }
             }
             for needed in field.requires {
-                match scope_find_field(fields, needed) {
-                    None => self.issues.push(Issue::new(
+                if relation_is_self_ref(field.name, needed) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{scope}`: field `{}` `requires` cannot reference itself (`{needed}`)",
+                            field.name
+                        ),
+                    ));
+                } else if resolve_relation_target(fields, needed).is_none() {
+                    self.issues.push(Issue::new(
                         ErrorKind::Usage,
                         format!(
                             "`{scope}`: field `{}` `requires` references unknown field `{needed}`",
                             field.name
                         ),
-                    )),
-                    Some(target) if field_has_active_default(target) => {
-                        self.issues.push(Issue::new(
-                            ErrorKind::Usage,
-                            format!(
-                                "`{scope}`: field `{}` `requires` cannot target defaulted field `{needed}`",
-                                field.name
-                            ),
-                        ));
-                    }
-                    Some(_) => {}
+                    ));
                 }
             }
             let field_canon = ctx.scope_canon.push(field.name);

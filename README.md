@@ -149,8 +149,8 @@ Commands:
   status      Check status (unit subcommand)
 
 Options:
-  -v, --verbose                 Increase output verbosity (repeatable: -v info, -vv debug, -vvv trace) [default: 0]
-  -q, --quiet                   Suppress normal output [default: false; env: SVC_QUIET; --no-quiet]
+  -v, --verbose                 Increase output verbosity (repeatable: -v info, -vv debug, -vvv trace) [default: 0; conflicts with: --quiet]
+  -q, --quiet                   Suppress normal output [default: false; env: SVC_QUIET; --no-quiet; conflicts with: --verbose]
       --verbosity <enum>        Explicit log level (quiet, error, warn, info, debug, trace) [default: warn; env: SVC_VERBOSITY; possible values: quiet, error, warn, info, debug, trace]
       --color <enum>            When to colorize output (auto, always, never) [default: auto; env: SVC_COLOR; possible values: auto, always, never]
       token <secret>           [required; env: API_TOKEN; config/env/prompt only]

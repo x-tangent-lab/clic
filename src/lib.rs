@@ -193,7 +193,9 @@ use std::path::PathBuf;
 ///   — Source layer restrictions (individual disables combine freely in any
 ///   order and apply recursively into nested structs, maps, lists, and tuples).
 /// - `allow_cli` — Allows a [`Secret<T>`] field to be passed on the CLI.
-/// - `min = <n>` / `max = <n>` / `non_empty` — Built-in declarative bounds.
+/// - `min = <n>` / `max = <n>` / `gt = <n>` / `lt = <n>` / `non_empty` /
+///   `min_len = <n>` / `max_len = <n>` / `unique` — Built-in declarative
+///   numeric (including full `u128`), length, and list uniqueness bounds.
 /// - `validate = path::to::fn` — Custom validator `fn(&T) -> Result<(), E>`
 ///   where `E: ToString` (repeatable).
 /// - `from_str` — Parses the field's leaf type via [`std::str::FromStr`]
@@ -203,7 +205,8 @@ use std::path::PathBuf;
 ///   `fn(&str) -> Result<T, E>` where `E: Display` (composing through the same
 ///   standard wrappers and containers).
 /// - `conflicts_with = "other"` / `requires = "other"` — Cross-field relations
-///   (repeatable).
+///   supporting both sibling names and dotted nested paths (`"tls.cert"`), and
+///   working on explicitly-provided defaulted fields (repeatable).
 /// - `hidden` — Omits the option from `--help` and completions while still
 ///   accepting it.
 /// - `deprecated` / `deprecated = "..."` — Marks the option as deprecated in
@@ -734,11 +737,11 @@ pub use crate::packs::{Color, Format, LogLevel, Verbosity};
 #[cfg(feature = "interactive")]
 pub use crate::prompt::TerminalPrompter;
 pub use crate::prompt::{NoPrompt, PromptKind, PromptRequest, Prompter};
-pub use crate::run::{Clic, ConfigLayer, ParseOptions, write_outcome};
+pub use crate::run::{Clic, ConfigLayer, ParseOptions, write_outcome, write_outcome_colored};
 #[cfg(feature = "serde")]
 pub use crate::serde_bridge::Serde;
 #[doc(hidden)]
-pub use crate::value::{CheckConstraints, SubcommandField};
+pub use crate::value::{CheckConstraints, CheckUnique, SubcommandField};
 pub use crate::value::{Flatten, MapKey, Path, Secret, Subcommand, Value, Written};
 
 /// Result of parsing a command's configuration: the typed value, loaded config
