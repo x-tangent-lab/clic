@@ -601,22 +601,32 @@ def _build_scope(
             f_schema["prompt"] = {"mode": "always", "label": None}
 
         constraints: list[dict[str, Any]] = []
-        if opt_meta.min is not None:
-            if isinstance(opt_meta.min, bool):
-                raise TypeError(f"field `{f.name}` `min` cannot be a bool")
-            if isinstance(opt_meta.min, float):
-                constraints.append({"kind": "min_float", "value": opt_meta.min})
-            else:
-                constraints.append({"kind": "min_int", "value": opt_meta.min})
-        if opt_meta.max is not None:
-            if isinstance(opt_meta.max, bool):
-                raise TypeError(f"field `{f.name}` `max` cannot be a bool")
-            if isinstance(opt_meta.max, float):
-                constraints.append({"kind": "max_float", "value": opt_meta.max})
-            else:
-                constraints.append({"kind": "max_int", "value": opt_meta.max})
+        for attr_name, int_kind, float_kind in (
+            ("min", "min_int", "min_float"),
+            ("max", "max_int", "max_float"),
+            ("gt", "gt_int", "gt_float"),
+            ("lt", "lt_int", "lt_float"),
+        ):
+            bound = getattr(opt_meta, attr_name)
+            if bound is not None:
+                if isinstance(bound, bool):
+                    raise TypeError(f"field `{f.name}` `{attr_name}` cannot be a bool")
+                if isinstance(bound, float):
+                    constraints.append({"kind": float_kind, "value": bound})
+                else:
+                    constraints.append({"kind": int_kind, "value": bound})
         if opt_meta.non_empty:
             constraints.append({"kind": "non_empty"})
+        if opt_meta.min_len is not None:
+            if isinstance(opt_meta.min_len, bool) or opt_meta.min_len < 0:
+                raise ValueError(f"field `{f.name}` `min_len` must be a non-negative int")
+            constraints.append({"kind": "min_len", "value": opt_meta.min_len})
+        if opt_meta.max_len is not None:
+            if isinstance(opt_meta.max_len, bool) or opt_meta.max_len < 0:
+                raise ValueError(f"field `{f.name}` `max_len` must be a non-negative int")
+            constraints.append({"kind": "max_len", "value": opt_meta.max_len})
+        if opt_meta.unique:
+            constraints.append({"kind": "unique"})
         if constraints:
             f_schema["constraints"] = constraints
 

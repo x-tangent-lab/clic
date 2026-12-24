@@ -9,8 +9,8 @@ use clic::error::{ErrorKind, Issue};
 use clic::packs::{Color, Format, Verbosity};
 use clic::tree::{Entry, Node, Origin, Scalar, Table};
 use clic::value::{
-    CheckConstraints, Flatten, Path, ReadCtx, Value, Written, check_unit_variant_payload,
-    check_unknown_keys, expect_table, extract_enum_variant,
+    CheckConstraints, Flatten, Path, ReadCtx, Value, Written, check_slice_unique,
+    check_unit_variant_payload, check_unknown_keys, expect_table, extract_enum_variant,
 };
 
 use crate::json_out::JsonVal;
@@ -767,17 +767,35 @@ fn check_json_constraints(
                 true
             }
         }
-        JsonVal::String(s) => ctx.check_non_empty(entry, s.is_empty(), constraints),
-        JsonVal::Array(items) => ctx.check_non_empty(entry, items.is_empty(), constraints),
+        JsonVal::String(s) => {
+            let len = if matches!(unwrap_type(ty), TypePlan::Path) {
+                s.len()
+            } else {
+                s.chars().count()
+            };
+            ctx.check_len_constraints(entry, len, constraints)
+        }
+        JsonVal::Array(items) => {
+            let len_ok = ctx.check_len_constraints(entry, items.len(), constraints);
+            let uniq_ok = if constraints.contains(&Constraint::Unique) {
+                check_slice_unique(items, entry, ctx)
+            } else {
+                true
+            };
+            len_ok && uniq_ok
+        }
         JsonVal::Object(entries) => {
             if matches!(unwrap_type(ty), TypePlan::Written) {
-                let empty = entries
+                let len = entries
                     .iter()
                     .find(|(k, _)| k == "text")
-                    .is_none_or(|(_, v)| matches!(v, JsonVal::String(s) if s.is_empty()));
-                ctx.check_non_empty(entry, empty, constraints)
+                    .map_or(0, |(_, v)| match v {
+                        JsonVal::String(s) => s.chars().count(),
+                        _ => 0,
+                    });
+                ctx.check_len_constraints(entry, len, constraints)
             } else {
-                ctx.check_non_empty(entry, entries.is_empty(), constraints)
+                ctx.check_len_constraints(entry, entries.len(), constraints)
             }
         }
         JsonVal::Bool(_) => true,
@@ -791,6 +809,22 @@ fn unwrap_type(mut ty: &TypePlan) -> &TypePlan {
             _ => return ty,
         }
     }
+}
+
+fn lookup_values_path<'a>(mut table: &'a Table, path: &str) -> Option<&'a Entry> {
+    let mut iter = path.split('.');
+    let first = iter.next()?;
+    let mut entry = table.get(first)?;
+    for seg in iter {
+        match &entry.node {
+            Node::Table(next) => {
+                table = next;
+                entry = table.get(seg)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(entry)
 }
 
 /// Validates a directly instantiated value table (from Python/Mojo
@@ -810,7 +844,7 @@ pub fn validate_scope(
     );
 
     let is_active = |name: &str| -> bool {
-        if let Some(entry) = values.get(name) {
+        if let Some(entry) = lookup_values_path(values, name) {
             return value_entry_is_active(entry);
         }
         for item in &scope.items {
@@ -851,7 +885,13 @@ pub fn validate_scope(
         if let ScopeItem::Field(f) = item
             && (!f.conflicts_with.is_empty() || !f.requires.is_empty())
         {
-            ctx.check_value_relations(f.name, f.conflicts_with, f.requires, is_active);
+            ctx.check_value_relations_in_scope(
+                scope.fields_spec,
+                f.name,
+                f.conflicts_with,
+                f.requires,
+                is_active,
+            );
         }
     }
 
