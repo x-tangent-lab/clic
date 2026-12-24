@@ -1369,6 +1369,108 @@ def test_mojo_abi_v2_floats_no_config_and_prompting() raises:
     assert_equal(prompted.value.port, UInt16(443))
 
 
+struct SpanSec(Copyable, Defaultable, Deinitable, Equatable):
+    var secs: Int
+
+    def __init__(out self):
+        self.secs = 0
+
+    def __init__(out self, secs: Int):
+        self.secs = secs
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.secs == other.secs
+
+
+def _parse_span_sec(raw: String) raises -> SpanSec:
+    if raw.endswith("s"):
+        return SpanSec(Int(atol(String(raw[byte=0 : raw.byte_length() - 1]))))
+    if raw.endswith("m"):
+        return SpanSec(
+            Int(atol(String(raw[byte=0 : raw.byte_length() - 1]))) * 60
+        )
+    raise Error("expected `<n>s` or `<n>m`, got `" + raw + "`")
+
+
+def _check_max_span(v: SpanSec) raises:
+    if v.secs > 3600:
+        raise Error("duration cannot exceed 1h")
+
+
+struct CustomParserMojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
+    var timeout: Opt[
+        SpanSec,
+        parse=_parse_span_sec,
+        type_name="duration",
+        validate=_check_max_span,
+    ]
+    var grace: Opt[
+        SpanSec,
+        parse=_parse_span_sec,
+        type_name="duration",
+        default = Optional[SpanSec](SpanSec(30)),
+        validate=_check_max_span,
+    ]
+
+    def __init__(out self):
+        self.timeout = Opt[
+            SpanSec,
+            parse=_parse_span_sec,
+            type_name="duration",
+            validate=_check_max_span,
+        ]()
+        self.grace = Opt[
+            SpanSec,
+            parse=_parse_span_sec,
+            type_name="duration",
+            default = Optional[SpanSec](SpanSec(30)),
+            validate=_check_max_span,
+        ]()
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="mpr21", interactive=True)
+
+
+def test_mojo_custom_leaf_parser() raises:
+    # 1. Custom leaf parsing via CLI + default fallback.
+    var ok_args: List[String] = ["--timeout", "2m"]
+    var ok_res = clic.parse_from[CustomParserMojoApp](ok_args)
+    assert_true(ok_res.is_run())
+    assert_equal(ok_res.value.timeout.value.secs, 120)
+    assert_equal(ok_res.value.grace.value.secs, 30)
+
+    # 2. Invalid input produces a `deserialize` error with provenance.
+    var bad_args: List[String] = ["--timeout", "10x"]
+    var bad_res = clic.parse_from[CustomParserMojoApp](bad_args)
+    assert_true(bad_res.is_err())
+    assert_equal(bad_res.err.kind, "deserialize")
+    assert_true("expected `<n>s` or `<n>m`" in bad_res.err.message)
+
+    # 3. Combined `parse` + `validate` runs in both `parse_from` and direct `check`.
+    var over_args: List[String] = ["--timeout", "120m"]
+    var over_res = clic.parse_from[CustomParserMojoApp](over_args)
+    assert_true(over_res.is_err())
+    assert_equal(over_res.err.kind, "validation")
+    assert_true("exceed 1h" in over_res.err.message)
+
+    var bad_direct = CustomParserMojoApp()
+    bad_direct.timeout.value = SpanSec(7200)
+    var check_err = clic.check(bad_direct)
+    assert_true(Bool(check_err))
+    assert_equal(check_err.value().kind, "validation")
+    assert_true("exceed 1h" in check_err.value().message)
+
+    # 4. Interactive re-prompting invokes the custom leaf parser.
+    var mocks: List[String] = ["bad", "45s"]
+    var prompted = clic.parse_from[CustomParserMojoApp](
+        List[String](), mock_prompts=mocks^
+    )
+    assert_true(prompted.is_run())
+    assert_equal(prompted.value.timeout.value.secs, 45)
+    assert_equal(prompted.value.grace.value.secs, 30)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -1383,4 +1485,5 @@ def main() raises:
     test_mojo_no_negate_dotted_bool_and_inline_merge()
     test_mojo_prompt_secret_fails_closed()
     test_mojo_abi_v2_floats_no_config_and_prompting()
-    print("all 13 full-parity mojo clic test suites passed")
+    test_mojo_custom_leaf_parser()
+    print("all 14 full-parity mojo clic test suites passed")

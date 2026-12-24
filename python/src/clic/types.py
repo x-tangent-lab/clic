@@ -378,6 +378,7 @@ class Opt:
     max: int | float | None = None
     non_empty: bool = False
     validate: Callable[[Any], Any] | None = None
+    parse: Callable[[str], Any] | None = None
     conflicts_with: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()
     hidden: bool = False
@@ -410,6 +411,7 @@ def opt(
     max: int | float | None = None,
     non_empty: bool = False,
     validate: Callable[[Any], Any] | None = None,
+    parse: Callable[[str], Any] | None = None,
     conflicts_with: str | Sequence[str] = (),
     requires: str | Sequence[str] = (),
     hidden: bool = False,
@@ -447,6 +449,7 @@ def opt(
         max=max,
         non_empty=non_empty,
         validate=validate,
+        parse=parse,
         conflicts_with=_norm(conflicts_with),
         requires=_norm(requires),
         hidden=hidden,

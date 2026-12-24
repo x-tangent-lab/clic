@@ -44,7 +44,7 @@ use clic::{Outcome, ParseOptions};
 use crate::json_out::JsonVal;
 
 /// Current C-ABI protocol version exported by [`clic_abi_version`].
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// Opaque compiled schema handle returned by [`clic_compile_schema`] and freed
 /// by [`clic_free_schema`]. Safe to share across calls on any thread once
@@ -86,6 +86,7 @@ pub struct ClicHooks {
     pub prompt_cb: Option<ClicCallback>,
     pub format_cb: Option<ClicCallback>,
     pub validate_cb: Option<ClicCallback>,
+    pub parse_cb: Option<ClicCallback>,
 }
 
 impl ClicHooks {
@@ -98,6 +99,7 @@ impl ClicHooks {
             prompt_cb: None,
             format_cb: None,
             validate_cb: None,
+            parse_cb: None,
         }
     }
 }
@@ -554,6 +556,49 @@ fn call_host_validator(hooks: Option<ClicHooks>, id: &str, val: &JsonVal) -> Res
 }
 
 #[cfg(feature = "json")]
+fn call_host_parser(
+    hooks: Option<ClicHooks>,
+    id: &str,
+    raw_value: &str,
+) -> Result<JsonVal, eval::ParseHookError> {
+    let Some(h) = hooks else {
+        return Err(eval::ParseHookError::HookUnavailable(format!(
+            "custom leaf parser `{id}` cannot run because no `ClicHooks` were provided"
+        )));
+    };
+    let Some(cb) = h.parse_cb else {
+        return Err(eval::ParseHookError::HookUnavailable(format!(
+            "custom leaf parser `{id}` cannot run because `ClicHooks.parse_cb` is null"
+        )));
+    };
+    let req = JsonVal::Object(vec![
+        ("id".to_owned(), JsonVal::String(id.to_owned())),
+        ("value".to_owned(), JsonVal::String(raw_value.to_owned())),
+    ]);
+    let raw = invoke_callback(cb, h.user_data, &req);
+    if raw.is_empty() {
+        return Err(eval::ParseHookError::HookUnavailable(
+            "parser callback returned no response".to_owned(),
+        ));
+    }
+    let origin = Origin::file("", PathBuf::new(), String::new());
+    let table = JsonFormat.parse(&origin, &raw).map_err(|e| {
+        eval::ParseHookError::HookUnavailable(format!("invalid parser callback response: {e}"))
+    })?;
+    if let Some(err) = schema::opt_str(&table, "err")
+        .map_err(|e| eval::ParseHookError::HookUnavailable(e.to_string()))?
+    {
+        return Err(eval::ParseHookError::InvalidValue(err.to_owned()));
+    }
+    let ok_entry = table.get("ok").ok_or_else(|| {
+        eval::ParseHookError::HookUnavailable(
+            "parser callback response missing `ok` or `err`".to_owned(),
+        )
+    })?;
+    Ok(schema::node_to_json(&ok_entry.node))
+}
+
+#[cfg(feature = "json")]
 fn compile_schema_json(schema_json: &str) -> Result<ClicSchema, Error> {
     let origin = Origin::file("", PathBuf::new(), String::new());
     let table = JsonFormat.parse(&origin, schema_json)?;
@@ -693,13 +738,20 @@ fn run_with_compiled(
                 path,
                 entry,
                 &mut |id, val| call_host_validator(hooks, id, val),
+                &mut |id, raw| call_host_parser(hooks, id, raw),
             )
         },
         |table, active, ctx| {
             chosen_subcommands = active.to_vec();
-            eval::materialize_scope(&compiled.root, table, active, None, ctx, &mut |id, val| {
-                call_host_validator(hooks, id, val)
-            })
+            eval::materialize_scope(
+                &compiled.root,
+                table,
+                active,
+                None,
+                ctx,
+                &mut |id, val| call_host_validator(hooks, id, val),
+                &mut |id, raw| call_host_parser(hooks, id, raw),
+            )
         },
     )?;
 

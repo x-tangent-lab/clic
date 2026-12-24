@@ -45,6 +45,12 @@ struct JsonDoc(Copyable, Defaultable, Deinitable):
     def is_null(self, idx: Int) -> Bool:
         return self.nodes[idx].kind == 0
 
+    def is_string(self, idx: Int) -> Bool:
+        return self.nodes[idx].kind == 4
+
+    def is_object(self, idx: Int) -> Bool:
+        return self.nodes[idx].kind == 6
+
     def as_bool(self, idx: Int) raises -> Bool:
         if self.nodes[idx].kind != 1:
             raise Error("expected JSON bool")

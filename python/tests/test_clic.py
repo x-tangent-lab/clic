@@ -1389,3 +1389,103 @@ def test_compiled_schema_floats_defaults_no_config_and_prompting(
     assert isinstance(prompted, Run)
     assert prompted.value.port == 443
     assert prompted.value.modes == [Mode.FAST, Mode.SAFE]
+
+
+def test_custom_leaf_parser_hook() -> None:
+    from datetime import timedelta
+
+    calls: list[str] = []
+
+    def parse_dur(raw: str) -> timedelta:
+        calls.append(raw)
+        if raw.endswith("s"):
+            return timedelta(seconds=int(raw[:-1]))
+        if raw.endswith("m"):
+            return timedelta(minutes=int(raw[:-1]))
+        raise ValueError(f"bad duration `{raw}`: expected `<n>s` or `<n>m`")
+
+    def check_max(d: timedelta) -> str | None:
+        if d > timedelta(hours=1):
+            return "duration cannot exceed 1h"
+        return None
+
+    @clic.command(name="pypr21", interactive=True)
+    @dataclass
+    class CustomApp:
+        timeout: Annotated[timedelta, clic.opt(parse=parse_dur, validate=check_max)] = (
+            timedelta(seconds=30)
+        )
+        windows: Annotated[list[timedelta], clic.opt(parse=parse_dur, non_empty=True)] = (
+            field(default_factory=lambda: [timedelta(seconds=5)])
+        )
+        per_host: Annotated[dict[str, timedelta], clic.opt(parse=parse_dur)] = field(
+            default_factory=dict
+        )
+        secret_dur: Annotated[Secret[timedelta] | None, clic.opt(parse=parse_dur)] = None
+
+    # 1. Default fallback preserves non-JSON-serializable Python objects and isolates mutable defaults.
+    d1 = CustomApp.parse_from([])
+    assert isinstance(d1, Run)
+    assert d1.value.timeout == timedelta(seconds=30)
+    assert d1.value.windows == [timedelta(seconds=5)]
+    d1.value.windows.append(timedelta(seconds=99))
+    d2 = CustomApp.parse_from([])
+    assert isinstance(d2, Run)
+    assert d2.value.windows == [timedelta(seconds=5)]
+
+    # 2. Single-call parsing across scalar, list, dict, and secret positions.
+    calls.clear()
+    res = CustomApp.parse_from(
+        ["--timeout=2m", "--windows=10s", "--windows=20s", "--per-host.api=5s"],
+        {"PYPR21_SECRET_DUR": "45s"},
+    )
+    assert isinstance(res, Run)
+    assert res.value.timeout == timedelta(minutes=2)
+    assert res.value.windows == [timedelta(seconds=10), timedelta(seconds=20)]
+    assert res.value.per_host == {"api": timedelta(seconds=5)}
+    assert res.value.secret_dur is not None
+    assert res.value.secret_dur.expose() == timedelta(seconds=45)
+    assert calls == ["2m", "10s", "20s", "5s", "45s"]
+
+    # 3. Validation works both during parsing and via direct `.validate()`.
+    with pytest.raises(ClicError) as too_long:
+        CustomApp.parse_from(["--timeout=120m"])
+    assert too_long.value.kind == "validation"
+    assert "exceed 1h" in too_long.value.message
+
+    CustomApp(timeout=timedelta(seconds=60)).validate()
+    with pytest.raises(ClicError) as direct_err:
+        CustomApp(timeout=timedelta(hours=2)).validate()
+    assert direct_err.value.kind == "validation"
+    assert "exceed 1h" in direct_err.value.message
+
+    # 4. Secret parse failure redacts raw value and parser exception message.
+    with pytest.raises(ClicError) as sec_err:
+        CustomApp.parse_from([], {"PYPR21_SECRET_DUR": "PY_SECRET_CANARY"})
+    assert sec_err.value.kind == "deserialize"
+    assert "PY_SECRET_CANARY" not in sec_err.value.message
+
+    # 5. `--help` and `--print-default-config` display type label and default without leaking internals.
+    help_out = CustomApp.parse_from(["--help"])
+    assert isinstance(help_out, Exit)
+    assert "--timeout <timedelta>" in help_out.stdout
+    assert "0:00:30" in help_out.stdout
+    assert "__clic_def__" not in help_out.stdout
+
+    # 6. Interactive prompting re-prompts on custom parse failure.
+    @clic.command(name="pypr21prompt", interactive=True)
+    @dataclass
+    class PromptCustomPy:
+        timeout: Annotated[timedelta, clic.opt(parse=parse_dur)]
+
+    prompted = PromptCustomPy.parse_from([], mock_prompts=["bogus", "15s"])
+    assert isinstance(prompted, Run)
+    assert prompted.value.timeout == timedelta(seconds=15)
+
+    # 7. Invalid attribute combinations fail eagerly at decoration time.
+    with pytest.raises(ValueError):
+
+        @clic.command(name="badparse")
+        @dataclass
+        class BadParseCount:
+            n: Annotated[int, clic.opt(count=True, parse=int)] = 0

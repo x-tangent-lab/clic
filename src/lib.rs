@@ -177,6 +177,12 @@ use std::path::PathBuf;
 /// - `min = <n>` / `max = <n>` / `non_empty` — Built-in declarative bounds.
 /// - `validate = path::to::fn` — Custom validator `fn(&T) -> Result<(), E>`
 ///   where `E: ToString`.
+/// - `from_str` — Parses the field's leaf type via [`std::str::FromStr`]
+///   (composing through `Option`, `Secret`, `Box`, `Arc`, `Vec`, `BTreeSet`,
+///   `HashSet`, `[T; N]`, `BTreeMap`, and `HashMap`).
+/// - `parse = path::to::fn` — Parses the field's leaf type via a custom
+///   `fn(&str) -> Result<T, E>` where `E: Display` (composing through the same
+///   standard wrappers and containers).
 /// - `conflicts_with = "other"` / `requires = "other"` — Cross-field relations
 ///   (repeatable).
 /// - `hidden` — Omits the option from `--help` and completions while still
@@ -593,6 +599,43 @@ use std::path::PathBuf;
 /// }
 /// ```
 ///
+/// `#[clic(from_str)]` and `#[clic(parse = ...)]` are mutually exclusive and
+/// cannot be combined with `count`, `flatten`, or `subcommand`:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// fn parse_u(s: &str) -> Result<u16, std::num::ParseIntError> { s.parse() }
+///
+/// #[derive(Clic)]
+/// struct Bad {
+///     #[clic(from_str, parse = parse_u)]
+///     port: u16,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// struct Bad {
+///     #[clic(count, from_str)]
+///     v: u8,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// fn parse_s(s: &str) -> Result<String, std::convert::Infallible> { Ok(s.to_owned()) }
+///
+/// #[derive(Clic)]
+/// struct Bad {
+///     #[clic(flatten, parse = parse_s)]
+///     v: String,
+/// }
+/// ```
+///
 /// Derive-only traits ([`Clic`], [`Flatten`], [`Subcommand`]) are sealed and
 /// cannot be hand-implemented outside `#[derive(Clic)]`:
 ///
@@ -623,7 +666,7 @@ pub use crate::run::{Clic, ParseOptions, write_outcome};
 pub use crate::serde_bridge::Serde;
 #[doc(hidden)]
 pub use crate::value::{CheckConstraints, SubcommandField};
-pub use crate::value::{Flatten, Path, Secret, Subcommand, Value, Written};
+pub use crate::value::{Flatten, MapKey, Path, Secret, Subcommand, Value, Written};
 
 /// Result of parsing a command's configuration: the typed value, loaded config
 /// files (in load order), and any non-fatal warnings.

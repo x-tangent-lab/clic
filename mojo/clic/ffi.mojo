@@ -11,7 +11,7 @@ from std.sys.info import size_of
 
 from .json import JsonDoc, parse_json
 
-comptime EXPECTED_ABI_VERSION: UInt32 = 2
+comptime EXPECTED_ABI_VERSION: UInt32 = 3
 
 comptime WriteResultFn = def(Int, Int, UInt) thin -> None
 comptime CallbackFn = def(
@@ -27,6 +27,7 @@ struct ClicHooks(Copyable, Deinitable, ImplicitlyCopyable):
     var prompt_cb: Int
     var format_cb: Int
     var validate_cb: Int
+    var parse_cb: Int
 
     def __init__(
         out self,
@@ -34,12 +35,14 @@ struct ClicHooks(Copyable, Deinitable, ImplicitlyCopyable):
         prompt_cb: Int = 0,
         format_cb: Int = 0,
         validate_cb: Int = 0,
+        parse_cb: Int = 0,
     ):
         self.struct_size = UInt(size_of[Self]())
         self.user_data = user_data
         self.prompt_cb = prompt_cb
         self.format_cb = format_cb
         self.validate_cb = validate_cb
+        self.parse_cb = parse_cb
 
 
 def fn_ptr_addr(cb: CallbackFn) -> Int:

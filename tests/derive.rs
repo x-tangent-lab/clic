@@ -2963,3 +2963,272 @@ fn derive_cli_config_env_correctness_regressions() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn derive_custom_leaf_parsers_and_std_types() {
+    use std::borrow::Cow;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::str::FromStr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use clic::ParseOptions;
+    use clic::prompt::Prompter;
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct CustomId(String);
+
+    impl FromStr for CustomId {
+        type Err = String;
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            if s.starts_with("id:") && s.len() > 3 {
+                Ok(Self(s.to_owned()))
+            } else {
+                Err(format!("bad id `{s}`: expected `id:<name>`"))
+            }
+        }
+    }
+
+    fn parse_dur(raw: &str) -> Result<Duration, String> {
+        if let Some(secs) = raw.strip_suffix('s') {
+            secs.parse::<u64>()
+                .map(Duration::from_secs)
+                .map_err(|e| format!("bad seconds in `{raw}`: {e}"))
+        } else if let Some(mins) = raw.strip_suffix('m') {
+            mins.parse::<u64>()
+                .map(|m| Duration::from_secs(m * 60))
+                .map_err(|e| format!("bad minutes in `{raw}`: {e}"))
+        } else {
+            Err(format!("expected `<n>s` or `<n>m`, got `{raw}`"))
+        }
+    }
+
+    fn parse_pattern(raw: &str) -> Result<String, &'static str> {
+        if raw.is_empty() {
+            Err("pattern must not be empty")
+        } else {
+            Ok(raw.to_owned())
+        }
+    }
+
+    fn check_max_dur(d: &Option<Duration>) -> Result<(), &'static str> {
+        if d.is_some_and(|v| v > Duration::from_secs(3600)) {
+            Err("duration cannot exceed 1h")
+        } else {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Clic)]
+    enum Mode {
+        Fast,
+        Safe,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(no_config)]
+    struct ArcSubScope {
+        #[clic(default = "ok")]
+        label: Cow<'static, str>,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Action {
+        Run {
+            #[clic(parse = parse_dur, default = Duration::from_secs(5))]
+            delay: Duration,
+        },
+        ArcSub(Arc<ArcSubScope>),
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "pr21")]
+    struct App {
+        #[clic(parse = parse_dur, default = Duration::from_secs(30))]
+        timeout: Duration,
+        #[clic(parse = parse_dur, validate = check_max_dur, conflicts_with = "other")]
+        opt_timeout: Option<Duration>,
+        other: Option<String>,
+        #[clic(from_str)]
+        secret_id: Option<Secret<CustomId>>,
+        #[clic(parse = parse_dur)]
+        boxed: Option<Box<Duration>>,
+        #[clic(parse = parse_dur)]
+        arced: Option<Arc<Duration>>,
+        #[clic(parse = parse_dur, default)]
+        windows: Vec<Duration>,
+        #[clic(from_str, default)]
+        id_set: BTreeSet<CustomId>,
+        #[clic(from_str, default)]
+        id_hash: HashSet<CustomId>,
+        #[clic(parse = parse_dur, default = [Duration::from_secs(1), Duration::from_secs(2)])]
+        pair: [Duration; 2],
+        #[clic(parse = parse_dur, default)]
+        port_timeouts: BTreeMap<u16, Duration>,
+        #[clic(from_str, default)]
+        mode_ids: HashMap<Mode, CustomId>,
+        #[clic(default)]
+        mode_weights: BTreeMap<Mode, u16>,
+        #[clic(parse = parse_pattern, default = String::from(".*"))]
+        pattern: String,
+        #[clic(default = Cow::Borrowed("default-cow"), non_empty)]
+        tag: Cow<'static, str>,
+        #[clic(subcommand)]
+        action: Option<Action>,
+    }
+
+    // 1. CLI + env parsing across all custom-parsed containers, bracketed literal, unit-enum MapKey, and `Arc<Scope>`.
+    let Outcome::Run(parsed) = App::parse_from(
+        [
+            "--timeout=2m",
+            "--opt-timeout=45s",
+            "--boxed=10s",
+            "--arced=20s",
+            "--windows=5s",
+            "--windows=15s",
+            "--id-set=id:b",
+            "--id-set=id:a",
+            "--id-set=id:b",
+            "--id-hash=id:x",
+            "--pair=3s",
+            "--pair=4s",
+            "--port-timeouts.80=1s",
+            "--port-timeouts.443=2s",
+            "--mode-ids.fast=id:f1",
+            "--mode-weights.safe=10",
+            "--pattern=[a-z]+",
+            "--tag=hello",
+            "run",
+            "--delay=9s",
+        ],
+        [("PR21_SECRET_ID", "id:top-secret")],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    let v = parsed.value;
+    assert_eq!(v.timeout, Duration::from_secs(120));
+    assert_eq!(v.opt_timeout, Some(Duration::from_secs(45)));
+    assert_eq!(
+        v.secret_id.as_ref().map(|s| s.expose()),
+        Some(&CustomId("id:top-secret".into()))
+    );
+    assert_eq!(v.boxed, Some(Box::new(Duration::from_secs(10))));
+    assert_eq!(v.arced, Some(Arc::new(Duration::from_secs(20))));
+    assert_eq!(
+        v.windows,
+        vec![Duration::from_secs(5), Duration::from_secs(15)]
+    );
+    assert_eq!(
+        v.id_set,
+        BTreeSet::from([CustomId("id:a".into()), CustomId("id:b".into())])
+    );
+    assert_eq!(v.id_hash, HashSet::from([CustomId("id:x".into())]));
+    assert_eq!(v.pair, [Duration::from_secs(3), Duration::from_secs(4)]);
+    assert_eq!(v.port_timeouts[&80], Duration::from_secs(1));
+    assert_eq!(v.port_timeouts[&443], Duration::from_secs(2));
+    assert_eq!(v.mode_ids[&Mode::Fast], CustomId("id:f1".into()));
+    assert_eq!(v.mode_weights[&Mode::Safe], 10);
+    assert_eq!(v.pattern, "[a-z]+");
+    assert_eq!(v.tag, "hello");
+    assert_eq!(
+        v.action,
+        Some(Action::Run {
+            delay: Duration::from_secs(9)
+        })
+    );
+    assert!(v.validate().is_ok());
+
+    // 2. `--help` displays kebab-case type label (`<duration>`) for custom leaf parsers.
+    let Outcome::Exit { stdout: help, .. } =
+        App::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help exit");
+    };
+    assert!(help.contains("--timeout <duration>"), "{help}");
+
+    // 3. `Secret<CustomId>` parse error redacts BOTH raw input AND `FromStr::Err` message.
+    let sec_err = App::parse_from(
+        Vec::<&str>::new(),
+        [("PR21_SECRET_ID", "CANARY_BAD_SECRET")],
+    )
+    .unwrap_err();
+    assert_eq!(sec_err.kind(), ErrorKind::Deserialize);
+    assert!(
+        !sec_err.to_string().contains("CANARY_BAD_SECRET"),
+        "{sec_err}"
+    );
+
+    // 4. Unit-enum `MapKey` typo suggests nearest variant.
+    let enum_key_err =
+        App::parse_from(["--mode-weights.fas=1"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(enum_key_err.kind(), ErrorKind::Deserialize);
+    assert!(
+        enum_key_err.to_string().contains("did you mean `fast`"),
+        "{enum_key_err}"
+    );
+
+    // 5. `conflicts_with` and `validate = ...` work on custom-parsed `Option<Duration>` in both
+    //    `parse_from` and direct `.validate()`.
+    let conflict_err = App::parse_from(
+        ["--opt-timeout=10s", "--other=x"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(conflict_err.kind(), ErrorKind::Validation);
+
+    let mut bad_direct = App::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new())
+        .map(|o| match o {
+            Outcome::Run(p) => p.value,
+            Outcome::Exit { .. } => unreachable!(),
+            _ => unreachable!(),
+        })
+        .unwrap();
+    bad_direct.opt_timeout = Some(Duration::from_secs(7200));
+    bad_direct.other = Some("x".into());
+    let direct_err = bad_direct.validate().unwrap_err();
+    assert!(direct_err.to_string().contains("exceed 1h"), "{direct_err}");
+    assert!(
+        direct_err.to_string().contains("cannot be used together"),
+        "{direct_err}"
+    );
+
+    // 6. `Arc<ArcSubScope>` forwards `IS_SCOPE` and `SCOPE_NO_CONFIG` as a subcommand newtype.
+    let Outcome::Run(arc_sub) =
+        App::parse_from(["arc-sub", "--label=arc-ok"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        arc_sub.value.action,
+        Some(Action::ArcSub(Arc::new(ArcSubScope {
+            label: Cow::Owned("arc-ok".into())
+        })))
+    );
+
+    // 7. Interactive prompting re-prompts immediately when `#[clic(parse = ...)]` fails.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "pr21prompt", interactive)]
+    struct PromptCustom {
+        #[clic(parse = parse_dur)]
+        timeout: Duration,
+    }
+    struct MockP(std::collections::VecDeque<&'static str>);
+    impl Prompter for MockP {
+        fn is_interactive(&self) -> bool {
+            true
+        }
+        fn prompt_line(&mut self, _prompt: &str) -> std::io::Result<Option<String>> {
+            Ok(self.0.pop_front().map(str::to_owned))
+        }
+    }
+    let Outcome::Run(prompted) = PromptCustom::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(MockP(["bad", "15s"].into())),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(prompted.value.timeout, Duration::from_secs(15));
+}

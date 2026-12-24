@@ -16,6 +16,7 @@ from .ffi import (
     ffi_validate_compiled,
 )
 from .schema import (
+    ParserMap,
     ScopePlan,
     ValidatorMap,
     build_command_schema,
@@ -117,7 +118,7 @@ def command(
         if frame is not None and frame.f_back is not None:
             caller_locals = dict(frame.f_back.f_locals)
 
-        schema_dict, scope_plan, validators = build_command_schema(
+        schema_dict, scope_plan, validators, parsers, default_pool = build_command_schema(
             cls,
             name=name,
             version=version,
@@ -145,6 +146,8 @@ def command(
         setattr(cls, "__clic_compiled__", compiled_schema)
         setattr(cls, "__clic_plan__", scope_plan)
         setattr(cls, "__clic_validators__", validators)
+        setattr(cls, "__clic_parsers__", parsers)
+        setattr(cls, "__clic_default_pool__", default_pool)
 
         @classmethod
         def parse_from(
@@ -171,6 +174,8 @@ def command(
                 compiled_schema,
                 scope_plan,
                 validators,
+                parsers,
+                default_pool,
                 args,
                 env,
                 opts,
@@ -185,6 +190,8 @@ def command(
                 compiled_schema,
                 scope_plan,
                 validators,
+                parsers,
+                default_pool,
                 options if options is not None else ParseOptions(),
             )
 
@@ -194,11 +201,15 @@ def command(
                 compiled_schema,
                 scope_plan,
                 validators,
+                parsers,
+                default_pool,
                 options if options is not None else ParseOptions(),
             ).value
 
         def validate(self: Any) -> None:
-            _validate_instance(compiled_schema, scope_plan, validators, self)
+            _validate_instance(
+                compiled_schema, scope_plan, validators, default_pool, self
+            )
 
         setattr(cls, "parse_from", parse_from)
         setattr(cls, "parse_details", parse_details)
@@ -251,11 +262,17 @@ def validate(instance: Any) -> None:
     compiled_schema = getattr(type(instance), "__clic_compiled__", None)
     scope_plan = getattr(type(instance), "__clic_plan__", None)
     validators = getattr(type(instance), "__clic_validators__", None)
-    if compiled_schema is None or scope_plan is None or validators is None:
+    default_pool = getattr(type(instance), "__clic_default_pool__", None)
+    if (
+        compiled_schema is None
+        or scope_plan is None
+        or validators is None
+        or default_pool is None
+    ):
         raise TypeError(
             f"{type(instance).__name__} is not decorated with @clic.command"
         )
-    _validate_instance(compiled_schema, scope_plan, validators, instance)
+    _validate_instance(compiled_schema, scope_plan, validators, default_pool, instance)
 
 
 def _merge_options(
@@ -313,6 +330,9 @@ def _parse_error_response(resp: dict[str, Any]) -> ClicError:
 
 def _make_validate_handler(
     validators: ValidatorMap,
+    *,
+    custom_pool: list[Any],
+    default_pool: list[Any],
 ) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
     if not validators:
         return None
@@ -320,11 +340,32 @@ def _make_validate_handler(
     def _handle(req: dict[str, Any]) -> dict[str, Any]:
         vid = req["id"]
         plan, fn = validators[vid]
-        typed = materialize_value(plan, req["value"])
+        typed = materialize_value(
+            plan, req["value"], custom_pool=custom_pool, default_pool=default_pool
+        )
         res = fn(typed)
         if isinstance(res, str) and res:
             return {"err": res}
         return {"ok": True}
+
+    return _handle
+
+
+def _make_parse_handler(
+    parsers: ParserMap,
+    *,
+    custom_pool: list[Any],
+) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
+    if not parsers:
+        return None
+
+    def _handle(req: dict[str, Any]) -> dict[str, Any]:
+        pid = req["id"]
+        fn = parsers[pid]
+        parsed = fn(req["value"])
+        idx = len(custom_pool)
+        custom_pool.append(parsed)
+        return {"ok": {"__clic_obj__": idx}}
 
     return _handle
 
@@ -388,6 +429,8 @@ def _run_pure(
     compiled_schema: CompiledSchema,
     scope_plan: ScopePlan,
     validators: ValidatorMap,
+    parsers: ParserMap,
+    default_pool: list[Any],
     args: Sequence[str],
     env: Mapping[str, str] | Iterable[tuple[str, str]],
     options: ParseOptions,
@@ -395,9 +438,13 @@ def _run_pure(
     interactive_tty: bool,
     use_process_env: bool = False,
 ) -> Outcome[Any]:
+    custom_pool: list[Any] = []
     fmt_descs, fmt_handler = _make_format_handler(options.formats)
     prompt_handler = _make_prompter_handler(options.prompter)
-    validate_handler = _make_validate_handler(validators)
+    validate_handler = _make_validate_handler(
+        validators, custom_pool=custom_pool, default_pool=default_pool
+    )
+    parse_handler = _make_parse_handler(parsers, custom_pool=custom_pool)
 
     req: dict[str, Any] = {
         "args": [str(a) for a in args],
@@ -424,6 +471,7 @@ def _run_pure(
         prompt_handler=prompt_handler,
         format_handler=fmt_handler,
         validate_handler=validate_handler,
+        parse_handler=parse_handler,
     )
     status = resp["status"]
     if status == "exit":
@@ -432,7 +480,11 @@ def _run_pure(
         raise _parse_error_response(resp)
 
     instance = materialize_scope(
-        scope_plan, resp["values"], list(resp.get("subcommands", ()))
+        scope_plan,
+        resp["values"],
+        list(resp.get("subcommands", ())),
+        custom_pool=custom_pool,
+        default_pool=default_pool,
     )
     files = tuple(pathlib.Path(p) for p in resp.get("files", ()))
     warnings = tuple(
@@ -453,6 +505,8 @@ def _run_process(
     compiled_schema: CompiledSchema,
     scope_plan: ScopePlan,
     validators: ValidatorMap,
+    parsers: ParserMap,
+    default_pool: list[Any],
     options: ParseOptions,
 ) -> Parsed[Any]:
     try:
@@ -460,6 +514,8 @@ def _run_process(
             compiled_schema,
             scope_plan,
             validators,
+            parsers,
+            default_pool,
             sys.argv[1:],
             (),
             options,
@@ -489,16 +545,22 @@ def _validate_instance(
     compiled_schema: CompiledSchema,
     scope_plan: ScopePlan,
     validators: ValidatorMap,
+    default_pool: list[Any],
     instance: Any,
 ) -> None:
-    values, active_subs = serialize_scope(scope_plan, instance)
+    custom_pool: list[Any] = []
+    values, active_subs = serialize_scope(
+        scope_plan, instance, custom_pool=custom_pool
+    )
     resp = ffi_validate_compiled(
         compiled_schema,
         {
             "values": values,
             "subcommands": active_subs,
         },
-        validate_handler=_make_validate_handler(validators),
+        validate_handler=_make_validate_handler(
+            validators, custom_pool=custom_pool, default_pool=default_pool
+        ),
     )
     if resp["status"] == "error":
         raise _parse_error_response(resp)

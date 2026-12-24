@@ -231,6 +231,11 @@ pub enum BoundNum {
     Float(f64),
 }
 
+pub enum LeafParserAttr {
+    FromStr(Span),
+    ParseFn(Span, Vec<TokenTree>),
+}
+
 pub struct FieldAttrs {
     pub short: Option<(char, Span)>,
     pub long: Option<(String, Span)>,
@@ -250,6 +255,7 @@ pub struct FieldAttrs {
     pub max: Option<BoundNum>,
     pub non_empty: bool,
     pub validate: Option<Vec<TokenTree>>,
+    pub leaf_parser: Option<LeafParserAttr>,
     pub conflicts_with: Vec<String>,
     pub requires: Vec<String>,
     pub hidden: bool,
@@ -277,6 +283,7 @@ impl Default for FieldAttrs {
             max: None,
             non_empty: false,
             validate: None,
+            leaf_parser: None,
             conflicts_with: Vec::new(),
             requires: Vec::new(),
             hidden: false,
@@ -1148,6 +1155,37 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                     ));
                 }
                 attrs.validate = Some(path);
+            }
+            "from_str" => {
+                if attrs.leaf_parser.is_some() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "cannot combine `from_str` and `parse` on the same field",
+                    ));
+                }
+                attrs.leaf_parser = Some(LeafParserAttr::FromStr(key.span()));
+            }
+            "parse" => {
+                if !cur.eat_punct('=') {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected `parse = path::to::fn`",
+                    ));
+                }
+                let path = collect_expr_tokens(&mut cur);
+                if path.is_empty() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected parser function path after `parse =`",
+                    ));
+                }
+                if attrs.leaf_parser.is_some() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "cannot combine `from_str` and `parse` on the same field",
+                    ));
+                }
+                attrs.leaf_parser = Some(LeafParserAttr::ParseFn(key.span(), path));
             }
             "conflicts_with" => {
                 let other = expect_eq_string(&mut cur, key.span(), "conflicts_with")?;

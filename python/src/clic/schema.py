@@ -4,6 +4,7 @@ registration for Python `clic`."""
 from __future__ import annotations
 
 from dataclasses import MISSING, dataclass, fields, is_dataclass
+import copy
 from enum import Enum
 import inspect
 import math
@@ -26,6 +27,7 @@ from .types import (
 )
 
 ValidatorMap = dict[str, tuple["TypePlan", Callable[[Any], Any]]]
+ParserMap = dict[str, Callable[[str], Any]]
 
 
 def _is_ascii_upper(ch: str) -> bool:
@@ -95,6 +97,8 @@ class TypePlan:
     enum_rev: dict[Enum, str] | None = None
     union_variants: tuple[EnumVariantPlan, ...] = ()
     struct_plan: ScopePlan | None = None
+    parser_id: str | None = None
+    parser_fn: Callable[[str], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -156,13 +160,19 @@ def build_command_schema(
     meta: Meta | None,
     redacted: str | None = None,
     localns: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], ScopePlan, ValidatorMap]:
+) -> tuple[dict[str, Any], ScopePlan, ValidatorMap, ParserMap, list[Any]]:
     if not is_dataclass(cls):
         raise TypeError(f"@clic.command requires a dataclass, got {cls!r}")
 
     validators: ValidatorMap = {}
+    parsers: ParserMap = {}
+    default_pool: list[Any] = []
     scope_schema, scope_plan = _build_scope(
-        cls, localns=localns, validators=validators
+        cls,
+        localns=localns,
+        validators=validators,
+        parsers=parsers,
+        default_pool=default_pool,
     )
     cmd_name = name if name is not None else to_kebab_case(cls.__name__)
     cmd_about = about if about is not None else clean_class_doc(cls)
@@ -205,7 +215,7 @@ def build_command_schema(
     if redacted is not None:
         schema["redacted"] = redacted
 
-    return schema, scope_plan, validators
+    return schema, scope_plan, validators, parsers, default_pool
 
 
 def _normalize_discover(
@@ -248,6 +258,8 @@ def _build_scope(
     *,
     localns: dict[str, Any] | None = None,
     validators: ValidatorMap,
+    parsers: ParserMap,
+    default_pool: list[Any],
     allow_auto_flatten_packs: bool = True,
 ) -> tuple[dict[str, Any], ScopePlan]:
     hints = get_type_hints(cls, localns=localns, include_extras=True)
@@ -267,6 +279,10 @@ def _build_scope(
         base_tp, opt_meta = _unwrap_annotated(raw_tp)
 
         if opt_meta.subcommand:
+            if opt_meta.parse is not None:
+                raise ValueError(
+                    f"field `{f.name}` cannot combine `subcommand=True` with `parse`"
+                )
             if subcommand_attr is not None:
                 raise ValueError(
                     f"{cls.__name__} can have at most one `subcommand=True` field"
@@ -301,7 +317,11 @@ def _build_scope(
                 cli_name = explicit if explicit else to_kebab_case(sub_cls.__name__)
                 config_key = cli_name.replace("-", "_")
                 sub_schema, sub_plan = _build_scope(
-                    sub_cls, localns=localns, validators=validators
+                    sub_cls,
+                    localns=localns,
+                    validators=validators,
+                    parsers=parsers,
+                    default_pool=default_pool,
                 )
                 sub_entry: dict[str, Any] = {
                     "name": cli_name,
@@ -367,9 +387,17 @@ def _build_scope(
             continue
 
         if opt_meta.flatten is True:
+            if opt_meta.parse is not None:
+                raise ValueError(
+                    f"field `{f.name}` cannot combine `flatten=True` with `parse`"
+                )
             if is_dataclass(base_tp):
                 sub_schema, sub_plan = _build_scope(
-                    base_tp, localns=localns, validators=validators
+                    base_tp,
+                    localns=localns,
+                    validators=validators,
+                    parsers=parsers,
+                    default_pool=default_pool,
                 )
                 if sub_schema["subcommands"]:
                     raise ValueError(
@@ -392,7 +420,9 @@ def _build_scope(
                             f"default for flattened field `{f.name}` must be `{base_tp.__name__}`, "
                             f"got {type(raw_flat_def).__name__}"
                         )
-                    flat_defaults, _ = serialize_scope(sub_plan, raw_flat_def)
+                    flat_defaults, _ = serialize_scope(
+                        sub_plan, raw_flat_def, default_pool=default_pool
+                    )
                 flat_source = _resolve_source_rule(f.name, opt_meta)
                 flat_no_cli = bool(sub_schema.get("no_cli"))
                 flat_no_config = bool(sub_schema.get("no_config"))
@@ -430,8 +460,19 @@ def _build_scope(
                 f"field `{f.name}` with `flatten=True` must be a dataclass or option pack"
             )
 
+        if opt_meta.count and opt_meta.parse is not None:
+            raise ValueError(
+                f"field `{f.name}` cannot combine `count=True` with `parse`"
+            )
+
         type_schema, type_plan = _build_type(
-            base_tp, opt_meta.bits, localns=localns, validators=validators
+            base_tp,
+            opt_meta.bits,
+            localns=localns,
+            validators=validators,
+            parsers=parsers,
+            default_pool=default_pool,
+            leaf_parser=opt_meta.parse,
         )
         f_schema: dict[str, Any] = {
             "name": f.name,
@@ -455,7 +496,16 @@ def _build_scope(
                 f.default_factory() if f.default_factory is not MISSING else f.default
             )
             f_schema["has_default"] = True
-            f_schema["default_value"] = serialize_value(type_plan, raw_def)
+            f_schema["default_value"] = serialize_value(
+                type_plan, raw_def, default_pool=default_pool
+            )
+            if (
+                opt_meta.parse is not None
+                and raw_def is not None
+                and not _type_contains_secret(type_plan)
+                and not (isinstance(raw_def, (list, dict)) and len(raw_def) == 0)
+            ):
+                f_schema["default_display"] = str(raw_def)
 
         if opt_meta.env is True:
             if opt_meta.no_env or opt_meta.cli_only or opt_meta.config_only:
@@ -685,6 +735,8 @@ def _build_union_value_enum(
     *,
     localns: dict[str, Any] | None,
     validators: ValidatorMap,
+    parsers: ParserMap,
+    default_pool: list[Any],
 ) -> tuple[dict[str, Any], TypePlan]:
     schema_variants: list[dict[str, Any]] = []
     variant_plans: list[EnumVariantPlan] = []
@@ -703,7 +755,13 @@ def _build_union_value_enum(
             hints = get_type_hints(vcls, localns=localns, include_extras=True)
             base_tp, opt_meta = _unwrap_annotated(hints.get(f0.name, Any))
             p_schema, p_plan = _build_type(
-                base_tp, opt_meta.bits, localns=localns, validators=validators
+                base_tp,
+                opt_meta.bits,
+                localns=localns,
+                validators=validators,
+                parsers=parsers,
+                default_pool=default_pool,
+                leaf_parser=opt_meta.parse,
             )
             schema_variants.append({"name": vname, "doc": vdoc, "payload": p_schema})
             variant_plans.append(
@@ -720,6 +778,8 @@ def _build_union_value_enum(
                 vcls,
                 localns=localns,
                 validators=validators,
+                parsers=parsers,
+                default_pool=default_pool,
                 allow_auto_flatten_packs=False,
             )
             if s_schema["subcommands"]:
@@ -752,12 +812,35 @@ def _build_union_value_enum(
     )
 
 
+def _type_contains_secret(plan: TypePlan) -> bool:
+    if plan.kind == "secret":
+        return True
+    if plan.inner is not None and _type_contains_secret(plan.inner):
+        return True
+    if any(_type_contains_secret(e) for e in plan.elems):
+        return True
+    if plan.struct_plan is not None:
+        return any(_type_contains_secret(f.type_plan) for f in plan.struct_plan.fields)
+    return False
+
+
+def _custom_type_label(tp: Any) -> str:
+    if isinstance(tp, type):
+        kebab = to_kebab_case(tp.__name__)
+        if kebab and kebab != "value":
+            return kebab
+    return "custom"
+
+
 def _build_type(
     tp: Any,
     bits: str | None = None,
     *,
     localns: dict[str, Any] | None = None,
     validators: ValidatorMap,
+    parsers: ParserMap,
+    default_pool: list[Any],
+    leaf_parser: Callable[[str], Any] | None = None,
 ) -> tuple[dict[str, Any], TypePlan]:
     origin = get_origin(tp)
     args = get_args(tp)
@@ -767,17 +850,29 @@ def _build_type(
         non_none = [a for a in args if a is not type(None)]
         if has_none and len(non_none) == 1:
             inner_schema, inner_plan = _build_type(
-                non_none[0], bits, localns=localns, validators=validators
+                non_none[0],
+                bits,
+                localns=localns,
+                validators=validators,
+                parsers=parsers,
+                default_pool=default_pool,
+                leaf_parser=leaf_parser,
             )
             return (
                 {"kind": "optional", "inner": inner_schema},
                 TypePlan(kind="optional", py_type=tp, inner=inner_plan),
             )
-        if len(non_none) >= 2 and all(
-            isinstance(a, type) and is_dataclass(a) for a in non_none
+        if (
+            leaf_parser is None
+            and len(non_none) >= 2
+            and all(isinstance(a, type) and is_dataclass(a) for a in non_none)
         ):
             enum_schema, enum_plan = _build_union_value_enum(
-                non_none, localns=localns, validators=validators
+                non_none,
+                localns=localns,
+                validators=validators,
+                parsers=parsers,
+                default_pool=default_pool,
             )
             if has_none:
                 return (
@@ -785,15 +880,22 @@ def _build_type(
                     TypePlan(kind="optional", py_type=tp, inner=enum_plan),
                 )
             return enum_schema, enum_plan
-        raise TypeError(
-            f"unsupported Union type {tp!r}; use `Optional[T]`, a union of dataclasses "
-            "for a value enum, or mark subcommand unions with `clic.opt(subcommand=True)`"
-        )
+        if leaf_parser is None:
+            raise TypeError(
+                f"unsupported Union type {tp!r}; use `Optional[T]`, a union of dataclasses "
+                "for a value enum, or mark subcommand unions with `clic.opt(subcommand=True)`"
+            )
 
     if origin is Secret or tp is Secret:
         inner_tp = args[0] if args else str
         inner_schema, inner_plan = _build_type(
-            inner_tp, bits, localns=localns, validators=validators
+            inner_tp,
+            bits,
+            localns=localns,
+            validators=validators,
+            parsers=parsers,
+            default_pool=default_pool,
+            leaf_parser=leaf_parser,
         )
         return (
             {"kind": "secret", "inner": inner_schema},
@@ -803,7 +905,13 @@ def _build_type(
     if origin is list:
         elem_tp = args[0] if args else str
         inner_schema, inner_plan = _build_type(
-            elem_tp, None, localns=localns, validators=validators
+            elem_tp,
+            None,
+            localns=localns,
+            validators=validators,
+            parsers=parsers,
+            default_pool=default_pool,
+            leaf_parser=leaf_parser,
         )
         return (
             {"kind": "list", "inner": inner_schema},
@@ -815,7 +923,13 @@ def _build_type(
             raise TypeError(f"clic map keys must be `str`, got {args[0]!r}")
         val_tp = args[1] if len(args) == 2 else str
         inner_schema, inner_plan = _build_type(
-            val_tp, None, localns=localns, validators=validators
+            val_tp,
+            None,
+            localns=localns,
+            validators=validators,
+            parsers=parsers,
+            default_pool=default_pool,
+            leaf_parser=leaf_parser,
         )
         return (
             {"kind": "map", "inner": inner_schema},
@@ -828,12 +942,34 @@ def _build_type(
         elem_schemas = []
         elem_plans = []
         for elem in args:
-            es, ep = _build_type(elem, None, localns=localns, validators=validators)
+            es, ep = _build_type(
+                elem,
+                None,
+                localns=localns,
+                validators=validators,
+                parsers=parsers,
+                default_pool=default_pool,
+                leaf_parser=leaf_parser,
+            )
             elem_schemas.append(es)
             elem_plans.append(ep)
         return (
             {"kind": "tuple", "elems": elem_schemas},
             TypePlan(kind="tuple", py_type=tuple, elems=tuple(elem_plans)),
+        )
+
+    if leaf_parser is not None:
+        pid = f"p{len(parsers)}"
+        parsers[pid] = leaf_parser
+        label = _custom_type_label(tp)
+        return (
+            {"kind": "custom", "name": label, "parser": pid},
+            TypePlan(
+                kind="custom",
+                py_type=tp,
+                parser_id=pid,
+                parser_fn=leaf_parser,
+            ),
         )
 
     if tp is bool:
@@ -887,6 +1023,8 @@ def _build_type(
             tp,
             localns=localns,
             validators=validators,
+            parsers=parsers,
+            default_pool=default_pool,
             allow_auto_flatten_packs=False,
         )
         if sub_schema["subcommands"]:
@@ -914,6 +1052,9 @@ def materialize_scope(
     plan: ScopePlan,
     values: dict[str, Any],
     active_subcommands: list[str],
+    *,
+    custom_pool: list[Any] | None = None,
+    default_pool: list[Any] | None = None,
 ) -> Any:
     kwargs: dict[str, Any] = {}
     for pack in plan.packs:
@@ -926,11 +1067,20 @@ def materialize_scope(
             kwargs[pack.attr_name] = Format(raw)
 
     for flat in plan.flattened:
-        kwargs[flat.attr_name] = materialize_scope(flat.sub_plan, values, [])
+        kwargs[flat.attr_name] = materialize_scope(
+            flat.sub_plan,
+            values,
+            [],
+            custom_pool=custom_pool,
+            default_pool=default_pool,
+        )
 
     for binding in plan.fields:
         kwargs[binding.attr_name] = materialize_value(
-            binding.type_plan, values[binding.key_name]
+            binding.type_plan,
+            values[binding.key_name],
+            custom_pool=custom_pool,
+            default_pool=default_pool,
         )
 
     if plan.subcommand_attr is not None:
@@ -939,7 +1089,11 @@ def materialize_scope(
             variant = next(v for v in plan.subcommands if v.config_key == head)
             sub_values = values.get(variant.config_key, {})
             kwargs[plan.subcommand_attr] = materialize_scope(
-                variant.scope, sub_values, tail
+                variant.scope,
+                sub_values,
+                tail,
+                custom_pool=custom_pool,
+                default_pool=default_pool,
             )
         else:
             if plan.subcommand_default_factory is not None:
@@ -950,15 +1104,36 @@ def materialize_scope(
     return plan.cls(**kwargs)
 
 
-def materialize_value(plan: TypePlan, raw: Any) -> Any:
+def materialize_value(
+    plan: TypePlan,
+    raw: Any,
+    *,
+    custom_pool: list[Any] | None = None,
+    default_pool: list[Any] | None = None,
+) -> Any:
     if plan.kind == "optional":
         if raw is None:
             return None
         assert plan.inner is not None
-        return materialize_value(plan.inner, raw)
+        return materialize_value(
+            plan.inner, raw, custom_pool=custom_pool, default_pool=default_pool
+        )
     if plan.kind == "secret":
         assert plan.inner is not None
-        return Secret(materialize_value(plan.inner, raw))
+        return Secret(
+            materialize_value(
+                plan.inner, raw, custom_pool=custom_pool, default_pool=default_pool
+            )
+        )
+    if plan.kind == "custom":
+        if isinstance(raw, dict):
+            if "__clic_obj__" in raw and custom_pool is not None:
+                return custom_pool[int(raw["__clic_obj__"])]
+            if "__clic_def__" in raw and default_pool is not None:
+                return copy.deepcopy(default_pool[int(raw["__clic_def__"])])
+        if isinstance(raw, str) and plan.parser_fn is not None:
+            return plan.parser_fn(raw)
+        return raw
     if plan.kind == "bool":
         return bool(raw)
     if plan.kind == "int":
@@ -992,26 +1167,66 @@ def materialize_value(plan: TypePlan, raw: Any) -> Any:
         v = next(x for x in plan.union_variants if x.name == vname)
         if v.kind == "newtype":
             assert v.payload_plan is not None and v.newtype_attr is not None
-            return v.cls(**{v.newtype_attr: materialize_value(v.payload_plan, vval)})
+            return v.cls(
+                **{
+                    v.newtype_attr: materialize_value(
+                        v.payload_plan,
+                        vval,
+                        custom_pool=custom_pool,
+                        default_pool=default_pool,
+                    )
+                }
+            )
         assert v.struct_plan is not None
-        return materialize_scope(v.struct_plan, vval, [])
+        return materialize_scope(
+            v.struct_plan,
+            vval,
+            [],
+            custom_pool=custom_pool,
+            default_pool=default_pool,
+        )
     if plan.kind == "list":
         assert plan.inner is not None
-        return [materialize_value(plan.inner, item) for item in raw]
+        return [
+            materialize_value(
+                plan.inner, item, custom_pool=custom_pool, default_pool=default_pool
+            )
+            for item in raw
+        ]
     if plan.kind == "map":
         assert plan.inner is not None
-        return {k: materialize_value(plan.inner, v) for k, v in raw.items()}
+        return {
+            k: materialize_value(
+                plan.inner, v, custom_pool=custom_pool, default_pool=default_pool
+            )
+            for k, v in raw.items()
+        }
     if plan.kind == "tuple":
         return tuple(
-            materialize_value(ep, item) for ep, item in zip(plan.elems, raw, strict=True)
+            materialize_value(
+                ep, item, custom_pool=custom_pool, default_pool=default_pool
+            )
+            for ep, item in zip(plan.elems, raw, strict=True)
         )
     if plan.kind == "struct":
         assert plan.struct_plan is not None
-        return materialize_scope(plan.struct_plan, raw, [])
+        return materialize_scope(
+            plan.struct_plan,
+            raw,
+            [],
+            custom_pool=custom_pool,
+            default_pool=default_pool,
+        )
     return raw
 
 
-def serialize_scope(plan: ScopePlan, instance: Any) -> tuple[dict[str, Any], list[str]]:
+def serialize_scope(
+    plan: ScopePlan,
+    instance: Any,
+    *,
+    custom_pool: list[Any] | None = None,
+    default_pool: list[Any] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
     out: dict[str, Any] = {}
     for pack in plan.packs:
         val = getattr(instance, pack.attr_name)
@@ -1024,12 +1239,22 @@ def serialize_scope(plan: ScopePlan, instance: Any) -> tuple[dict[str, Any], lis
 
     for flat in plan.flattened:
         sub_inst = getattr(instance, flat.attr_name)
-        flat_vals, _ = serialize_scope(flat.sub_plan, sub_inst)
+        flat_vals, _ = serialize_scope(
+            flat.sub_plan,
+            sub_inst,
+            custom_pool=custom_pool,
+            default_pool=default_pool,
+        )
         out.update(flat_vals)
 
     for binding in plan.fields:
         val = getattr(instance, binding.attr_name)
-        out[binding.key_name] = serialize_value(binding.type_plan, val)
+        out[binding.key_name] = serialize_value(
+            binding.type_plan,
+            val,
+            custom_pool=custom_pool,
+            default_pool=default_pool,
+        )
 
     active_subs: list[str] = []
     if plan.subcommand_attr is not None:
@@ -1037,7 +1262,12 @@ def serialize_scope(plan: ScopePlan, instance: Any) -> tuple[dict[str, Any], lis
         if sub_inst is not None:
             for variant in plan.subcommands:
                 if type(sub_inst) is variant.cls or isinstance(sub_inst, variant.cls):
-                    sub_vals, tail = serialize_scope(variant.scope, sub_inst)
+                    sub_vals, tail = serialize_scope(
+                        variant.scope,
+                        sub_inst,
+                        custom_pool=custom_pool,
+                        default_pool=default_pool,
+                    )
                     out[variant.config_key] = sub_vals
                     active_subs = [variant.config_key, *tail]
                     break
@@ -1045,19 +1275,42 @@ def serialize_scope(plan: ScopePlan, instance: Any) -> tuple[dict[str, Any], lis
     return out, active_subs
 
 
-def serialize_value(plan: TypePlan, value: Any) -> Any:
+def serialize_value(
+    plan: TypePlan,
+    value: Any,
+    *,
+    custom_pool: list[Any] | None = None,
+    default_pool: list[Any] | None = None,
+) -> Any:
     if plan.kind == "optional":
         if value is None:
             return None
         assert plan.inner is not None
-        return serialize_value(plan.inner, value)
+        return serialize_value(
+            plan.inner, value, custom_pool=custom_pool, default_pool=default_pool
+        )
     if value is None:
         raise TypeError(f"expected `{plan.kind}`, got None")
     if plan.kind == "secret":
         assert plan.inner is not None
         if not isinstance(value, Secret):
             raise TypeError(f"expected `Secret`, got {type(value).__name__}")
-        return serialize_value(plan.inner, value.expose())
+        return serialize_value(
+            plan.inner,
+            value.expose(),
+            custom_pool=custom_pool,
+            default_pool=default_pool,
+        )
+    if plan.kind == "custom":
+        if default_pool is not None:
+            idx = len(default_pool)
+            default_pool.append(value)
+            return {"__clic_def__": idx}
+        if custom_pool is not None:
+            idx = len(custom_pool)
+            custom_pool.append(value)
+            return {"__clic_obj__": idx}
+        return str(value)
     if plan.kind == "bool":
         if not isinstance(value, bool):
             raise TypeError(f"expected `bool`, got {type(value).__name__}")
@@ -1123,18 +1376,31 @@ def serialize_value(plan: TypePlan, value: Any) -> Any:
                     return {
                         "variant": v.name,
                         "value": serialize_value(
-                            v.payload_plan, getattr(value, v.newtype_attr)
+                            v.payload_plan,
+                            getattr(value, v.newtype_attr),
+                            custom_pool=custom_pool,
+                            default_pool=default_pool,
                         ),
                     }
                 assert v.struct_plan is not None
-                s_vals, _ = serialize_scope(v.struct_plan, value)
+                s_vals, _ = serialize_scope(
+                    v.struct_plan,
+                    value,
+                    custom_pool=custom_pool,
+                    default_pool=default_pool,
+                )
                 return {"variant": v.name, "value": s_vals}
         raise TypeError(f"unexpected variant instance {value!r}")
     if plan.kind == "list":
         assert plan.inner is not None
         if not isinstance(value, list):
             raise TypeError(f"expected `list`, got {type(value).__name__}")
-        return [serialize_value(plan.inner, item) for item in value]
+        return [
+            serialize_value(
+                plan.inner, item, custom_pool=custom_pool, default_pool=default_pool
+            )
+            for item in value
+        ]
     if plan.kind == "map":
         assert plan.inner is not None
         if not isinstance(value, dict):
@@ -1143,7 +1409,9 @@ def serialize_value(plan: TypePlan, value: Any) -> Any:
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError(f"expected `str` dict key, got {type(k).__name__}")
-            out_map[k] = serialize_value(plan.inner, v)
+            out_map[k] = serialize_value(
+                plan.inner, v, custom_pool=custom_pool, default_pool=default_pool
+            )
         return out_map
     if plan.kind == "tuple":
         if not isinstance(value, tuple):
@@ -1153,7 +1421,9 @@ def serialize_value(plan: TypePlan, value: Any) -> Any:
                 f"expected tuple of length {len(plan.elems)}, got {len(value)}"
             )
         return [
-            serialize_value(ep, item)
+            serialize_value(
+                ep, item, custom_pool=custom_pool, default_pool=default_pool
+            )
             for ep, item in zip(plan.elems, value, strict=True)
         ]
     if plan.kind == "struct":
@@ -1162,6 +1432,11 @@ def serialize_value(plan: TypePlan, value: Any) -> Any:
             raise TypeError(
                 f"expected `{plan.py_type.__name__}`, got {type(value).__name__}"
             )
-        vals, _ = serialize_scope(plan.struct_plan, value)
+        vals, _ = serialize_scope(
+            plan.struct_plan,
+            value,
+            custom_pool=custom_pool,
+            default_pool=default_pool,
+        )
         return vals
     return value

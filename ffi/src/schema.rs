@@ -290,6 +290,10 @@ pub enum TypePlan {
     Verbosity,
     Color,
     Format,
+    Custom {
+        name: &'static str,
+        parser_id: &'static str,
+    },
     Optional(Box<TypePlan>),
     Secret(Box<TypePlan>),
     List(Box<TypePlan>),
@@ -818,6 +822,19 @@ fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeS
         "verbosity" => Ok((TypePlan::Verbosity, TypeSpec::Enum(LogLevel::VARIANTS))),
         "color" => Ok((TypePlan::Color, TypeSpec::Enum(Color::VARIANTS))),
         "format" => Ok((TypePlan::Format, TypeSpec::Enum(Format::VARIANTS))),
+        "custom" => {
+            let raw_name = opt_str(table, "name")?.unwrap_or("custom");
+            let name = if raw_name.is_empty() || raw_name == "value" {
+                "custom"
+            } else {
+                arena.alloc_str(raw_name)
+            };
+            let parser_id = arena.alloc_str(req_str(table, "parser")?);
+            if parser_id.is_empty() {
+                return Err(schema_err("`custom` type requires a non-empty `parser` id"));
+            }
+            Ok((TypePlan::Custom { name, parser_id }, TypeSpec::Custom(name)))
+        }
         "optional" => {
             let inner = table
                 .get("inner")
@@ -1615,6 +1632,7 @@ fn validate_json_default(field_name: &str, ty: &TypePlan, val: &JsonVal) -> Resu
         TypePlan::Verbosity => validate_pack_default(field_name, PackKind::Verbosity, val),
         TypePlan::Color => validate_pack_default(field_name, PackKind::Color, val),
         TypePlan::Format => validate_pack_default(field_name, PackKind::Format, val),
+        TypePlan::Custom { .. } => Ok(()),
         TypePlan::List(inner) => match val {
             JsonVal::Array(items) => {
                 for item in items {
@@ -1734,6 +1752,10 @@ fn default_val_for_tree(ty: &TypePlan, val: &JsonVal) -> Option<JsonVal> {
             }
         }
         TypePlan::Secret(_) => None,
+        TypePlan::Custom { .. } => match val {
+            JsonVal::String(s) => Some(JsonVal::String(s.clone())),
+            _ => None,
+        },
         TypePlan::Float(_) => match val {
             JsonVal::Float(v) if v.is_finite() => Some(JsonVal::Float(*v)),
             JsonVal::Int(v) => Some(JsonVal::Int(*v)),

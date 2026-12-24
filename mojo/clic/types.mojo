@@ -319,16 +319,19 @@ struct Outcome[T: Copyable & Deinitable & Defaultable](Copyable, Deinitable):
 # ---------------------------------------------------------------------------
 
 comptime _ValidatorThunk = def(JsonDoc, Int) raises thin -> None
+comptime _ParserThunk = def(String) raises thin -> None
 
 
 struct _ValidatorRegistry(Copyable, Defaultable, Deinitable):
-    """Collects field validator thunks during schema emission for one FFI call.
-    """
+    """Collects field validator and custom leaf parser thunks during schema
+    emission for one FFI call."""
 
     var fns: List[Int]
+    var parse_fns: List[Int]
 
     def __init__(out self):
         self.fns = List[Int]()
+        self.parse_fns = List[Int]()
 
     def register(mut self, thunk: _ValidatorThunk) -> String:
         var copy = thunk
@@ -347,9 +350,37 @@ struct _ValidatorRegistry(Copyable, Defaultable, Deinitable):
         var thunk = Pointer(to=addr).unsafe_bitcast[_ValidatorThunk]()[]
         thunk(doc, val_idx)
 
+    def register_parser(mut self, thunk: _ParserThunk) -> String:
+        var copy = thunk
+        var addr = Pointer(to=copy).unsafe_bitcast[Int]()[]
+        var idx = len(self.parse_fns)
+        self.parse_fns.append(addr)
+        return "p" + String(idx)
+
+    def invoke_parser(self, id_str: String, raw: String) raises:
+        if not id_str.startswith("p"):
+            raise Error("unknown parser id `" + id_str + "`")
+        var num = Int(atol(String(id_str[byte=1:])))
+        if num < 0 or num >= len(self.parse_fns):
+            raise Error("parser index out of range")
+        var addr = self.parse_fns[num]
+        var thunk = Pointer(to=addr).unsafe_bitcast[_ParserThunk]()[]
+        thunk(raw)
+
 
 def _noop_validate[T: AnyType](v: T) raises:
     pass
+
+
+def _noop_parse[T: Copyable & Deinitable & Defaultable](raw: String) raises -> T:
+    return T()
+
+
+def _run_typed_parser[
+    T: Copyable & Deinitable & Defaultable,
+    fn_parse: def(String) raises thin -> T,
+](raw: String) raises:
+    var _ = fn_parse(raw)
 
 
 def _run_typed_validator[
@@ -358,6 +389,24 @@ def _run_typed_validator[
 ](doc: JsonDoc, idx: Int) raises:
     var v = T()
     decode_value(v, doc, idx)
+    fn_val(v)
+
+
+def _run_parsed_validator[
+    T: Copyable & Deinitable & Defaultable,
+    fn_parse: def(String) raises thin -> T,
+    fn_val: def(T) raises thin -> None,
+    default_val: Optional[T],
+](doc: JsonDoc, idx: Int) raises:
+    var v = T()
+    if doc.is_string(idx):
+        v = fn_parse(doc.as_string(idx))
+    elif doc.is_object(idx) and doc.has_key(idx, "__clic_default__"):
+        comptime if default_val:
+            var d = materialize[default_val]()
+            v = d.take()
+    else:
+        decode_value(v, doc, idx)
     fn_val(v)
 
 
@@ -1797,10 +1846,12 @@ struct Opt[
     default: Optional[T] = None,
     default_empty: Bool = False,
     validate: def(T) raises thin -> None = _noop_validate[T],
+    parse: def(String) raises thin -> T = _noop_parse[T],
+    type_name: String = "",
 ](ClicField, Copyable, Defaultable, Deinitable):
     """Field wrapper attaching compile-time `clic` metadata (short, default,
-    bounds, choices, env, source rules, prompts, validators, relations, docs)
-    to any Mojo field type `T`."""
+    bounds, choices, env, source rules, prompts, validators, custom parsers,
+    relations, docs) to any Mojo field type `T`."""
 
     var value: Self.T
 
@@ -1816,6 +1867,15 @@ struct Opt[
         self.value = value^
 
     @staticmethod
+    def _has_custom_parser() -> Bool:
+        var p_cur: def(String) raises thin -> Self.T = Self.parse
+        var p_noop: def(String) raises thin -> Self.T = _noop_parse[Self.T]
+        return (
+            Pointer(to=p_cur).unsafe_bitcast[Int]()[]
+            != Pointer(to=p_noop).unsafe_bitcast[Int]()[]
+        )
+
+    @staticmethod
     def _clic_is_subcommand() -> Bool:
         return False
 
@@ -1825,14 +1885,32 @@ struct Opt[
     ) -> String:
         var parts = List[String]()
         parts.append('"name":' + json_quote(name))
-        comptime if Self.choices.byte_length() > 0:
+        var has_parser = Self._has_custom_parser()
+        if has_parser:
+            var pid = validators.register_parser(
+                _run_typed_parser[Self.T, Self.parse]
+            )
+            var label = String(Self.type_name)
+            if label.byte_length() == 0:
+                label = to_kebab_case(String(reflect[Self.T].name()))
+            if label.byte_length() == 0 or label == "value":
+                label = "custom"
             parts.append(
-                '"type":{"kind":"enum","variants":'
-                + _split_csv_variants_json(Self.choices)
+                '"type":{"kind":"custom","name":'
+                + json_quote(label)
+                + ',"parser":'
+                + json_quote(pid)
                 + "}"
             )
         else:
-            parts.append('"type":' + type_schema_of[Self.T](validators))
+            comptime if Self.choices.byte_length() > 0:
+                parts.append(
+                    '"type":{"kind":"enum","variants":'
+                    + _split_csv_variants_json(Self.choices)
+                    + "}"
+                )
+            else:
+                parts.append('"type":' + type_schema_of[Self.T](validators))
         comptime if Self.short.byte_length() > 0:
             parts.append('"short":' + json_quote(Self.short))
         comptime if Self.long.byte_length() > 0:
@@ -1930,20 +2008,34 @@ struct Opt[
             Pointer(to=f_cur).unsafe_bitcast[Int]()[]
             != Pointer(to=f_noop).unsafe_bitcast[Int]()[]
         ):
-            var vid = validators.register(
-                _run_typed_validator[Self.T, Self.validate]
-            )
+            var vid: String
+            if has_parser:
+                vid = validators.register(
+                    _run_parsed_validator[
+                        Self.T, Self.parse, Self.validate, Self.default
+                    ]
+                )
+            else:
+                vid = validators.register(
+                    _run_typed_validator[Self.T, Self.validate]
+                )
             parts.append('"validator":' + json_quote(vid))
 
         comptime if Self.default:
             var d = materialize[Self.default]()
             var val = d.take()
             parts.append('"has_default":true')
-            parts.append('"default_value":' + encode_value(val))
+            if has_parser:
+                parts.append('"default_value":{"__clic_default__":true}')
+            else:
+                parts.append('"default_value":' + encode_value(val))
         elif Self.default_empty:
             var dummy = Self.T()
             parts.append('"has_default":true')
-            parts.append('"default_value":' + encode_value(dummy))
+            if has_parser:
+                parts.append('"default_value":{"__clic_default__":true}')
+            else:
+                parts.append('"default_value":' + encode_value(dummy))
 
         return "{" + _join(parts, ",") + "}"
 
@@ -1962,7 +2054,22 @@ struct Opt[
         active_subs: List[String],
         name: String,
     ) raises:
-        decode_value(self.value, jdoc, jdoc.get(scope_idx, name))
+        var val_idx = jdoc.get(scope_idx, name)
+        if Self._has_custom_parser():
+            if jdoc.is_string(val_idx):
+                self.value = Self.parse(jdoc.as_string(val_idx))
+            elif jdoc.is_object(val_idx) and jdoc.has_key(
+                val_idx, "__clic_default__"
+            ):
+                comptime if Self.default:
+                    var d = materialize[Self.default]()
+                    self.value = d.take()
+                else:
+                    self.value = Self.T()
+            else:
+                decode_value(self.value, jdoc, val_idx)
+        else:
+            decode_value(self.value, jdoc, val_idx)
 
     def _clic_encode_into_scope(
         self,

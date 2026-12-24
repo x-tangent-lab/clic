@@ -19,6 +19,17 @@ use crate::schema::{FloatKind, IntKind, PackKind, ScopeItem, ScopePlan, TypePlan
 /// Callback invoked for custom host-language field validators (`"validator": "<id>"`).
 pub type ValidatorFn<'a> = dyn FnMut(&str, &JsonVal) -> Result<(), String> + 'a;
 
+/// Error returned by a custom host-language leaf parser callback.
+pub enum ParseHookError {
+    /// Host hook or callback was missing or returned malformed JSON (not user input).
+    HookUnavailable(String),
+    /// Host parser rejected the raw user string (redacted when inside a secret).
+    InvalidValue(String),
+}
+
+/// Callback invoked for custom host-language leaf parsers (`"kind": "custom"`).
+pub type ParserFn<'a> = dyn FnMut(&str, &str) -> Result<JsonVal, ParseHookError> + 'a;
+
 /// Validates an interactively prompted entry against its [`FieldPlan`] (type,
 /// declarative constraints, and custom host validator) so invalid answers
 /// trigger immediate re-prompting.
@@ -28,12 +39,15 @@ pub fn validate_prompted_field(
     path: &[String],
     entry: &Entry,
     validator: &mut ValidatorFn<'_>,
+    parser: &mut ParserFn<'_>,
 ) -> Result<(), String> {
     let Some(field) = root.find_field(path) else {
         return Ok(());
     };
     let mut ctx = ReadCtx::new().with_redacted_marker(redacted);
-    let parsed = ctx.with_secret(field.secret, |c| read_type(&field.ty, entry, c, validator));
+    let parsed = ctx.with_secret(field.secret, |c| {
+        read_type(&field.ty, entry, c, validator, parser)
+    });
     if let Some(val) = parsed {
         let _ = ctx.with_secret(field.secret, |c| {
             check_json_constraints(&val, &field.ty, entry, field.constraints, c)
@@ -61,11 +75,20 @@ pub fn materialize_scope(
     container: Option<&Entry>,
     ctx: &mut ReadCtx,
     validator: &mut ValidatorFn<'_>,
+    parser: &mut ParserFn<'_>,
 ) -> Option<JsonVal> {
     check_unknown_keys(table, scope.fields_spec, scope.subcommands_spec, ctx);
     let next_no_config = ctx.scope_no_config() || scope.no_config;
     ctx.with_scope_no_config(next_no_config, |ctx| {
-        materialize_scope_inner(scope, table, active_subcommands, container, ctx, validator)
+        materialize_scope_inner(
+            scope,
+            table,
+            active_subcommands,
+            container,
+            ctx,
+            validator,
+            parser,
+        )
     })
 }
 
@@ -76,6 +99,7 @@ fn materialize_scope_inner(
     container: Option<&Entry>,
     ctx: &mut ReadCtx,
     validator: &mut ValidatorFn<'_>,
+    parser: &mut ParserFn<'_>,
 ) -> Option<JsonVal> {
     let mut ok = true;
     for item in &scope.items {
@@ -162,7 +186,7 @@ fn materialize_scope_inner(
                                             {
                                                 None
                                             } else {
-                                                read_type(&f.ty, entry, c, validator)
+                                                read_type(&f.ty, entry, c, validator, parser)
                                             }
                                         };
                                         if f.allow_cli {
@@ -289,7 +313,8 @@ fn materialize_scope_inner(
                     None => Some(&empty),
                 };
                 if let Some(t) = sub_table {
-                    match materialize_scope(&sub.scope, t, tail, sub_entry, ctx, validator) {
+                    match materialize_scope(&sub.scope, t, tail, sub_entry, ctx, validator, parser)
+                    {
                         Some(v) => out.push((sub.config_key.to_owned(), v)),
                         None => ok = false,
                     }
@@ -332,6 +357,7 @@ fn read_type(
     entry: &Entry,
     ctx: &mut ReadCtx,
     validator: &mut ValidatorFn<'_>,
+    parser: &mut ParserFn<'_>,
 ) -> Option<JsonVal> {
     match ty {
         TypePlan::Bool => bool::read(entry, ctx).map(JsonVal::Bool),
@@ -361,18 +387,49 @@ fn read_type(
         TypePlan::Format => {
             Format::read(entry, ctx).map(|f| JsonVal::String(f.as_str().to_owned()))
         }
+        TypePlan::Custom { name, parser_id } => {
+            let raw = match &entry.node {
+                Node::Scalar(Scalar::String(text)) | Node::Typed { value: text, .. } => {
+                    text.as_str()
+                }
+                other => {
+                    ctx.error(
+                        entry,
+                        ErrorKind::Deserialize,
+                        format!("invalid type: {}, expected {name}", other.type_name()),
+                    );
+                    return None;
+                }
+            };
+            match parser(parser_id, raw) {
+                Ok(val) => Some(val),
+                Err(ParseHookError::HookUnavailable(msg)) => {
+                    ctx.error(entry, ErrorKind::Deserialize, msg);
+                    None
+                }
+                Err(ParseHookError::InvalidValue(err)) => {
+                    let msg = if ctx.in_secret() {
+                        format!("invalid {name}")
+                    } else {
+                        format!("invalid {name} {raw:?}: {err}")
+                    };
+                    ctx.error(entry, ErrorKind::Deserialize, msg);
+                    None
+                }
+            }
+        }
         TypePlan::Optional(inner) => {
             if matches!(entry.node, Node::Scalar(Scalar::Null)) {
                 Some(JsonVal::Null)
             } else {
-                read_type(inner, entry, ctx, validator)
+                read_type(inner, entry, ctx, validator, parser)
             }
         }
         TypePlan::Secret(inner) => ctx.with_secret(true, |c| {
             if !c.check_secret_entry(entry) {
                 return None;
             }
-            read_type(inner, entry, c, validator)
+            read_type(inner, entry, c, validator, parser)
         }),
         TypePlan::List(inner) => match &entry.node {
             Node::List(items) => {
@@ -383,7 +440,7 @@ fn read_type(
                         ok = false;
                         continue;
                     }
-                    match read_type(inner, item, ctx, validator) {
+                    match read_type(inner, item, ctx, validator, parser) {
                         Some(v) => out.push(v),
                         None => ok = false,
                     }
@@ -425,7 +482,7 @@ fn read_type(
                         ctx.pop();
                         continue;
                     }
-                    match read_type(inner, item, ctx, validator) {
+                    match read_type(inner, item, ctx, validator, parser) {
                         Some(v) => out.push((key.clone(), v)),
                         None => ok = false,
                     }
@@ -458,7 +515,7 @@ fn read_type(
                         ok = false;
                         continue;
                     }
-                    match read_type(elem_ty, item, ctx, validator) {
+                    match read_type(elem_ty, item, ctx, validator, parser) {
                         Some(v) => out.push(v),
                         None => ok = false,
                     }
@@ -520,7 +577,7 @@ fn read_type(
                         ctx.check_source(p, SourceRule::Any)
                     };
                     let val = if src_ok {
-                        read_type(payload_ty, p, ctx, validator)
+                        read_type(payload_ty, p, ctx, validator, parser)
                     } else {
                         None
                     };
@@ -539,7 +596,7 @@ fn read_type(
         }
         TypePlan::Struct(scope) => {
             let table = expect_table(entry, ctx)?;
-            materialize_scope(scope, table, &[], Some(entry), ctx, validator)
+            materialize_scope(scope, table, &[], Some(entry), ctx, validator, parser)
         }
     }
 }
@@ -571,7 +628,19 @@ fn implicit_default(ty: &TypePlan) -> Option<JsonVal> {
         TypePlan::Struct(scope) if scope.all_defaulted() => {
             let empty = Table::new();
             let mut ctx = ReadCtx::new();
-            let out = materialize_scope(scope, &empty, &[], None, &mut ctx, &mut |_, _| Ok(()));
+            let out = materialize_scope(
+                scope,
+                &empty,
+                &[],
+                None,
+                &mut ctx,
+                &mut |_, _| Ok(()),
+                &mut |_, _| {
+                    Err(ParseHookError::HookUnavailable(
+                        "unexpected parser call during implicit default".to_owned(),
+                    ))
+                },
+            );
             if ctx.finish().is_ok() { out } else { None }
         }
         _ => None,
