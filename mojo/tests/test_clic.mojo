@@ -2257,6 +2257,143 @@ def test_mojo_help_formatting_diff_config_scoped_default_and_schema() raises:
     assert_true("_hosts" in zsh.stdout)
 
 
+struct Pr42None(Copyable, Defaultable, Deinitable):
+    def __init__(out self):
+        pass
+
+
+struct Pr42Basic(Copyable, Defaultable, Deinitable):
+    var user: String
+    var pass_word: clic.Opt[
+        clic.Secret[String], prompt=True, prompt_label="Basic Pass", prompt_confirm=True
+    ]
+
+    def __init__(out self):
+        self.user = String()
+        self.pass_word = clic.Opt[
+            clic.Secret[String],
+            prompt=True,
+            prompt_label="Basic Pass",
+            prompt_confirm=True,
+        ]()
+
+
+struct Pr42App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
+    var token: clic.Opt[
+        clic.Secret[String],
+        secret_file=True,
+        prompt=True,
+        prompt_label="API Token",
+        prompt_confirm=True,
+    ]
+    var auth: clic.ValueEnum[Pr42None, Pr42Basic]
+    var endpoint: clic.Tup[String, UInt16]
+    var port: clic.Opt[UInt16, prompt=True, default=UInt16(8080)]
+
+    def __init__(out self):
+        self.token = clic.Opt[
+            clic.Secret[String],
+            secret_file=True,
+            prompt=True,
+            prompt_label="API Token",
+            prompt_confirm=True,
+        ]()
+        self.auth = clic.ValueEnum[Pr42None, Pr42Basic]()
+        self.endpoint = clic.Tup[String, UInt16]()
+        self.port = clic.Opt[UInt16, prompt=True, default=UInt16(8080)]()
+
+    @staticmethod
+    def clic_command() -> clic.Command:
+        return clic.Command(name="mojopr42", interactive=True)
+
+
+def test_mojo_secret_file_and_interactive_prompting_completeness() raises:
+    var tok_path = "/tmp/clic_mojo_pr42_tok.txt"
+    with open(tok_path, "w") as f:
+        f.write("mojo-file-tok\n")
+
+    # 1. `--token-file` without `allow_cli`, env `*_FILE`, and direct+file conflict.
+    var cli_args: List[String] = [
+        "--token-file",
+        tok_path,
+        "--auth",
+        "pr42-none",
+        "--endpoint",
+        '["h", 80]',
+        "--port",
+        "8080",
+    ]
+    var cli_res = clic.parse_from[Pr42App](cli_args)
+    assert_true(cli_res.is_run())
+    assert_equal(cli_res.value.token.value.expose(), "mojo-file-tok")
+
+    var env_args: List[String] = [
+        "--auth",
+        "pr42-none",
+        "--endpoint",
+        '["h", 80]',
+        "--port",
+        "8080",
+    ]
+    var env_vars = Dict[String, String]()
+    env_vars["MOJOPR42_TOKEN_FILE"] = tok_path
+    var env_res = clic.parse_from[Pr42App](env_args, env=env_vars)
+    assert_true(env_res.is_run())
+    assert_equal(env_res.value.token.value.expose(), "mojo-file-tok")
+
+    var conflict_env = Dict[String, String]()
+    conflict_env["MOJOPR42_TOKEN"] = "direct"
+    conflict_env["MOJOPR42_TOKEN_FILE"] = tok_path
+    var conflict_res = clic.parse_from[Pr42App](env_args, env=conflict_env)
+    assert_true(conflict_res.is_err())
+    assert_equal(conflict_res.err.kind, "usage")
+
+    # 2. Interactive prompting: confirm mismatch + retry, payload enum, tuple, defaulted prompt.
+    var mocks: List[String] = [
+        "bad1",
+        "bad2",
+        "tok-ok",
+        "tok-ok",
+        "pr42-basic",
+        "alice",
+        "sub-pw",
+        "sub-pw",
+        "svc.local",
+        "9000",
+        "",
+    ]
+    var prompted = clic.parse_from[Pr42App](List[String](), mock_prompts=mocks^)
+    assert_true(prompted.is_run())
+    assert_equal(prompted.value.token.value.expose(), "tok-ok")
+    assert_true(prompted.value.auth.is_a[Pr42Basic]())
+    var basic = prompted.value.auth.get[Pr42Basic]()
+    assert_equal(basic.user, "alice")
+    assert_equal(basic.pass_word.value.expose(), "sub-pw")
+    assert_equal(prompted.value.endpoint.values[0], "svc.local")
+    assert_equal(prompted.value.endpoint.values[1], UInt16(9000))
+    assert_equal(prompted.value.port.value, UInt16(8080))
+
+    # 3. `"<redacted>"` round-trip re-prompting.
+    var opts = clic.ParseOptions().with_config_str(
+        "toml",
+        'token = "<redacted>"\nauth = "pr42-none"\nendpoint = ["h", 443]\nport = 8081\n',
+    )
+    var rt_mocks: List[String] = ["reloaded-tok", "reloaded-tok"]
+    var rt = clic.parse_from[Pr42App](
+        List[String](), options=opts, mock_prompts=rt_mocks^
+    )
+    assert_true(rt.is_run())
+    assert_equal(rt.value.token.value.expose(), "reloaded-tok")
+    assert_equal(rt.value.port.value, UInt16(8081))
+
+    # 4. Help advertises `--token-file` and `MOJOPR42_TOKEN_FILE`.
+    var help_args: List[String] = ["--help"]
+    var help_out = clic.parse_from[Pr42App](help_args)
+    assert_true(help_out.is_exit())
+    assert_true("--token-file <file>" in help_out.stdout)
+    assert_true("MOJOPR42_TOKEN_FILE" in help_out.stdout)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -2278,4 +2415,5 @@ def main() raises:
     test_mojo_config_layers_stdin_discovery_and_env_fallbacks()
     test_mojo_constraints_len_gt_lt_unique_and_dotted_defaulted_relations()
     test_mojo_help_formatting_diff_config_scoped_default_and_schema()
-    print("all 20 full-parity mojo clic test suites passed")
+    test_mojo_secret_file_and_interactive_prompting_completeness()
+    print("all 21 full-parity mojo clic test suites passed")

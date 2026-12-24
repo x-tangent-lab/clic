@@ -5,18 +5,14 @@
 #![cfg(feature = "derive")]
 
 use std::collections::{BTreeMap, VecDeque};
-#[cfg(any(feature = "json", feature = "toml", feature = "yaml"))]
 use std::fs;
 use std::io;
-#[cfg(any(feature = "json", feature = "toml", feature = "yaml"))]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-#[cfg(any(feature = "json", feature = "toml", feature = "yaml"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clic::{Clic, ErrorKind, Outcome, ParseOptions, Prompter, Secret, exit};
 
-#[cfg(any(feature = "json", feature = "toml", feature = "yaml"))]
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1337,6 +1333,16 @@ fn terminal_prompter_secret_no_echo_and_ctrl_c_restores_echo_and_cancels() {
         username: String,
     }
 
+    #[cfg(feature = "toml")]
+    #[derive(Debug, Clic)]
+    #[clic(name = "ptypiped", interactive)]
+    struct PtyPipedCli {
+        /// Username
+        username: String,
+        /// Password
+        password: Secret<String>,
+    }
+
     if let Ok(mode) = std::env::var("CLIC_PTY_CHILD") {
         let opts = ParseOptions::new().with_prompter(clic::TerminalPrompter::new());
         let empty_args = Vec::<&str>::new();
@@ -1365,6 +1371,21 @@ fn terminal_prompter_secret_no_echo_and_ctrl_c_restores_echo_and_cancels() {
                     std::process::exit(43);
                 }
             },
+            #[cfg(feature = "toml")]
+            "piped_stdin_dev_tty_secret" => {
+                match PtyPipedCli::parse_with(["-c", "toml:-"], empty_env, opts) {
+                    Ok(Outcome::Run(parsed))
+                        if parsed.value.username == "alice"
+                            && parsed.value.password.expose() == "tty!s3cr3t" =>
+                    {
+                        std::process::exit(0)
+                    }
+                    other => {
+                        eprintln!("unexpected piped_stdin_dev_tty_secret result: {other:?}");
+                        std::process::exit(47);
+                    }
+                }
+            }
             "secret_sigtstp_resume" => {
                 match PtySecretCli::parse_with(empty_args, empty_env, opts) {
                     Ok(Outcome::Run(parsed))
@@ -1396,8 +1417,9 @@ import fcntl, os, pty, select, signal, subprocess, sys, termios, time
 
 exe, test_name = sys.argv[1], sys.argv[2]
 
-def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None):
+def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None, piped_stdin=None):
     master, slave = pty.openpty()
+    pipe_r = None
     try:
         attrs = termios.tcgetattr(slave)
         attrs[3] |= (termios.ECHO | termios.ISIG | termios.ICANON)
@@ -1406,6 +1428,11 @@ def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None)
         env = os.environ.copy()
         env.pop("CI", None)
         env["CLIC_PTY_CHILD"] = mode
+
+        if piped_stdin is not None:
+            pipe_r, pipe_w = os.pipe()
+            os.write(pipe_w, piped_stdin)
+            os.close(pipe_w)
 
         def setup_ctty():
             os.setsid()
@@ -1417,18 +1444,21 @@ def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None)
             "import signal, subprocess, sys, termios; "
             "signal.signal(signal.SIGINT, lambda *_: None); "
             "rc = subprocess.call(sys.argv[1:]); "
-            "echo = bool(termios.tcgetattr(0)[3] & termios.ECHO); "
+            "echo = bool(termios.tcgetattr(2)[3] & termios.ECHO); "
             "sys.exit(99 if not echo else rc)"
         )
         proc = subprocess.Popen(
             [sys.executable, "-c", wrapper, exe, "--exact", test_name, "--nocapture"],
-            stdin=slave,
+            stdin=pipe_r if pipe_r is not None else slave,
             stdout=slave,
             stderr=slave,
             env=env,
             preexec_fn=setup_ctty,
             close_fds=True,
         )
+        if pipe_r is not None:
+            os.close(pipe_r)
+            pipe_r = None
 
         buf = bytearray()
         deadline = time.monotonic() + 5.0
@@ -1488,6 +1518,8 @@ def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None)
         if forbid_bytes and forbid_bytes in buf:
             raise AssertionError(f"{mode}: secret bytes leaked to PTY output: {bytes(buf)!r}")
     finally:
+        if pipe_r is not None:
+            os.close(pipe_r)
         os.close(master)
         os.close(slave)
 
@@ -1600,16 +1632,25 @@ def run_signal_case(mode, sig_num, resume_secret=None):
 run_case("secret_ctrl_c", b"Password", True, b"\x03")
 run_case("line_ctrl_c", b"Username", False, b"\x03")
 run_case("secret_ok", b"Password", True, b"s3cr3t!pass\n", forbid_bytes=b"s3cr3t!pass")
+if os.environ.get("CLIC_TEST_TOML") == "1":
+    run_case(
+        "piped_stdin_dev_tty_secret",
+        b"Password",
+        True,
+        b"tty!s3cr3t\n",
+        forbid_bytes=b"tty!s3cr3t",
+        piped_stdin=b'username = "alice"\n',
+    )
 run_signal_case("secret_sigtstp_resume", int(signal.SIGTSTP), resume_secret="resumed!pass")
 run_signal_case("secret_sigterm", int(signal.SIGTERM))
 run_signal_case("secret_sighup", int(signal.SIGHUP))
 "#;
 
-    let output = std::process::Command::new("python3")
-        .arg("-c")
-        .arg(driver)
-        .arg(&exe)
-        .arg(test_name)
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg("-c").arg(driver).arg(&exe).arg(test_name);
+    #[cfg(feature = "toml")]
+    cmd.env("CLIC_TEST_TOML", "1");
+    let output = cmd
         .output()
         .expect("python3 must be available to run Unix PTY Ctrl-C verification");
     assert!(
@@ -1877,34 +1918,34 @@ fn print_config_preserves_verbosity_flags_with_provenance_and_roundtrips() {
 fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "unpromptable", interactive)]
-    struct TupleApp {
+    struct MapApp {
         name: String,
         token: Secret<String>,
-        coords: (i32, i32),
+        labels: BTreeMap<String, String>,
     }
 
-    // 1. Missing required tuple fails before issuing a single prompt (secret never asked).
+    // 1. Missing required map fails before issuing a single prompt (secret never asked).
     let (mock, log) = MockPrompter::new([Some("alice"), Some("super-secret")]);
-    let err = TupleApp::parse_with(
+    let err = MapApp::parse_with(
         Vec::<&str>::new(),
         Vec::<(&str, &str)>::new(),
         ParseOptions::new().with_prompter(mock),
     )
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Deserialize);
-    assert!(err.to_string().contains("coords"), "{err}");
+    assert!(err.to_string().contains("labels"), "{err}");
     assert!(
         log.lock().unwrap().prompts.is_empty(),
         "must not prompt when an unpromptable required field is missing: {:?}",
         log.lock().unwrap().prompts
     );
 
-    // 2. Providing the unpromptable tuple lets interactive prompting complete normally.
+    // 2. Providing the unpromptable map lets interactive prompting complete normally.
     #[cfg(any(feature = "toml", feature = "json"))]
     {
         let (mock, log) = MockPrompter::new([Some("alice"), Some("super-secret")]);
-        let Outcome::Run(parsed) = TupleApp::parse_with(
-            ["--coords", "[10, 20]"],
+        let Outcome::Run(parsed) = MapApp::parse_with(
+            ["--labels", "env=prod"],
             Vec::<(&str, &str)>::new(),
             ParseOptions::new().with_prompter(mock),
         )
@@ -1913,7 +1954,10 @@ fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
         };
         assert_eq!(parsed.value.name, "alice");
         assert_eq!(parsed.value.token.expose(), "super-secret");
-        assert_eq!(parsed.value.coords, (10, 20));
+        assert_eq!(
+            parsed.value.labels.get("env").map(String::as_str),
+            Some("prod")
+        );
         assert_eq!(log.lock().unwrap().prompts.len(), 2);
     }
 
@@ -1944,7 +1988,10 @@ fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
     //    if the chosen subcommand has an unpromptable required field.
     #[derive(Debug, PartialEq, Clic)]
     enum SubCmd {
-        Deploy { target: String, pair: (u16, u16) },
+        Deploy {
+            target: String,
+            meta: BTreeMap<String, String>,
+        },
     }
 
     #[derive(Debug, PartialEq, Clic)]
@@ -1962,7 +2009,7 @@ fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
     )
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Deserialize);
-    assert!(err.to_string().contains("pair"), "{err}");
+    assert!(err.to_string().contains("meta"), "{err}");
     // Only the subcommand choice prompt ran; `target` was never prompted.
     let log_guard = log.lock().unwrap();
     assert_eq!(
@@ -4304,4 +4351,516 @@ fn completions_fix_stray_bash_lines_nested_dotted_flags_positionals_hints_and_ba
         status.success(),
         "generated bash completion has syntax error:\n{bash}"
     );
+}
+
+#[test]
+fn secret_file_env_cli_dotted_bare_conflicts_help_and_completions() {
+    #[derive(Debug, PartialEq, Clic)]
+    struct DbSecret {
+        /// Database password
+        #[clic(secret_file)]
+        password: Option<Secret<String>>,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "sfapp")]
+    struct SfApp {
+        /// Primary API token
+        #[clic(secret_file)]
+        token: Secret<String>,
+        /// External service key
+        #[clic(env = ["NEW_KEY", "OLD_KEY"], secret_file)]
+        service_key: Option<Secret<String>>,
+        db: DbSecret,
+    }
+
+    let dir = temp_dir("secret-file");
+    let lf_file = dir.join("tok_lf.txt");
+    let crlf_file = dir.join("tok_crlf.txt");
+    let multi_file = dir.join("tok_multi.txt");
+    let db_file = dir.join("db_pw.txt");
+    let redacted_file = dir.join("redacted.txt");
+    fs::write(&lf_file, "  spaced-token  \n").unwrap();
+    fs::write(&crlf_file, "crlf-secret\r\n").unwrap();
+    fs::write(&multi_file, "line1\nline2\n\n").unwrap();
+    fs::write(&db_file, "db-s3cr3t\n").unwrap();
+    fs::write(&redacted_file, "<redacted>\n").unwrap();
+
+    // 1. Prefixed `<PREFIX>_<FIELD>_FILE` strips exactly one trailing `\n` (preserving spaces).
+    let Outcome::Run(from_env) = SfApp::parse_from(
+        Vec::<&str>::new(),
+        [
+            ("SFAPP_TOKEN_FILE", lf_file.to_str().unwrap()),
+            ("SFAPP_DB__PASSWORD_FILE", db_file.to_str().unwrap()),
+            ("NEW_KEY_FILE", crlf_file.to_str().unwrap()),
+            ("OLD_KEY", "legacy-should-lose"),
+        ],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(from_env.value.token.expose(), "  spaced-token  ");
+    assert_eq!(
+        from_env
+            .value
+            .db
+            .password
+            .as_ref()
+            .map(|s| s.expose().as_str()),
+        Some("db-s3cr3t")
+    );
+    assert_eq!(
+        from_env
+            .value
+            .service_key
+            .as_ref()
+            .map(|s| s.expose().as_str()),
+        Some("crlf-secret")
+    );
+
+    // 2. Strips at most one trailing newline, preserving internal newlines and second trailing `\n`.
+    let Outcome::Run(multi) = SfApp::parse_from(
+        ["--token-file", multi_file.to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(multi.value.token.expose(), "line1\nline2\n");
+
+    // 3. CLI `--token-file` and dotted `--db.password-file` work without `allow_cli`,
+    //    while direct `--token` is still rejected!
+    let Outcome::Run(from_cli) = SfApp::parse_from(
+        [
+            format!("--token-file={}", crlf_file.display()),
+            "--db.password-file".to_owned(),
+            db_file.display().to_string(),
+        ],
+        [("SFAPP_TOKEN", "env-overridden")],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(from_cli.value.token.expose(), "crlf-secret");
+    assert_eq!(
+        from_cli
+            .value
+            .db
+            .password
+            .as_ref()
+            .map(|s| s.expose().as_str()),
+        Some("db-s3cr3t")
+    );
+
+    let direct_cli_err =
+        SfApp::parse_from(["--token", "plain-leak"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(direct_cli_err.kind(), ErrorKind::Operation);
+    assert!(!direct_cli_err.to_string().contains("plain-leak"));
+
+    // 4. Setting both direct env var and `*_FILE` fails with Usage error (prefixed & custom).
+    let conflict_prefixed = SfApp::parse_from(
+        Vec::<&str>::new(),
+        [
+            ("SFAPP_TOKEN", "direct"),
+            ("SFAPP_TOKEN_FILE", lf_file.to_str().unwrap()),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(conflict_prefixed.kind(), ErrorKind::Usage);
+    assert!(
+        conflict_prefixed.to_string().contains("SFAPP_TOKEN")
+            && conflict_prefixed.to_string().contains("SFAPP_TOKEN_FILE"),
+        "{conflict_prefixed}"
+    );
+
+    let conflict_custom = SfApp::parse_from(
+        Vec::<&str>::new(),
+        [
+            ("SFAPP_TOKEN", "ok"),
+            ("NEW_KEY", "direct"),
+            ("NEW_KEY_FILE", crlf_file.to_str().unwrap()),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(conflict_custom.kind(), ErrorKind::Usage);
+    assert!(
+        conflict_custom.to_string().contains("NEW_KEY_FILE"),
+        "{conflict_custom}"
+    );
+
+    // 5. Missing file returns `ErrorKind::Io`; `<redacted>` in file is rejected fail-closed.
+    let missing_err = SfApp::parse_from(
+        ["--token-file", dir.join("nope.txt").to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(missing_err.kind(), ErrorKind::Io);
+
+    let redacted_err = SfApp::parse_from(
+        ["--token-file", redacted_file.to_str().unwrap()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(redacted_err.kind(), ErrorKind::Validation);
+
+    // 6. `--print-config` redacts secret bytes and keeps file provenance safely.
+    let Outcome::Exit {
+        stdout: pc_toml, ..
+    } = SfApp::parse_from(
+        [
+            "--token-file",
+            crlf_file.to_str().unwrap(),
+            "--print-config",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(pc_toml.contains("token = \"<redacted>\""), "{pc_toml}");
+    assert!(pc_toml.contains("--token-file"), "{pc_toml}");
+    assert!(!pc_toml.contains("crlf-secret"), "{pc_toml}");
+
+    // 7. Bare mode (`overrides = "bare"`) accepts `token-file=<path>` and `db.password-file=<path>`.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "sfbare", overrides = "bare")]
+    struct SfBare {
+        #[clic(secret_file)]
+        token: Secret<String>,
+        db: DbSecret,
+    }
+    let Outcome::Run(bare_run) = SfBare::parse_from(
+        [
+            format!("token-file={}", crlf_file.display()),
+            format!("db.password-file={}", db_file.display()),
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(bare_run.value.token.expose(), "crlf-secret");
+    assert_eq!(
+        bare_run
+            .value
+            .db
+            .password
+            .as_ref()
+            .map(|s| s.expose().as_str()),
+        Some("db-s3cr3t")
+    );
+
+    // 8. `--help`, `--print-default-config`, typo suggestion, and completions advertise `--*-file` & `*_FILE`.
+    let help = clic::render_help::<SfApp>();
+    assert!(help.contains("--token-file <file>"), "{help}");
+    assert!(help.contains("--db.password-file <file>"), "{help}");
+    assert!(help.contains("SFAPP_TOKEN, SFAPP_TOKEN_FILE"), "{help}");
+    assert!(
+        help.contains("NEW_KEY, NEW_KEY_FILE, OLD_KEY, OLD_KEY_FILE"),
+        "{help}"
+    );
+
+    let def_cfg = clic::render_default_config::<SfApp>(None).unwrap();
+    assert!(
+        def_cfg.contains("SFAPP_TOKEN, SFAPP_TOKEN_FILE"),
+        "{def_cfg}"
+    );
+
+    let typo = SfApp::parse_from(["--token-fil", "x"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert!(
+        typo.to_string().contains("did you mean `--token-file`"),
+        "{typo}"
+    );
+
+    #[cfg(feature = "completions")]
+    {
+        let bash = clic::render_completions::<SfApp>("bash").unwrap();
+        let zsh = clic::render_completions::<SfApp>("zsh").unwrap();
+        let fish = clic::render_completions::<SfApp>("fish").unwrap();
+        assert!(bash.contains("--token-file"), "{bash}");
+        assert!(bash.contains("--db.password-file"), "{bash}");
+        assert!(bash.contains("compgen -f"), "{bash}");
+        assert!(zsh.contains("--token-file"), "{zsh}");
+        assert!(zsh.contains(":_files"), "{zsh}");
+        assert!(fish.contains("-l token-file -r -F"), "{fish}");
+        assert!(fish.contains("-l db.password-file -r -F"), "{fish}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn interactive_redacted_roundtrip_payload_enums_tuples_defaults_and_confirm() {
+    #[derive(Debug, PartialEq, Clic)]
+    enum EnvKind {
+        Dev,
+        Prod,
+    }
+
+    fn check_non_empty_user(a: &AuthMode) -> Result<(), &'static str> {
+        if let AuthMode::Basic { user, .. } = a
+            && user == "root"
+        {
+            return Err("root user is disallowed");
+        }
+        Ok(())
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(validate = check_non_empty_user)]
+    enum AuthMode {
+        None,
+        Bearer(Secret<String>),
+        Pair(String, u16),
+        Basic {
+            user: String,
+            #[clic(prompt("Basic password", confirm))]
+            pass: Secret<String>,
+            #[clic(default = 30)]
+            timeout: u16,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct NetPrompt {
+        #[clic(prompt, default = 8080)]
+        port: u16,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "pr42prompt", interactive)]
+    struct PromptApp {
+        /// API password
+        #[clic(prompt("API Password", confirm))]
+        password: Secret<String>,
+        /// Optional backup key
+        backup: Option<Secret<String>>,
+        /// Auth strategy
+        auth: AuthMode,
+        /// Target endpoint
+        endpoint: (String, u16),
+        /// Optional window
+        #[clic(default = (1u16, 10u16))]
+        window: (u16, u16),
+        /// Environment
+        #[clic(prompt(confirm), default = EnvKind::Dev)]
+        env_kind: EnvKind,
+        /// Net settings
+        net: NetPrompt,
+    }
+
+    // 1. Full interactive session:
+    //    - `password` mismatches confirmation once, then matches
+    //    - `auth` picks `basic`, enters disallowed `root` -> enum validator re-prompts, then succeeds
+    //    - `endpoint` rejects non-numeric port on element 2 and re-prompts element 2
+    //    - `env_kind` accepts blank Enter to keep default (skipping confirmation!)
+    //    - `net.port` accepts blank Enter to keep default 8080
+    let (mock, log) = MockPrompter::new([
+        Some("first-pw"),
+        Some("wrong-confirm"), // mismatch!
+        Some("good-pw"),
+        Some("good-pw"), // confirmed!
+        Some("basic"),
+        Some("root"),
+        Some("pw1"),
+        Some("pw1"), // fails check_non_empty_user -> re-prompts auth
+        Some("4"),   // 4 = basic
+        Some("alice"),
+        Some("basic-pw"),
+        Some("bad-basic-pw"), // mismatch inside struct variant confirm!
+        Some("basic-pw"),
+        Some("basic-pw"), // confirmed!
+        Some("api.local"),
+        Some("not-a-port"), // element 2 validation error -> re-prompts element 2
+        Some("443"),
+        Some(""), // env_kind blank -> keeps default Dev, skips confirmation
+        Some(""), // net.port blank -> keeps default 8080
+    ]);
+
+    let Outcome::Run(parsed) = PromptApp::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.password.expose(), "good-pw");
+    assert_eq!(parsed.value.backup, None);
+    assert_eq!(
+        parsed.value.auth,
+        AuthMode::Basic {
+            user: "alice".into(),
+            pass: Secret::new("basic-pw".into()),
+            timeout: 30,
+        }
+    );
+    assert_eq!(parsed.value.endpoint, ("api.local".into(), 443));
+    assert_eq!(parsed.value.window, (1, 10));
+    assert_eq!(parsed.value.env_kind, EnvKind::Dev);
+    assert_eq!(parsed.value.net.port, 8080);
+
+    let errs = &log.lock().unwrap().errors;
+    assert!(
+        errs.iter()
+            .filter(|e| e.contains("values do not match"))
+            .count()
+            == 2,
+        "expected 2 mismatch errors, got: {errs:?}"
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("root user is disallowed")),
+        "{errs:?}"
+    );
+
+    // 2. Payload enum unit, newtype secret, and tuple variants + optional/defaulted tuple skip & override.
+    let (mock2, _) = MockPrompter::new([
+        Some("pw-ok"),
+        Some("pw-ok"),
+        Some("bearer"),
+        Some("tok-xyz"),
+        Some("db.local"),
+        Some("5432"),
+        Some("prod"),
+        Some("prod"), // confirm matching unit enum
+        Some("9090"), // override defaulted `#[clic(prompt)]` nested field
+    ]);
+    let Outcome::Run(p2) = PromptApp::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock2),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        p2.value.auth,
+        AuthMode::Bearer(Secret::new("tok-xyz".into()))
+    );
+    assert_eq!(p2.value.env_kind, EnvKind::Prod);
+    assert_eq!(p2.value.net.port, 9090);
+
+    let (mock3, _) = MockPrompter::new([
+        Some("pw-ok"),
+        Some("pw-ok"),
+        Some(""),     // backup optional blank
+        Some("pair"), // tuple enum variant
+        Some("host-a"),
+        Some("8000"),
+        Some("ep"),
+        Some("80"),
+        Some(""), // window forced blank on elem 1 -> keeps default (1, 10) without asking elem 2!
+        Some(""), // env_kind blank -> Dev
+        Some(""), // net.port blank -> 8080
+    ]);
+    let Outcome::Run(p3) = PromptApp::parse_with(
+        ["--interactive"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock3),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(p3.value.auth, AuthMode::Pair("host-a".into(), 8000));
+    assert_eq!(p3.value.window, (1, 10));
+
+    // 3. `"<redacted>"` round-trip re-prompting from `--print-config`:
+    //    Active interactive session re-prompts only redacted secrets; non-interactive fails closed!
+    #[cfg(feature = "toml")]
+    {
+        let Outcome::Exit {
+            stdout: saved_toml, ..
+        } = PromptApp::parse_with(
+            ["--print-config"],
+            [("PR42PROMPT_BACKUP", "orig-backup")],
+            ParseOptions::new().with_prompter(
+                MockPrompter::new([
+                    Some("orig-pw"),
+                    Some("orig-pw"),
+                    Some("none"),
+                    Some("h"),
+                    Some("1"),
+                    Some(""),
+                    Some(""),
+                ])
+                .0,
+            ),
+        )
+        .unwrap()
+        else {
+            panic!("expected Exit");
+        };
+        assert!(
+            saved_toml.contains("password = \"<redacted>\""),
+            "{saved_toml}"
+        );
+        assert!(
+            saved_toml.contains("backup = \"<redacted>\""),
+            "{saved_toml}"
+        );
+
+        // Non-interactive reload of `<redacted>` config fails closed!
+        let fail_closed = PromptApp::parse_with(
+            ["--no-interactive"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_config_str("toml", &saved_toml),
+        )
+        .unwrap_err();
+        assert_eq!(fail_closed.kind(), ErrorKind::Validation);
+
+        // Interactive reload re-prompts `password` (required + confirm) and `backup` (optional: blank clears `<redacted>` -> None)!
+        let (rt_mock, rt_log) = MockPrompter::new([
+            Some("new-pw"),
+            Some("new-pw"),
+            Some(""), // blank on optional redacted `backup` -> unsets placeholder to None
+        ]);
+        let Outcome::Run(reloaded) = PromptApp::parse_with(
+            Vec::<&str>::new(),
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new()
+                .with_config_str("toml", &saved_toml)
+                .with_prompter(rt_mock),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(reloaded.value.password.expose(), "new-pw");
+        assert_eq!(reloaded.value.backup, None);
+        assert_eq!(reloaded.value.auth, AuthMode::None);
+        assert_eq!(reloaded.value.endpoint, ("h".into(), 1));
+        // Only password (+ confirm) and backup were prompted — non-secret fields from config were NOT re-prompted!
+        assert_eq!(rt_log.lock().unwrap().prompts.len(), 3);
+    }
+
+    // 4. `prompt(confirm)` also works on bool and list fields.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "confirmmisc")]
+    struct ConfirmMisc {
+        #[clic(prompt("Enable feature", confirm))]
+        enable: bool,
+        #[clic(prompt("Tags", confirm))]
+        tags: Vec<String>,
+    }
+    let (cm_mock, cm_log) = MockPrompter::new([
+        Some("yes"),
+        Some("no"), // mismatch bool
+        Some("y"),
+        Some("yes"), // both true -> match!
+        Some("a, b"),
+        Some("a, c"), // mismatch list
+        Some("a, b"),
+        Some("a,b"), // same trimmed items -> match!
+    ]);
+    let Outcome::Run(cm) = ConfirmMisc::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(cm_mock),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert!(cm.value.enable);
+    assert_eq!(cm.value.tags, ["a", "b"]);
+    assert_eq!(cm_log.lock().unwrap().errors.len(), 2);
 }
