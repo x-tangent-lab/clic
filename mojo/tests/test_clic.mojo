@@ -46,7 +46,6 @@ from clic import (
 )
 from clic.json import json_quote
 
-
 def _make_temp_dir(tag: String) raises -> OsPath:
     var base = gettempdir()
     var root = base.value() if base else String("/tmp")
@@ -54,24 +53,16 @@ def _make_temp_dir(tag: String) raises -> OsPath:
     makedirs(d, exist_ok=True)
     return d
 
-
 def _cleanup(path: OsPath):
     try:
         _ = sh_run("rm -rf '" + String(path) + "'")
     except:
         pass
 
-
-# ---------------------------------------------------------------------------
-# 1. Full pipeline: layers, packs, secrets, paths, maps, subcommands, meta
-# ---------------------------------------------------------------------------
-
-
 @fieldwise_init
 struct Route(Copyable, Defaultable, Deinitable):
     var target: Opt[String, non_empty=True]
     var tls: Bool
-
 
 @fieldwise_init
 struct Serve(ClicSubcommand, Copyable, Defaultable, Deinitable):
@@ -85,13 +76,11 @@ struct Serve(ClicSubcommand, Copyable, Defaultable, Deinitable):
     def clic_subcommand() -> SubcommandInfo:
         return SubcommandInfo(about="Run the server.")
 
-
 @fieldwise_init
 struct Status(ClicSubcommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_subcommand() -> SubcommandInfo:
         return SubcommandInfo(about="Check service status.")
-
 
 @fieldwise_init
 struct ServiceCli(ClicCommand, Copyable, Defaultable, Deinitable):
@@ -115,7 +104,6 @@ struct ServiceCli(ClicCommand, Copyable, Defaultable, Deinitable):
                 no_interactive=MetaFlag.disabled(),
             ),
         )
-
 
 def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions() raises:
     var tmp = _make_temp_dir("full")
@@ -189,7 +177,6 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions() raises:
         assert_equal(routes[1].target.value, "127.0.0.1:80")
         assert_true(routes[1].tls)
 
-        # Built-in meta-actions honor `Meta(prefix="clic", unset="clear", no_interactive=disabled)`.
         var help_args: List[String] = ["--help"]
         var help_out = clic.parse_from[ServiceCli](help_args, cwd=String(tmp))
         assert_true(help_out.is_exit())
@@ -218,7 +205,6 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions() raises:
         assert_true(comp_out.is_exit())
         assert_true("complete -F _svc_completions svc" in comp_out.stdout)
 
-        # Secret passed on CLI returns structured `ClicError` without leaking the value.
         var bad_args: List[String] = ["--token=NEVER_LEAK_THIS", "status"]
         var bad_out = clic.parse_from[ServiceCli](bad_args, cwd=String(tmp))
         assert_true(bad_out.is_err())
@@ -226,12 +212,6 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions() raises:
         assert_false("NEVER_LEAK_THIS" in bad_out.err.message)
     finally:
         _cleanup(tmp)
-
-
-# ---------------------------------------------------------------------------
-# 2. Override syntaxes: `bare` and `both`
-# ---------------------------------------------------------------------------
-
 
 @fieldwise_init
 struct BareTool(ClicCommand, Copyable, Defaultable, Deinitable):
@@ -246,7 +226,6 @@ struct BareTool(ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> Command:
         return Command(name="kv", overrides="bare")
 
-
 @fieldwise_init
 struct BothTool(ClicCommand, Copyable, Defaultable, Deinitable):
     var port: Opt[Int, default=8080]
@@ -256,7 +235,6 @@ struct BothTool(ClicCommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_command() -> Command:
         return Command(name="both", overrides="both")
-
 
 def test_overrides_bare_and_both_syntaxes() raises:
     var bare_args: List[String] = [
@@ -281,7 +259,6 @@ def test_overrides_bare_and_both_syntaxes() raises:
     )
     assert_equal(out.value().target.value.value(), "https://example.com/?a=1")
 
-    # `--port` is rejected with structured `ClicError` (`usage`, exit 2) and hint.
     var flag_args: List[String] = ["--port", "80"]
     var flag_out = clic.parse_from[BareTool](flag_args)
     assert_true(flag_out.is_err())
@@ -289,7 +266,6 @@ def test_overrides_bare_and_both_syntaxes() raises:
     assert_equal(flag_out.err.exit_code, EXIT_USAGE)
     assert_true("port=<value>" in flag_out.err.message)
 
-    # `overrides="both"` mixes flags, bare overrides, and unknown `k=v` positionals.
     var both_args: List[String] = [
         "--port",
         "3000",
@@ -305,16 +281,9 @@ def test_overrides_bare_and_both_syntaxes() raises:
     assert_equal(len(both_out.value().extra.value), 1)
     assert_equal(both_out.value().extra.value[0], "foo=bar")
 
-
-# ---------------------------------------------------------------------------
-# 3. Custom ConfigFormat, custom Prompter, live Mojo validator, tuples, validate()
-# ---------------------------------------------------------------------------
-
-
 def must_be_even(n: Int) raises:
     if n % 2 != 0:
         raise Error(String(n) + " must be even")
-
 
 def parse_kv_format(text: String, name: String) raises -> String:
     var parts = List[String]()
@@ -336,7 +305,6 @@ def parse_kv_format(text: String, name: String) raises -> String:
     out += "}"
     return out
 
-
 struct _PromptState(Copyable, Deinitable):
     var answers: List[String]
     var cursor: Int
@@ -349,7 +317,6 @@ struct _PromptState(Copyable, Deinitable):
         self.errors = List[String]()
         self.secret_count = 0
 
-
 def _rec_prompt_line(
     mut st: _PromptState, prompt: String
 ) raises -> Optional[String]:
@@ -359,23 +326,19 @@ def _rec_prompt_line(
     st.cursor += 1
     return Optional[String](ans)
 
-
 def _rec_prompt_secret(
     mut st: _PromptState, prompt: String
 ) raises -> Optional[String]:
     st.secret_count += 1
     return _rec_prompt_line(st, prompt)
 
-
 def _rec_report_error(mut st: _PromptState, msg: String):
     st.errors.append(msg)
-
 
 @fieldwise_init
 struct Auth(Copyable, Defaultable, Deinitable):
     var token: Optional[String]
     var refresh: Opt[Bool, requires="token"]
-
 
 @fieldwise_init
 struct Wizard(ClicCommand, Copyable, Defaultable, Deinitable):
@@ -396,7 +359,6 @@ struct Wizard(ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> Command:
         return Command(name="wiz", interactive=True)
 
-
 def test_custom_format_prompter_live_validator_tuples_and_direct_validate() raises:
     var tmp = _make_temp_dir("wiz")
     try:
@@ -404,8 +366,6 @@ def test_custom_format_prompter_live_validator_tuples_and_direct_validate() rais
         makedirs(cfg_dir, exist_ok=True)
         (cfg_dir / "base.kv").write_text("root = data\n")
 
-        # 1. Custom Prompter + custom FormatSpec + live re-prompting on BOTH
-        #    declarative bounds (`99`) AND Mojo `validate=must_be_even` (`5` -> `4`)!
         var ans: List[String] = ["99", "5", "4", "4242"]
         var state = ArcPointer(_PromptState(ans^))
         var prompter = PrompterSpec.with_state(
@@ -451,7 +411,6 @@ def test_custom_format_prompter_live_validator_tuples_and_direct_validate() rais
         assert_true("5 must be even" in state[].errors[1])
         assert_equal(state[].secret_count, 1)
 
-        # 2. Direct Mojo instantiation + `clic.validate()` passes when valid.
         var good_routes = Map[Route]()
         good_routes.set("web", Route(target=String("127.0.0.1:80"), tls=False))
         var good_backups = Seq[Route]()
@@ -474,7 +433,6 @@ def test_custom_format_prompter_live_validator_tuples_and_direct_validate() rais
         )
         clic.validate(valid)
 
-        # 3. Direct instantiation with multiple violations runs declarative + custom Mojo validator & redacts secret.
         var bad_routes = Map[Route]()
         bad_routes.set("web", Route(target=String(""), tls=False))
         var invalid = Wizard(
@@ -506,7 +464,6 @@ def test_custom_format_prompter_live_validator_tuples_and_direct_validate() rais
         assert_true("value must not be empty" in err.message)
         assert_true("did you mean `fast`" in err.message)
 
-        # `clic.validate()` raises typed `ClicError` preserving kind, exit_code, and issues.
         var threw = False
         try:
             clic.validate(invalid)
@@ -519,16 +476,9 @@ def test_custom_format_prompter_live_validator_tuples_and_direct_validate() rais
     finally:
         _cleanup(tmp)
 
-
-# ---------------------------------------------------------------------------
-# 4. Algebraic `ValueEnum` (unit, newtype, struct payloads) & 5-variant `Subcommand`
-# ---------------------------------------------------------------------------
-
-
 @fieldwise_init
 struct Local(Copyable, Defaultable, Deinitable):
     pass
-
 
 @fieldwise_init
 struct Remote(ClicVariant, Copyable, Defaultable, Deinitable):
@@ -538,12 +488,10 @@ struct Remote(ClicVariant, Copyable, Defaultable, Deinitable):
     def clic_variant() -> VariantInfo:
         return VariantInfo(newtype=True)
 
-
 @fieldwise_init
 struct Ssh(Copyable, Defaultable, Deinitable):
     var host: Opt[String, non_empty=True]
     var port: Opt[UInt16, min=1, max=65535, default=UInt16(22)]
-
 
 @fieldwise_init
 struct Deploy(ClicCommand, Copyable, Defaultable, Deinitable):
@@ -556,31 +504,25 @@ struct Deploy(ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> Command:
         return Command(name="deploy")
 
-
 @fieldwise_init
 struct Sub1(Copyable, Defaultable, Deinitable):
     pass
-
 
 @fieldwise_init
 struct Sub2(Copyable, Defaultable, Deinitable):
     pass
 
-
 @fieldwise_init
 struct Sub3(Copyable, Defaultable, Deinitable):
     pass
-
 
 @fieldwise_init
 struct Sub4(Copyable, Defaultable, Deinitable):
     pass
 
-
 @fieldwise_init
 struct Sub5(Copyable, Defaultable, Deinitable):
     var tag: Opt[String, default="fifth"]
-
 
 @fieldwise_init
 struct ManySubs(ClicCommand, Copyable, Defaultable, Deinitable):
@@ -590,18 +532,15 @@ struct ManySubs(ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> Command:
         return Command(name="many")
 
-
 def test_value_enums_and_unbounded_subcommands() raises:
     var tmp = _make_temp_dir("enums")
     try:
-        # Unit variant
         var u_args: List[String] = ["--target", "local"]
         var u_out = clic.parse_from[Deploy](u_args)
         assert_true(u_out.is_run())
         assert_true(u_out.value().target.value.is_a[Local]())
         assert_equal(u_out.value().target.value.active_name(), "local")
 
-        # Newtype variant via inline table
         var r_args: List[String] = [
             "--target",
             '{ remote = "https://api.example.com" }',
@@ -614,7 +553,6 @@ def test_value_enums_and_unbounded_subcommands() raises:
             "https://api.example.com",
         )
 
-        # Struct variant via TOML config file
         (tmp / "deploy.toml").write_text(
             '[target.ssh]\nhost = "prod.internal"\nport = 2222\n'
         )
@@ -626,7 +564,6 @@ def test_value_enums_and_unbounded_subcommands() raises:
         assert_equal(ssh.host.value, "prod.internal")
         assert_equal(ssh.port.value, UInt16(2222))
 
-        # Direct `clic.validate` recurses into struct variant payload constraints.
         var ok_deploy = Deploy(
             target=ValueEnum[Local, Remote, Ssh].of(
                 Ssh(host=String("ok"), port=UInt16(22))
@@ -644,7 +581,6 @@ def test_value_enums_and_unbounded_subcommands() raises:
         assert_true("value must not be empty" in enum_err.value().message)
         assert_true("at least 1" in enum_err.value().message)
 
-        # Variadic `Subcommand` handles 5+ variants with no fixed cap.
         var m_args: List[String] = ["sub5", "--tag", "five"]
         var m_out = clic.parse_from[ManySubs](m_args)
         assert_true(m_out.is_run())
@@ -652,12 +588,6 @@ def test_value_enums_and_unbounded_subcommands() raises:
         assert_equal(m_out.value().cmd.get[Sub5]().tag.value, "five")
     finally:
         _cleanup(tmp)
-
-
-# ---------------------------------------------------------------------------
-# 5. `ordered()` helper & exit code helpers
-# ---------------------------------------------------------------------------
-
 
 def test_ordered_and_exit_helpers() raises:
     assert_equal(exit_exited(-5), 255)
@@ -704,12 +634,6 @@ def test_ordered_and_exit_helpers() raises:
         dup_msg = String(e)
     assert_true("in the order twice" in dup_msg)
 
-
-# ---------------------------------------------------------------------------
-# 6. Nested subcommands, YAML config, custom subcommand name, collision check
-# ---------------------------------------------------------------------------
-
-
 @fieldwise_init
 struct Migrate(ClicSubcommand, Copyable, Defaultable, Deinitable):
     var dry_run: Bool
@@ -721,11 +645,9 @@ struct Migrate(ClicSubcommand, Copyable, Defaultable, Deinitable):
             name="run-migration", about="Run database migration."
         )
 
-
 @fieldwise_init
 struct Db(Copyable, Defaultable, Deinitable):
     var action: Subcommand[Migrate]
-
 
 @fieldwise_init
 struct DbCli(ClicCommand, Copyable, Defaultable, Deinitable):
@@ -735,7 +657,6 @@ struct DbCli(ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> Command:
         return Command(name="dbctl", version="1.0.0")
 
-
 @fieldwise_init
 struct BadCli(ClicCommand, Copyable, Defaultable, Deinitable):
     var config: Opt[String, default="x"]
@@ -743,7 +664,6 @@ struct BadCli(ClicCommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_command() -> Command:
         return Command(name="bad")
-
 
 def test_nested_subcommands_yaml_and_schema_collision_checks() raises:
     var tmp = _make_temp_dir("yaml")
@@ -776,19 +696,12 @@ def test_nested_subcommands_yaml_and_schema_collision_checks() raises:
         )
         clic.validate(direct)
 
-        # Colliding built-in flag returns structured `ClicError` (`usage`).
         var bad_out = clic.parse_from[BadCli](List[String]())
         assert_true(bad_out.is_err())
         assert_equal(bad_out.err.kind, "usage")
         assert_true("collides with built-in `--config`" in bad_out.err.message)
     finally:
         _cleanup(tmp)
-
-
-# ---------------------------------------------------------------------------
-# 7. Process entrypoints `clic.parse` / `clic.parse_details` & `mojo/README.md`
-# ---------------------------------------------------------------------------
-
 
 def test_process_entrypoint_and_readme_example() raises:
     var tmp = _make_temp_dir("proc")
@@ -854,7 +767,6 @@ def test_process_entrypoint_and_readme_example() raises:
         assert_true(not no_cwd.startswith("0:"))
         assert_true("could not find `libclic_ffi`" in no_cwd)
 
-        # Execute both examples directly from `mojo/README.md`.
         var readme = OsPath("mojo/README.md").read_text()
         var marker = String("```mojo\n")
         var start_idx = readme.find(marker)
@@ -874,7 +786,6 @@ def test_process_entrypoint_and_readme_example() raises:
         )
         assert_equal(ex_out, 'debug "<redacted>" 9000 safe')
 
-        # Second example (`Job` with payload `ValueEnum`, `Tup`, and `validate`).
         var after_first = String(rest[byte = end_idx + 4 :])
         var start2 = after_first.find(marker)
         assert_true(start2 >= 0)
@@ -901,12 +812,6 @@ def test_process_entrypoint_and_readme_example() raises:
     finally:
         _cleanup(tmp)
 
-
-# ---------------------------------------------------------------------------
-# 8. Source controls (`no_cli`/`no_config`/`no_env` + opt-ins) & remaps
-# ---------------------------------------------------------------------------
-
-
 @fieldwise_init
 struct NoCfgCmd(Copyable, Deinitable, Defaultable, ClicCommand):
     var config: Opt[String, short="c", default="ok"]
@@ -915,17 +820,14 @@ struct NoCfgCmd(Copyable, Deinitable, Defaultable, ClicCommand):
     def clic_command() -> Command:
         return Command(name="nocfg", no_config=True)
 
-
 @fieldwise_init
 struct RemapFwd(Copyable, Deinitable, Defaultable):
     var listen: Opt[String, default="0.0.0.0:0"]
     var to: Opt[String, default="127.0.0.1:80"]
 
-
 @fieldwise_init
 struct RemapOther(Copyable, Deinitable, Defaultable):
     var host: Opt[String, default="localhost"]
-
 
 @fieldwise_init
 struct RemapProxy(Copyable, Deinitable, Defaultable, ClicCommand):
@@ -942,11 +844,9 @@ struct RemapProxy(Copyable, Deinitable, Defaultable, ClicCommand):
         remaps.append(Remap("forwards.{1}.{2}", "other.{2}.{1}"))
         return Command(name="proxy", remaps=remaps)
 
-
 @fieldwise_init
 struct BadRemapOther(Copyable, Deinitable, Defaultable):
     var to: Opt[String, default=""]
-
 
 @fieldwise_init
 struct BadRemapProxy(Copyable, Deinitable, Defaultable, ClicCommand):
@@ -959,7 +859,6 @@ struct BadRemapProxy(Copyable, Deinitable, Defaultable, ClicCommand):
         remaps.append(Remap("forwards.{1}.{2}", "other.{2}.{1}"))
         return Command(name="badproxy", remaps=remaps)
 
-
 @fieldwise_init
 struct RedactedMojoApp(Copyable, Deinitable, Defaultable, ClicCommand):
     var verbosity: Verbosity
@@ -970,7 +869,6 @@ struct RedactedMojoApp(Copyable, Deinitable, Defaultable, ClicCommand):
     def clic_command() -> Command:
         return Command(name="secmojo", redacted=String("__MASK__"))
 
-
 @fieldwise_init
 struct BadRedactedMojoApp(Copyable, Deinitable, Defaultable, ClicCommand):
     var name: Opt[String, default="ok"]
@@ -979,16 +877,12 @@ struct BadRedactedMojoApp(Copyable, Deinitable, Defaultable, ClicCommand):
     def clic_command() -> Command:
         return Command(name="badred", redacted=String(""))
 
-
 def test_source_controls_and_remaps() raises:
-    # 1. Global `no_config` without opt-ins frees `-c`/`--config`.
     var args1: List[String] = ["-c", "mine"]
     var out1 = clic.parse_from[NoCfgCmd](args1)
     assert_true(out1.is_run())
     assert_equal(out1.value().config.value, "mine")
 
-    # 2. Concrete exclusive leaf remap + dynamic `{1}.{2}` => `other.{2}.{1}`
-    #    merged into existing static `other` namespace.
     var args2: List[String] = [
         "-t",
         "10.0.0.1:80",
@@ -1005,27 +899,22 @@ def test_source_controls_and_remaps() raises:
     )
     assert_equal(out2.value().other.host.value, "edge")
 
-    # Exclusive canonical CLI path rejected with hint to `--to`.
     var bad_excl: List[String] = ["--forwards.web.to", "nope"]
     var out_excl = clic.parse_from[RemapProxy](bad_excl)
     assert_true(out_excl.is_err())
     assert_equal(out_excl.err.kind, "usage")
     assert_true("--to" in out_excl.err.message)
 
-    # Combined `no_cli=True, no_config=True` rejects CLI flag.
     var bad_cli: List[String] = ["--env-only-opt", "nope"]
     var out_cli = clic.parse_from[RemapProxy](bad_cli)
     assert_true(out_cli.is_err())
     assert_equal(out_cli.err.kind, "usage")
 
-    # Collision against existing static namespace fails schema validation.
     var out_col = clic.parse_from[BadRemapProxy](List[String]())
     assert_true(out_col.is_err())
     assert_equal(out_col.err.kind, "usage")
     assert_true("other.to" in out_col.err.message)
 
-    # Dotted value on plain `--flag=val.with.dot` and `--print-config json`
-    # expanding a defaulted nested struct as a table (never `"default"`).
     var args_dot: List[String] = ["--to=10.0.0.1:80"]
     var out_dot = clic.parse_from[RemapProxy](args_dot)
     assert_true(out_dot.is_run())
@@ -1039,8 +928,6 @@ def test_source_controls_and_remaps() raises:
     assert_true(': "default"' not in out_print.stdout)
     assert_true('"host": "localhost"' in out_print.stdout)
 
-    # Configurable `redacted` marker, omitting `verbose` and `no_config` from
-    # `--print-config`, placeholder rejection on reload vs env override.
     var sec_tmp = _make_temp_dir("mojo-sec-rt")
     try:
         var sec_env = Dict[String, String]()
@@ -1082,7 +969,6 @@ def test_source_controls_and_remaps() raises:
     assert_equal(bad_red.err.kind, "usage")
     assert_true("redacted" in bad_red.err.message)
 
-
 def test_kebab_case_matches_shared_corpus() raises:
     var corpus = OsPath("tests/kebab_cases.tsv").read_text()
     var count = 0
@@ -1112,7 +998,6 @@ def test_kebab_case_matches_shared_corpus() raises:
     assert_equal(u_res.value().unset.value(), "café-日本語")
     assert_equal(u_res.value().token.value.expose(), "sëcret-🔑")
 
-
 struct RestrictedFlat(ClicSubcommand, Copyable, Defaultable, Deinitable):
     var hidden_from_cli: Opt[String, default = Optional[String]("init")]
     var exposed: Opt[String, cli=True, default = Optional[String]("ok")]
@@ -1124,7 +1009,6 @@ struct RestrictedFlat(ClicSubcommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_subcommand() -> SubcommandInfo:
         return SubcommandInfo(no_cli=True)
-
 
 struct ParityMojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
     var big: Opt[UInt64, default = Optional[UInt64](UInt64(18446744073709551615))]
@@ -1140,9 +1024,7 @@ struct ParityMojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> Command:
         return Command(name="mparity")
 
-
 def test_mojo_uint64_max_and_flattened_no_cli() raises:
-    # 1. `UInt64` above `i64::MAX` parses via CLI and default cleanly.
     var def_res = clic.parse_from[ParityMojoApp](List[String]())
     assert_true(def_res.is_run())
     assert_equal(def_res.value().big.value, UInt64(18446744073709551615))
@@ -1159,8 +1041,6 @@ def test_mojo_uint64_max_and_flattened_no_cli() raises:
     assert_equal(cli_res.value().big.value, UInt64(18446744073709551610))
     assert_equal(cli_res.value().inner.value.exposed.value, "yes")
 
-    # 2. Flattening a `no_cli=True` struct keeps non-opt-in fields off the CLI
-    #    and attaches a short usage hint on CLI usage errors.
     var bad_args = List[String]()
     bad_args.append("--hidden-from-cli")
     bad_args.append("nope")
@@ -1174,7 +1054,6 @@ def test_mojo_uint64_max_and_flattened_no_cli() raises:
     )
     assert_true("Usage:" not in String(bad_res.err))
 
-    # 3. Missing/unknown subcommands attach full help at that level; non-CLI errors stay silent.
     var svc_env = Dict[String, String]()
     svc_env["API_TOKEN"] = "tok"
     var help_args = List[String]()
@@ -1206,7 +1085,6 @@ def test_mojo_uint64_max_and_flattened_no_cli() raises:
     assert_equal(bad_port.err.kind, "validation")
     assert_true(not Bool(bad_port.err.help))
 
-
 struct NoNegNested(Copyable, Defaultable, Deinitable):
     var host: Opt[String, default = Optional[String]("localhost")]
     var tls: Bool
@@ -1214,7 +1092,6 @@ struct NoNegNested(Copyable, Defaultable, Deinitable):
     def __init__(out self):
         self.host = Opt[String, default = Optional[String]("localhost")]()
         self.tls = False
-
 
 struct NoNegMojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
     var proxy: Opt[Bool, no_negate=True]
@@ -1231,7 +1108,6 @@ struct NoNegMojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_command() -> Command:
         return Command(name="mnoneg")
-
 
 def test_mojo_no_negate_dotted_bool_and_inline_merge() raises:
     var args: List[String] = [
@@ -1260,7 +1136,6 @@ def test_mojo_no_negate_dotted_bool_and_inline_merge() raises:
     assert_true(bad_neg.is_err())
     assert_equal(bad_neg.err.kind, "usage")
 
-
 struct NeedSecretMojo(ClicCommand, Copyable, Defaultable, Deinitable):
     var token: Secret[String]
 
@@ -1271,10 +1146,8 @@ struct NeedSecretMojo(ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> Command:
         return Command(name="msecprompt", interactive=True)
 
-
 def _line_only_prompt(prompt: String) raises -> Optional[String]:
     return Optional[String]("should-not-be-called")
-
 
 def test_mojo_prompt_secret_fails_closed() raises:
     var opts = ParseOptions(
@@ -1285,7 +1158,6 @@ def test_mojo_prompt_secret_fails_closed() raises:
     assert_equal(res.err.kind, "io")
     assert_true("secret prompting is not supported" in res.err.message)
 
-
 struct FlatNoConfigMojo(ClicSubcommand, Copyable, Defaultable, Deinitable):
     var no_cfg_val: Opt[String, default = Optional[String]("ok")]
 
@@ -1295,7 +1167,6 @@ struct FlatNoConfigMojo(ClicSubcommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_subcommand() -> SubcommandInfo:
         return SubcommandInfo(no_config=True)
-
 
 struct Pr14MojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
     var ratio: Opt[Float64, default = Optional[Float64](1.5)]
@@ -1313,9 +1184,7 @@ struct Pr14MojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> Command:
         return Command(name="mpr14", interactive=True)
 
-
 def test_mojo_abi_v2_floats_no_config_and_prompting() raises:
-    # 1. Non-finite floats decode properly instead of turning into null.
     var pos_inf = Float64(1.0) / Float64(0.0)
     var inf_args: List[String] = ["--ratio=inf", "--port", "80"]
     var inf_res = clic.parse_from[Pr14MojoApp](inf_args)
@@ -1333,7 +1202,6 @@ def test_mojo_abi_v2_floats_no_config_and_prompting() raises:
     assert_true(nan_res.value().ratio.value != nan_res.value().ratio.value)
     assert_false(Bool(nan_res.value().bounded.value))
 
-    # Direct `check()` rejects `NaN` when `min_float=0.0` is set.
     var bad_nan = Pr14MojoApp()
     bad_nan.port = UInt16(80)
     bad_nan.bounded.value = Optional[Float64](Float64(0.0) / Float64(0.0))
@@ -1341,7 +1209,6 @@ def test_mojo_abi_v2_floats_no_config_and_prompting() raises:
     assert_true(Bool(nan_err))
     assert_equal(nan_err.value().kind, "validation")
 
-    # 2. Flattened `no_config=True` rejects config-file entries during materialization.
     var tmp = OsPath("/tmp/clic-mojo-pr14-nocfg")
     _cleanup(tmp)
     makedirs(tmp)
@@ -1355,14 +1222,12 @@ def test_mojo_abi_v2_floats_no_config_and_prompting() raises:
     finally:
         _cleanup(tmp)
 
-    # 3. Interactive prompt validation rejects `u16` overflow and negative values.
     var mocks: List[String] = ["70000", "-1", "443"]
     var prompted = clic.parse_from[Pr14MojoApp](
         List[String](), mock_prompts=mocks^
     )
     assert_true(prompted.is_run())
     assert_equal(prompted.value().port, UInt16(443))
-
 
 struct SpanSec(Copyable, Defaultable, Deinitable, Equatable):
     var secs: Int
@@ -1376,7 +1241,6 @@ struct SpanSec(Copyable, Defaultable, Deinitable, Equatable):
     def __eq__(self, other: Self) -> Bool:
         return self.secs == other.secs
 
-
 def _parse_span_sec(raw: String) raises -> SpanSec:
     if raw.endswith("s"):
         return SpanSec(Int(atol(String(raw[byte=0 : raw.byte_length() - 1]))))
@@ -1386,11 +1250,9 @@ def _parse_span_sec(raw: String) raises -> SpanSec:
         )
     raise Error("expected `<n>s` or `<n>m`, got `" + raw + "`")
 
-
 def _check_max_span(v: SpanSec) raises:
     if v.secs > 3600:
         raise Error("duration cannot exceed 1h")
-
 
 struct CustomParserMojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
     var timeout: Opt[
@@ -1426,23 +1288,19 @@ struct CustomParserMojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> Command:
         return Command(name="mpr21", interactive=True)
 
-
 def test_mojo_custom_leaf_parser() raises:
-    # 1. Custom leaf parsing via CLI + default fallback.
     var ok_args: List[String] = ["--timeout", "2m"]
     var ok_res = clic.parse_from[CustomParserMojoApp](ok_args)
     assert_true(ok_res.is_run())
     assert_equal(ok_res.value().timeout.value.secs, 120)
     assert_equal(ok_res.value().grace.value.secs, 30)
 
-    # 2. Invalid input produces a `deserialize` error with provenance.
     var bad_args: List[String] = ["--timeout", "10x"]
     var bad_res = clic.parse_from[CustomParserMojoApp](bad_args)
     assert_true(bad_res.is_err())
     assert_equal(bad_res.err.kind, "deserialize")
     assert_true("expected `<n>s` or `<n>m`" in bad_res.err.message)
 
-    # 3. Combined `parse` + `validate` runs in both `parse_from` and direct `check`.
     var over_args: List[String] = ["--timeout", "120m"]
     var over_res = clic.parse_from[CustomParserMojoApp](over_args)
     assert_true(over_res.is_err())
@@ -1456,7 +1314,6 @@ def test_mojo_custom_leaf_parser() raises:
     assert_equal(check_err.value().kind, "validation")
     assert_true("exceed 1h" in check_err.value().message)
 
-    # 4. Interactive re-prompting invokes the custom leaf parser.
     var mocks: List[String] = ["bad", "45s"]
     var prompted = clic.parse_from[CustomParserMojoApp](
         List[String](), mock_prompts=mocks^
@@ -1464,7 +1321,6 @@ def test_mojo_custom_leaf_parser() raises:
     assert_true(prompted.is_run())
     assert_equal(prompted.value().timeout.value.secs, 45)
     assert_equal(prompted.value().grace.value.secs, 30)
-
 
 struct Pr22Range(Copyable, Defaultable, Deinitable, clic.ClicValidate):
     var lo: clic.Opt[UInt16, default = Optional[UInt16](1)]
@@ -1478,7 +1334,6 @@ struct Pr22Range(Copyable, Defaultable, Deinitable, clic.ClicValidate):
         if self.lo.value > self.hi.value:
             raise Error("lo must be <= hi")
 
-
 struct Pr22Flat(Copyable, Defaultable, Deinitable, clic.ClicValidate):
     var min_w: clic.Opt[UInt16, default = Optional[UInt16](1)]
     var max_w: clic.Opt[UInt16, default = Optional[UInt16](4)]
@@ -1490,7 +1345,6 @@ struct Pr22Flat(Copyable, Defaultable, Deinitable, clic.ClicValidate):
     def validate(self) raises:
         if self.min_w.value > self.max_w.value:
             raise Error("min_w must be <= max_w")
-
 
 struct Pr22OldServe(
     Copyable, Defaultable, Deinitable, clic.ClicSubcommand, clic.ClicValidate
@@ -1508,11 +1362,9 @@ struct Pr22OldServe(
         if self.workers.value == 13:
             raise Error("unlucky worker count")
 
-
 struct Pr22Fast(Copyable, Defaultable, Deinitable):
     def __init__(out self):
         pass
-
 
 struct Pr22LegacyMode(
     Copyable, Defaultable, Deinitable, clic.ClicVariant, clic.ClicValidate
@@ -1531,7 +1383,6 @@ struct Pr22LegacyMode(
     def validate(self) raises:
         if self.value == 0:
             raise Error("legacy-mode value must be > 0")
-
 
 struct Pr22App(
     Copyable, Defaultable, Deinitable, clic.ClicCommand, clic.ClicValidate
@@ -1572,14 +1423,11 @@ struct Pr22App(
         if self.port.value == 9999 and self.cmd.is_a[Pr22OldServe]():
             raise Error("port 9999 forbidden with old-serve")
 
-
 def test_mojo_container_validators_deprecations_and_hidden_remaps() raises:
-    # 1. Clean defaults emit zero warnings.
     var clean = clic.parse_from[Pr22App](List[String]())
     assert_true(clean.is_run())
     assert_equal(len(clean.warnings), 0)
 
-    # 2. `--help` omits hidden remap and shows deprecation annotations.
     var help_args: List[String] = ["--help"]
     var help_out = clic.parse_from[Pr22App](help_args)
     assert_true(help_out.is_exit())
@@ -1587,7 +1435,6 @@ def test_mojo_container_validators_deprecations_and_hidden_remaps() raises:
     assert_true("deprecated: use --port" in help_out.stdout)
     assert_true("deprecated: use serve" in help_out.stdout)
 
-    # 3. Hidden deprecated remap + deprecated field/variant/subcommand emit `deprecated` warnings.
     var dep_args: List[String] = [
         "--legacy-port=4040",
         "--old-host=h",
@@ -1601,7 +1448,6 @@ def test_mojo_container_validators_deprecations_and_hidden_remaps() raises:
     for i in range(len(dep.warnings)):
         assert_equal(dep.warnings[i].kind, "deprecated")
 
-    # 4. Container validators run on root (with active subcommand), nested, flat, subcommand, and variant.
     var bad_args: List[String] = [
         "--range.lo=20",
         "--range.hi=5",
@@ -1626,7 +1472,6 @@ def test_mojo_container_validators_deprecations_and_hidden_remaps() raises:
     assert_true(bad_sub.is_err())
     assert_true("unlucky worker count" in bad_sub.err.message)
 
-    # 5. Direct `check` invokes all container validators cleanly.
     var direct = Pr22App()
     direct.port.value = 9999
     direct.range.lo.value = 9
@@ -1648,13 +1493,11 @@ def test_mojo_container_validators_deprecations_and_hidden_remaps() raises:
     assert_true("legacy-mode value must be > 0" in cerr.value().message)
     assert_true("unlucky worker count" in cerr.value().message)
 
-
 struct Pr23Serve(Copyable, Defaultable, Deinitable):
     var port: clic.Opt[UInt16, default = Optional[UInt16](8080)]
 
     def __init__(out self):
         self.port = clic.Opt[UInt16, default = Optional[UInt16](8080)]()
-
 
 struct Pr23App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
     var name: clic.Opt[String, default = Optional[String]("demo")]
@@ -1671,7 +1514,6 @@ struct Pr23App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_command() -> clic.Command:
         return clic.Command(name="mojopr23", interactive=True)
-
 
 def _pr23_structured_prompt(
     mut log: List[String], req: clic.PromptRequest
@@ -1698,17 +1540,13 @@ def _pr23_structured_prompt(
         return Optional[String]("pr23-serve")
     return Optional[String]("")
 
-
 def _pr23_kv_parse(text: String, name: String) raises -> String:
     return '{"name":"from-kv"}'
-
 
 def _pr23_kv_serialize(table_json: String) raises -> String:
     return "serialized=" + table_json + "\n"
 
-
 def test_mojo_structured_prompter_yaml_render_and_custom_format_serialize() raises:
-    # 1. Structured `PromptRequest` flows to `PrompterSpec.with_state(seen, prompt=...)`.
     var seen = ArcPointer(List[String]())
     var pspec = clic.PrompterSpec.with_state(
         seen,
@@ -1725,7 +1563,6 @@ def test_mojo_structured_prompter_yaml_render_and_custom_format_serialize() rais
     assert_equal(seen[][0], "token|API Token|secret|1|0")
     assert_equal(seen[][1], "|Command|choice|0|1")
 
-    # 2. Custom `FormatSpec` with `serialize_fn` works on `--print-config kv` and `--print-default-config=kv`.
     var kv_exts: List[String] = ["kv"]
     var kv_fmt = clic.FormatSpec(kv_exts^, _pr23_kv_parse, _pr23_kv_serialize)
     var ro_exts: List[String] = ["ro"]
@@ -1752,7 +1589,6 @@ def test_mojo_structured_prompter_yaml_render_and_custom_format_serialize() rais
     assert_true(ro_out.is_err())
     assert_true("does not support serialization" in ro_out.err.message)
 
-    # 3. YAML `--print-config` & `--print-default-config`.
     var y_args: List[String] = [
         "--name",
         "yes",
@@ -1774,7 +1610,6 @@ def test_mojo_structured_prompter_yaml_render_and_custom_format_serialize() rais
     assert_true(yd_out.is_exit())
     assert_true("# Default configuration template for mojopr23" in yd_out.stdout)
 
-
 struct Pr31Serve(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
     var port: clic.Opt[UInt16, short="p", default = Optional[UInt16](8080)]
 
@@ -1794,7 +1629,6 @@ struct Pr31Serve(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
             default=True,
         )
 
-
 struct Pr31Run(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
     var files: clic.Opt[clic.Seq[String], positional=True, default_empty=True]
     var extra: clic.Opt[
@@ -1813,7 +1647,6 @@ struct Pr31Run(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
     def clic_subcommand() -> clic.SubcommandInfo:
         return clic.SubcommandInfo(name="run")
 
-
 struct Pr31Exec(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
     var argv: clic.Opt[
         clic.Seq[String], positional=True, trailing=True, default_empty=True
@@ -1828,7 +1661,6 @@ struct Pr31Exec(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
     def clic_subcommand() -> clic.SubcommandInfo:
         return clic.SubcommandInfo(name="exec")
 
-
 struct Pr31External(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
     var args: clic.Opt[clic.Seq[String], default_empty=True]
 
@@ -1838,7 +1670,6 @@ struct Pr31External(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_subcommand() -> clic.SubcommandInfo:
         return clic.SubcommandInfo(name="external", external=True)
-
 
 struct Pr31App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
     var color_mode: clic.Opt[
@@ -1871,7 +1702,6 @@ struct Pr31App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_command() -> clic.Command:
         return clic.Command(name="mojopr31")
-
 
 def test_mojo_subcommand_aliases_default_external_and_cli_grammar_extensions() raises:
     var env = Dict[String, String]()
@@ -1929,7 +1759,6 @@ def test_mojo_subcommand_aliases_default_external_and_cli_grammar_extensions() r
     assert_equal(len(ext_sub.args.value), 3)
     assert_equal(ext_sub.args.value.items[0], "plugin-z")
 
-
 struct Pr32App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
     var host: clic.Opt[String, default="def-host"]
     var port: clic.Opt[UInt16, default=UInt16(8080)]
@@ -1959,7 +1788,6 @@ struct Pr32App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
             discover=clic.Discover(walk_up=True, local=True, stop_at=stops^),
             config_names=names^,
         )
-
 
 def test_mojo_config_layers_stdin_discovery_and_env_fallbacks() raises:
     var tmp = _make_temp_dir("pr32")
@@ -2019,7 +1847,6 @@ def test_mojo_config_layers_stdin_discovery_and_env_fallbacks() raises:
     finally:
         _cleanup(tmp)
 
-
 struct Pr33Tls(Copyable, Defaultable, Deinitable):
     var cert: clic.Maybe[String]
     var key: clic.Maybe[String]
@@ -2027,7 +1854,6 @@ struct Pr33Tls(Copyable, Defaultable, Deinitable):
     def __init__(out self):
         self.cert = clic.Maybe[String]()
         self.key = clic.Maybe[String]()
-
 
 struct Pr33App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
     var workers: clic.Opt[UInt16, gt=0, lt=64, default=UInt16(4)]
@@ -2066,7 +1892,6 @@ struct Pr33App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_command() -> clic.Command:
         return clic.Command(name="mojopr33")
-
 
 def test_mojo_constraints_len_gt_lt_unique_and_dotted_defaulted_relations() raises:
     var ok_args: List[String] = [
@@ -2117,7 +1942,6 @@ def test_mojo_constraints_len_gt_lt_unique_and_dotted_defaulted_relations() rais
     assert_true("conflicts with: --port, --tls.cert" in r_help.stdout)
     assert_true("unique" in r_help.stdout)
 
-
 struct Pr41Serve(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
     var port: clic.Opt[
         UInt16, short="p", value_name="PORT", default=UInt16(8080)
@@ -2151,7 +1975,6 @@ struct Pr41Serve(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
             after_help="Mojo serve after.",
         )
 
-
 struct Pr41Hidden(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
     var ok: Bool
 
@@ -2161,7 +1984,6 @@ struct Pr41Hidden(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_subcommand() -> clic.SubcommandInfo:
         return clic.SubcommandInfo(name="internal", hidden=True)
-
 
 struct Pr41App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
     var host: clic.Opt[
@@ -2194,7 +2016,6 @@ struct Pr41App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
             before_help="Mojo before.",
             after_help="Mojo after.",
         )
-
 
 def test_mojo_help_formatting_diff_config_scoped_default_and_schema() raises:
     var short_args: List[String] = ["-h"]
@@ -2248,11 +2069,9 @@ def test_mojo_help_formatting_diff_config_scoped_default_and_schema() raises:
     assert_false("COMPREPLY" in zsh.stdout)
     assert_true("_hosts" in zsh.stdout)
 
-
 struct Pr42None(Copyable, Defaultable, Deinitable):
     def __init__(out self):
         pass
-
 
 struct Pr42Basic(Copyable, Defaultable, Deinitable):
     var user: String
@@ -2268,7 +2087,6 @@ struct Pr42Basic(Copyable, Defaultable, Deinitable):
             prompt_label="Basic Pass",
             prompt_confirm=True,
         ]()
-
 
 struct Pr42App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
     var token: clic.Opt[
@@ -2298,13 +2116,11 @@ struct Pr42App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> clic.Command:
         return clic.Command(name="mojopr42", interactive=True)
 
-
 def test_mojo_secret_file_and_interactive_prompting_completeness() raises:
     var tok_path = "/tmp/clic_mojo_pr42_tok.txt"
     with open(tok_path, "w") as f:
         f.write("mojo-file-tok\n")
 
-    # 1. `--token-file` without `allow_cli`, env `*_FILE`, and direct+file conflict.
     var cli_args: List[String] = [
         "--token-file",
         tok_path,
@@ -2340,7 +2156,6 @@ def test_mojo_secret_file_and_interactive_prompting_completeness() raises:
     assert_true(conflict_res.is_err())
     assert_equal(conflict_res.err.kind, "usage")
 
-    # 2. Interactive prompting: confirm mismatch + retry, payload enum, tuple, defaulted prompt.
     var mocks: List[String] = [
         "bad1",
         "bad2",
@@ -2365,7 +2180,6 @@ def test_mojo_secret_file_and_interactive_prompting_completeness() raises:
     assert_equal(prompted.value().endpoint.values[1], UInt16(9000))
     assert_equal(prompted.value().port.value, UInt16(8080))
 
-    # 3. `"<redacted>"` round-trip re-prompting.
     var opts = clic.ParseOptions().with_config_str(
         "toml",
         'token = "<redacted>"\nauth = "pr42-none"\nendpoint = ["h", 443]\nport = 8081\n',
@@ -2378,26 +2192,17 @@ def test_mojo_secret_file_and_interactive_prompting_completeness() raises:
     assert_equal(rt.value().token.value.expose(), "reloaded-tok")
     assert_equal(rt.value().port.value, UInt16(8081))
 
-    # 4. Help advertises `--token-file` and `MOJOPR42_TOKEN_FILE`.
     var help_args: List[String] = ["--help"]
     var help_out = clic.parse_from[Pr42App](help_args)
     assert_true(help_out.is_exit())
     assert_true("--token-file <file>" in help_out.stdout)
     assert_true("MOJOPR42_TOKEN_FILE" in help_out.stdout)
 
-
-# ---------------------------------------------------------------------------
-# 22. Generic container reflection, 128-bit ints, std.pathlib.Path,
-#     wrapper ergonomics, non-Defaultable Outcome, and typed ClicError
-# ---------------------------------------------------------------------------
-
-
 struct NonDefaultVal(Copyable, Deinitable):
     var x: Int
 
     def __init__(out self, x: Int):
         self.x = x
-
 
 @fieldwise_init
 struct Pr44GenericApp(ClicCommand, Copyable, Defaultable, Deinitable):
@@ -2429,7 +2234,6 @@ struct Pr44GenericApp(ClicCommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_command() -> Command:
         return Command(name="mojopr44a")
-
 
 def test_mojo_generic_containers_128bit_paths_and_ergonomics() raises:
     var tmp = _make_temp_dir("pr44a")
@@ -2472,7 +2276,6 @@ def test_mojo_generic_containers_128bit_paths_and_ergonomics() raises:
             v.big_u128.value,
             UInt128(340282366920938463463374607431768211455),
         )
-        # `clic.Path` resolves relative to config dir; `std.pathlib.Path` stays literal.
         assert_equal(v.resolved.as_os_path(), nested / "data" / "in.txt")
         assert_equal(String(v.literal.value), "data/in.txt")
         assert_true(Bool(v.opt_route))
@@ -2490,7 +2293,6 @@ def test_mojo_generic_containers_128bit_paths_and_ergonomics() raises:
 
         clic.validate(v)
 
-        # `min_u128` bound above Int128.MAX rejects smaller value.
         var small_u128_args: List[String] = [
             "--config",
             String(cfg),
@@ -2501,7 +2303,6 @@ def test_mojo_generic_containers_128bit_paths_and_ergonomics() raises:
         assert_true(small_res.is_err())
         assert_equal(small_res.err.kind, "validation")
 
-        # `Outcome.unwrap()` raises typed `ClicError` preserving `kind`, `exit_code`, `issues`.
         var unwrap_caught = False
         try:
             var _ = small_res.unwrap()
@@ -2514,7 +2315,6 @@ def test_mojo_generic_containers_128bit_paths_and_ergonomics() raises:
             assert_true(String(ce.issues[0]).byte_length() > 0)
         assert_true(unwrap_caught)
 
-        # `Outcome[NonDefaultVal]` compiles and works without `Defaultable`.
         var nd_exit = clic.Outcome[NonDefaultVal].exit("hi", EXIT_OK)
         assert_true(nd_exit.is_exit())
         var nd_run = clic.Outcome[NonDefaultVal](
@@ -2522,7 +2322,6 @@ def test_mojo_generic_containers_128bit_paths_and_ergonomics() raises:
         )
         assert_equal(nd_run.value().x, 7)
 
-        # `Opt` conditional `Equatable`, `Comparable`, `Writable`, `Boolable`.
         var o1 = Opt[Int](5)
         var o2 = Opt[Int](10)
         assert_true(o1 == Opt[Int](5))
@@ -2531,7 +2330,6 @@ def test_mojo_generic_containers_128bit_paths_and_ergonomics() raises:
         assert_true(Bool(o1))
         assert_false(Bool(Opt[Int](0)))
 
-        # `Map`, `Seq`, `Maybe`, `Tup` ergonomics + `ordered()` on `Dict[String, V]`.
         var m = Map[Int]()
         m["a"] = 1
         m["b"] = 2
@@ -2565,7 +2363,6 @@ def test_mojo_generic_containers_128bit_paths_and_ergonomics() raises:
         assert_equal(ordered_ports[0], UInt16(443))
         assert_equal(ordered_ports[1], UInt16(80))
 
-        # `ordered` raises typed `ClicError` on ambiguity.
         var ord_caught = False
         try:
             var _ = clic.ordered(v.ports.value, None)
@@ -2576,13 +2373,6 @@ def test_mojo_generic_containers_128bit_paths_and_ergonomics() raises:
         assert_true(ord_caught)
     finally:
         _cleanup(tmp)
-
-
-# ---------------------------------------------------------------------------
-# 23. Safe ArcPointer hooks, schema fixes, Written.resolve, json.mojo
-#     hardening, and executable-relative binary resolution
-# ---------------------------------------------------------------------------
-
 
 struct _Pr44Prompter(clic.Prompter):
     var answers: List[Optional[String]]
@@ -2615,7 +2405,6 @@ struct _Pr44Prompter(clic.Prompter):
     def report_error(mut self, message: String):
         self.seen_errors.append(message)
 
-
 struct _Pr44CountingFmt(clic.ConfigFormat):
     var parse_calls: Int
     var ser_calls: Int
@@ -2639,11 +2428,9 @@ struct _Pr44CountingFmt(clic.ConfigFormat):
         self.ser_calls += 1
         return "fmt-out=" + table_json + "\n"
 
-
 def _not_thirteen(p: UInt16) raises:
     if p == UInt16(13):
         raise Error("port 13 is unlucky")
-
 
 @fieldwise_init
 struct Pr44PortVariant(ClicVariant, Copyable, Defaultable, Deinitable):
@@ -2653,11 +2440,9 @@ struct Pr44PortVariant(ClicVariant, Copyable, Defaultable, Deinitable):
     def clic_variant() -> VariantInfo:
         return VariantInfo(name="port", newtype=True)
 
-
 @fieldwise_init
 struct Pr44OffVariant(Copyable, Defaultable, Deinitable):
     pass
-
 
 @fieldwise_init
 struct Pr44InnerNoCli(ClicSubcommand, Copyable, Defaultable, Deinitable):
@@ -2666,7 +2451,6 @@ struct Pr44InnerNoCli(ClicSubcommand, Copyable, Defaultable, Deinitable):
     @staticmethod
     def clic_subcommand() -> SubcommandInfo:
         return SubcommandInfo(no_cli=True)
-
 
 @fieldwise_init
 struct Pr44OuterNoCli(ClicSubcommand, Copyable, Defaultable, Deinitable):
@@ -2677,11 +2461,9 @@ struct Pr44OuterNoCli(ClicSubcommand, Copyable, Defaultable, Deinitable):
     def clic_subcommand() -> SubcommandInfo:
         return SubcommandInfo(no_cli=True)
 
-
 @fieldwise_init
 struct Pr44NestedWithPack(Copyable, Defaultable, Deinitable):
     var level: Opt[Verbosity, default = Optional[Verbosity](Verbosity(LogLevel.WARN))]
-
 
 @fieldwise_init
 struct Pr44FixApp(ClicCommand, Copyable, Defaultable, Deinitable):
@@ -2706,17 +2488,14 @@ struct Pr44FixApp(ClicCommand, Copyable, Defaultable, Deinitable):
     def clic_command() -> Command:
         return Command(name="mojopr44b", interactive=True)
 
-
 def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
     from clic.json import parse_json
 
-    # 1. `Written.resolve()` preserves absolute paths without prepending `folder`.
     var abs_w = Written(String("/var/data/file.txt"), Optional[String]("/etc/app"))
     assert_equal(abs_w.resolve(), "/var/data/file.txt")
     var rel_w = Written(String("sub/file.txt"), Optional[String]("/etc/app"))
     assert_equal(rel_w.resolve(), "/etc/app/sub/file.txt")
 
-    # 2. `json.mojo` UTF-16 surrogates, negative 128-bit ints, and non-finite float to_json.
     var emoji_doc = parse_json('"\\uD83D\\uDE00"')
     assert_equal(emoji_doc.as_string(emoji_doc.root), "😀")
 
@@ -2740,31 +2519,21 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
     var pos_u128 = parse_json("340282366920938463463374607431768211455")
     assert_equal(pos_u128.as_uint128(pos_u128.root), UInt128.MAX)
 
-    # 3. Schema fixes:
-    #    - `Opt[Secret[String], choices=...]` preserves `Secret` (rejects CLI, redacts)
-    #    - `Opt[Optional[String], choices=...]` stays optional
-    #    - `Opt[Verbosity, default=INFO]` auto-flattens with INFO default
-    #    - `ValueEnum` newtype with `Opt` preserves newtype syntax + constraints + validator
-    #    - Nested `Flatten[OuterNoCli]` -> `Flatten[InnerNoCli]` compiles with no duplicate keys
     var env = Dict[String, String]()
     env["MOJOPR44B_ENV_SECRET"] = "prod"
 
-    # Secret choice cannot be passed via CLI without `allow_cli`.
     var cli_sec_args: List[String] = ["--env-secret", "prod"]
     var cli_sec_res = clic.parse_from[Pr44FixApp](cli_sec_args)
     assert_true(cli_sec_res.is_err())
     assert_equal(cli_sec_res.err.kind, "operation")
     assert_true("secret" in cli_sec_res.err.message)
 
-    # `--print-config` redacts `Opt[Secret[String], choices=...]`.
     var pc_args: List[String] = ["--print-config"]
     var pc_res = clic.parse_from[Pr44FixApp](pc_args, env)
     assert_true(pc_res.is_exit())
     assert_true("<redacted>" in pc_res.stdout)
     assert_false('"prod"' in pc_res.stdout)
 
-    # Valid run with newtype `--target.port 8443`, nested `--nested-pack.level debug`,
-    # nested Flatten, and Opt[Verbosity].
     var ok_args: List[String] = [
         "--target.port",
         "8443",
@@ -2791,7 +2560,6 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
     )
     clic.validate(ok_res.value())
 
-    # Newtype `Opt` constraint (`min=1`) and custom validator (`!= 13`) run on parse & validate.
     var bad_nt_min_args: List[String] = ["--target.port", "0"]
     var bad_nt_min = clic.parse_from[Pr44FixApp](bad_nt_min_args, env)
     assert_true(bad_nt_min.is_err())
@@ -2808,12 +2576,10 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
     assert_true(Bool(direct_chk))
     assert_true("unlucky" in direct_chk.value().message)
 
-    # Nested `no_cli` inside nested `Flatten` rejects `--secret-flag`.
     var bad_flat_args: List[String] = ["--secret-flag", "nope"]
     var bad_flat = clic.parse_from[Pr44FixApp](bad_flat_args, env)
     assert_true(bad_flat.is_err())
 
-    # 4. `ParseOptions.with_help_width` wraps help narrower than wide width.
     var h_args: List[String] = ["--help"]
     var narrow = clic.parse_from[Pr44FixApp](
         h_args, options=ParseOptions().with_help_width(45)
@@ -2826,8 +2592,6 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
         len(narrow.stdout.split("\n")) > len(wide.stdout.split("\n"))
     )
 
-    # 5. Lifetime-safe `Prompter` trait & `ConfigFormat` trait via `ArcPointer` +
-    #    `mock_prompts` with `None` (EOF) overriding an existing `prompter`.
     var p_ans: List[Optional[String]] = [
         Optional[String]("bad-choice"),
         Optional[String]("staging"),
@@ -2852,7 +2616,6 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
         assert_equal(len(p_impl[].seen_paths), 2)
         assert_equal(len(p_impl[].seen_errors), 1)
 
-        # `mock_prompts=[None]` mocks EOF and overrides `prompter` on `options`.
         var eof_mocks: List[Optional[String]] = [None]
         var eof_res = clic.parse_from[Pr44FixApp](
             List[String](), options=trait_opts, mock_prompts=eof_mocks^
@@ -2860,7 +2623,6 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
         assert_true(eof_res.is_err())
         assert_equal(eof_res.err.kind, "cancelled")
 
-        # 6. Executable-relative `libclic_ffi` resolution for standalone `mojo build` binary.
         var dist_bin_dir = tmp / "dist" / "bin"
         var dist_lib_dir = tmp / "dist" / "lib"
         makedirs(dist_bin_dir, exist_ok=True)
@@ -2897,7 +2659,6 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
         )
         assert_equal(rel_out, "42")
 
-        # 7. Compile-time schema guards reject invalid patterns loudly.
         var bad_snippets: List[String] = [
             "import clic\nfrom clic import Opt\n@fieldwise_init\nstruct B(Copyable, Defaultable, Deinitable):\n    var x: Opt[Int, cli_only=True, config_only=True]\ndef main():\n    var _ = clic.parse_from[B](List[String]())\n",
             "import clic\nfrom clic import Opt\n@fieldwise_init\nstruct B(Copyable, Defaultable, Deinitable):\n    var x: Opt[Int, choices='a,b']\ndef main():\n    var _ = clic.parse_from[B](List[String]())\n",
@@ -2915,7 +2676,6 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
             assert_true(check_rc != "0")
     finally:
         _cleanup(tmp)
-
 
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()

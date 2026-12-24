@@ -86,7 +86,7 @@ unsafe extern "C" fn hostile_callback(
 fn ffi_arena_eviction_and_mutated_request_fuzz_stress() {
     const CANARY: &str = "FFI_SECRET_CANARY_424242";
 
-    // 1. Warm up allocator + schema cache with 200 distinct valid + rejected schemas.
+    // Warm up allocator and schema cache before recording baseline RSS.
     for i in 0..200usize {
         let valid = CString::new(format!(
             r#"{{"schema":{{"name":"warm-{i}","fields":[{{"name":"port","type":{{"kind":"int","bits":"u16"}},"has_default":true,"default_value":{}}},{{"name":"token","type":{{"kind":"secret","inner":{{"kind":"string"}}}},"has_default":false}}]}},"args":["--port","8080"],"env":[["WARM_{i}_TOKEN","{CANARY}"]]}}"#,
@@ -111,8 +111,6 @@ fn ffi_arena_eviction_and_mutated_request_fuzz_stress() {
     #[cfg(target_os = "linux")]
     let rss_before = resident_kib();
 
-    // 2. Churn 2,000 distinct valid schemas + 2,000 distinct rejected schemas.
-    //    Unbounded `Box::leak` would retain ~37+ MiB here; bounded `SchemaArena` stays flat.
     for i in 0..2_000usize {
         let valid = CString::new(format!(
             r#"{{"schema":{{"name":"churn-{i}","fields":[{{"name":"port","type":{{"kind":"int","bits":"u16"}},"has_default":true,"default_value":{}}},{{"name":"host","type":{{"kind":"string"}},"has_default":true,"default_value":"host-{i}"}},{{"name":"secret","type":{{"kind":"secret","inner":{{"kind":"string"}}}},"has_default":false}}]}},"args":["--print-config","json"],"env":[["CHURN_{i}_SECRET","{CANARY}"]]}}"#,
@@ -140,7 +138,6 @@ fn ffi_arena_eviction_and_mutated_request_fuzz_stress() {
         );
     }
 
-    // 3. 3,000 mutated JSON FFI requests + hostile host callbacks: zero panics, zero secret leaks.
     let mut rng = Rng::new(0xFF1_57EE_2026_0001);
     let seeds = [
         format!(
@@ -159,7 +156,6 @@ fn ffi_arena_eviction_and_mutated_request_fuzz_stress() {
         let payload = match i % 5 {
             0 => base.clone(),
             1 => {
-                // Truncate at a UTF-8 char boundary.
                 let chars: Vec<char> = base.chars().collect();
                 let cut = rng.range(chars.len().max(1));
                 chars[..cut].iter().collect()

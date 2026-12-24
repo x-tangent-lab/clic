@@ -172,7 +172,6 @@ fn ffi_runs_full_pipeline_packs_secrets_meta_renames_and_print_config() {
             "{warn_fmt}"
         );
 
-        // `--clic-print-config` exits cleanly with redacted secret.
         let print_req = format!(
             r#"{{
                 "schema": {SVC_SCHEMA},
@@ -189,7 +188,6 @@ fn ffi_runs_full_pipeline_packs_secrets_meta_renames_and_print_config() {
         assert!(stdout.contains("token = \"<redacted>\""), "{stdout}");
         assert!(!stdout.contains("top-secret"), "{stdout}");
 
-        // Secret passed via CLI is refused and does not leak in diagnostics.
         let bad_secret = format!(
             r#"{{
                 "schema": {SVC_SCHEMA},
@@ -236,7 +234,6 @@ fn ffi_supports_bare_overrides_mock_prompts_validate_and_raw_c_abi() {
         ]
     }"#;
 
-    // 1. Bare mode + mock prompt re-prompting on out-of-range value.
     let run_req = format!(
         r#"{{
             "schema": {bare_schema},
@@ -261,7 +258,6 @@ fn ffi_supports_bare_overrides_mock_prompts_validate_and_raw_c_abi() {
     assert_eq!(values["port"].node, Node::Scalar(Scalar::Int(8080)));
     assert_eq!(str_field(values, "unset"), "kept");
 
-    // 2. Direct `clic_validate` collects constraint and conflict errors.
     let val_req = format!(
         r#"{{
             "schema": {bare_schema},
@@ -286,7 +282,6 @@ fn ffi_supports_bare_overrides_mock_prompts_validate_and_raw_c_abi() {
         "{msg}"
     );
 
-    // 3. Valid direct payload passes `validate_json`.
     let ok_req = format!(
         r#"{{
             "schema": {bare_schema},
@@ -297,7 +292,6 @@ fn ffi_supports_bare_overrides_mock_prompts_validate_and_raw_c_abi() {
     assert_eq!(str_field(&ok_resp, "status"), "ok");
     assert_eq!(clic_abi_version(), ABI_VERSION);
 
-    // 4. Direct validation rejects invalid unit enum variants without leaking secrets.
     let enum_schema = r#"{
         "name": "e",
         "fields": [
@@ -317,7 +311,6 @@ fn ffi_supports_bare_overrides_mock_prompts_validate_and_raw_c_abi() {
     );
     assert!(!emsg.contains("\"schema\""), "raw FFI JSON leaked: {emsg}");
 
-    // 5. `use_process_env: true` reads directly from the host process environment.
     if let Ok(expected_path) = std::env::var("PATH") {
         let env_req = r#"{
             "schema": {
@@ -473,7 +466,6 @@ fn ffi_hooks_support_custom_format_custom_prompter_and_live_validators() {
     assert!(state.reported_errors[0].contains("at most 16"));
     assert!(state.reported_errors[1].contains("5 must be even"));
 
-    // Direct `clic_validate_with_hooks` also invokes the host validator callback.
     let val_req = format!(
         r#"{{ "schema": {schema}, "values": {{ "root": "/tmp", "workers": 7, "token": "ok" }} }}"#
     );
@@ -501,7 +493,6 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     )
     .unwrap();
 
-    // 1. Global `no_config` without opt-ins frees `-c` / `--config` for user fields.
     let free_cfg_schema = r#"{
         "name": "nocfg",
         "no_config": true,
@@ -518,7 +509,6 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     };
     assert_eq!(str_field(vals, "config"), "user-val");
 
-    // 2. Global `no_config` + `no_cli` with opt-ins & combined source mask object.
     let opt_schema = r#"{
         "name": "optapp",
         "no_cli": true,
@@ -537,7 +527,6 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     assert_eq!(str_field(&err_cfg, "kind"), "operation");
     assert!(str_field(&err_cfg, "message").contains("blocked"));
 
-    // 3. Remaps: concrete leaf + short + exclusive, and `{1}.{2}` => `other.{2}.{1}`.
     let remap_schema = r#"{
         "name": "proxy",
         "remaps": [
@@ -590,7 +579,6 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     };
     assert_eq!(str_field(api, "listen"), "0.0.0.0:9000");
 
-    // Exclusive canonical path rejected with hint to `--to`.
     let excl = parse_json(&run_json(&format!(
         r#"{{ "schema": {remap_schema}, "args": ["--forwards.web.to", "bad"], "env": [] }}"#
     )));
@@ -598,7 +586,6 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     assert_eq!(str_field(&excl, "kind"), "usage");
     assert!(str_field(&excl, "message").contains("--to"));
 
-    // Schema collision: leading dynamic wildcard `forwards.* => *` fails validation.
     let bad_remap = r#"{
         "name": "bad",
         "remaps": [{ "from": "forwards.*", "to": "*" }],
@@ -613,8 +600,6 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     assert_eq!(str_field(&bad_resp, "kind"), "usage");
     assert!(str_field(&bad_resp, "message").contains("dynamic"));
 
-    // 4. Dotted value on plain `--flag=val.with.dot`, quoted map key with escaped quote,
-    //    and `--print-config json` expanding defaulted nested struct as a table and round-tripping.
     let dot_ok = parse_json(&run_json(&format!(
         r#"{{ "schema": {remap_schema}, "args": ["--to=10.0.0.1:80", "--forwards.\"a\\\"b.c\".to=10.0.0.9:80"], "env": [] }}"#
     )));
@@ -655,7 +640,6 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     };
     assert_eq!(str_field(rt_other, "host"), "localhost");
 
-    // 5. Configurable `redacted` sentinel, omitting config-restricted fields from
     //    `--print-config`, placeholder rejection on load vs env override, and empty-marker rejection.
     let bad_redacted = parse_json(&run_json(
         r#"{
@@ -696,7 +680,6 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     let sec_path = dir.join("sec.json");
     fs::write(&sec_path, sec_json).unwrap();
 
-    // Reloading without env must reject both `token` and `raw_secret` placeholders.
     let sec_fail = parse_json(&run_json(&format!(
         r#"{{ "schema": {redacted_schema}, "args": ["-c", {:?}], "env": [] }}"#,
         sec_path.to_str().unwrap()
@@ -705,7 +688,6 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
     assert_eq!(str_field(&sec_fail, "kind"), "validation");
     assert!(str_field(&sec_fail, "message").contains("__MASK__"));
 
-    // Overriding via env succeeds, including a real secret literally equal to `"<redacted>"`.
     let sec_ok = parse_json(&run_json(&format!(
         r#"{{ "schema": {redacted_schema}, "args": ["-c", {:?}], "env": [["SECFFI_TOKEN", "<redacted>"], ["SECFFI_RAW", "fresh-raw"]] }}"#,
         sec_path.to_str().unwrap()
@@ -722,7 +704,6 @@ fn ffi_supports_source_controls_remaps_and_collision_validation() {
 
 #[test]
 fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
-    // 1. Repeatedly compiling rejected schemas must drop their arenas cleanly.
     for i in 0..120 {
         let bad = parse_json(&run_json(&format!(
             r#"{{
@@ -741,8 +722,6 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
         assert_eq!(str_field(&bad, "kind"), "usage");
     }
 
-    // 2. Compiling >64 distinct valid schemas exercises bounded cache eviction and
-    //    subsequent re-compilation of evicted schemas cleanly.
     for i in 0..100 {
         let ok = parse_json(&run_json(&format!(
             r#"{{
@@ -815,7 +794,6 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
     assert_eq!(str_field(&resp, "kind"), "validation");
     assert!(str_field(&resp, "message").contains("no response"), "{out}");
 
-    // 4. Custom pack defaults, per-field `default_no_cli`, and strict default type checks.
     let pack_def_resp = parse_json(&run_json(
         r#"{
             "schema": {
@@ -859,7 +837,6 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
         "{no_cli_err:?}"
     );
 
-    // Validation errors omit `help`; missing/unknown subcommands include full level help.
     assert!(!resp.contains_key("help"), "{resp:?}");
     let missing_sub = parse_json(&run_json(
         r#"{
@@ -899,8 +876,6 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
         assert!(!err.contains_key("help"), "{bad_def}: {err:?}");
     }
 
-    // 5. `no_negate`, dotted bools, inline table merge, inactive subcommand CLI rejection,
-    //    non-bool `"false"` conflicts, and nested-struct `remaps` rejection.
     let pr12_schema = r#"{
         "name": "pr12ffi",
         "fields": [
@@ -981,7 +956,6 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
 
 #[test]
 fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
-    // 1. ABI v3 version check & `ClicHooks.struct_size` guard.
     assert_eq!(ABI_VERSION, 3);
     assert_eq!(clic_abi_version(), 3);
 
@@ -1002,7 +976,6 @@ fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
         "{out}"
     );
 
-    // 2. Custom validator fails closed when no `validate_cb` hook is supplied.
     let val_schema = r#"{
         "name": "failclosed",
         "fields": [
@@ -1044,7 +1017,6 @@ fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
     assert_eq!(str_field(&no_hook_val, "status"), "error");
     assert_eq!(str_field(&no_hook_val, "kind"), "validation");
 
-    // 3. `clic_compile_schema` null / invalid schema handling + reuse across calls.
     let bad_schema_c = CString::new(r#"{"name": "bad", "fields": [{"name": "p", "type": {"kind": "int", "bits": "u16"}, "has_default": true, "default_value": 99999}]}"#).unwrap();
     let null_out_ptr = unsafe { clic_compile_schema(bad_schema_c.as_ptr(), std::ptr::null_mut()) };
     let null_out_str = unsafe { CStr::from_ptr(null_out_ptr) }
@@ -1064,7 +1036,6 @@ fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
     assert!(handle.is_null());
     assert_eq!(str_field(&parse_json(&bad_comp_str), "status"), "error");
 
-    // Null handle to compiled entrypoints returns an error cleanly; freeing null is a no-op.
     unsafe { clic_free_schema(std::ptr::null_mut()) };
     let empty_req = CString::new(r#"{"args":[],"env":[]}"#).unwrap();
     let null_run_ptr =
@@ -1086,8 +1057,6 @@ fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
     unsafe { clic_free(null_val_ptr) };
     assert_eq!(str_field(&parse_json(&null_val_str), "status"), "error");
 
-    // 4. Compiled schema covering non-finite floats, structured defaults (with secret redaction),
-    //    `default_no_config` on field and pack, and interactive prompting without custom validators.
     let dir = temp_dir("abi-v2");
     let cfg_path = dir.join("cfg.json");
     fs::write(
@@ -1164,7 +1133,6 @@ fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
     );
     assert!(!handle.is_null());
 
-    // 4a. Non-finite floats roundtrip cleanly as RFC 8259 JSON strings.
     let run1 = CString::new(
         r#"{
             "args": ["--nan-def=nan", "--inf-def=-inf", "--opt-f=inf"],
@@ -1187,7 +1155,6 @@ fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
     assert_eq!(str_field(vals, "inf_def"), "-Infinity");
     assert_eq!(str_field(vals, "opt_f"), "Infinity");
 
-    // 4b. `default_no_config` rejects config file entries on both field and pack.
     let run_cfg = CString::new(format!(
         r#"{{
             "args": ["-c", {:?}],
@@ -1209,7 +1176,6 @@ fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
     assert!(cfg_msg.contains("ephemeral"), "{cfg_msg}");
     assert!(cfg_msg.contains("verbosity"), "{cfg_msg}");
 
-    // 4c. `--print-default-config` and `--help` render structured FFI defaults and redact secrets.
     let print_def_req = CString::new(r#"{"args":["--print-default-config"],"env":[]}"#).unwrap();
     let pdef_ptr = unsafe { clic_run_compiled(handle, print_def_req.as_ptr(), std::ptr::null()) };
     let pdef_str = unsafe { CStr::from_ptr(pdef_ptr) }
@@ -1237,8 +1203,6 @@ fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
     assert!(help_out.contains("127.0.0.1"), "{help_out}");
     assert!(!help_out.contains("super-secret-default"), "{help_out}");
 
-    // 4d. `clic_validate_compiled` accepts non-finite floats on unbounded fields,
-    //     rejects `NaN` / `-Infinity` on bounded float fields.
     let ok_val = CString::new(
         r#"{
             "values": {
@@ -1291,7 +1255,6 @@ fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
 
     unsafe { clic_free_schema(handle) };
 
-    // 5. Interactive re-prompting on FFI fields WITHOUT custom validators (`u16` range, `Vec<Enum>`).
     let prompt_schema = CString::new(
         r#"{
             "name": "promptcheck",
@@ -1396,7 +1359,6 @@ fn ffi_abi_v3_custom_leaf_parser_hook() {
     unsafe { clic_free(cptr) };
     assert_eq!(str_field(&parse_json(&cstr), "status"), "ok", "{cstr}");
 
-    // 1. Missing `ClicHooks` or null `parse_cb` fails closed.
     let req_ok = CString::new(r#"{"args":["--timeout","30s"],"env":[]}"#).unwrap();
     let p_no_hooks = unsafe { clic_run_compiled(handle, req_ok.as_ptr(), std::ptr::null()) };
     let s_no_hooks = unsafe { CStr::from_ptr(p_no_hooks) }
@@ -1426,7 +1388,6 @@ fn ffi_abi_v3_custom_leaf_parser_hook() {
         "{s_null_cb}"
     );
 
-    // 2. Valid parse_cb converts custom leaves (including bracketed regex and lists).
     let hooks = ClicHooks {
         parse_cb: Some(parse_dur_cb),
         ..ClicHooks::new()
@@ -1450,7 +1411,6 @@ fn ffi_abi_v3_custom_leaf_parser_hook() {
     assert_eq!(vals["secret_dur"].node, Node::Scalar(Scalar::Int(60)));
     assert_eq!(str_field(vals, "pattern"), "[a-z]+");
 
-    // 3. Invalid secret custom value redacts BOTH raw input and callback error text.
     let req_sec_bad = CString::new(
         r#"{"args":["--timeout","10s"],"env":[["CUSTOMLEAF_SECRET_DUR","CANARY_FFI_SECRET"]]}"#,
     )
@@ -1469,7 +1429,6 @@ fn ffi_abi_v3_custom_leaf_parser_hook() {
         "secret leaked: {s_sec}"
     );
 
-    // 4. Interactive re-prompting invokes `parse_cb` and re-prompts on failure.
     let req_prompt = CString::new(r#"{"args":[],"env":[],"mock_prompts":["nope","45s"]}"#).unwrap();
     let p_pr = unsafe { clic_run_compiled(handle, req_prompt.as_ptr(), &hooks) };
     let s_pr = unsafe { CStr::from_ptr(p_pr) }.to_str().unwrap().to_owned();
@@ -1600,7 +1559,6 @@ fn ffi_container_validators_deprecations_and_hidden_remaps() {
         ..ClicHooks::new()
     };
 
-    // 1. `--help` omits hidden remap and shows `[deprecated: ...]` on deprecated fields and subcommands.
     let help_req = CString::new(r#"{"args":["--help"],"env":[]}"#).unwrap();
     let help_p = unsafe { clic_run_compiled(handle, help_req.as_ptr(), &hooks) };
     let help_s = unsafe { CStr::from_ptr(help_p) }
@@ -1614,7 +1572,6 @@ fn ffi_container_validators_deprecations_and_hidden_remaps() {
     assert!(help_out.contains("deprecated: use port"), "{help_out}");
     assert!(help_out.contains("deprecated: use serve"), "{help_out}");
 
-    // 2. Hidden deprecated remap + deprecated field/secret/variant/subcommand emit structured warnings.
     let dir = std::env::temp_dir().join(format!("clic_ffi_pr22_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1658,7 +1615,6 @@ fn ffi_container_validators_deprecations_and_hidden_remaps() {
         "missing old_secret deprecation warning: {s_ok}"
     );
 
-    // 3. Container validators run on root, nested struct, and subcommand in `clic_run_compiled`.
     let req_bad = CString::new(
         r#"{"args":["--port","9999","--range.lo","20","--range.hi","5","old-serve","--workers","13"],"env":[]}"#,
     )
@@ -1684,7 +1640,6 @@ fn ffi_container_validators_deprecations_and_hidden_remaps() {
         "{s_rbad}"
     );
 
-    // 4. Direct `clic_validate_compiled` also invokes root, nested struct, and subcommand validators.
     let val_req = CString::new(
         r#"{"values":{"port":9999,"range":{"lo":10,"hi":2},"old_serve":{"workers":13}},"subcommands":["old_serve"]}"#,
     )
@@ -1834,7 +1789,6 @@ fn ffi_structured_prompter_custom_serialize_and_yaml_render() {
         ..ClicHooks::default()
     };
 
-    // 1. Structured prompt metadata flows cleanly through `prompt_cb`.
     let req_prompt = CString::new(r#"{"args":[],"env":[],"custom_prompter":true}"#).unwrap();
     let p_run = unsafe { clic_run_compiled(handle, req_prompt.as_ptr(), &hooks) };
     let s_run = unsafe { CStr::from_ptr(p_run) }
@@ -1865,7 +1819,6 @@ fn ffi_structured_prompter_custom_serialize_and_yaml_render() {
         ("".into(), "Command".into(), "choice".into(), false, None)
     );
 
-    // 2. Custom format with `can_serialize: true` handles `--print-config kv` & `--print-default-config=kv`.
     let req_kv = CString::new(
         r#"{"args":["--mode","fast","--print-config","kv","serve"],"env":[["FFIPR23_TOKEN","FFI_SER_SECRET"]],"custom_formats":[{"id":"fmt0","extensions":["kv"],"can_serialize":true},{"id":"fmt1","extensions":["ro"]}]}"#,
     )
@@ -1880,7 +1833,6 @@ fn ffi_structured_prompter_custom_serialize_and_yaml_render() {
     assert!(kv_out.contains("token=<redacted>"), "{kv_out}");
     assert!(!kv_out.contains("FFI_SER_SECRET"), "{kv_out}");
 
-    // Read-only custom format fails cleanly with usage error.
     let req_ro = CString::new(
         r#"{"args":["--print-default-config=ro"],"env":[],"custom_formats":[{"id":"fmt1","extensions":["ro"]}]}"#,
     )
@@ -1890,7 +1842,6 @@ fn ffi_structured_prompter_custom_serialize_and_yaml_render() {
     unsafe { clic_free(p_ro) };
     assert!(s_ro.contains("does not support serialization"), "{s_ro}");
 
-    // 3. YAML `--print-config` & `--print-default-config` when `yaml` feature is enabled.
     #[cfg(feature = "yaml")]
     {
         let req_yaml = CString::new(
@@ -1960,7 +1911,6 @@ fn ffi_subcommand_aliases_default_external_and_cli_grammar_extensions() {
     unsafe { clic_free(cp) };
     assert!(!handle.is_null(), "{cs}");
 
-    // 1. Default subcommand + delimited env + repeated map flags + default_missing_value.
     let req1 = CString::new(
         r#"{"args":["--color-mode","-H","A=1","-H","B=2"],"env":[["FFIPR31_SERVE__PORT","7777"],["FFIPR31_TAGS","x,y"]]}"#,
     )
@@ -1977,7 +1927,6 @@ fn ffi_subcommand_aliases_default_external_and_cli_grammar_extensions() {
     assert!(s1.contains(r#""B":"2""#), "{s1}");
     assert!(s1.contains(r#""tags":["x","y"]"#), "{s1}");
 
-    // 2. Hidden alias + `last` positional + `trailing` positional + `external` catch-all.
     let req_alias = CString::new(r#"{"args":["legacy-s","-p","9001"],"env":[]}"#).unwrap();
     let p_a = unsafe { clic_run_compiled(handle, req_alias.as_ptr(), std::ptr::null()) };
     let s_a = unsafe { CStr::from_ptr(p_a) }.to_str().unwrap().to_owned();
@@ -2013,7 +1962,6 @@ fn ffi_subcommand_aliases_default_external_and_cli_grammar_extensions() {
         "{s_e}"
     );
 
-    // 3. Schema rejects duplicate subcommand alias at compile time.
     let bad_schema = CString::new(
         r#"{
             "name": "bad31",
@@ -2106,7 +2054,6 @@ fn ffi_config_layers_stdin_discovery_and_env_fallbacks() {
     assert!(s.contains(r#""layer":"from-extless""#), "{s}");
     assert!(s.contains(r#""token":"legacy-ok""#), "{s}");
 
-    // Higher-priority env var wins over fallback.
     let req2 = CString::new(format!(
         r#"{{"args":[],"env":[["FFI_NEW_TOK","primary"],["FFI_OLD_TOK","legacy"]],"cwd":"{}"}}"#,
         sub.display()
@@ -2117,7 +2064,6 @@ fn ffi_config_layers_stdin_discovery_and_env_fallbacks() {
     unsafe { clic_free(p2) };
     assert!(s2.contains(r#""token":"primary""#), "{s2}");
 
-    // Invalid `stop_at` without `walk_up` fails schema compilation.
     let bad_schema = CString::new(
         r#"{"name":"bad32","discover":{"local":true,"stop_at":[".git"]},"fields":[]}"#,
     )
@@ -2202,14 +2148,12 @@ fn ffi_constraints_unique_u128_and_dotted_defaulted_relations() {
     unsafe { clic_free(cp) };
     assert!(!handle.is_null(), "{cs}");
 
-    // Omitted defaulted `port` does not conflict with `--unix-socket`.
     let req_ok = CString::new(r#"{"args":["--unix-socket","/tmp/s"],"env":[]}"#).unwrap();
     let p_ok = unsafe { clic_run_compiled(handle, req_ok.as_ptr(), std::ptr::null()) };
     let s_ok = unsafe { CStr::from_ptr(p_ok) }.to_str().unwrap().to_owned();
     unsafe { clic_free(p_ok) };
     assert!(s_ok.contains(r#""status":"run""#), "{s_ok}");
 
-    // Violations: gt/lt, u128 min, unique, explicit defaulted `port` missing `tls.key`, dotted conflict.
     let req_bad = CString::new(
         r#"{"args":["--workers","0","--big","199999999999999999999999999999999999999","--tags","x","--tags","x","--port","9090","--unix-socket","/tmp/s","--tls.cert","c.pem"],"env":[]}"#,
     )
@@ -2233,7 +2177,6 @@ fn ffi_constraints_unique_u128_and_dotted_defaulted_relations() {
         "{s_bad}"
     );
 
-    // Direct `clic_validate_compiled` catches dotted conflict and `unique`, while ignoring defaulted `port`.
     let val_req = CString::new(
         r#"{"values":{"workers":4,"big":250000000000000000000000000000000000000,"tags":["a","a"],"port":8080,"unix_socket":"/tmp/s","tls":{"cert":"c.pem","key":null}},"subcommands":[]}"#,
     )
@@ -2323,7 +2266,6 @@ fn ffi_help_metadata_diff_config_scoped_defaults_schema_and_cli_only_positional(
         resp
     };
 
-    // Compact `-h` vs detailed `help` verb.
     let compact = run_args(r#"{"args":["-h"],"env":[]}"#);
     assert!(compact.contains("FFI before banner."), "{compact}");
     assert!(compact.contains("Network:"), "{compact}");
@@ -2339,7 +2281,6 @@ fn ffi_help_metadata_diff_config_scoped_defaults_schema_and_cli_only_positional(
     assert!(detailed.contains("Second host line."), "{detailed}");
     assert!(detailed.contains("FFI after footer."), "{detailed}");
 
-    // `--print-config` tolerates omitted required `cli_only` positional `input`, and `--print-config-diff` omits defaults.
     let pc = run_args(r#"{"args":["--print-config","serve","--port","9090"],"env":[]}"#);
     assert!(pc.contains(r#""status":"exit""#), "{pc}");
     assert!(pc.contains("port = 9090"), "{pc}");
@@ -2351,7 +2292,6 @@ fn ffi_help_metadata_diff_config_scoped_defaults_schema_and_cli_only_positional(
     assert!(diff.contains("9090"), "{diff}");
     assert!(!diff.contains("localhost"), "{diff}");
 
-    // Subcommand-scoped `--print-default-config` and `--print-schema`.
     let sub_def = run_args(r#"{"args":["serve","--print-default-config"],"env":[]}"#);
     assert!(sub_def.contains("[serve]"), "{sub_def}");
     assert!(!sub_def.contains("localhost"), "{sub_def}");
@@ -2422,7 +2362,6 @@ fn ffi_secret_file_redacted_reprompt_payload_enum_tuple_and_prompt_confirm() {
     unsafe { clic_free(cp) };
     assert!(!handle.is_null(), "{cs}");
 
-    // 1. CLI `--token-file` works without `allow_cli`; env conflict rejected.
     let cli_req = CString::new(format!(
         r#"{{"args":["--token-file","{}","--auth","none","--pair","[\"h\", 80]"],"env":[]}}"#,
         tok_file.display()
@@ -2458,8 +2397,6 @@ fn ffi_secret_file_redacted_reprompt_payload_enum_tuple_and_prompt_confirm() {
         "{conflict_resp}"
     );
 
-    // 2. Interactive prompting with `prompt_confirm` mismatch retry, struct variant enum with
-    //    live field constraint check, and tuple prompting.
     let prompt_req = CString::new(
         r#"{
             "args": [],
@@ -2480,7 +2417,6 @@ fn ffi_secret_file_redacted_reprompt_payload_enum_tuple_and_prompt_confirm() {
     assert!(p_resp.contains(r#""pass":"s3cr3t""#), "{p_resp}");
     assert!(p_resp.contains(r#""pair":["svc.local",8443]"#), "{p_resp}");
 
-    // 3. `"<redacted>"` config layer re-prompts secret when interactive is active.
     let red_req = CString::new(
         r#"{
             "args": [],
@@ -2515,7 +2451,6 @@ fn ffi_literal_paths_variant_constraints_help_width_and_validate_completeness() 
     )
     .unwrap();
 
-    // Unit variant with `constraints` must be rejected at schema compile time.
     let bad_schema = CString::new(
         r#"{
             "name": "badunit",
@@ -2595,7 +2530,6 @@ fn ffi_literal_paths_variant_constraints_help_width_and_validate_completeness() 
     unsafe { clic_free(cp) };
     assert!(!handle.is_null(), "{cs}");
 
-    // 1. Config-relative `resolved` vs literal `path` (`resolve: false`).
     let cfg_req = CString::new(format!(
         r#"{{"args":["--config","{}","run"],"env":[]}}"#,
         cfg_path.display()
@@ -2618,7 +2552,6 @@ fn ffi_literal_paths_variant_constraints_help_width_and_validate_completeness() 
     );
     assert_eq!(str_field(vals, "literal"), "data/in.txt");
 
-    // 2. Payload variant constraints reject out-of-range value during parse.
     let bad_var_req = CString::new(
         r#"{"args":["--resolved","a","--literal","b","--target.port","0","--ratio","1.0","run","--port","80"],"env":[]}"#,
     )
@@ -2632,7 +2565,6 @@ fn ffi_literal_paths_variant_constraints_help_width_and_validate_completeness() 
     assert!(bv_resp.contains(r#""status":"error""#), "{bv_resp}");
     assert!(bv_resp.contains("at least 1"), "{bv_resp}");
 
-    // 3. `help_width` wraps help output cleanly and preserves `<path>` placeholder.
     let narrow_req = CString::new(r#"{"args":["--help"],"env":[],"help_width":45}"#).unwrap();
     let wide_req = CString::new(r#"{"args":["--help"],"env":[],"help_width":140}"#).unwrap();
     let np = unsafe { clic_run_compiled(handle, narrow_req.as_ptr(), std::ptr::null()) };
@@ -2651,7 +2583,6 @@ fn ffi_literal_paths_variant_constraints_help_width_and_validate_completeness() 
         "expected narrow help to wrap onto more lines:\n{narrow_help}\n---\n{wide_help}"
     );
 
-    // 4. `clic_validate_compiled` checks variant constraints, int/f32 ranges, and subcommands.
     let validate_cases = [
         (
             r#"{"values":{"resolved":"a","literal":"b","target":{"variant":"port","value":0},"ratio":1.0,"run":{"port":80}},"subcommands":["run"]}"#,
