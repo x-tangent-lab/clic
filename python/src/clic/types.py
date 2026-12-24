@@ -35,7 +35,7 @@ class Prompter(Protocol):
         ...
 
     def prompt_secret(self, prompt: str) -> str | None:
-        """Displays `prompt` and reads a secret line (defaults to `prompt_line`)."""
+        """Displays `prompt` and reads a secret line without echo (fails closed if omitted)."""
         ...
 
     def report_error(self, message: str) -> None:

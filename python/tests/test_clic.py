@@ -1251,3 +1251,52 @@ def test_no_negate_dotted_bools_inline_merge_and_inactive_subcommand() -> None:
     with pytest.raises(ClicError) as bad_nested:
         BadNestedApp.parse_from([])
     assert bad_nested.value.kind == "usage"
+
+
+def test_compound_secret_defaults_and_fail_closed_prompt_secret() -> None:
+    @clic.command(name="pysec13", redacted="__MASK__", interactive=True)
+    @dataclass
+    class PySecApp:
+        tokens: list[Secret[str]] = field(
+            default_factory=lambda: [Secret("CANARY_PY_LIST")]
+        )
+        keys: dict[str, Secret[str]] = field(
+            default_factory=lambda: {"prod": Secret("CANARY_PY_MAP")}
+        )
+        empty_tokens: list[Secret[str]] = field(default_factory=list)
+        password: Secret[str] = field(default=Secret("init"))
+
+    help_out = PySecApp.parse_from(["--help"])
+    assert isinstance(help_out, Exit)
+    assert "CANARY_PY_LIST" not in help_out.stdout
+    assert "CANARY_PY_MAP" not in help_out.stdout
+    assert "__MASK__" in help_out.stdout
+
+    for fmt in ("toml", "json"):
+        def_out = PySecApp.parse_from(["--print-default-config", fmt])
+        assert isinstance(def_out, Exit)
+        assert "CANARY_PY_LIST" not in def_out.stdout
+        assert "CANARY_PY_MAP" not in def_out.stdout
+
+    @clic.command(name="pysecprompt", interactive=True)
+    @dataclass
+    class NeedSecret:
+        secret: Secret[str]
+
+    class LineOnlyPrompter:
+        def __init__(self) -> None:
+            self.called_line = False
+
+        def is_interactive(self) -> bool:
+            return True
+
+        def prompt_line(self, prompt: str) -> str | None:
+            self.called_line = True
+            return "leaked"
+
+    prompter = LineOnlyPrompter()
+    with pytest.raises(ClicError) as sec_err:
+        NeedSecret.parse_from([], prompter=prompter)  # type: ignore[arg-type]
+    assert sec_err.value.kind == "io"
+    assert "secret prompting is not supported" in sec_err.value.message
+    assert prompter.called_line is False
