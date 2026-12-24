@@ -50,14 +50,18 @@ impl EnvPrefix {
 /// Opt-in config file auto-discovery layers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Discover {
-    /// `/etc/<name>/config.<ext>`
+    /// `/etc/<name>/config.<ext>` and `$XDG_CONFIG_DIRS/<name>/config.<ext>`.
     pub system: bool,
     /// `$XDG_CONFIG_HOME/<name>/config.<ext>` (fallback `~/.config/<name>/config.<ext>`)
     pub user: bool,
-    /// Ancestor directories down to cwd, stopping at filesystem (`st_dev`) or owner (`st_uid`) boundaries.
+    /// Ancestor directories down to cwd, stopping at filesystem (`st_dev`),
+    /// owner (`st_uid`), or configured `stop_at` marker boundaries.
     pub walk_up: bool,
-    /// `./<config_name>.<ext>` in the working directory.
+    /// `./<config_stem>.<ext>` in the working directory.
     pub local: bool,
+    /// Optional boundary file/directory names (such as `&[".git"]`) where
+    /// `walk_up` stops after including the directory containing a marker.
+    pub stop_at: &'static [&'static str],
 }
 
 impl Discover {
@@ -67,6 +71,7 @@ impl Discover {
         user: false,
         walk_up: false,
         local: false,
+        stop_at: &[],
     };
 
     /// Whether any discovery layer is enabled.
@@ -393,7 +398,9 @@ pub struct CommandSpec {
     pub env_prefix: EnvPrefix,
     pub strict_env: bool,
     pub discover: Discover,
-    pub config_name: Option<&'static str>,
+    /// Filename stems searched by `walk_up` and `local` discovery.
+    /// Empty defaults to `&[self.name]`.
+    pub config_names: &'static [&'static str],
     pub interactive: bool,
     pub overrides: OverrideSyntax,
     pub meta: MetaConfig,
@@ -421,11 +428,21 @@ pub struct CommandSpec {
 }
 
 impl CommandSpec {
-    /// Filename stem used when searching for local config files.
+    /// Primary filename stem used when searching for local config files.
     pub const fn config_stem(&self) -> &'static str {
-        match self.config_name {
-            Some(name) => name,
-            None => self.name,
+        if self.config_names.is_empty() {
+            self.name
+        } else {
+            self.config_names[0]
+        }
+    }
+
+    /// All filename stems searched by `walk_up` and `local` discovery.
+    pub const fn config_stems(&self) -> &[&'static str] {
+        if self.config_names.is_empty() {
+            core::slice::from_ref(&self.name)
+        } else {
+            self.config_names
         }
     }
 
@@ -761,8 +778,22 @@ pub enum EnvBinding {
     Default,
     /// Explicit environment variable name.
     Custom(&'static str),
+    /// Ordered fallback list of explicit environment variable names (first set wins).
+    CustomList(&'static [&'static str]),
     /// Never populated from environment variables.
     Disabled,
+}
+
+impl EnvBinding {
+    /// Returns all explicit environment variable names bound to this field in
+    /// priority order (empty for `Default` and `Disabled`).
+    pub const fn custom_names(&self) -> &[&'static str] {
+        match self {
+            Self::Custom(var) => core::slice::from_ref(var),
+            Self::CustomList(vars) => vars,
+            Self::Default | Self::Disabled => &[],
+        }
+    }
 }
 
 /// Restricts which input layers may supply a field.
@@ -1406,6 +1437,112 @@ const fn field_grammar_error(field: &FieldSpec) -> Option<&'static str> {
             "clic: `#[clic(delimiter = ...)]` cannot be combined with `#[clic(trailing)]`",
         );
     }
+    if let Some(msg) = env_binding_error(field.env) {
+        return Some(msg);
+    }
+    None
+}
+
+const fn valid_filename_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || str_eq(s, ".") || str_eq(s, "..") {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' || bytes[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn valid_env_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' || bytes[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn env_binding_error(env: EnvBinding) -> Option<&'static str> {
+    match env {
+        EnvBinding::Default | EnvBinding::Disabled => None,
+        EnvBinding::Custom(var) => {
+            if !valid_env_name(var) {
+                return Some("clic: `env` variable name must be non-empty without `=` or NUL");
+            }
+            None
+        }
+        EnvBinding::CustomList(vars) => {
+            if vars.is_empty() {
+                return Some("clic: `env` variable list must not be empty");
+            }
+            let mut i = 0;
+            while i < vars.len() {
+                if !valid_env_name(vars[i]) {
+                    return Some("clic: `env` variable name must be non-empty without `=` or NUL");
+                }
+                let mut j = 0;
+                while j < i {
+                    if str_eq(vars[j], vars[i]) {
+                        return Some("clic: duplicate environment variable name in `env` list");
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+            None
+        }
+    }
+}
+
+const fn discover_error(discover: &Discover) -> Option<&'static str> {
+    if !discover.stop_at.is_empty() && !discover.walk_up {
+        return Some("clic: `discover` `stop_at` requires `walk_up` to be enabled");
+    }
+    let mut i = 0;
+    while i < discover.stop_at.len() {
+        if !valid_filename_token(discover.stop_at[i]) {
+            return Some(
+                "clic: `discover` `stop_at` marker must be a non-empty name without `/`, `.`, or `..`",
+            );
+        }
+        let mut j = 0;
+        while j < i {
+            if str_eq(discover.stop_at[j], discover.stop_at[i]) {
+                return Some("clic: duplicate `discover` `stop_at` marker");
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn config_names_error(names: &[&str]) -> Option<&'static str> {
+    let mut i = 0;
+    while i < names.len() {
+        if !valid_filename_token(names[i]) {
+            return Some("clic: `config_name` stem must be non-empty without `/`, `.`, or `..`");
+        }
+        let mut j = 0;
+        while j < i {
+            if str_eq(names[j], names[i]) {
+                return Some("clic: duplicate `config_name` stem");
+            }
+            j += 1;
+        }
+        i += 1;
+    }
     None
 }
 
@@ -1548,6 +1685,12 @@ pub const fn assert_valid_positionals(fields: &[FieldSpec]) {
 pub const fn assert_valid_spec(spec: &CommandSpec) {
     if spec.redacted.is_empty() {
         panic!("clic: `redacted` marker must not be empty");
+    }
+    if let Some(msg) = discover_error(&spec.discover) {
+        panic!("{}", msg);
+    }
+    if let Some(msg) = config_names_error(spec.config_names) {
+        panic!("{}", msg);
     }
     let has_version = spec.version.is_some();
     let has_discover = spec.discover.any();
@@ -2079,9 +2222,14 @@ const fn const_collect_scope_envs(
         let field = &fields[i];
         if field.source.allows(SourceKind::Env) {
             match field.env {
-                EnvBinding::Custom(var) => {
-                    if !seen.insert(EnvBuf::EMPTY.push_raw(var)) {
-                        panic!("clic: duplicate environment variable binding in command scope");
+                EnvBinding::Custom(_) | EnvBinding::CustomList(_) => {
+                    let vars = field.env.custom_names();
+                    let mut v = 0;
+                    while v < vars.len() {
+                        if !seen.insert(EnvBuf::EMPTY.push_raw(vars[v])) {
+                            panic!("clic: duplicate environment variable binding in command scope");
+                        }
+                        v += 1;
                     }
                     if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
                         const_collect_scope_envs(nested, None, true, seen);
@@ -2346,6 +2494,18 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
         issues.push(Issue::new(
             ErrorKind::Usage,
             format!("`{}`: `redacted` marker must not be empty", spec.name),
+        ));
+    }
+    if let Some(msg) = discover_error(&spec.discover) {
+        issues.push(Issue::new(
+            ErrorKind::Usage,
+            format!("`{}`: {msg}", spec.name),
+        ));
+    }
+    if let Some(msg) = config_names_error(spec.config_names) {
+        issues.push(Issue::new(
+            ErrorKind::Usage,
+            format!("`{}`: {msg}", spec.name),
         ));
     }
     let has_version = spec.version.is_some();
@@ -2824,15 +2984,17 @@ fn collect_runtime_scope_envs(
             continue;
         }
         match field.env {
-            EnvBinding::Custom(var) => {
-                if !seen.insert(var.to_owned()) {
-                    issues.push(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "`{scope}`: duplicate environment variable binding `{var}` on field `{}`",
-                            field.name
-                        ),
-                    ));
+            EnvBinding::Custom(_) | EnvBinding::CustomList(_) => {
+                for &var in field.env.custom_names() {
+                    if !seen.insert(var.to_owned()) {
+                        issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: duplicate environment variable binding `{var}` on field `{}`",
+                                field.name
+                            ),
+                        ));
+                    }
                 }
                 if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
                     collect_runtime_scope_envs(scope, nested, None, true, seen, issues);

@@ -62,6 +62,38 @@ impl ConfigFormat for YamlFormat {
     }
 }
 
+/// Parses an inline CLI/env value starting with `{`, `[`, `"`, or `'` as YAML
+/// when both `toml` and `json` features are disabled. Falls back to
+/// [`Node::Typed`] (retaining the YAML syntax error) if parsing fails.
+#[cfg(all(not(feature = "toml"), not(feature = "json")))]
+pub(crate) fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Error> {
+    if !value.starts_with(['{', '[', '"', '\'']) {
+        return Ok(Node::typed(value));
+    }
+    let docs = match MarkedYaml::load_from_str(value) {
+        Ok(docs) => docs,
+        Err(error) => {
+            return Ok(Node::Typed {
+                value: value.to_owned(),
+                parse_error: Some(error.info().to_owned()),
+            });
+        }
+    };
+    match docs.as_slice() {
+        [doc] => match convert_yaml(doc, origin, 0) {
+            Ok(node) => Ok(node),
+            Err(error) => Ok(Node::Typed {
+                value: value.to_owned(),
+                parse_error: Some(error.issues()[0].message().to_owned()),
+            }),
+        },
+        _ => Ok(Node::Typed {
+            value: value.to_owned(),
+            parse_error: Some("expected a single inline YAML value".to_owned()),
+        }),
+    }
+}
+
 fn convert_yaml(yaml: &MarkedYaml<'_>, origin: &Rc<Origin>, depth: usize) -> Result<Node, Error> {
     if depth > MAX_TREE_DEPTH {
         let at = origin.line_start(yaml.span.start.line());

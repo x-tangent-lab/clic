@@ -848,7 +848,12 @@ fn render_field_help_line(
     }
     if remaps_target.is_none() && field.source.allows(SourceKind::Env) {
         match field.env {
-            EnvBinding::Custom(var) => meta_tags.push(format!("env: {var}")),
+            EnvBinding::Custom(_) | EnvBinding::CustomList(_) => {
+                let names = field.env.custom_names();
+                if !names.is_empty() {
+                    meta_tags.push(format!("env: {}", names.join(", ")));
+                }
+            }
             EnvBinding::Default if field.binds_default_env_in(scope_no_env) => {
                 if let Some(pfx) = scope_env_prefix {
                     meta_tags.push(format!("env: {pfx}{}", field.name.to_ascii_uppercase()));
@@ -2851,7 +2856,10 @@ fn default_env_hint(
         return None;
     }
     match field.env {
-        EnvBinding::Custom(var) => Some(var.to_owned()),
+        EnvBinding::Custom(_) | EnvBinding::CustomList(_) => {
+            let names = field.env.custom_names();
+            (!names.is_empty()).then(|| names.join(", "))
+        }
         EnvBinding::Default if field.binds_default_env_in(scope_no_env) => {
             env_prefix.map(|p| format!("{p}{}", field.name.to_ascii_uppercase()))
         }

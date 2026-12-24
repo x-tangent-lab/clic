@@ -72,6 +72,8 @@ use crate::tree::{Entry, Node, Origin, Scalar, SourceKind, Table, set_at};
 pub struct EnvParse {
     /// Explicit config file paths extracted from `<PREFIX>_CONFIG`.
     pub config_files: Vec<PathBuf>,
+    /// Raw `<PREFIX>_CONFIG` values preserving `<fmt>:<path>` hints for format-aware splitting.
+    pub(crate) config_env_raw: Vec<OsString>,
     /// Merged environment-layer tree.
     pub table: Table,
     /// Non-fatal warnings (such as unknown `<PREFIX>_*` variables).
@@ -96,8 +98,9 @@ pub fn parse_env(
     let active_subs = resolve_active_subs(spec, active_subcommands);
     let mut consumed_custom = BTreeSet::new();
 
-    // 1. Explicit `EnvBinding::Custom(...)` bindings across root + active subcommands.
-    let mut custom_targets: Vec<(&str, Vec<String>, &TypeSpec, Option<char>)> = Vec::new();
+    // 1. Explicit `EnvBinding::Custom` / `EnvBinding::CustomList` bindings
+    //    across root + active subcommands (first set variable in a list wins).
+    let mut custom_targets: Vec<CustomEnvTarget<'_>> = Vec::new();
     collect_custom_bindings(spec.fields, &[], false, &mut custom_targets);
     let mut sub_prefix = Vec::new();
     for sub in &active_subs {
@@ -108,24 +111,33 @@ pub fn parse_env(
     let mut all_custom_names = BTreeSet::new();
     collect_all_custom_names(spec.fields, spec.subcommands, &mut all_custom_names);
 
-    for (var_name, path, ty, delimiter) in &custom_targets {
-        let target_os = OsStr::new(var_name);
-        let start = sorted.partition_point(|(k, _)| k.as_os_str() < target_os);
-        for &(k, v) in &sorted[start..] {
-            if k.as_os_str() != target_os {
+    for target in &custom_targets {
+        for &name in target.var_names {
+            consumed_custom.insert(name.to_owned());
+        }
+        for &var_name in target.var_names {
+            let target_os = OsStr::new(var_name);
+            let start = sorted.partition_point(|(k, _)| k.as_os_str() < target_os);
+            let mut matched = false;
+            for &(k, v) in &sorted[start..] {
+                if k.as_os_str() != target_os {
+                    break;
+                }
+                matched = true;
+                insert_env_value(
+                    var_name,
+                    v,
+                    &target.path,
+                    target.ty,
+                    target.delimiter,
+                    cwd,
+                    &mut out.table,
+                    &mut issues,
+                );
+            }
+            if matched {
                 break;
             }
-            consumed_custom.insert((*var_name).to_owned());
-            insert_env_value(
-                var_name,
-                v,
-                path,
-                ty,
-                *delimiter,
-                cwd,
-                &mut out.table,
-                &mut issues,
-            );
         }
     }
 
@@ -146,6 +158,9 @@ pub fn parse_env(
             continue;
         }
         if config_var.as_deref() == Some(name) {
+            if !v.is_empty() {
+                out.config_env_raw.push(v.clone());
+            }
             for path in env::split_paths(v) {
                 if !path.as_os_str().is_empty() {
                     out.config_files.push(path);
@@ -420,11 +435,18 @@ fn resolve_active_subs<'a>(
     out
 }
 
+struct CustomEnvTarget<'a> {
+    var_names: &'a [&'a str],
+    path: Vec<String>,
+    ty: &'a TypeSpec,
+    delimiter: Option<char>,
+}
+
 fn collect_custom_bindings<'a>(
     fields: &'a [FieldSpec],
     prefix: &[String],
     hard_no_env: bool,
-    out: &mut Vec<(&'a str, Vec<String>, &'a TypeSpec, Option<char>)>,
+    out: &mut Vec<CustomEnvTarget<'a>>,
 ) {
     for field in fields {
         let field_hard_no_env = hard_no_env || !field.source.allows(SourceKind::Env);
@@ -433,8 +455,14 @@ fn collect_custom_bindings<'a>(
         }
         let mut path = prefix.to_vec();
         path.push(field.name.to_owned());
-        if let EnvBinding::Custom(var) = field.env {
-            out.push((var, path.clone(), &field.type_spec, field.delimiter));
+        let var_names = field.env.custom_names();
+        if !var_names.is_empty() {
+            out.push(CustomEnvTarget {
+                var_names,
+                path: path.clone(),
+                ty: &field.type_spec,
+                delimiter: field.delimiter,
+            });
         }
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
             collect_custom_bindings(nested, &path, false, out);
@@ -448,7 +476,7 @@ fn collect_all_custom_names(
     out: &mut BTreeSet<String>,
 ) {
     for field in fields {
-        if let EnvBinding::Custom(var) = field.env {
+        for &var in field.env.custom_names() {
             out.insert(var.to_owned());
         }
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {

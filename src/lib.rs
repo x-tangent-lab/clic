@@ -130,10 +130,12 @@ use std::path::PathBuf;
 ///   both `parse*` and [`Clic::validate`].
 /// - `strict_env` — Promotes unknown `<PREFIX>_*` env var warnings to hard
 ///   [`ErrorKind::Deserialize`] errors.
-/// - `discover(system, user, walk_up, local)` — Opt-in config file
-///   auto-discovery layers (any non-empty subset).
-/// - `config_name = "app"` — Stem searched by `walk_up` / `local` discovery
-///   (defaults to `name`).
+/// - `discover(system, user, walk_up, local, stop_at = [".git"])` — Opt-in
+///   config file auto-discovery layers (any non-empty subset; `stop_at` stops
+///   `walk_up` after including a directory containing any listed boundary
+///   marker).
+/// - `config_name = "app"` / `config_name = [".apprc", "app"]` — Stem(s)
+///   searched by `walk_up` / `local` discovery (defaults to `name`).
 /// - `interactive` — Prompts on a terminal for missing required fields (still
 ///   gated on TTY, `CI`, and `--no-interactive`).
 /// - `redacted = "<redacted>"` — Non-empty placeholder string used to redact
@@ -182,8 +184,9 @@ use std::path::PathBuf;
 ///   [`Format`] have implicit defaults automatically). Disallowed on nested
 ///   `#[derive(Clic)]` struct fields: place defaults on the nested struct's own
 ///   fields, or wrap in `Option<T>` for optional groups with required fields.
-/// - `cli` / `config` / `env` / `env = "VAR"` — Per-field opt-ins overriding an
-///   enclosing `no_cli`, `no_config`, or `no_env`, or explicit custom env var.
+/// - `cli` / `config` / `env` / `env = "VAR"` / `env = ["NEW", "OLD"]` —
+///   Per-field opt-ins overriding an enclosing `no_cli`, `no_config`, or
+///   `no_env`, or explicit custom env var(s) in priority order (first set wins).
 /// - `prompt` / `prompt = "Label"` / `no_prompt` — Per-field interactive prompt
 ///   control.
 /// - `cli_only` / `config_only` / `env_only` / `no_cli` / `no_config` / `no_env`
@@ -731,7 +734,7 @@ pub use crate::packs::{Color, Format, LogLevel, Verbosity};
 #[cfg(feature = "interactive")]
 pub use crate::prompt::TerminalPrompter;
 pub use crate::prompt::{NoPrompt, PromptKind, PromptRequest, Prompter};
-pub use crate::run::{Clic, ParseOptions, write_outcome};
+pub use crate::run::{Clic, ConfigLayer, ParseOptions, write_outcome};
 #[cfg(feature = "serde")]
 pub use crate::serde_bridge::Serde;
 #[doc(hidden)]

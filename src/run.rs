@@ -73,7 +73,7 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -97,6 +97,113 @@ use crate::tree::{
 use crate::value::{ReadCtx, Value};
 use crate::{Outcome, Parsed};
 
+#[derive(Debug, Clone)]
+enum ConfigLayerSource {
+    File {
+        path: PathBuf,
+        optional: bool,
+        format: Option<String>,
+    },
+    Text {
+        format: String,
+        text: String,
+        name: String,
+        base_dir: Option<PathBuf>,
+    },
+}
+
+/// A programmatic configuration layer attached to [`ParseOptions`].
+///
+/// By default layers apply as overlays **after** auto-discovered files and
+/// **before** `<PREFIX>_CONFIG` and `-c`/`--config`. Call
+/// [`ConfigLayer::before_discovered`] to place a layer **before**
+/// auto-discovered files (ideal for embedded application defaults or presets).
+#[derive(Debug, Clone)]
+pub struct ConfigLayer {
+    source: ConfigLayerSource,
+    before_discovered: bool,
+}
+
+impl ConfigLayer {
+    /// Creates a required config file layer at `path`.
+    pub fn file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            source: ConfigLayerSource::File {
+                path: path.into(),
+                optional: false,
+                format: None,
+            },
+            before_discovered: false,
+        }
+    }
+
+    /// Creates an optional config file layer at `path` that is silently skipped
+    /// if the file does not exist (syntax and other I/O errors still fail).
+    pub fn optional_file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            source: ConfigLayerSource::File {
+                path: path.into(),
+                optional: true,
+                format: None,
+            },
+            before_discovered: false,
+        }
+    }
+
+    /// Creates an in-memory config layer parsed with the registered format
+    /// matching `format` (such as `"toml"`, `"json"`, `"yaml"`, or a custom
+    /// extension).
+    pub fn str(format: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            source: ConfigLayerSource::Text {
+                format: format.into(),
+                text: text.into(),
+                name: "<memory>".to_owned(),
+                base_dir: None,
+            },
+            before_discovered: false,
+        }
+    }
+
+    /// Places this layer above schema defaults and below auto-discovered config
+    /// files (and below overlay layers, `<PREFIX>_CONFIG`, `-c`, env, and CLI).
+    pub fn before_discovered(mut self) -> Self {
+        self.before_discovered = true;
+        self
+    }
+
+    /// Sets the origin label shown in diagnostics for an in-memory layer
+    /// (defaults to `"<memory>"`).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        if let ConfigLayerSource::Text {
+            name: ref mut slot, ..
+        } = self.source
+        {
+            *slot = name.into();
+        }
+        self
+    }
+
+    /// Overrides the config format extension for a file layer (useful for
+    /// extensionless paths).
+    pub fn with_format(mut self, format: impl Into<String>) -> Self {
+        match &mut self.source {
+            ConfigLayerSource::File { format: slot, .. } => *slot = Some(format.into()),
+            ConfigLayerSource::Text { format: slot, .. } => *slot = format.into(),
+        }
+        self
+    }
+
+    /// Sets the base directory used to resolve relative [`crate::Path`] and
+    /// [`crate::Written`] entries inside an in-memory layer (defaults to `cwd`).
+    pub fn with_base_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        if let ConfigLayerSource::Text { base_dir, .. } = &mut self.source {
+            *base_dir = Some(dir.into());
+        }
+        self
+    }
+}
+
 /// Options controlling parsing via [`Clic::parse_with`],
 /// [`Clic::parse_with_options`], and [`Clic::parse_details_with`].
 pub struct ParseOptions {
@@ -104,6 +211,8 @@ pub struct ParseOptions {
     cwd: Option<PathBuf>,
     system_config_dir: Option<PathBuf>,
     prompter: Option<Box<dyn Prompter>>,
+    config_layers: Vec<ConfigLayer>,
+    stdin: Option<String>,
 }
 
 impl Default for ParseOptions {
@@ -113,6 +222,8 @@ impl Default for ParseOptions {
             cwd: None,
             system_config_dir: None,
             prompter: None,
+            config_layers: Vec::new(),
+            stdin: None,
         }
     }
 }
@@ -135,6 +246,14 @@ impl ParseOptions {
         self
     }
 
+    /// Sets the fallback config format extension used when loading stdin
+    /// (`-c -`) or extensionless config files (such as `/dev/fd/N` or
+    /// `.myapprc`).
+    pub fn with_default_format(mut self, extension: impl Into<String>) -> Self {
+        self.formats.set_default_format(extension);
+        self
+    }
+
     /// Sets the working directory used for relative paths and config discovery.
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
@@ -150,6 +269,43 @@ impl ParseOptions {
     /// Injects a custom [`Prompter`] for interactive missing-field prompts.
     pub fn with_prompter(mut self, prompter: impl Prompter + 'static) -> Self {
         self.prompter = Some(Box::new(prompter));
+        self
+    }
+
+    /// Attaches a programmatic [`ConfigLayer`] (in-memory text, required file,
+    /// or optional file).
+    pub fn with_config_layer(mut self, layer: ConfigLayer) -> Self {
+        self.config_layers.push(layer);
+        self
+    }
+
+    /// Attaches an in-memory config overlay layer applied after auto-discovered
+    /// files and before `<PREFIX>_CONFIG` and `-c`/`--config`.
+    pub fn with_config_str(self, format: impl Into<String>, text: impl Into<String>) -> Self {
+        self.with_config_layer(ConfigLayer::str(format, text))
+    }
+
+    /// Attaches an in-memory base config layer applied above schema defaults
+    /// and below auto-discovered config files.
+    pub fn with_base_config_str(self, format: impl Into<String>, text: impl Into<String>) -> Self {
+        self.with_config_layer(ConfigLayer::str(format, text).before_discovered())
+    }
+
+    /// Attaches a required config file overlay layer.
+    pub fn with_config_file(self, path: impl Into<PathBuf>) -> Self {
+        self.with_config_layer(ConfigLayer::file(path))
+    }
+
+    /// Attaches an optional config file overlay layer (silently skipped if
+    /// missing on disk).
+    pub fn with_optional_config_file(self, path: impl Into<PathBuf>) -> Self {
+        self.with_config_layer(ConfigLayer::optional_file(path))
+    }
+
+    /// Supplies explicit stdin text used when `-c -` (or `<fmt>:-`) is passed,
+    /// avoiding blocking on process `stdin` in libraries and tests.
+    pub fn with_stdin(mut self, text: impl Into<String>) -> Self {
+        self.stdin = Some(text.into());
         self
     }
 
@@ -433,9 +589,11 @@ where
     let mut active_subcommands = cli.subcommands;
     let env_parsed = parse_env(spec, &active_subcommands, &env_vec, &cwd)?;
 
-    // Collect config files in exact precedence order:
-    // discovered -> <PREFIX>_CONFIG -> --config / -c
-    let mut config_paths = Vec::new();
+    // Collect auto-discovered config files and explicit config specifiers in
+    // exact precedence order:
+    // base programmatic layers -> discovered -> overlay programmatic layers
+    // -> <PREFIX>_CONFIG -> --config / -c
+    let mut discovered_paths = Vec::new();
     if !cli.no_config && spec.discover.any() {
         let discovered = discover_files_in(
             spec,
@@ -450,29 +608,51 @@ where
             },
             &system_dir,
         )?;
-        config_paths.extend(discovered);
+        discovered_paths.extend(discovered);
     }
-    for path in env_parsed.config_files.into_iter().chain(cli.config_files) {
-        config_paths.push(resolve_config_path(&cwd, path));
+
+    let mut explicit_specs: Vec<(Option<String>, PathBuf)> = Vec::new();
+    for raw in env_parsed.config_env_raw {
+        explicit_specs.extend(options.formats.split_config_env_list(&raw, &cwd));
+    }
+    for raw in cli.config_files {
+        explicit_specs.push(
+            options
+                .formats
+                .split_format_specifier(raw.as_os_str(), &cwd),
+        );
     }
 
     let mut env_warnings = env_parsed.warnings;
     let cli_warnings = cli.warnings;
 
-    // Layer files, environment, and CLI operations into one tree.
+    // Layer config sources, environment, and CLI operations into one tree.
     let mut tree = Table::new();
-    let mut loaded_files = Vec::with_capacity(config_paths.len());
+    let mut loaded_files = Vec::new();
     let has_secrets = spec.has_secrets();
+    let mut stdin_buf = options.stdin;
+    let mut stdin_consumed = false;
+
     if spec.accepts_config() {
-        for path in config_paths {
-            let file_table = match options.formats.parse_file(&path) {
+        // 1. Base programmatic layers (before auto-discovered files).
+        for layer in options.config_layers.iter().filter(|l| l.before_discovered) {
+            apply_config_layer(
+                layer,
+                &options.formats,
+                &cwd,
+                spec,
+                has_secrets,
+                &mut tree,
+                &mut loaded_files,
+            )?;
+        }
+
+        // 2. Auto-discovered files.
+        for path in discovered_paths {
+            let file_table = match options.formats.parse_file_with_options(&path, None, &cwd) {
                 Ok(t) => t,
                 Err(err) => {
-                    return Err(if has_secrets {
-                        err.strip_line_snippets()
-                    } else {
-                        err
-                    });
+                    return Err(strip_if_secret(err, has_secrets));
                 }
             };
             if has_secrets {
@@ -480,6 +660,53 @@ where
             }
             lay(&mut tree, file_table);
             loaded_files.push(path);
+        }
+
+        // 3. Overlay programmatic layers (after discovered, before explicit env/CLI files).
+        for layer in options
+            .config_layers
+            .iter()
+            .filter(|l| !l.before_discovered)
+        {
+            apply_config_layer(
+                layer,
+                &options.formats,
+                &cwd,
+                spec,
+                has_secrets,
+                &mut tree,
+                &mut loaded_files,
+            )?;
+        }
+
+        // 4. Explicit `<PREFIX>_CONFIG` and `-c`/`--config` files and stdin (`-`).
+        for (explicit_format, target) in explicit_specs {
+            let file_table = if target.as_os_str() == "-" {
+                let text = read_stdin_once(&mut stdin_buf, &mut stdin_consumed)?;
+                match options
+                    .formats
+                    .parse_stdin(explicit_format.as_deref(), &cwd, text)
+                {
+                    Ok(t) => t,
+                    Err(err) => return Err(strip_if_secret(err, has_secrets)),
+                }
+            } else {
+                let path = resolve_config_path(&cwd, target);
+                let table = match options.formats.parse_file_with_options(
+                    &path,
+                    explicit_format.as_deref(),
+                    &cwd,
+                ) {
+                    Ok(t) => t,
+                    Err(err) => return Err(strip_if_secret(err, has_secrets)),
+                };
+                loaded_files.push(path);
+                table
+            };
+            if has_secrets {
+                mark_secret_lines(&file_table, spec);
+            }
+            lay(&mut tree, file_table);
         }
     }
     lay(&mut tree, env_parsed.table);
@@ -768,6 +995,96 @@ fn merge_env_below_cli(dst: &mut Table, src: Table) {
             }
         }
     }
+}
+
+fn apply_config_layer(
+    layer: &ConfigLayer,
+    formats: &FormatRegistry,
+    cwd: &Path,
+    spec: &CommandSpec,
+    has_secrets: bool,
+    tree: &mut Table,
+    loaded_files: &mut Vec<PathBuf>,
+) -> Result<(), Error> {
+    let file_table = match &layer.source {
+        ConfigLayerSource::File {
+            path,
+            optional,
+            format,
+        } => {
+            let resolved = resolve_config_path(cwd, path.clone());
+            match formats.parse_file_with_options(&resolved, format.as_deref(), cwd) {
+                Ok(t) => {
+                    loaded_files.push(resolved);
+                    t
+                }
+                Err(err) if *optional && is_io_not_found(&err) => return Ok(()),
+                Err(err) => return Err(strip_if_secret(err, has_secrets)),
+            }
+        }
+        ConfigLayerSource::Text {
+            format,
+            text,
+            name,
+            base_dir,
+        } => {
+            let folder = match base_dir {
+                Some(dir) => resolve_config_path(cwd, dir.clone()),
+                None => cwd.to_path_buf(),
+            };
+            match formats.parse_str(format, name, folder, text) {
+                Ok(t) => t,
+                Err(err) => return Err(strip_if_secret(err, has_secrets)),
+            }
+        }
+    };
+    if has_secrets {
+        mark_secret_lines(&file_table, spec);
+    }
+    lay(tree, file_table);
+    Ok(())
+}
+
+fn read_stdin_once(
+    stdin_buf: &mut Option<String>,
+    stdin_consumed: &mut bool,
+) -> Result<String, Error> {
+    if *stdin_consumed {
+        return Err(Error::from_issue(
+            Issue::new(
+                ErrorKind::Usage,
+                "stdin (`-`) cannot be read as a config file more than once",
+            )
+            .with_origin("<stdin>"),
+        ));
+    }
+    *stdin_consumed = true;
+    if let Some(text) = stdin_buf.take() {
+        return Ok(text);
+    }
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text).map_err(|error| {
+        Error::from_issue(
+            Issue::new(ErrorKind::Io, error.to_string().trim_end()).with_origin("<stdin>"),
+        )
+        .with_source(error)
+    })?;
+    Ok(text)
+}
+
+fn strip_if_secret(err: Error, has_secrets: bool) -> Error {
+    if has_secrets {
+        err.strip_line_snippets()
+    } else {
+        err
+    }
+}
+
+fn is_io_not_found(err: &Error) -> bool {
+    err.kind() == ErrorKind::Io
+        && std::error::Error::source(err)
+            .and_then(|s| s.downcast_ref::<io::Error>())
+            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 fn resolve_config_path(cwd: &Path, path: PathBuf) -> PathBuf {
