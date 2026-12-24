@@ -813,7 +813,7 @@ struct PrompterSpec(Copyable, Deinitable):
             var f_sec = prompt_secret.value()
             self._prompt_secret_addr = Pointer(to=f_sec).unsafe_bitcast[Int]()[]
         else:
-            self._prompt_secret_addr = self._prompt_line_addr
+            self._prompt_secret_addr = 0
         var f_err = report_error
         self._report_error_addr = Pointer(to=f_err).unsafe_bitcast[Int]()[]
 
@@ -829,6 +829,12 @@ struct PrompterSpec(Copyable, Deinitable):
 
     def call_prompt_secret(self, prompt: String) raises -> Optional[String]:
         var addr = self._prompt_secret_addr
+        if addr == 0:
+            raise Error(
+                "secret prompting is not supported by this prompter; "
+                "pass `prompt_secret=...` without echo or supply the value via "
+                "environment variable or config file"
+            )
         var fn_ptr = Pointer(to=addr).unsafe_bitcast[PromptLineFn]()[]
         return fn_ptr(self.user_data, prompt)
 

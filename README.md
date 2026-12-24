@@ -253,6 +253,7 @@ struct MockPrompter(VecDeque<String>);
 impl Prompter for MockPrompter {
     fn is_interactive(&self) -> bool { true }
     fn prompt_line(&mut self, _: &str) -> io::Result<Option<String>> { Ok(self.0.pop_front()) }
+    fn prompt_secret(&mut self, _: &str) -> io::Result<Option<String>> { Ok(self.0.pop_front()) }
 }
 
 // Out-of-range input (`99`) is rejected and re-prompted before materialization.

@@ -46,6 +46,7 @@
 //! impl Prompter for Mock {
 //!     fn is_interactive(&self) -> bool { true }
 //!     fn prompt_line(&mut self, _: &str) -> io::Result<Option<String>> { Ok(self.0.pop_front()) }
+//!     fn prompt_secret(&mut self, _: &str) -> io::Result<Option<String>> { Ok(self.0.pop_front()) }
 //! }
 //!
 //! let Outcome::Run(parsed) = Login::parse_with(
@@ -89,9 +90,18 @@ pub trait Prompter {
     fn prompt_line(&mut self, prompt: &str) -> io::Result<Option<String>>;
 
     /// Displays `prompt` and reads a secret line without echoing characters.
-    /// Defaults to [`Self::prompt_line`].
-    fn prompt_secret(&mut self, prompt: &str) -> io::Result<Option<String>> {
-        self.prompt_line(prompt)
+    ///
+    /// Fails closed by default (`io::ErrorKind::Unsupported`) so custom
+    /// prompters cannot silently echo secrets in plaintext. Override this
+    /// method only when the underlying input stream suppresses echo (or in
+    /// non-echoing test mocks).
+    fn prompt_secret(&mut self, _prompt: &str) -> io::Result<Option<String>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "secret prompting is not supported by this prompter; \
+             implement `Prompter::prompt_secret` without echo or supply the value via \
+             environment variable or config file",
+        ))
     }
 
     /// Displays a validation or parse error before re-prompting.
@@ -110,6 +120,10 @@ impl Prompter for NoPrompt {
     }
 
     fn prompt_line(&mut self, _prompt: &str) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn prompt_secret(&mut self, _prompt: &str) -> io::Result<Option<String>> {
         Ok(None)
     }
 }
@@ -141,11 +155,93 @@ impl Prompter for TerminalPrompter {
     }
 }
 
+fn wipe_vec(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    let ptr = buf.as_mut_ptr();
+    // SAFETY: `0..cap` is within the owned allocation of `buf`; volatile writes
+    // prevent dead-store elimination before drop/clear.
+    unsafe {
+        for i in 0..cap {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
+    }
+    buf.clear();
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn wipe_string(s: &mut String) {
+    // SAFETY: Clearing after volatile-zeroing the owned allocation leaves `s`
+    // as a valid empty UTF-8 `String`.
+    unsafe {
+        wipe_vec(s.as_mut_vec());
+    }
+}
+
+#[cfg(feature = "interactive")]
+fn wipe_spare_capacity(s: &mut String) {
+    let len = s.len();
+    let cap = s.capacity();
+    if cap > len {
+        // SAFETY: `len..cap` lies within `s`'s owned allocation and outside its
+        // initialized UTF-8 prefix.
+        unsafe {
+            let ptr = s.as_mut_vec().as_mut_ptr();
+            for i in len..cap {
+                std::ptr::write_volatile(ptr.add(i), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Guarded prompt line that volatile-zeros its owned buffer on drop when
+/// `secret` is true (on normal success, re-prompt, and error exits alike).
+struct PromptLine {
+    raw: String,
+    secret: bool,
+}
+
+impl PromptLine {
+    fn as_str(&self) -> &str {
+        &self.raw
+    }
+}
+
+impl Drop for PromptLine {
+    fn drop(&mut self) {
+        if self.secret {
+            wipe_string(&mut self.raw);
+        }
+    }
+}
+
+fn wipe_secret_node(node: &mut Node) {
+    match node {
+        Node::Scalar(Scalar::String(s)) | Node::Typed { value: s, .. } => wipe_string(s),
+        Node::List(items) => {
+            for item in items {
+                wipe_secret_node(&mut item.node);
+            }
+        }
+        Node::Table(map) => {
+            for item in map.values_mut() {
+                wipe_secret_node(&mut item.node);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(feature = "interactive")]
 mod terminal {
-    fn trim_line_end_in_place(line: &mut String) {
+    use super::wipe_spare_capacity;
+
+    fn trim_line_end_in_place(line: &mut String, secret: bool) {
         while line.ends_with(['\r', '\n']) {
             line.pop();
+        }
+        if secret {
+            wipe_spare_capacity(line);
         }
     }
 
@@ -175,10 +271,25 @@ mod terminal {
         use std::sync::{Mutex, MutexGuard};
 
         use super::trim_line_end_in_place;
+        use crate::prompt::wipe_vec;
 
         const STDIN_FILENO: c_int = 0;
         const TCSANOW: c_int = 0;
+        const SIGHUP: c_int = 1;
         const SIGINT: c_int = 2;
+        const SIGTERM: c_int = 15;
+        #[cfg(target_os = "linux")]
+        const SIGTSTP: c_int = 20;
+        #[cfg(target_os = "linux")]
+        const SIGCONT: c_int = 18;
+        #[cfg(target_os = "macos")]
+        const SIGTSTP: c_int = 18;
+        #[cfg(target_os = "macos")]
+        const SIGCONT: c_int = 19;
+        const SIG_DFL: usize = 0;
+        const SIG_IGN: usize = 1;
+        const WAKE_SIGINT: u8 = 1;
+        const WAKE_SIGCONT: u8 = 2;
         const POLLIN: c_short = 0x0001;
 
         #[cfg(target_os = "linux")]
@@ -254,6 +365,7 @@ mod terminal {
             fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
             fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
             fn sigaction(signum: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
+            fn raise(sig: c_int) -> c_int;
             fn pipe(fds: *mut c_int) -> c_int;
             fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
             fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
@@ -262,46 +374,137 @@ mod terminal {
         }
 
         struct SyncCell<T>(UnsafeCell<T>);
-        // SAFETY: Writes are serialized under `PROMPT_LOCK` while
-        // `HAS_SAVED_TERMIOS` is `false`; the `SIGINT` handler only reads
-        // `SAVED_TERMIOS` after observing `HAS_SAVED_TERMIOS == true` with
-        // `Acquire` ordering.
+        // SAFETY: Writes are serialized under `PROMPT_LOCK` while the
+        // corresponding `HAS_*` atomic flag is `false`; signal handlers only
+        // read after observing `HAS_* == true` with `Acquire` ordering.
         unsafe impl<T> Sync for SyncCell<T> {}
 
         static PROMPT_LOCK: Mutex<()> = Mutex::new(());
         static GOT_SIGINT: AtomicBool = AtomicBool::new(false);
+        static GOT_SIGTSTP: AtomicBool = AtomicBool::new(false);
         static HAS_SAVED_TERMIOS: AtomicBool = AtomicBool::new(false);
+        static HAS_OLD_SIGTERM: AtomicBool = AtomicBool::new(false);
+        static HAS_OLD_SIGHUP: AtomicBool = AtomicBool::new(false);
         static SIGINT_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
         static SAVED_TERMIOS: SyncCell<MaybeUninit<Termios>> =
             SyncCell(UnsafeCell::new(MaybeUninit::uninit()));
+        static OLD_SIGTERM: SyncCell<MaybeUninit<SigAction>> =
+            SyncCell(UnsafeCell::new(MaybeUninit::uninit()));
+        static OLD_SIGHUP: SyncCell<MaybeUninit<SigAction>> =
+            SyncCell(UnsafeCell::new(MaybeUninit::uninit()));
 
-        extern "C" fn handle_sigint(_sig: c_int) {
-            GOT_SIGINT.store(true, Ordering::SeqCst);
+        fn restore_saved_termios_signal_safe() {
             if HAS_SAVED_TERMIOS.load(Ordering::Acquire) {
                 // SAFETY: `SAVED_TERMIOS` was initialized before
                 // `HAS_SAVED_TERMIOS` became `true` with `Release` ordering and
-                // remains immutable until after the `SIGINT` handler is
-                // restored. `tcsetattr` is POSIX async-signal-safe.
+                // remains immutable until after signal handlers are restored.
+                // `tcsetattr` is POSIX async-signal-safe.
                 unsafe {
                     let ptr = (*SAVED_TERMIOS.0.get()).as_ptr();
                     let _ = tcsetattr(STDIN_FILENO, TCSANOW, ptr);
                 }
             }
+        }
+
+        fn make_sigaction(handler: usize) -> SigAction {
+            // SAFETY: Zeroed `SigAction` has an empty signal mask and zero
+            // flags (`SA_RESTART` unset).
+            unsafe {
+                let mut sa: SigAction = mem::zeroed();
+                sa.sa_handler = handler;
+                sa
+            }
+        }
+
+        extern "C" fn handle_sigint(_sig: c_int) {
+            GOT_SIGINT.store(true, Ordering::SeqCst);
+            restore_saved_termios_signal_safe();
             let wake_fd = SIGINT_WAKE_FD.load(Ordering::Acquire);
             if wake_fd >= 0 {
                 // Wake `poll` even in multi-threaded processes where `SIGINT`
                 // was delivered to a different thread. `write` is POSIX
                 // async-signal-safe.
-                let byte = 1u8;
+                let byte = WAKE_SIGINT;
                 unsafe {
                     let _ = write(wake_fd, (&byte as *const u8).cast::<c_void>(), 1);
                 }
             }
         }
 
+        extern "C" fn handle_sigtstp(_sig: c_int) {
+            restore_saved_termios_signal_safe();
+            GOT_SIGTSTP.store(true, Ordering::SeqCst);
+            let dfl = make_sigaction(SIG_DFL);
+            // SAFETY: `sigaction` and `raise` are POSIX async-signal-safe.
+            // Because `SIGTSTP` is masked while this handler executes,
+            // `raise(SIGTSTP)` leaves it pending and suspends the process with
+            // default disposition as soon as the handler returns.
+            unsafe {
+                let _ = sigaction(SIGTSTP, &dfl, ptr::null_mut());
+                let _ = raise(SIGTSTP);
+            }
+        }
+
+        extern "C" fn handle_sigcont(_sig: c_int) {
+            let wake_fd = SIGINT_WAKE_FD.load(Ordering::Acquire);
+            if wake_fd >= 0 {
+                // Wake `poll` on the prompting thread immediately after resume
+                // so `ECHO` is re-disabled even in multi-threaded processes.
+                let byte = WAKE_SIGCONT;
+                unsafe {
+                    let _ = write(wake_fd, (&byte as *const u8).cast::<c_void>(), 1);
+                }
+            }
+        }
+
+        extern "C" fn handle_fatal_sig(sig: c_int) {
+            restore_saved_termios_signal_safe();
+            let dfl = make_sigaction(SIG_DFL);
+            // SAFETY: `OLD_SIGTERM` / `OLD_SIGHUP` are initialized before their
+            // `HAS_*` flags become `true` with `Release` ordering. `sigaction`
+            // and `raise` are POSIX async-signal-safe.
+            unsafe {
+                let restore_ptr = if sig == SIGTERM && HAS_OLD_SIGTERM.load(Ordering::Acquire) {
+                    (*OLD_SIGTERM.0.get()).as_ptr()
+                } else if sig == SIGHUP && HAS_OLD_SIGHUP.load(Ordering::Acquire) {
+                    (*OLD_SIGHUP.0.get()).as_ptr()
+                } else {
+                    &dfl as *const SigAction
+                };
+                let _ = sigaction(sig, restore_ptr, ptr::null_mut());
+                let _ = raise(sig);
+            }
+        }
+
+        /// Installs `handler` on `sig` unless the current disposition is
+        /// `SIG_IGN` (preserving ignored signals such as `nohup` `SIGHUP`).
+        fn install_if_not_ignored(sig: c_int, handler: extern "C" fn(c_int)) -> Option<SigAction> {
+            let new_action = make_sigaction(handler as *const () as usize);
+            let mut old_action = MaybeUninit::<SigAction>::uninit();
+            // SAFETY: Both pointers are valid and properly aligned.
+            let rc = unsafe { sigaction(sig, &new_action, old_action.as_mut_ptr()) };
+            if rc != 0 {
+                return None;
+            }
+            // SAFETY: `sigaction` succeeded and initialized `old_action`.
+            let old = unsafe { old_action.assume_init() };
+            if old.sa_handler == SIG_IGN {
+                // SAFETY: Restore `SIG_IGN` immediately.
+                unsafe {
+                    let _ = sigaction(sig, &old, ptr::null_mut());
+                }
+                return None;
+            }
+            Some(old)
+        }
+
         struct PromptGuard<'a> {
             _lock: MutexGuard<'a, ()>,
             old_sigint: Option<SigAction>,
+            old_sigtstp: Option<SigAction>,
+            old_sigcont: Option<SigAction>,
+            old_sigterm: Option<SigAction>,
+            old_sighup: Option<SigAction>,
             orig_termios: Option<Termios>,
             wake_pipe: Option<(c_int, c_int)>,
         }
@@ -312,7 +515,10 @@ mod terminal {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 GOT_SIGINT.store(false, Ordering::SeqCst);
+                GOT_SIGTSTP.store(false, Ordering::SeqCst);
                 HAS_SAVED_TERMIOS.store(false, Ordering::SeqCst);
+                HAS_OLD_SIGTERM.store(false, Ordering::SeqCst);
+                HAS_OLD_SIGHUP.store(false, Ordering::SeqCst);
                 SIGINT_WAKE_FD.store(-1, Ordering::SeqCst);
 
                 let orig_termios = if secret {
@@ -352,16 +558,10 @@ mod terminal {
 
                 // Install `SIGINT` without `SA_RESTART` so blocking syscalls
                 // return `EINTR` immediately on Ctrl-C.
-                // SAFETY: Zeroed `SigAction` has an empty signal mask and zero
-                // flags (`SA_RESTART` unset); `handle_sigint` has C ABI.
-                let new_action = unsafe {
-                    let mut sa: SigAction = mem::zeroed();
-                    sa.sa_handler = handle_sigint as *const () as usize;
-                    sa
-                };
+                let new_sigint = make_sigaction(handle_sigint as *const () as usize);
                 let mut old_action = MaybeUninit::<SigAction>::uninit();
                 // SAFETY: Both pointers are valid and properly aligned.
-                let sig_rc = unsafe { sigaction(SIGINT, &new_action, old_action.as_mut_ptr()) };
+                let sig_rc = unsafe { sigaction(SIGINT, &new_sigint, old_action.as_mut_ptr()) };
                 let old_sigint = if sig_rc == 0 {
                     // SAFETY: `sigaction` succeeded and initialized `old_action`.
                     Some(unsafe { old_action.assume_init() })
@@ -372,12 +572,43 @@ mod terminal {
                 let mut guard = Self {
                     _lock: lock,
                     old_sigint,
+                    old_sigtstp: None,
+                    old_sigcont: None,
+                    old_sigterm: None,
+                    old_sighup: None,
                     orig_termios: None,
                     wake_pipe,
                 };
 
                 if let Some(orig) = orig_termios {
                     HAS_SAVED_TERMIOS.store(true, Ordering::Release);
+                    guard.old_sigtstp = install_if_not_ignored(SIGTSTP, handle_sigtstp);
+                    if guard.old_sigtstp.is_some() {
+                        let new_sigcont = make_sigaction(handle_sigcont as *const () as usize);
+                        let mut old_cont = MaybeUninit::<SigAction>::uninit();
+                        // SAFETY: Both pointers are valid and properly aligned.
+                        if unsafe { sigaction(SIGCONT, &new_sigcont, old_cont.as_mut_ptr()) } == 0 {
+                            // SAFETY: `sigaction` succeeded and initialized `old_cont`.
+                            guard.old_sigcont = Some(unsafe { old_cont.assume_init() });
+                        }
+                    }
+                    if let Some(old) = install_if_not_ignored(SIGTERM, handle_fatal_sig) {
+                        // SAFETY: `PROMPT_LOCK` is held and `HAS_OLD_SIGTERM` is `false`.
+                        unsafe {
+                            (*OLD_SIGTERM.0.get()).write(old);
+                        }
+                        HAS_OLD_SIGTERM.store(true, Ordering::Release);
+                        guard.old_sigterm = Some(old);
+                    }
+                    if let Some(old) = install_if_not_ignored(SIGHUP, handle_fatal_sig) {
+                        // SAFETY: `PROMPT_LOCK` is held and `HAS_OLD_SIGHUP` is `false`.
+                        unsafe {
+                            (*OLD_SIGHUP.0.get()).write(old);
+                        }
+                        HAS_OLD_SIGHUP.store(true, Ordering::Release);
+                        guard.old_sighup = Some(old);
+                    }
+
                     let mut no_echo = orig;
                     no_echo.c_lflag &= !ECHO;
                     // SAFETY: `no_echo` is a valid initialized `Termios`.
@@ -399,6 +630,33 @@ mod terminal {
                 Ok(guard)
             }
 
+            fn resume_after_sigtstp(&self) -> io::Result<()> {
+                if self.old_sigtstp.is_some() {
+                    let act = make_sigaction(handle_sigtstp as *const () as usize);
+                    // SAFETY: `act` is a valid `SigAction`.
+                    unsafe {
+                        let _ = sigaction(SIGTSTP, &act, ptr::null_mut());
+                    }
+                }
+                if let Some(orig) = &self.orig_termios {
+                    let mut no_echo = *orig;
+                    no_echo.c_lflag &= !ECHO;
+                    // SAFETY: `no_echo` is a valid initialized `Termios`.
+                    let rc = unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &no_echo) };
+                    if rc != 0 {
+                        let err = io::Error::last_os_error();
+                        return Err(io::Error::new(
+                            err.kind(),
+                            format!(
+                                "cannot re-disable terminal echo after resume ({err}); \
+                                 supply this value via environment variable or config file"
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+
             fn wake_read_fd(&self) -> Option<c_int> {
                 self.wake_pipe.map(|(r, _)| r)
             }
@@ -408,20 +666,41 @@ mod terminal {
             fn drop(&mut self) {
                 if let Some(orig) = &self.orig_termios {
                     // SAFETY: `orig` is the valid `Termios` captured before
-                    // disabling echo; restoring it is idempotent even if the
+                    // disabling echo; restoring it is idempotent even if a
                     // signal handler already restored it.
                     unsafe {
                         let _ = tcsetattr(STDIN_FILENO, TCSANOW, orig);
                     }
                 }
+                if let Some(old) = &self.old_sigcont {
+                    unsafe {
+                        let _ = sigaction(SIGCONT, old, ptr::null_mut());
+                    }
+                }
+                if let Some(old) = &self.old_sigtstp {
+                    unsafe {
+                        let _ = sigaction(SIGTSTP, old, ptr::null_mut());
+                    }
+                }
+                if let Some(old) = &self.old_sigterm {
+                    unsafe {
+                        let _ = sigaction(SIGTERM, old, ptr::null_mut());
+                    }
+                }
+                if let Some(old) = &self.old_sighup {
+                    unsafe {
+                        let _ = sigaction(SIGHUP, old, ptr::null_mut());
+                    }
+                }
                 if let Some(old) = &self.old_sigint {
-                    // SAFETY: `old` is the prior `SigAction` returned by
-                    // `sigaction`.
                     unsafe {
                         let _ = sigaction(SIGINT, old, ptr::null_mut());
                     }
                 }
                 HAS_SAVED_TERMIOS.store(false, Ordering::Release);
+                HAS_OLD_SIGTERM.store(false, Ordering::Release);
+                HAS_OLD_SIGHUP.store(false, Ordering::Release);
+                GOT_SIGTSTP.store(false, Ordering::Release);
                 SIGINT_WAKE_FD.store(-1, Ordering::Release);
                 if let Some((r, w)) = self.wake_pipe.take() {
                     // SAFETY: Both descriptors were created by `pipe` and
@@ -432,6 +711,17 @@ mod terminal {
                     }
                 }
             }
+        }
+
+        fn push_byte(buf: &mut Vec<u8>, byte: u8, secret: bool) {
+            if secret && buf.len() == buf.capacity() {
+                let next_cap = buf.capacity().saturating_mul(2).max(256);
+                let mut grown = Vec::with_capacity(next_cap);
+                grown.extend_from_slice(buf);
+                wipe_vec(buf);
+                *buf = grown;
+            }
+            buf.push(byte);
         }
 
         pub fn read_line(prompt: &str, secret: bool) -> io::Result<Option<String>> {
@@ -449,12 +739,22 @@ mod terminal {
             }
 
             let wake_r = guard.wake_read_fd();
-            let mut buf = Vec::new();
+            let mut buf = Vec::with_capacity(if secret { 256 } else { 64 });
             let mut cancelled = false;
             loop {
                 if GOT_SIGINT.load(Ordering::SeqCst) {
                     cancelled = true;
                     break;
+                }
+                if GOT_SIGTSTP.swap(false, Ordering::SeqCst)
+                    && let Err(err) = guard.resume_after_sigtstp()
+                {
+                    if secret {
+                        wipe_vec(&mut buf);
+                    }
+                    drop(guard);
+                    let _ = writeln!(io::stderr());
+                    return Err(err);
                 }
                 if let Some(rfd) = wake_r {
                     let mut pfds = [
@@ -478,18 +778,49 @@ mod terminal {
                                 cancelled = true;
                                 break;
                             }
+                            if GOT_SIGTSTP.swap(false, Ordering::SeqCst)
+                                && let Err(resume_err) = guard.resume_after_sigtstp()
+                            {
+                                if secret {
+                                    wipe_vec(&mut buf);
+                                }
+                                drop(guard);
+                                let _ = writeln!(io::stderr());
+                                return Err(resume_err);
+                            }
                             continue;
                         }
-                        buf.fill(0);
+                        wipe_vec(&mut buf);
                         drop(guard);
                         if secret {
                             let _ = writeln!(io::stderr());
                         }
                         return Err(err);
                     }
-                    if GOT_SIGINT.load(Ordering::SeqCst) || pfds[1].revents != 0 {
+                    if GOT_SIGINT.load(Ordering::SeqCst) {
                         cancelled = true;
                         break;
+                    }
+                    if pfds[1].revents != 0 {
+                        let mut tag = 0u8;
+                        // SAFETY: `&mut tag` points to 1 writable byte.
+                        let _ = unsafe { read(rfd, (&mut tag as *mut u8).cast::<c_void>(), 1) };
+                        if tag == WAKE_SIGINT || GOT_SIGINT.load(Ordering::SeqCst) {
+                            cancelled = true;
+                            break;
+                        }
+                        let got_tstp = GOT_SIGTSTP.swap(false, Ordering::SeqCst);
+                        if (tag == WAKE_SIGCONT || got_tstp)
+                            && let Err(resume_err) = guard.resume_after_sigtstp()
+                        {
+                            if secret {
+                                wipe_vec(&mut buf);
+                            }
+                            drop(guard);
+                            let _ = writeln!(io::stderr());
+                            return Err(resume_err);
+                        }
+                        continue;
                     }
                 }
 
@@ -497,7 +828,7 @@ mod terminal {
                 // SAFETY: `&mut byte` points to 1 writable byte.
                 let n = unsafe { read(STDIN_FILENO, (&mut byte as *mut u8).cast::<c_void>(), 1) };
                 if n > 0 {
-                    buf.push(byte);
+                    push_byte(&mut buf, byte, secret);
                     if byte == b'\n' {
                         break;
                     }
@@ -510,9 +841,19 @@ mod terminal {
                             cancelled = true;
                             break;
                         }
+                        if GOT_SIGTSTP.swap(false, Ordering::SeqCst)
+                            && let Err(resume_err) = guard.resume_after_sigtstp()
+                        {
+                            if secret {
+                                wipe_vec(&mut buf);
+                            }
+                            drop(guard);
+                            let _ = writeln!(io::stderr());
+                            return Err(resume_err);
+                        }
                         continue;
                     }
-                    buf.fill(0);
+                    wipe_vec(&mut buf);
                     drop(guard);
                     if secret {
                         let _ = writeln!(io::stderr());
@@ -527,19 +868,19 @@ mod terminal {
             }
 
             if cancelled || buf.is_empty() {
-                buf.fill(0);
+                wipe_vec(&mut buf);
                 return Ok(None);
             }
 
             let mut line = String::from_utf8(buf).map_err(|err| {
                 let mut bytes = err.into_bytes();
-                bytes.fill(0);
+                wipe_vec(&mut bytes);
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "stream did not contain valid UTF-8",
                 )
             })?;
-            trim_line_end_in_place(&mut line);
+            trim_line_end_in_place(&mut line, secret);
             Ok(Some(line))
         }
     }
@@ -582,12 +923,16 @@ mod terminal {
         ))
     ))]
     pub(super) fn read_line(prompt: &str, secret: bool) -> std::io::Result<Option<String>> {
+        use crate::prompt::wipe_string;
         use std::io::{self, Write};
-        struct SttyGuard;
+        struct SttyGuard {
+            saved_state: Option<String>,
+        }
         impl Drop for SttyGuard {
             fn drop(&mut self) {
+                let restore_arg = self.saved_state.as_deref().unwrap_or("echo");
                 let _ = std::process::Command::new("stty")
-                    .arg("echo")
+                    .arg(restore_arg)
                     .stdin(std::process::Stdio::inherit())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -596,6 +941,17 @@ mod terminal {
         }
 
         let _guard = if secret {
+            let saved_state = std::process::Command::new("stty")
+                .arg("-g")
+                .stdin(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+
             let status = std::process::Command::new("stty")
                 .arg("-echo")
                 .stdin(std::process::Stdio::inherit())
@@ -617,7 +973,7 @@ mod terminal {
                      supply this value via environment variable or config file",
                 ));
             }
-            Some(SttyGuard)
+            Some(SttyGuard { saved_state })
         } else {
             None
         };
@@ -627,16 +983,27 @@ mod terminal {
         stderr.flush()?;
         drop(stderr);
 
-        let mut line = String::new();
-        let bytes = io::stdin().read_line(&mut line)?;
+        let mut line = String::with_capacity(if secret { 256 } else { 64 });
+        let bytes = match io::stdin().read_line(&mut line) {
+            Ok(n) => n,
+            Err(err) => {
+                if secret {
+                    wipe_string(&mut line);
+                }
+                return Err(err);
+            }
+        };
         drop(_guard);
         if secret {
             let _ = writeln!(io::stderr());
         }
         if bytes == 0 {
+            if secret {
+                wipe_string(&mut line);
+            }
             return Ok(None);
         }
-        trim_line_end_in_place(&mut line);
+        trim_line_end_in_place(&mut line, secret);
         Ok(Some(line))
     }
 }
@@ -1098,7 +1465,7 @@ fn prompt_subcommand_choice<'a>(
 
     loop {
         let raw = read_line_or_cancel(prompter, &label, false)?;
-        let trimmed = raw.trim();
+        let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
             if !required {
                 return Ok(None);
@@ -1220,7 +1587,7 @@ fn prompt_bool(
     let prompt = format!("{label} {hint}: ");
     loop {
         let raw = read_line_or_cancel(session.prompter, &prompt, false)?;
-        let trimmed = raw.trim();
+        let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
@@ -1267,7 +1634,7 @@ fn prompt_enum(
     let prompt = format!("{label} ({}){def}: ", choices.join(", "));
     loop {
         let raw = read_line_or_cancel(session.prompter, &prompt, secret)?;
-        let trimmed = raw.trim();
+        let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
             if !field.required {
                 return Ok(None);
@@ -1317,14 +1684,20 @@ fn prompt_enum(
             continue;
         };
         let node = Node::typed(name);
-        let entry = Entry::new(node, Origin::prompt(session.cwd.to_path_buf()), None);
+        let mut entry = Entry::new(node, Origin::prompt(session.cwd.to_path_buf()), None);
         if let Some(validator) = field.validator
             && let Err(msg) = validator(&entry)
         {
+            if secret {
+                wipe_secret_node(&mut entry.node);
+            }
             session.prompter.report_error(&msg);
             continue;
         }
         if let Err(msg) = (session.validate_field)(path, &entry) {
+            if secret {
+                wipe_secret_node(&mut entry.node);
+            }
             session.prompter.report_error(&msg);
             continue;
         }
@@ -1349,7 +1722,7 @@ fn prompt_list(
     let prompt = format!("{label}{hint}: ");
     loop {
         let raw = read_line_or_cancel(session.prompter, &prompt, secret)?;
-        let trimmed = raw.trim();
+        let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
             if !field.required && !field.constraints.contains(&Constraint::NonEmpty) {
                 return Ok(None);
@@ -1381,13 +1754,19 @@ fn prompt_list(
             .map(|p| Entry::new(Node::typed(*p), origin.clone(), None))
             .collect();
         let node = Node::List(entries);
-        let list_entry = Entry::new(node, origin, None);
+        let mut list_entry = Entry::new(node, origin, None);
         if let Some(validator) = field.validator {
             if let Err(msg) = validator(&list_entry) {
+                if secret {
+                    wipe_secret_node(&mut list_entry.node);
+                }
                 session.prompter.report_error(&msg);
                 continue;
             }
             if let Err(msg) = (session.validate_field)(path, &list_entry) {
+                if secret {
+                    wipe_secret_node(&mut list_entry.node);
+                }
                 session.prompter.report_error(&msg);
                 continue;
             }
@@ -1401,10 +1780,16 @@ fn prompt_list(
             }
         }
         if let Some(msg) = invalid {
+            if secret {
+                wipe_secret_node(&mut list_entry.node);
+            }
             session.prompter.report_error(&msg);
             continue;
         }
         if let Err(msg) = (session.validate_field)(path, &list_entry) {
+            if secret {
+                wipe_secret_node(&mut list_entry.node);
+            }
             session.prompter.report_error(&msg);
             continue;
         }
@@ -1429,7 +1814,11 @@ fn prompt_scalar(
     let prompt = format!("{label}{suffix}: ");
     loop {
         let raw = read_line_or_cancel(session.prompter, &prompt, secret)?;
-        let trimmed = if secret { raw.as_str() } else { raw.trim() };
+        let trimmed = if secret {
+            raw.as_str()
+        } else {
+            raw.as_str().trim()
+        };
         if trimmed.is_empty() {
             if !field.required {
                 return Ok(None);
@@ -1445,23 +1834,35 @@ fn prompt_scalar(
             continue;
         }
         let node = Node::typed(trimmed);
-        let entry = Entry::new(node, Origin::prompt(session.cwd.to_path_buf()), None);
+        let mut entry = Entry::new(node, Origin::prompt(session.cwd.to_path_buf()), None);
         if let Some(validator) = field.validator {
             if let Err(msg) = validator(&entry) {
+                if secret {
+                    wipe_secret_node(&mut entry.node);
+                }
                 session.prompter.report_error(&msg);
                 continue;
             }
             if let Err(msg) = (session.validate_field)(path, &entry) {
+                if secret {
+                    wipe_secret_node(&mut entry.node);
+                }
                 session.prompter.report_error(&msg);
                 continue;
             }
             return Ok(Some(entry.node));
         }
         if let Err(msg) = validate_scalar_text(trimmed, ty, field.constraints, secret) {
+            if secret {
+                wipe_secret_node(&mut entry.node);
+            }
             session.prompter.report_error(&msg);
             continue;
         }
         if let Err(msg) = (session.validate_field)(path, &entry) {
+            if secret {
+                wipe_secret_node(&mut entry.node);
+            }
             session.prompter.report_error(&msg);
             continue;
         }
@@ -1588,14 +1989,14 @@ fn read_line_or_cancel(
     prompter: &mut dyn Prompter,
     prompt: &str,
     secret: bool,
-) -> Result<String, Error> {
+) -> Result<PromptLine, Error> {
     let result = if secret {
         prompter.prompt_secret(prompt)
     } else {
         prompter.prompt_line(prompt)
     };
     match result {
-        Ok(Some(line)) => Ok(line),
+        Ok(Some(raw)) => Ok(PromptLine { raw, secret }),
         Ok(None) => Err(Error::from_issue(Issue::new(
             ErrorKind::Cancelled,
             "interactive prompt cancelled",

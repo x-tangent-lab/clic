@@ -1266,6 +1266,31 @@ def test_mojo_no_negate_dotted_bool_and_inline_merge() raises:
     assert_equal(bad_neg.err.kind, "usage")
 
 
+struct NeedSecretMojo(ClicCommand, Copyable, Defaultable, Deinitable):
+    var token: Secret[String]
+
+    def __init__(out self):
+        self.token = Secret[String]()
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="msecprompt", interactive=True)
+
+
+def _line_only_prompt(ud: Int, prompt: String) raises -> Optional[String]:
+    return Optional[String]("should-not-be-called")
+
+
+def test_mojo_prompt_secret_fails_closed() raises:
+    var opts = ParseOptions(
+        prompter=PrompterSpec(prompt_line=_line_only_prompt)
+    )
+    var res = clic.parse_from[NeedSecretMojo](List[String](), options=opts)
+    assert_true(res.is_err())
+    assert_equal(res.err.kind, "io")
+    assert_true("secret prompting is not supported" in res.err.message)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -1278,4 +1303,5 @@ def main() raises:
     test_kebab_case_matches_shared_corpus()
     test_mojo_uint64_max_and_flattened_no_cli()
     test_mojo_no_negate_dotted_bool_and_inline_merge()
-    print("all 11 full-parity mojo clic test suites passed")
+    test_mojo_prompt_secret_fails_closed()
+    print("all 12 full-parity mojo clic test suites passed")

@@ -179,6 +179,10 @@ mod tests {
         fn prompt_line(&mut self, _prompt: &str) -> io::Result<Option<String>> {
             Ok(self.0.pop_front())
         }
+
+        fn prompt_secret(&mut self, prompt: &str) -> io::Result<Option<String>> {
+            self.prompt_line(prompt)
+        }
     }
 
     #[test]

@@ -332,7 +332,15 @@ def _make_prompter_handler(
         if op == "prompt_line":
             return {"ok": prompter.prompt_line(req["prompt"])}
         if op == "prompt_secret":
-            fn = getattr(prompter, "prompt_secret", prompter.prompt_line)
+            fn = getattr(prompter, "prompt_secret", None)
+            if fn is None:
+                return {
+                    "err": (
+                        "secret prompting is not supported by this prompter; "
+                        "implement `prompt_secret(prompt)` without echo or supply the value via "
+                        "environment variable or config file"
+                    )
+                }
             return {"ok": fn(req["prompt"])}
         if op == "report_error":
             fn = getattr(prompter, "report_error", None)

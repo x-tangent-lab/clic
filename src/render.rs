@@ -1284,10 +1284,13 @@ fn entry_to_rendered_value(
 
 fn resolve_default_entry(field: &FieldSpec, redacted: &'static str) -> Option<RenderedEntry> {
     if field.secret || field.type_spec.is_secret() {
-        return field.default_display.map(|_| RenderedEntry {
-            node: RenderedNode::Value(RenderedValue::String(redacted.to_owned())),
-            provenance: "default".into(),
-        });
+        return field
+            .default_display
+            .filter(|def| !(field.type_spec.is_optional() && matches!(*def, "default" | "None")))
+            .map(|_| RenderedEntry {
+                node: RenderedNode::Value(RenderedValue::String(redacted.to_owned())),
+                provenance: "default".into(),
+            });
     }
     if let Some(eval) = field.default_value {
         if let Some(node) = eval() {
@@ -1307,8 +1310,21 @@ fn resolve_default_entry(field: &FieldSpec, redacted: &'static str) -> Option<Re
         }
     }
     let def = field.default_display?;
-    if field.type_spec.is_optional() && def == "default" {
+    if field.type_spec.is_optional() && matches!(def, "default" | "None") {
         return None;
+    }
+    if field.type_spec.contains_secret() {
+        return match field.type_spec.unwrap_wrappers() {
+            TypeSpec::List(_) if matches!(def, "default" | "[]") => Some(RenderedEntry {
+                node: RenderedNode::Value(RenderedValue::List(Vec::new())),
+                provenance: "default".into(),
+            }),
+            TypeSpec::Map(_) if matches!(def, "default" | "{}") => Some(RenderedEntry {
+                node: RenderedNode::Value(RenderedValue::EmptyTable),
+                provenance: "default".into(),
+            }),
+            _ => None,
+        };
     }
     try_parse_default_value(def, &field.type_spec).map(|val| RenderedEntry {
         node: RenderedNode::Value(val),
@@ -1318,24 +1334,44 @@ fn resolve_default_entry(field: &FieldSpec, redacted: &'static str) -> Option<Re
 
 pub(crate) fn resolve_default_help_text(field: &FieldSpec, redacted: &str) -> Option<String> {
     if field.secret || field.type_spec.is_secret() {
-        return field.default_display.map(|_| redacted.to_owned());
+        return field
+            .default_display
+            .filter(|def| !(field.type_spec.is_optional() && matches!(*def, "default" | "None")))
+            .map(|_| redacted.to_owned());
     }
     if let Some(eval) = field.default_value {
         if let Some(node) = eval() {
-            return Some(format_node_for_help(&node));
+            return Some(format_node_for_help(
+                &node,
+                Some(&field.type_spec),
+                redacted,
+            ));
         }
-        if field.type_spec.is_optional() {
+        if field.type_spec.is_optional()
+            && matches!(field.default_display, None | Some("default" | "None"))
+        {
             return None;
         }
     }
     let def = field.default_display?;
-    if field.type_spec.is_optional() && def == "default" {
+    if field.type_spec.is_optional() && matches!(def, "default" | "None") {
         return None;
+    }
+    if field.type_spec.contains_secret() {
+        return Some(match field.type_spec.unwrap_wrappers() {
+            TypeSpec::List(_) if matches!(def, "default" | "[]") => "[]".to_owned(),
+            TypeSpec::Map(_) if matches!(def, "default" | "{}") => "{}".to_owned(),
+            _ => redacted.to_owned(),
+        });
     }
     Some(format_default_display(def, &field.type_spec))
 }
 
-fn format_node_for_help(node: &Node) -> String {
+fn format_node_for_help(node: &Node, ty: Option<&TypeSpec>, redacted: &str) -> String {
+    if ty.is_some_and(TypeSpec::is_secret) {
+        return redacted.to_owned();
+    }
+    let inner_ty = ty.map(TypeSpec::unwrap_wrappers);
     match node {
         Node::Scalar(Scalar::String(s)) => s.clone(),
         Node::Scalar(Scalar::OsString(s)) => s.to_string_lossy().into_owned(),
@@ -1348,7 +1384,15 @@ fn format_node_for_help(node: &Node) -> String {
         Node::List(items) => {
             let parts: Vec<String> = items
                 .iter()
-                .map(|e| format_node_for_help(&e.node))
+                .enumerate()
+                .map(|(i, e)| {
+                    let elem_ty = match inner_ty {
+                        Some(TypeSpec::List(elem)) => Some(*elem),
+                        Some(TypeSpec::Tuple(elems)) => elems.get(i),
+                        _ => None,
+                    };
+                    format_node_for_help(&e.node, elem_ty, redacted)
+                })
                 .collect();
             format!("[{}]", parts.join(", "))
         }
@@ -1356,7 +1400,30 @@ fn format_node_for_help(node: &Node) -> String {
         Node::Table(map) => {
             let parts: Vec<String> = map
                 .iter()
-                .map(|(k, v)| format!("{k} = {}", format_node_for_help(&v.node)))
+                .map(|(k, v)| {
+                    let child_ty = match inner_ty {
+                        Some(TypeSpec::Map(val_ty)) => Some(*val_ty),
+                        Some(TypeSpec::Struct(fields)) => {
+                            fields.iter().find(|f| f.name == k).map(|f| &f.type_spec)
+                        }
+                        Some(TypeSpec::Enum(variants)) => variants
+                            .iter()
+                            .find(|var| var.name == k)
+                            .and_then(|var| var.payload),
+                        _ => None,
+                    };
+                    let child_secret = matches!(
+                        inner_ty,
+                        Some(TypeSpec::Struct(fields))
+                            if fields.iter().any(|f| f.name == k && f.secret)
+                    );
+                    let val = if child_secret {
+                        redacted.to_owned()
+                    } else {
+                        format_node_for_help(&v.node, child_ty, redacted)
+                    };
+                    format!("{k} = {val}")
+                })
                 .collect();
             format!("{{{}}}", parts.join(", "))
         }
@@ -1566,10 +1633,14 @@ fn emit_default_toml_scope(
                 }
             }
         } else if let Some(def) = field.default_display
-            && !(field.type_spec.is_optional() && def == "default")
+            && !(field.type_spec.is_optional() && matches!(def, "default" | "None"))
         {
             let ty = field.type_spec.label();
-            let clean_def = crate::tree::sanitize_comment(def);
+            let clean_def = if field.secret || field.type_spec.contains_secret() {
+                opts.redacted.to_owned()
+            } else {
+                crate::tree::sanitize_comment(def)
+            };
             match env_hint {
                 Some(env) => {
                     let _ = writeln!(out, "# {k} = <{ty}>  # default: {clean_def}, env: {env}");
