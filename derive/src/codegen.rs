@@ -10,7 +10,8 @@ use crate::kebab::to_kebab_case;
 use crate::parse::{
     BoundNum, DefaultAttr, DeriveError, EnumItem, EnvPrefixAttr, FieldAttrs, FieldDef,
     FieldEnvAttr, FieldPromptAttr, LeafParserAttr, MetaAttrs, MetaFlagAttr, OverrideSyntaxAttr,
-    RemapAttr, RemapSegAttr, StructBody, StructItem, VariantDef, VariantKind, strip_raw_ident,
+    RemapAttr, RemapSegAttr, StructBody, StructItem, ValueHintAttr, VariantDef, VariantKind,
+    strip_raw_ident,
 };
 
 const SPLICE_PREFIX: &str = "__clic_derive_splice_";
@@ -442,6 +443,18 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
     writeln!(out, "                name: {name_expr},").unwrap();
     writeln!(out, "                version: {version_expr},").unwrap();
     writeln!(out, "                about: {},", rust_str(about_str)).unwrap();
+    writeln!(
+        out,
+        "                before_help: {},",
+        rust_str(item.attrs.before_help.as_deref().unwrap_or(""))
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "                after_help: {},",
+        rust_str(item.attrs.after_help.as_deref().unwrap_or(""))
+    )
+    .unwrap();
     writeln!(out, "                env_prefix: {env_prefix_expr},").unwrap();
     writeln!(
         out,
@@ -1161,10 +1174,13 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
             let hidden_aliases_expr = str_slice_expr(&v.hidden_aliases);
             writeln!(
                 out,
-                "        ::clic::__private::schema::SubcommandSpec {{\n            name: {},\n            aliases: {aliases_expr},\n            hidden_aliases: {hidden_aliases_expr},\n            config_key: {},\n            about: {},\n            deprecated: {dep_expr},\n            is_default: {},\n            is_external: {},\n            no_cli: {no_cli_expr},\n            no_config: {no_config_expr},\n            no_env: {no_env_expr},\n            remaps: __V{i}_REMAPS,\n            fields: {fields_expr},\n            subcommands: {subs_expr},\n            subcommand_required: {req_expr},\n        }},",
+                "        ::clic::__private::schema::SubcommandSpec {{\n            name: {},\n            aliases: {aliases_expr},\n            hidden_aliases: {hidden_aliases_expr},\n            config_key: {},\n            about: {},\n            before_help: {},\n            after_help: {},\n            hidden: {},\n            deprecated: {dep_expr},\n            is_default: {},\n            is_external: {},\n            no_cli: {no_cli_expr},\n            no_config: {no_config_expr},\n            no_env: {no_env_expr},\n            remaps: __V{i}_REMAPS,\n            fields: {fields_expr},\n            subcommands: {subs_expr},\n            subcommand_required: {req_expr},\n        }},",
                 rust_str(name_str),
                 rust_str(&v.config_key),
                 rust_str(&v.doc),
+                rust_str(v.before_help.as_deref().unwrap_or("")),
+                rust_str(v.after_help.as_deref().unwrap_or("")),
+                v.hidden,
                 v.is_default,
                 v.is_external,
             )
@@ -2148,11 +2164,23 @@ fn emit_field_spec(
         let default_no_config = scope_no_config && !opt_in_config;
         let default_no_env = scope_no_env && !opt_in_env;
 
+        let help_heading_expr = opt_str(field.attrs.help_heading.as_deref());
+        let value_name_expr = opt_str(field.attrs.value_name.as_deref());
+        let value_hint_expr = match field.attrs.value_hint {
+            ValueHintAttr::None => "::clic::__private::schema::ValueHint::None",
+            ValueHintAttr::Path => "::clic::__private::schema::ValueHint::Path",
+            ValueHintAttr::Dir => "::clic::__private::schema::ValueHint::Dir",
+            ValueHintAttr::Command => "::clic::__private::schema::ValueHint::Command",
+            ValueHintAttr::Hostname => "::clic::__private::schema::ValueHint::Hostname",
+        };
         writeln!(out, "::clic::__private::schema::FieldSpec {{").unwrap();
         writeln!(out, "{indent}    name: {},", rust_str(&field.key)).unwrap();
         writeln!(out, "{indent}    long: {},", rust_str(&long)).unwrap();
         writeln!(out, "{indent}    short: {short_expr},").unwrap();
         writeln!(out, "{indent}    doc: {},", rust_str(&field.doc)).unwrap();
+        writeln!(out, "{indent}    help_heading: {help_heading_expr},").unwrap();
+        writeln!(out, "{indent}    value_name: {value_name_expr},").unwrap();
+        writeln!(out, "{indent}    value_hint: {value_hint_expr},").unwrap();
         writeln!(
             out,
             "{indent}    type_spec: <{val_ty} as ::clic::Value>::TYPE_SPEC,"
@@ -2745,16 +2773,26 @@ fn emit_read_fields_body(
                     .unwrap();
                     emit_default_validate(out, f, has_constraints, &constraints_expr);
                     writeln!(out, "                        }}").unwrap();
+                    let cli_only_pos = f.attrs.positional
+                        && f.attrs.resolved_source_flags() == (true, false, false, false);
                     writeln!(
                         out,
                         "                        ::core::option::Option::None => {{"
                     )
                     .unwrap();
-                    writeln!(
-                        out,
-                        "                            __ctx.missing(__container, {key_lit});"
-                    )
-                    .unwrap();
+                    if cli_only_pos {
+                        writeln!(
+                            out,
+                            "                            if !__ctx.is_printing_config() {{\n                                __ctx.missing(__container, {key_lit});\n                            }}"
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            out,
+                            "                            __ctx.missing(__container, {key_lit});"
+                        )
+                        .unwrap();
+                    }
                     writeln!(
                         out,
                         "                            ::core::option::Option::None"
@@ -3365,6 +3403,20 @@ fn emit_meta_config_expr(meta: &MetaAttrs, root_interactive: bool) -> String {
         },
     };
     let print_config = resolve_opt(&meta.print_config, prefixed("print-config"));
+    let print_config_diff = match &meta.print_config_diff {
+        MetaFlagAttr::Renamed(s) => format!("::core::option::Option::Some({})", rust_str(s)),
+        MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
+        MetaFlagAttr::Default => {
+            if meta.print_config == MetaFlagAttr::Disabled {
+                "::core::option::Option::None".to_owned()
+            } else {
+                format!(
+                    "::core::option::Option::Some({})",
+                    rust_str(&prefixed("print-config-diff"))
+                )
+            }
+        }
+    };
     let print_default_config = match &meta.print_default_config {
         MetaFlagAttr::Renamed(s) => format!("::core::option::Option::Some({})", rust_str(s)),
         MetaFlagAttr::Disabled => "::core::option::Option::None".to_owned(),
@@ -3379,15 +3431,17 @@ fn emit_meta_config_expr(meta: &MetaAttrs, root_interactive: bool) -> String {
             }
         }
     };
+    let print_schema = resolve_opt(&meta.print_schema, prefixed("print-schema"));
     let completions = resolve_gated(
         &meta.completions,
         prefixed("completions"),
         "completions",
         false,
     );
+    let help_subcommand = resolve_opt(&meta.help_subcommand, "help".to_owned());
 
     format!(
-        "::clic::__private::schema::MetaConfig {{\n                    help: {help},\n                    short_help: {},\n                    version: {version},\n                    short_version: {},\n                    config: {config},\n                    short_config: {},\n                    no_config: {no_config},\n                    unset: {unset},\n                    interactive: {interactive},\n                    no_interactive: {no_interactive},\n                    print_config: {print_config},\n                    print_default_config: {print_default_config},\n                    completions: {completions},\n                }}",
+        "::clic::__private::schema::MetaConfig {{\n                    help: {help},\n                    short_help: {},\n                    version: {version},\n                    short_version: {},\n                    config: {config},\n                    short_config: {},\n                    no_config: {no_config},\n                    unset: {unset},\n                    interactive: {interactive},\n                    no_interactive: {no_interactive},\n                    print_config: {print_config},\n                    print_config_diff: {print_config_diff},\n                    print_default_config: {print_default_config},\n                    print_schema: {print_schema},\n                    completions: {completions},\n                    help_subcommand: {help_subcommand},\n                }}",
         meta.short_help, meta.short_version, meta.short_config,
     )
 }
@@ -3415,6 +3469,9 @@ fn validate_fields(
                 || f.attrs.positional
                 || f.attrs.short.is_some()
                 || f.attrs.long.is_some()
+                || f.attrs.help_heading.is_some()
+                || f.attrs.value_name.is_some()
+                || f.attrs.value_hint != ValueHintAttr::None
                 || !matches!(f.attrs.default, DefaultAttr::None)
                 || f.attrs.has_any_source_modifier()
                 || f.attrs.leaf_parser.is_some()
@@ -3422,7 +3479,7 @@ fn validate_fields(
             {
                 return Err(DeriveError::new(
                     f.span,
-                    "`#[clic(subcommand)]` cannot be combined with flag, positional, flatten, default, parser, deprecated, or source attributes (place `no_cli`/`no_config`/`no_env`/`deprecated` on the command or subcommand variants instead)",
+                    "`#[clic(subcommand)]` cannot be combined with flag, positional, flatten, default, parser, deprecated, help, or source attributes (place `no_cli`/`no_config`/`no_env`/`deprecated`/`hidden` on the command or subcommand variants instead)",
                 ));
             }
             continue;
@@ -3431,6 +3488,9 @@ fn validate_fields(
             if f.attrs.positional
                 || f.attrs.short.is_some()
                 || f.attrs.long.is_some()
+                || f.attrs.help_heading.is_some()
+                || f.attrs.value_name.is_some()
+                || f.attrs.value_hint != ValueHintAttr::None
                 || !matches!(f.attrs.default, DefaultAttr::None)
                 || f.attrs.min.is_some()
                 || f.attrs.max.is_some()
@@ -3441,7 +3501,7 @@ fn validate_fields(
             {
                 return Err(DeriveError::new(
                     f.span,
-                    "`#[clic(flatten)]` cannot be combined with flag, positional, default, parser, validation, or `env = \"...\"` attributes",
+                    "`#[clic(flatten)]` cannot be combined with flag, positional, default, parser, validation, help, or `env = \"...\"` attributes",
                 ));
             }
             continue;
