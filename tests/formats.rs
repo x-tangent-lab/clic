@@ -585,3 +585,155 @@ fn json_parser_invariants_cover_escapes_numbers_depth_and_error_lines() {
     assert_eq!(err.kind(), ErrorKind::Syntax);
     assert!(err.to_string().contains("depth"), "{err}");
 }
+
+#[test]
+fn config_format_serialize_roundtrips_and_enforces_format_invariants() {
+    use std::rc::Rc;
+
+    use clic::format::ConfigFormat;
+
+    // Read-only custom format defaults `serialize` to `None`.
+    struct ReadOnlyFmt;
+    impl ConfigFormat for ReadOnlyFmt {
+        fn extensions(&self) -> &[&str] {
+            &["ro"]
+        }
+        fn parse(&self, _origin: &Rc<Origin>, _text: &str) -> Result<Table, clic::Error> {
+            Ok(Table::new())
+        }
+    }
+    assert!(ReadOnlyFmt.serialize(&Table::new()).is_none());
+
+    let origin = Origin::file("mem", PathBuf::new(), String::new());
+    let entry = |node: Node| Entry::new(node, Rc::clone(&origin), None);
+
+    let mut nested = Table::new();
+    nested.insert(
+        "yes".into(),
+        entry(Node::Scalar(Scalar::String("no".into()))),
+    );
+    nested.insert(
+        "ctrl".into(),
+        entry(Node::Scalar(Scalar::String("a\nb\t\"c\\d\x1b[31m".into()))),
+    );
+    nested.insert(
+        "nums".into(),
+        entry(Node::List(vec![
+            entry(Node::Scalar(Scalar::Int(-7))),
+            entry(Node::Scalar(Scalar::Int(42))),
+        ])),
+    );
+
+    let mut table = Table::new();
+    table.insert("port".into(), entry(Node::Scalar(Scalar::Int(8080))));
+    table.insert("ratio".into(), entry(Node::Scalar(Scalar::Float(2.5))));
+    table.insert("enabled".into(), entry(Node::Scalar(Scalar::Bool(true))));
+    table.insert(
+        "ambiguous".into(),
+        entry(Node::Scalar(Scalar::String("null".into()))),
+    );
+    table.insert("empty_map".into(), entry(Node::Table(Table::new())));
+    table.insert("nested".into(), entry(Node::Table(nested)));
+
+    #[cfg(feature = "toml")]
+    {
+        use clic::format::toml::TomlFormat;
+        let rendered = TomlFormat.serialize(&table).unwrap().unwrap();
+        let o = Origin::file("out.toml", PathBuf::new(), rendered.clone());
+        let reparsed = TomlFormat.parse(&o, &rendered).unwrap();
+        assert_eq!(reparsed["port"].node, Node::Scalar(Scalar::Int(8080)));
+        assert_eq!(
+            reparsed["ambiguous"].node,
+            Node::Scalar(Scalar::String("null".into()))
+        );
+        let Node::Table(rn) = &reparsed["nested"].node else {
+            panic!("expected nested table");
+        };
+        assert_eq!(rn["yes"].node, Node::Scalar(Scalar::String("no".into())));
+        assert_eq!(
+            rn["ctrl"].node,
+            Node::Scalar(Scalar::String("a\nb\t\"c\\d\x1b[31m".into()))
+        );
+        assert!(matches!(&reparsed["empty_map"].node, Node::Table(m) if m.is_empty()));
+
+        // TOML explicitly rejects `Scalar::Null`.
+        let mut with_null = Table::new();
+        with_null.insert("x".into(), entry(Node::Scalar(Scalar::Null)));
+        let err = TomlFormat.serialize(&with_null).unwrap().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Operation);
+    }
+
+    #[cfg(feature = "json")]
+    {
+        use clic::format::json::JsonFormat;
+        let rendered = JsonFormat.serialize(&table).unwrap().unwrap();
+        let o = Origin::file("out.json", PathBuf::new(), rendered.clone());
+        let reparsed = JsonFormat.parse(&o, &rendered).unwrap();
+        assert_eq!(reparsed["port"].node, Node::Scalar(Scalar::Int(8080)));
+        assert_eq!(
+            reparsed["ambiguous"].node,
+            Node::Scalar(Scalar::String("null".into()))
+        );
+        assert!(matches!(&reparsed["empty_map"].node, Node::Table(m) if m.is_empty()));
+
+        // JSON explicitly rejects non-finite floats.
+        let mut with_nan = Table::new();
+        with_nan.insert("x".into(), entry(Node::Scalar(Scalar::Float(f64::NAN))));
+        let err = JsonFormat.serialize(&with_nan).unwrap().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Operation);
+    }
+
+    #[cfg(feature = "yaml")]
+    {
+        use clic::format::yaml::YamlFormat;
+        let mut yaml_table = table.clone();
+        yaml_table.insert(
+            "ls_sep".into(),
+            entry(Node::Scalar(Scalar::String("before\u{2028}after".into()))),
+        );
+        yaml_table.insert(
+            "pos_inf".into(),
+            entry(Node::Scalar(Scalar::Float(f64::INFINITY))),
+        );
+        yaml_table.insert(
+            "neg_inf".into(),
+            entry(Node::Scalar(Scalar::Float(f64::NEG_INFINITY))),
+        );
+        yaml_table.insert(
+            "nan_val".into(),
+            entry(Node::Scalar(Scalar::Float(f64::NAN))),
+        );
+        yaml_table.insert("unset_val".into(), entry(Node::Scalar(Scalar::Null)));
+
+        let rendered = YamlFormat.serialize(&yaml_table).unwrap().unwrap();
+        let o = Origin::file("out.yaml", PathBuf::new(), rendered.clone());
+        let reparsed = YamlFormat.parse(&o, &rendered).unwrap();
+        assert_eq!(reparsed["port"].node, Node::Scalar(Scalar::Int(8080)));
+        assert_eq!(reparsed["enabled"].node, Node::Scalar(Scalar::Bool(true)));
+        assert_eq!(
+            reparsed["ambiguous"].node,
+            Node::Scalar(Scalar::String("null".into()))
+        );
+        assert_eq!(
+            reparsed["ls_sep"].node,
+            Node::Scalar(Scalar::String("before\u{2028}after".into()))
+        );
+        assert_eq!(reparsed["unset_val"].node, Node::Scalar(Scalar::Null));
+        assert!(
+            matches!(reparsed["pos_inf"].node, Node::Scalar(Scalar::Float(v)) if v.is_infinite() && v.is_sign_positive())
+        );
+        assert!(
+            matches!(reparsed["neg_inf"].node, Node::Scalar(Scalar::Float(v)) if v.is_infinite() && v.is_sign_negative())
+        );
+        assert!(matches!(reparsed["nan_val"].node, Node::Scalar(Scalar::Float(v)) if v.is_nan()));
+        assert!(matches!(&reparsed["empty_map"].node, Node::Table(m) if m.is_empty()));
+        let Node::Table(rn) = &reparsed["nested"].node else {
+            panic!("expected nested table");
+        };
+        assert_eq!(rn["yes"].node, Node::Scalar(Scalar::String("no".into())));
+        assert_eq!(
+            rn["ctrl"].node,
+            Node::Scalar(Scalar::String("a\nb\t\"c\\d\x1b[31m".into()))
+        );
+    }
+}

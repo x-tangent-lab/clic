@@ -1628,3 +1628,151 @@ def test_container_validators_deprecations_and_hidden_remaps(
     assert "min_w must be <= max_w" in bad_direct.value.message
     assert "interval must be > 0" in bad_direct.value.message
     assert "unlucky worker count" in bad_direct.value.message
+
+
+def test_structured_prompter_yaml_render_and_custom_format_serialize(
+    tmp_path: pathlib.Path,
+) -> None:
+    class Mode(Enum):
+        FAST = "fast"
+        SAFE = "safe"
+
+    @clic.subcommand()
+    @dataclass
+    class Serve:
+        port: int = 8080
+
+    @clic.command(name="pypr23", interactive=True)
+    @dataclass
+    class PyPr23:
+        cmd: Annotated[Serve, clic.opt(subcommand=True)]
+        name: str = "demo"
+        token: Annotated[Secret[str], clic.opt(prompt="API Token")] = field(
+            default_factory=lambda: Secret("py-hidden-def")
+        )
+        tls: bool = True
+        mode: Annotated[Mode, clic.opt(prompt=True)] = Mode.FAST
+
+    # 1. Structured `Prompter.prompt(request)` receives typed `PromptRequest`.
+    seen: list[clic.PromptRequest] = []
+
+    class StructuredPrompter:
+        def is_interactive(self) -> bool:
+            return True
+
+        def prompt(self, request: clic.PromptRequest) -> str | None:
+            seen.append(request)
+            if request.path == ("token",):
+                return "py-prompted-secret"
+            if request.path == ("mode",):
+                return "safe"
+            if request.path == ():
+                return "serve"
+            return ""
+
+    res = PyPr23.parse_from(
+        ["--tls"],
+        options=clic.ParseOptions().with_prompter(StructuredPrompter()),
+    )
+    assert isinstance(res, Run)
+    assert res.value.token.expose() == "py-prompted-secret"
+    assert res.value.mode is Mode.SAFE
+    assert isinstance(res.value.cmd, Serve)
+    assert len(seen) == 3
+    assert seen[0].path == ("token",)
+    assert seen[0].label == "API Token"
+    assert seen[0].kind == "secret"
+    assert seen[0].secret is True
+    assert seen[0].default is None
+    assert seen[1].path == ("mode",)
+    assert seen[1].kind == "choice"
+    assert seen[1].choices == ("fast", "safe")
+    assert seen[1].default == "fast"
+    assert seen[2].path == ()
+    assert seen[2].kind == "choice"
+    assert seen[2].choices == ("serve",)
+
+    # 2. Custom `ConfigFormat.serialize(data)` works with `--print-config kv` & `--print-default-config=kv`.
+    class KvFormat:
+        def extensions(self) -> list[str]:
+            return ["kv"]
+
+        def parse(self, text: str, *, name: str = "") -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for line in text.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip()
+            return out
+
+        def serialize(self, data: dict[str, Any]) -> str:
+            return "".join(
+                f"{k}={v}\n" for k, v in data.items() if isinstance(v, (str, int, bool))
+            )
+
+    class RoFormat:
+        def extensions(self) -> list[str]:
+            return ["ro"]
+
+        def parse(self, text: str, *, name: str = "") -> dict[str, Any]:
+            return {}
+
+    kv_eff = PyPr23.parse_from(
+        ["--name", "yes", "--print-config", "kv", "serve"],
+        env={"PYPR23_TOKEN": "PY_SER_CANARY"},
+        options=clic.ParseOptions().with_format(KvFormat()),
+    )
+    assert isinstance(kv_eff, Exit)
+    assert "name=yes\n" in kv_eff.stdout
+    assert "token=<redacted>\n" in kv_eff.stdout
+    assert "PY_SER_CANARY" not in kv_eff.stdout
+
+    kv_def = PyPr23.parse_from(
+        ["--print-default-config=kv"],
+        options=clic.ParseOptions().with_format(KvFormat()),
+    )
+    assert isinstance(kv_def, Exit)
+    assert "name=demo\n" in kv_def.stdout
+    assert "token=<redacted>\n" in kv_def.stdout
+    assert "py-hidden-def" not in kv_def.stdout
+
+    with pytest.raises(ClicError) as ro_err:
+        PyPr23.parse_from(
+            ["--print-default-config=ro"],
+            options=clic.ParseOptions().with_format(RoFormat()),
+        )
+    assert "does not support serialization" in ro_err.value.message
+
+    # 3. YAML `--print-config` & `--print-default-config` round-trip cleanly.
+    yaml_eff = PyPr23.parse_from(
+        ["--name", "yes", "--mode", "safe", "--print-config", "yaml", "serve", "--port", "9090"],
+        env={"PYPR23_TOKEN": "PY_YAML_CANARY"},
+    )
+    assert isinstance(yaml_eff, Exit)
+    assert 'name: "yes"' in yaml_eff.stdout
+    assert 'token: "<redacted>"' in yaml_eff.stdout
+    assert "PY_YAML_CANARY" not in yaml_eff.stdout
+    assert "port: 9090" in yaml_eff.stdout
+
+    cfg_yaml = tmp_path / "eff.yaml"
+    cfg_yaml.write_text(
+        "\n".join(
+            line for line in yaml_eff.stdout.splitlines() if not line.lstrip().startswith("token:")
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rt = PyPr23.parse_from(
+        ["-c", str(cfg_yaml), "serve"],
+        env={"PYPR23_TOKEN": "PY_YAML_RT"},
+    )
+    assert isinstance(rt, Run)
+    assert rt.value.name == "yes"
+    assert rt.value.mode is Mode.SAFE
+    assert rt.value.cmd.port == 9090
+
+    yaml_def = PyPr23.parse_from(["--print-default-config=yml"])
+    assert isinstance(yaml_def, Exit)
+    assert "# Default configuration template for pypr23" in yaml_def.stdout
+    assert 'token: "<redacted>"' in yaml_def.stdout
+    assert "py-hidden-def" not in yaml_def.stdout

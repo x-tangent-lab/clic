@@ -5,18 +5,18 @@
 #![cfg(feature = "derive")]
 
 use std::collections::{BTreeMap, VecDeque};
-#[cfg(any(feature = "json", feature = "toml"))]
+#[cfg(any(feature = "json", feature = "toml", feature = "yaml"))]
 use std::fs;
 use std::io;
-#[cfg(any(feature = "json", feature = "toml"))]
+#[cfg(any(feature = "json", feature = "toml", feature = "yaml"))]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-#[cfg(any(feature = "json", feature = "toml"))]
+#[cfg(any(feature = "json", feature = "toml", feature = "yaml"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clic::{Clic, ErrorKind, Outcome, ParseOptions, Prompter, Secret, exit};
 
-#[cfg(any(feature = "json", feature = "toml"))]
+#[cfg(any(feature = "json", feature = "toml", feature = "yaml"))]
 fn temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1338,7 +1338,7 @@ fn terminal_prompter_secret_no_echo_and_ctrl_c_restores_echo_and_cancels() {
     }
 
     if let Ok(mode) = std::env::var("CLIC_PTY_CHILD") {
-        let opts = ParseOptions::new().with_prompter(clic::TerminalPrompter);
+        let opts = ParseOptions::new().with_prompter(clic::TerminalPrompter::new());
         let empty_args = Vec::<&str>::new();
         let empty_env = Vec::<(&str, &str)>::new();
         match mode.as_str() {
@@ -2197,6 +2197,11 @@ fn readme_shell_transcripts_match_actual_output() {
     let expected_help = blocks[0]
         .strip_prefix("$ svc --help\n")
         .expect("block 0 header");
+    let expected_help = if cfg!(feature = "yaml") {
+        expected_help.replace("[toml|json]", "[toml|json|yaml]")
+    } else {
+        expected_help.to_owned()
+    };
     assert_eq!(
         help.trim_end_matches('\n'),
         expected_help,
@@ -3069,5 +3074,466 @@ fn help_default_config_and_completions_annotate_deprecations_and_omit_hidden_rem
             comp.contains("visible-old-port"),
             "visible remap missing from {shell} completions:\n{comp}"
         );
+    }
+}
+
+#[test]
+fn structured_prompter_yaml_render_and_custom_format_serialize() {
+    use std::rc::Rc;
+
+    use clic::tree::{Entry, Node, Origin, Scalar, Table};
+    use clic::{ConfigFormat, PromptKind, PromptRequest};
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Mode {
+        Fast,
+        Safe,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct Db {
+        /// Database host
+        host: String,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct EmptyNested {
+        note: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Cmd {
+        /// Start server
+        Serve {
+            /// Bind port
+            #[clic(default = 8080)]
+            port: u16,
+        },
+        /// Show status
+        Status,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "pr23", interactive)]
+    struct App {
+        /// Application name
+        #[clic(default = "demo")]
+        name: String,
+        /// API secret token
+        #[clic(prompt = "Secret token", default = Secret::new("top-secret-default".into()))]
+        token: Secret<String>,
+        /// Enable TLS
+        #[clic(default = true)]
+        tls: bool,
+        /// Execution mode
+        #[clic(prompt)]
+        mode: Mode,
+        /// Preferred modes
+        #[clic(prompt, default)]
+        modes: Vec<Mode>,
+        /// Database section
+        db: Db,
+        /// Empty optional-only nested group
+        empty_nested: EmptyNested,
+        /// CLI-only flag omitted from rendered configs
+        #[clic(cli_only, default = false)]
+        dry_run: bool,
+        /// Deprecated field
+        #[clic(deprecated = "use `name`")]
+        old_name: Option<String>,
+        #[clic(subcommand)]
+        cmd: Cmd,
+    }
+
+    // 1. Structured `Prompter::prompt(&PromptRequest)` receives exact metadata for every prompt kind.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Recorded {
+        path: Vec<String>,
+        label: String,
+        kind: PromptKind,
+        choices: Vec<String>,
+        default: Option<String>,
+        required: bool,
+        secret: bool,
+    }
+
+    struct StructuredMock {
+        answers: VecDeque<String>,
+        seen: Arc<Mutex<Vec<Recorded>>>,
+    }
+
+    impl Prompter for StructuredMock {
+        fn is_interactive(&self) -> bool {
+            true
+        }
+
+        fn prompt(&mut self, request: &PromptRequest<'_>) -> io::Result<Option<String>> {
+            self.seen.lock().unwrap().push(Recorded {
+                path: request.path().to_vec(),
+                label: request.label().to_owned(),
+                kind: request.kind(),
+                choices: request.choices().iter().map(|s| (*s).to_owned()).collect(),
+                default: request.default().map(str::to_owned),
+                required: request.is_required(),
+                secret: request.is_secret(),
+            });
+            Ok(self.answers.pop_front())
+        }
+
+        fn prompt_line(&mut self, _prompt: &str) -> io::Result<Option<String>> {
+            panic!("structured prompter should dispatch via `prompt(&PromptRequest)`");
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mock = StructuredMock {
+        answers: [
+            "my-secret".into(),  // token (Secret)
+            "safe".into(),       // mode (Choice)
+            "fast, safe".into(), // modes (List of Choice)
+            "db.local".into(),   // db.host (nested Text)
+            "serve".into(),      // cmd (Choice subcommand)
+        ]
+        .into(),
+        seen: Arc::clone(&seen),
+    };
+    let Outcome::Run(parsed) = App::parse_with(
+        ["--tls"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.token.expose(), "my-secret");
+    assert_eq!(parsed.value.mode, Mode::Safe);
+    assert_eq!(parsed.value.modes, [Mode::Fast, Mode::Safe]);
+    assert_eq!(parsed.value.db.host, "db.local");
+    assert_eq!(parsed.value.cmd, Cmd::Serve { port: 8080 });
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 5, "{recorded:?}");
+    // Secret field hides its default from `PromptRequest::default()`.
+    assert_eq!(recorded[0].path, ["token"]);
+    assert_eq!(recorded[0].label, "Secret token");
+    assert_eq!(recorded[0].kind, PromptKind::Secret);
+    assert!(recorded[0].secret);
+    assert_eq!(recorded[0].default, None);
+    // Enum field exposes choices.
+    assert_eq!(recorded[1].path, ["mode"]);
+    assert_eq!(recorded[1].kind, PromptKind::Choice);
+    assert_eq!(recorded[1].choices, ["fast", "safe"]);
+    assert!(recorded[1].required);
+    assert!(!recorded[1].secret);
+    // List of unit enums exposes element choices.
+    assert_eq!(recorded[2].path, ["modes"]);
+    assert_eq!(recorded[2].kind, PromptKind::List);
+    assert_eq!(recorded[2].choices, ["fast", "safe"]);
+    assert_eq!(recorded[2].default.as_deref(), Some("[]"));
+    // Nested struct carries full dotted path.
+    assert_eq!(recorded[3].path, ["db", "host"]);
+    assert_eq!(recorded[3].label, "Database host");
+    assert_eq!(recorded[3].kind, PromptKind::Text);
+    assert!(recorded[3].required);
+    // Subcommand prompt carries empty path and subcommand CLI names.
+    assert!(recorded[4].path.is_empty());
+    assert_eq!(recorded[4].label, "Command");
+    assert_eq!(recorded[4].kind, PromptKind::Choice);
+    assert_eq!(recorded[4].choices, ["serve", "status"]);
+    assert!(recorded[4].required);
+
+    // Forced `--interactive` also populates `PromptKind::Bool` with default `"true"`.
+    let seen_bool = Arc::new(Mutex::new(Vec::new()));
+    let mock_bool = StructuredMock {
+        answers: [
+            "".into(),         // name (accept default)
+            "tok".into(),      // token
+            "n".into(),        // tls (Bool)
+            "fast".into(),     // mode
+            "".into(),         // modes
+            "db.local".into(), // db.host
+            "".into(),         // empty_nested.note
+            "".into(),         // old_name
+            "status".into(),   // cmd
+        ]
+        .into(),
+        seen: Arc::clone(&seen_bool),
+    };
+    let Outcome::Run(parsed_bool) = App::parse_with(
+        ["--interactive"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(mock_bool),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert!(!parsed_bool.value.tls);
+    let bool_req = seen_bool
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.path == ["tls"])
+        .expect("missing bool request")
+        .kind;
+    assert_eq!(bool_req, PromptKind::Bool);
+    assert_eq!(
+        seen_bool
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.path == ["tls"])
+            .unwrap()
+            .default
+            .as_deref(),
+        Some("true")
+    );
+
+    // 2. Custom `ConfigFormat::serialize` integrates with `--print-config` & `--print-default-config`.
+    struct KvSerFormat;
+    impl ConfigFormat for KvSerFormat {
+        fn extensions(&self) -> &[&str] {
+            &["kv"]
+        }
+        fn parse(&self, origin: &Rc<Origin>, text: &str) -> Result<Table, clic::Error> {
+            let mut t = Table::new();
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                if let Some((k, v)) = line.split_once('=') {
+                    t.insert(
+                        k.trim().to_owned(),
+                        Entry::new(Node::typed(v.trim()), Rc::clone(origin), None),
+                    );
+                }
+            }
+            Ok(t)
+        }
+        fn serialize(&self, table: &Table) -> Option<Result<String, clic::Error>> {
+            let mut out = String::new();
+            for (k, e) in table {
+                let v = match &e.node {
+                    Node::Scalar(Scalar::String(s)) => s.clone(),
+                    Node::Scalar(Scalar::Int(n)) => n.to_string(),
+                    Node::Scalar(Scalar::Uint(n)) => n.to_string(),
+                    Node::Scalar(Scalar::Bool(b)) => b.to_string(),
+                    _ => continue,
+                };
+                out.push_str(&format!("{k}={v}\n"));
+            }
+            Some(Ok(out))
+        }
+    }
+
+    struct RoFormat;
+    impl ConfigFormat for RoFormat {
+        fn extensions(&self) -> &[&str] {
+            &["ro"]
+        }
+        fn parse(&self, _origin: &Rc<Origin>, _text: &str) -> Result<Table, clic::Error> {
+            Ok(Table::new())
+        }
+    }
+
+    let Outcome::Exit { stdout: kv_eff, .. } = App::parse_with(
+        [
+            "--name",
+            "yes",
+            "--mode",
+            "fast",
+            "--db.host",
+            "127.0.0.1",
+            "--dry-run",
+            "--print-config",
+            "kv",
+            "serve",
+            "--port",
+            "9090",
+        ],
+        [("PR23_TOKEN", "LIVE_SECRET_CANARY")],
+        ParseOptions::new().with_format(KvSerFormat),
+    )
+    .unwrap() else {
+        panic!("expected kv print-config Exit");
+    };
+    assert!(kv_eff.contains("name=yes\n"), "{kv_eff}");
+    assert!(kv_eff.contains("token=<redacted>\n"), "{kv_eff}");
+    assert!(!kv_eff.contains("LIVE_SECRET_CANARY"), "{kv_eff}");
+    assert!(!kv_eff.contains("dry_run"), "{kv_eff}");
+
+    let Outcome::Exit { stdout: kv_def, .. } = App::parse_with(
+        ["--print-default-config=kv"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_format(KvSerFormat),
+    )
+    .unwrap() else {
+        panic!("expected kv print-default-config Exit");
+    };
+    assert!(kv_def.contains("name=demo\n"), "{kv_def}");
+    assert!(kv_def.contains("token=<redacted>\n"), "{kv_def}");
+    assert!(!kv_def.contains("top-secret-default"), "{kv_def}");
+
+    let ro_err = App::parse_with(
+        ["--print-default-config=ro"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_format(RoFormat),
+    )
+    .unwrap_err();
+    assert_eq!(ro_err.kind(), ErrorKind::Usage);
+    assert!(
+        ro_err
+            .to_string()
+            .contains("does not support serialization"),
+        "{ro_err}"
+    );
+
+    // 3. YAML `--print-config` & `--print-default-config` (round-trip, comments, redaction, help/completions).
+    #[cfg(feature = "yaml")]
+    {
+        let dir = temp_dir("pr23_yaml_render");
+
+        let Outcome::Exit {
+            stdout: yaml_eff, ..
+        } = App::parse_with(
+            [
+                "--name",
+                "yes",
+                "--mode",
+                "safe",
+                "--modes",
+                "fast",
+                "--modes",
+                "safe",
+                "--db.host",
+                "a: b # c",
+                "--dry-run",
+                "--print-config",
+                "yaml",
+                "serve",
+                "--port",
+                "9191",
+            ],
+            [("PR23_TOKEN", "YAML_SECRET_CANARY")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap()
+        else {
+            panic!("expected yaml print-config Exit");
+        };
+        assert!(
+            yaml_eff.contains("# Config files loaded: (none)"),
+            "{yaml_eff}"
+        );
+        assert!(
+            yaml_eff.contains("# Active subcommand: serve"),
+            "{yaml_eff}"
+        );
+        assert!(yaml_eff.contains("name: \"yes\"  # from cli"), "{yaml_eff}");
+        assert!(
+            yaml_eff.contains("token: \"<redacted>\"  # from env PR23_TOKEN"),
+            "{yaml_eff}"
+        );
+        assert!(!yaml_eff.contains("YAML_SECRET_CANARY"), "{yaml_eff}");
+        assert!(!yaml_eff.contains("dry_run"), "{yaml_eff}");
+        assert!(yaml_eff.contains("host: \"a: b # c\""), "{yaml_eff}");
+        assert!(yaml_eff.contains("port: 9191"), "{yaml_eff}");
+
+        // Round-trip emitted YAML back through `-c` (supplying real secret via env, stripping redacted line).
+        let yaml_path = dir.join("effective.yaml");
+        let loadable: String = yaml_eff
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("token:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&yaml_path, &loadable).unwrap();
+        let Outcome::Run(rt) = App::parse_with(
+            ["-c", yaml_path.to_str().unwrap(), "serve"],
+            [("PR23_TOKEN", "YAML_RT_SECRET")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap() else {
+            panic!("expected Run from round-tripped YAML:\n{loadable}");
+        };
+        assert_eq!(rt.value.name, "yes");
+        assert_eq!(rt.value.mode, Mode::Safe);
+        assert_eq!(rt.value.modes, [Mode::Fast, Mode::Safe]);
+        assert_eq!(rt.value.db.host, "a: b # c");
+        assert_eq!(rt.value.cmd, Cmd::Serve { port: 9191 });
+
+        // `--print-default-config=yml` emits docs, deprecations, env hints, redacted defaults,
+        // and parses cleanly as YAML when loaded back via `-c`!
+        let Outcome::Exit {
+            stdout: yaml_def, ..
+        } = App::parse_from(["--print-default-config=yml"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected yml print-default-config Exit");
+        };
+        assert!(
+            yaml_def.contains("# Default configuration template for pr23"),
+            "{yaml_def}"
+        );
+        assert!(
+            yaml_def.contains("name: \"demo\"  # env: PR23_NAME"),
+            "{yaml_def}"
+        );
+        assert!(
+            yaml_def.contains("token: \"<redacted>\"  # env: PR23_TOKEN"),
+            "{yaml_def}"
+        );
+        assert!(!yaml_def.contains("top-secret-default"), "{yaml_def}");
+        assert!(yaml_def.contains("# deprecated: use `name`"), "{yaml_def}");
+        assert!(yaml_def.contains("# empty_nested:"), "{yaml_def}");
+
+        let tpl_path = dir.join("template.yaml");
+        let loadable_tpl: String = yaml_def
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("token:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&tpl_path, &loadable_tpl).unwrap();
+        let Outcome::Run(from_tpl) = App::parse_with(
+            [
+                "-c",
+                tpl_path.to_str().unwrap(),
+                "--mode",
+                "fast",
+                "--db.host",
+                "localhost",
+                "serve",
+            ],
+            [("PR23_TOKEN", "TPL_SECRET")],
+            ParseOptions::new().with_cwd(&dir),
+        )
+        .unwrap() else {
+            panic!("expected Run loading YAML template:\n{loadable_tpl}");
+        };
+        assert_eq!(from_tpl.value.name, "demo");
+        assert_eq!(from_tpl.value.cmd, Cmd::Serve { port: 8080 });
+
+        // `--help` and completions advertise `yaml`.
+        let Outcome::Exit { stdout: help, .. } =
+            App::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected help Exit");
+        };
+        assert!(help.contains("--print-config [toml|json|yaml]"), "{help}");
+        assert!(
+            help.contains("--print-default-config [toml|json|yaml]"),
+            "{help}"
+        );
+
+        #[cfg(feature = "completions")]
+        for shell in ["bash", "zsh", "fish"] {
+            let Outcome::Exit { stdout: comp, .. } =
+                App::parse_from(["--completions", shell], Vec::<(&str, &str)>::new()).unwrap()
+            else {
+                panic!("expected completions Exit");
+            };
+            assert!(
+                comp.contains("toml json yaml"),
+                "expected `toml json yaml` in {shell} completions:\n{comp}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
