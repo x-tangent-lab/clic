@@ -1,6 +1,29 @@
 # clic
 
-`clic` is a Rust framework for defining a command-line interface and gathering all of its input parameters—from **multi-format config files (TOML, JSON, optional YAML, or pluggable formats), environment variables, CLI arguments, and optional TTY-safe interactive prompts**—in a single `#[derive(Clic)]` Rust structure.
+[![CI](https://github.com/x-tangent-lab/clic/actions/workflows/ci.yml/badge.svg)](https://github.com/x-tangent-lab/clic/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/x-tangent-lab-clic.svg)](https://crates.io/crates/x-tangent-lab-clic)
+[![docs.rs](https://docs.rs/x-tangent-lab-clic/badge.svg)](https://docs.rs/x-tangent-lab-clic)
+[![PyPI](https://img.shields.io/pypi/v/x-tangent-lab-clic.svg)](https://pypi.org/project/x-tangent-lab-clic/)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
+`clic` is a Rust library for defining a command-line interface and gathering all of its input parameters—from **multi-format config files (TOML, JSON, optional YAML, or pluggable formats), environment variables, CLI arguments, and optional TTY-safe interactive prompts**—in a single `#[derive(Clic)]` Rust structure, with Python and Mojo bindings powered by the same C-ABI core.
+
+![clic architecture and data flow](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/architecture.svg)
+
+## Install
+
+Rust (`Cargo.toml` — aliased so `use clic::Clic;` stays clean):
+
+```toml
+[dependencies]
+clic = { package = "x-tangent-lab-clic", version = "0.1.0" }
+```
+
+Python (ships bundled `libclic_ffi` wheels and standalone `sdist`, imported as `import clic`):
+
+```bash
+pip install x-tangent-lab-clic
+```
 
 ## Scope
 
@@ -434,6 +457,9 @@ assert!(Proxy::parse_from(["--forwards.web.to", "bad"], Vec::<(&str, &str)>::new
 
 ## Documentation & Runnable Examples
 
+- Architecture invariants and contracts: [`SPEC.md`](SPEC.md)
+- Machine-readable documentation indexes for coding agents: [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt)
+- Changelog and security policy: [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md)
 - Build and open the full API and attribute reference (see the `#[derive(Clic)]` derive macro page for the complete container/field/variant attribute reference):
   `cargo doc --all-features --no-deps --open`
 - Run the interactive CLI demos from a terminal:
@@ -444,7 +470,14 @@ assert!(Proxy::parse_from(["--forwards.web.to", "bad"], Vec::<(&str, &str)>::new
 
 ## Language Bindings
 
-The workspace includes a zero-dependency C-ABI bridge (`ffi/` → `clic-ffi`) and native single-struct bindings. Building a Python wheel (`uv build --wheel python` / `pip install ./python`) compiles and bundles `libclic_ffi` beside the package automatically; both bindings only load `libclic_ffi` from `CLIC_FFI_LIB` or beside their own package directory (never from the working directory or parent `target/` directories):
+The workspace includes a zero-dependency C-ABI bridge (`ffi/` → `x-tangent-lab-clic-ffi` / `libclic_ffi`) and native single-struct bindings. Building a Python wheel (`uv build --wheel python` / `pip install ./python`) compiles and bundles `libclic_ffi` beside the package automatically; both bindings only load `libclic_ffi` from `CLIC_FFI_LIB` or beside their own package directory (never from the working directory or parent `target/` directories):
 
-- **Python** (`@clic.command` dataclasses): see [`python/README.md`](python/README.md)
-- **Mojo** (compile-time reflected structs): see [`mojo/README.md`](mojo/README.md)
+- **C ABI** (`libclic_ffi`): see [`ffi/README.md`](ffi/README.md)
+- **Python** (`x-tangent-lab-clic`, `@clic.command` dataclasses): see [`python/README.md`](python/README.md)
+- **Mojo** (`x-tangent-lab-clic-mojo`, compile-time reflected structs): see [`mojo/README.md`](mojo/README.md)
+
+## Contributing & License
+
+`clic` is open source and welcomes bug reports and feature requests via GitHub Issues, while refusing external pull requests (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
+
+Dual-licensed under either [`MIT`](LICENSE-MIT) or [`Apache-2.0`](LICENSE-APACHE), at your option.
