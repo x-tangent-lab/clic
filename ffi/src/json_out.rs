@@ -43,8 +43,12 @@ impl JsonVal {
                     if !s.contains('.') && !s.contains('e') && !s.contains('E') {
                         out.push_str(".0");
                     }
+                } else if v.is_nan() {
+                    out.push_str("\"NaN\"");
+                } else if v.is_sign_positive() {
+                    out.push_str("\"Infinity\"");
                 } else {
-                    out.push_str("null");
+                    out.push_str("\"-Infinity\"");
                 }
             }
             Self::String(s) => push_quoted_string(out, s),

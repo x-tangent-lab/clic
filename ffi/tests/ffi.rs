@@ -13,8 +13,9 @@ use clic::format::ConfigFormat;
 use clic::format::json::JsonFormat;
 use clic::tree::{Node, Origin, Scalar, Table};
 use clic_ffi::{
-    ABI_VERSION, ClicHooks, ClicWriteResult, clic_abi_version, clic_free, clic_run,
-    clic_run_with_hooks, clic_validate, clic_validate_with_hooks, run_json, validate_json,
+    ABI_VERSION, ClicHooks, ClicSchema, ClicWriteResult, clic_abi_version, clic_compile_schema,
+    clic_free, clic_free_schema, clic_run, clic_run_compiled, clic_run_with_hooks, clic_validate,
+    clic_validate_compiled, clic_validate_with_hooks, run_json, validate_json,
 };
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -435,6 +436,7 @@ fn ffi_hooks_support_custom_format_custom_prompter_and_live_validators() {
         prompt_cb: Some(prompt_cb),
         format_cb: Some(format_cb),
         validate_cb: Some(validate_cb),
+        ..ClicHooks::new()
     };
 
     let req = format!(
@@ -790,6 +792,7 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
         prompt_cb: None,
         format_cb: None,
         validate_cb: Some(silent_validator),
+        ..clic_ffi::ClicHooks::new()
     };
     let req = CString::new(
         r#"{
@@ -974,4 +977,377 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
     ));
     assert_eq!(str_field(&nested_remap_err, "status"), "error");
     assert_eq!(str_field(&nested_remap_err, "kind"), "usage");
+}
+
+#[test]
+fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
+    // 1. ABI v2 version check & `ClicHooks.struct_size` guard.
+    assert_eq!(ABI_VERSION, 2);
+    assert_eq!(clic_abi_version(), 2);
+
+    let bad_hooks = ClicHooks {
+        struct_size: std::mem::size_of::<ClicHooks>() + 8,
+        ..ClicHooks::new()
+    };
+    let tiny_req =
+        CString::new(r#"{"schema":{"name":"sz","fields":[]},"args":[],"env":[]}"#).unwrap();
+    let ptr = unsafe { clic_run_with_hooks(tiny_req.as_ptr(), &bad_hooks) };
+    let out = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(ptr) };
+    let sz_resp = parse_json(&out);
+    assert_eq!(str_field(&sz_resp, "status"), "error");
+    assert_eq!(str_field(&sz_resp, "kind"), "usage");
+    assert!(
+        str_field(&sz_resp, "message").contains("struct_size"),
+        "{out}"
+    );
+
+    // 2. Custom validator fails closed when no `validate_cb` hook is supplied.
+    let val_schema = r#"{
+        "name": "failclosed",
+        "fields": [
+            { "name": "n", "type": { "kind": "int", "bits": "i64" }, "validator": "v0" }
+        ]
+    }"#;
+    let no_hook_run = parse_json(&run_json(&format!(
+        r#"{{ "schema": {val_schema}, "args": ["--n", "7"], "env": [] }}"#
+    )));
+    assert_eq!(str_field(&no_hook_run, "status"), "error");
+    assert_eq!(str_field(&no_hook_run, "kind"), "validation");
+    assert!(
+        str_field(&no_hook_run, "message").contains("ClicHooks"),
+        "{no_hook_run:?}"
+    );
+
+    let empty_hooks = ClicHooks::new();
+    let val_req_c = CString::new(format!(
+        r#"{{ "schema": {val_schema}, "args": ["--n", "7"], "env": [] }}"#
+    ))
+    .unwrap();
+    let no_cb_ptr = unsafe { clic_run_with_hooks(val_req_c.as_ptr(), &empty_hooks) };
+    let no_cb_str = unsafe { CStr::from_ptr(no_cb_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(no_cb_ptr) };
+    let no_cb_resp = parse_json(&no_cb_str);
+    assert_eq!(str_field(&no_cb_resp, "status"), "error");
+    assert_eq!(str_field(&no_cb_resp, "kind"), "validation");
+    assert!(
+        str_field(&no_cb_resp, "message").contains("validate_cb"),
+        "{no_cb_str}"
+    );
+
+    let no_hook_val = parse_json(&validate_json(&format!(
+        r#"{{ "schema": {val_schema}, "values": {{ "n": 7 }} }}"#
+    )));
+    assert_eq!(str_field(&no_hook_val, "status"), "error");
+    assert_eq!(str_field(&no_hook_val, "kind"), "validation");
+
+    // 3. `clic_compile_schema` null / invalid schema handling + reuse across calls.
+    let bad_schema_c = CString::new(r#"{"name": "bad", "fields": [{"name": "p", "type": {"kind": "int", "bits": "u16"}, "has_default": true, "default_value": 99999}]}"#).unwrap();
+    let null_out_ptr = unsafe { clic_compile_schema(bad_schema_c.as_ptr(), std::ptr::null_mut()) };
+    let null_out_str = unsafe { CStr::from_ptr(null_out_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(null_out_ptr) };
+    assert_eq!(str_field(&parse_json(&null_out_str), "status"), "error");
+
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let bad_comp_ptr = unsafe { clic_compile_schema(bad_schema_c.as_ptr(), &mut handle) };
+    let bad_comp_str = unsafe { CStr::from_ptr(bad_comp_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(bad_comp_ptr) };
+    assert!(handle.is_null());
+    assert_eq!(str_field(&parse_json(&bad_comp_str), "status"), "error");
+
+    // Null handle to compiled entrypoints returns an error cleanly; freeing null is a no-op.
+    unsafe { clic_free_schema(std::ptr::null_mut()) };
+    let empty_req = CString::new(r#"{"args":[],"env":[]}"#).unwrap();
+    let null_run_ptr =
+        unsafe { clic_run_compiled(std::ptr::null(), empty_req.as_ptr(), std::ptr::null()) };
+    let null_run_str = unsafe { CStr::from_ptr(null_run_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(null_run_ptr) };
+    assert_eq!(str_field(&parse_json(&null_run_str), "status"), "error");
+
+    let empty_val = CString::new(r#"{"values":{}}"#).unwrap();
+    let null_val_ptr =
+        unsafe { clic_validate_compiled(std::ptr::null(), empty_val.as_ptr(), std::ptr::null()) };
+    let null_val_str = unsafe { CStr::from_ptr(null_val_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(null_val_ptr) };
+    assert_eq!(str_field(&parse_json(&null_val_str), "status"), "error");
+
+    // 4. Compiled schema covering non-finite floats, structured defaults (with secret redaction),
+    //    `default_no_config` on field and pack, and interactive prompting without custom validators.
+    let dir = temp_dir("abi-v2");
+    let cfg_path = dir.join("cfg.json");
+    fs::write(
+        &cfg_path,
+        r#"{ "ephemeral": "from-file", "verbosity": "debug" }"#,
+    )
+    .unwrap();
+
+    let rich_schema = r#"{
+        "name": "rich",
+        "fields": [
+            { "name": "verbosity", "pack": "verbosity", "default_no_config": true },
+            { "name": "nan_def", "type": { "kind": "float", "bits": "f64" }, "has_default": true, "default_value": "NaN" },
+            { "name": "inf_def", "type": { "kind": "float", "bits": "f64" }, "has_default": true, "default_value": "Infinity" },
+            { "name": "bounded", "type": { "kind": "float", "bits": "f64" }, "has_default": true, "default_value": 1.5, "constraints": [{ "kind": "min_float", "value": 0.0 }, { "kind": "max_float", "value": 10.0 }] },
+            { "name": "opt_f", "type": { "kind": "optional", "inner": { "kind": "float", "bits": "f64" } }, "has_default": true, "default_value": null },
+            { "name": "ephemeral", "type": { "kind": "string" }, "has_default": true, "default_value": "mem", "default_no_config": true },
+            {
+                "name": "endpoint",
+                "type": {
+                    "kind": "struct",
+                    "fields": [
+                        { "name": "host", "type": { "kind": "string" } },
+                        { "name": "port", "type": { "kind": "int", "bits": "u16" } }
+                    ]
+                },
+                "has_default": true,
+                "default_value": { "host": "127.0.0.1", "port": 9000 }
+            },
+            {
+                "name": "target",
+                "type": {
+                    "kind": "enum",
+                    "variants": [
+                        { "name": "local" },
+                        {
+                            "name": "ssh",
+                            "payload": {
+                                "kind": "struct",
+                                "fields": [{ "name": "host", "type": { "kind": "string" } }]
+                            }
+                        }
+                    ]
+                },
+                "has_default": true,
+                "default_value": { "variant": "ssh", "value": { "host": "box.internal" } }
+            },
+            {
+                "name": "creds",
+                "type": {
+                    "kind": "secret",
+                    "inner": {
+                        "kind": "struct",
+                        "fields": [{ "name": "token", "type": { "kind": "string" } }]
+                    }
+                },
+                "has_default": true,
+                "default_value": { "token": "super-secret-default" }
+            }
+        ]
+    }"#;
+
+    let rich_c = CString::new(rich_schema).unwrap();
+    let comp_ptr = unsafe { clic_compile_schema(rich_c.as_ptr(), &mut handle) };
+    let comp_str = unsafe { CStr::from_ptr(comp_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(comp_ptr) };
+    assert_eq!(
+        str_field(&parse_json(&comp_str), "status"),
+        "ok",
+        "{comp_str}"
+    );
+    assert!(!handle.is_null());
+
+    // 4a. Non-finite floats roundtrip cleanly as RFC 8259 JSON strings.
+    let run1 = CString::new(
+        r#"{
+            "args": ["--nan-def=nan", "--inf-def=-inf", "--opt-f=inf"],
+            "env": []
+        }"#,
+    )
+    .unwrap();
+    let r1_ptr = unsafe { clic_run_compiled(handle, run1.as_ptr(), std::ptr::null()) };
+    let r1_str = unsafe { CStr::from_ptr(r1_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(r1_ptr) };
+    let r1 = parse_json(&r1_str);
+    assert_eq!(str_field(&r1, "status"), "run", "{r1_str}");
+    let Node::Table(vals) = &r1["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(str_field(vals, "nan_def"), "NaN");
+    assert_eq!(str_field(vals, "inf_def"), "-Infinity");
+    assert_eq!(str_field(vals, "opt_f"), "Infinity");
+
+    // 4b. `default_no_config` rejects config file entries on both field and pack.
+    let run_cfg = CString::new(format!(
+        r#"{{
+            "args": ["-c", {:?}],
+            "env": []
+        }}"#,
+        cfg_path.to_string_lossy()
+    ))
+    .unwrap();
+    let rcfg_ptr = unsafe { clic_run_compiled(handle, run_cfg.as_ptr(), std::ptr::null()) };
+    let rcfg_str = unsafe { CStr::from_ptr(rcfg_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(rcfg_ptr) };
+    let rcfg = parse_json(&rcfg_str);
+    assert_eq!(str_field(&rcfg, "status"), "error", "{rcfg_str}");
+    assert_eq!(str_field(&rcfg, "kind"), "operation", "{rcfg_str}");
+    let cfg_msg = str_field(&rcfg, "message");
+    assert!(cfg_msg.contains("ephemeral"), "{cfg_msg}");
+    assert!(cfg_msg.contains("verbosity"), "{cfg_msg}");
+
+    // 4c. `--print-default-config` and `--help` render structured FFI defaults and redact secrets.
+    let print_def_req = CString::new(r#"{"args":["--print-default-config"],"env":[]}"#).unwrap();
+    let pdef_ptr = unsafe { clic_run_compiled(handle, print_def_req.as_ptr(), std::ptr::null()) };
+    let pdef_str = unsafe { CStr::from_ptr(pdef_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(pdef_ptr) };
+    let pdef = parse_json(&pdef_str);
+    assert_eq!(str_field(&pdef, "status"), "exit", "{pdef_str}");
+    let pdef_out = str_field(&pdef, "stdout");
+    assert!(pdef_out.contains("127.0.0.1"), "{pdef_out}");
+    assert!(pdef_out.contains("box.internal"), "{pdef_out}");
+    assert!(!pdef_out.contains("super-secret-default"), "{pdef_out}");
+
+    let help_req = CString::new(r#"{"args":["--help"],"env":[]}"#).unwrap();
+    let help_ptr = unsafe { clic_run_compiled(handle, help_req.as_ptr(), std::ptr::null()) };
+    let help_str = unsafe { CStr::from_ptr(help_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(help_ptr) };
+    let help = parse_json(&help_str);
+    assert_eq!(str_field(&help, "status"), "exit", "{help_str}");
+    let help_out = str_field(&help, "stdout");
+    assert!(help_out.contains("127.0.0.1"), "{help_out}");
+    assert!(!help_out.contains("super-secret-default"), "{help_out}");
+
+    // 4d. `clic_validate_compiled` accepts non-finite floats on unbounded fields,
+    //     rejects `NaN` / `-Infinity` on bounded float fields.
+    let ok_val = CString::new(
+        r#"{
+            "values": {
+                "verbosity": "warn",
+                "nan_def": "NaN",
+                "inf_def": "-Infinity",
+                "bounded": 5.0,
+                "opt_f": "Infinity",
+                "ephemeral": "ok",
+                "endpoint": { "host": "h", "port": 80 },
+                "target": { "variant": "local" },
+                "creds": { "token": "x" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let v1_ptr = unsafe { clic_validate_compiled(handle, ok_val.as_ptr(), std::ptr::null()) };
+    let v1_str = unsafe { CStr::from_ptr(v1_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(v1_ptr) };
+    assert_eq!(str_field(&parse_json(&v1_str), "status"), "ok", "{v1_str}");
+
+    let bad_val = CString::new(
+        r#"{
+            "values": {
+                "verbosity": "warn",
+                "nan_def": "NaN",
+                "inf_def": "Infinity",
+                "bounded": "NaN",
+                "opt_f": null,
+                "ephemeral": "ok",
+                "endpoint": { "host": "h", "port": 80 },
+                "target": { "variant": "local" },
+                "creds": { "token": "x" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let v2_ptr = unsafe { clic_validate_compiled(handle, bad_val.as_ptr(), std::ptr::null()) };
+    let v2_str = unsafe { CStr::from_ptr(v2_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(v2_ptr) };
+    let v2 = parse_json(&v2_str);
+    assert_eq!(str_field(&v2, "status"), "error", "{v2_str}");
+    assert_eq!(str_field(&v2, "kind"), "validation");
+
+    unsafe { clic_free_schema(handle) };
+
+    // 5. Interactive re-prompting on FFI fields WITHOUT custom validators (`u16` range, `Vec<Enum>`).
+    let prompt_schema = CString::new(
+        r#"{
+            "name": "promptcheck",
+            "interactive": true,
+            "fields": [
+                { "name": "port", "type": { "kind": "int", "bits": "u16" }, "constraints": [{ "kind": "min_int", "value": 1 }] },
+                {
+                    "name": "tags",
+                    "type": {
+                        "kind": "list",
+                        "inner": {
+                            "kind": "enum",
+                            "variants": [{ "name": "alpha" }, { "name": "beta" }]
+                        }
+                    }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let mut prompt_handle: *mut ClicSchema = std::ptr::null_mut();
+    let pc_ptr = unsafe { clic_compile_schema(prompt_schema.as_ptr(), &mut prompt_handle) };
+    let pc_str = unsafe { CStr::from_ptr(pc_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(pc_ptr) };
+    assert_eq!(str_field(&parse_json(&pc_str), "status"), "ok", "{pc_str}");
+
+    let prompt_run = CString::new(
+        r#"{
+            "args": [],
+            "env": [],
+            "mock_prompts": ["99999", "0", "8080", "gamma", "alpha,beta"]
+        }"#,
+    )
+    .unwrap();
+    let pr_ptr = unsafe { clic_run_compiled(prompt_handle, prompt_run.as_ptr(), std::ptr::null()) };
+    let pr_str = unsafe { CStr::from_ptr(pr_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(pr_ptr) };
+    let pr = parse_json(&pr_str);
+    assert_eq!(str_field(&pr, "status"), "run", "{pr_str}");
+    let Node::Table(pvals) = &pr["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(pvals["port"].node, Node::Scalar(Scalar::Int(8080)));
+    let Node::List(tags) = &pvals["tags"].node else {
+        panic!("expected list for tags");
+    };
+    assert_eq!(tags.len(), 2);
+    assert_eq!(tags[0].node, Node::Scalar(Scalar::String("alpha".into())));
+    assert_eq!(tags[1].node, Node::Scalar(Scalar::String("beta".into())));
+
+    unsafe { clic_free_schema(prompt_handle) };
+    let _ = fs::remove_dir_all(&dir);
 }
