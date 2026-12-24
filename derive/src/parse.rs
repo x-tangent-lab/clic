@@ -300,7 +300,9 @@ pub struct FieldAttrs {
     pub config_policy: LayerPolicy,
     pub env_policy: LayerPolicy,
     pub prompt: FieldPromptAttr,
+    pub prompt_confirm: bool,
     pub allow_cli: bool,
+    pub secret_file: bool,
     pub min: Option<BoundNum>,
     pub max: Option<BoundNum>,
     pub gt: Option<BoundNum>,
@@ -341,7 +343,9 @@ impl Default for FieldAttrs {
             config_policy: LayerPolicy::Inherit,
             env_policy: LayerPolicy::Inherit,
             prompt: FieldPromptAttr::Inherit,
+            prompt_confirm: false,
             allow_cli: false,
+            secret_file: false,
             min: None,
             max: None,
             gt: None,
@@ -1499,6 +1503,14 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 if cur.eat_punct('=') {
                     let label = expect_string_lit(&mut cur, key.span(), "prompt")?;
                     attrs.prompt = FieldPromptAttr::Always(Some(label));
+                } else if matches!(
+                    cur.peek(),
+                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+                ) {
+                    let Some(TokenTree::Group(inner)) = cur.next() else {
+                        unreachable!()
+                    };
+                    parse_prompt_parens(inner, attrs)?;
                 } else {
                     attrs.prompt = FieldPromptAttr::Always(None);
                 }
@@ -1510,6 +1522,7 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
             "no_cli" => set_layer_disable(attrs, LayerKind::Cli, key.span())?,
             "no_config" => set_layer_disable(attrs, LayerKind::Config, key.span())?,
             "allow_cli" => attrs.allow_cli = true,
+            "secret_file" => attrs.secret_file = true,
             "min" => attrs.min = Some(expect_eq_number(&mut cur, key.span(), "min")?),
             "max" => attrs.max = Some(expect_eq_number(&mut cur, key.span(), "max")?),
             "gt" => attrs.gt = Some(expect_eq_number(&mut cur, key.span(), "gt")?),
@@ -1900,6 +1913,85 @@ fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveErr
         hidden,
         deprecated,
     })
+}
+
+fn parse_prompt_parens(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveError> {
+    let mut pcur = Cursor::new(group.stream());
+    if pcur.is_eof() {
+        return Err(DeriveError::new(
+            group.span(),
+            "expected `confirm` or a label string inside `prompt(...)`",
+        ));
+    }
+    let mut label: Option<String> = None;
+    while !pcur.is_eof() {
+        match pcur.peek() {
+            Some(TokenTree::Literal(_)) => {
+                let s = expect_string_lit(&mut pcur, group.span(), "prompt")?;
+                if label.is_some() {
+                    return Err(DeriveError::new(
+                        group.span(),
+                        "duplicate label in `prompt(...)`",
+                    ));
+                }
+                label = Some(s);
+            }
+            Some(TokenTree::Ident(_)) => {
+                let Some(TokenTree::Ident(opt)) = pcur.next() else {
+                    unreachable!()
+                };
+                match opt.to_string().as_str() {
+                    "confirm" => {
+                        if pcur.eat_punct('=') {
+                            match pcur.next() {
+                                Some(TokenTree::Ident(id)) if id.to_string() == "true" => {
+                                    attrs.prompt_confirm = true;
+                                }
+                                Some(TokenTree::Ident(id)) if id.to_string() == "false" => {
+                                    attrs.prompt_confirm = false;
+                                }
+                                _ => {
+                                    return Err(DeriveError::new(
+                                        opt.span(),
+                                        "expected `true` or `false` after `confirm =`",
+                                    ));
+                                }
+                            }
+                        } else {
+                            attrs.prompt_confirm = true;
+                        }
+                    }
+                    "label" => {
+                        let s = expect_eq_string(&mut pcur, opt.span(), "label")?;
+                        if label.is_some() {
+                            return Err(DeriveError::new(
+                                opt.span(),
+                                "duplicate label in `prompt(...)`",
+                            ));
+                        }
+                        label = Some(s);
+                    }
+                    other => {
+                        return Err(DeriveError::new(
+                            opt.span(),
+                            format!(
+                                "unknown option `{other}` in `prompt(...)` (expected `confirm` or `label = \"...\"`)"
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(DeriveError::new(
+                    pcur.last_span(),
+                    "expected `confirm`, `label = \"...\"`, or a label string in `prompt(...)`",
+                ));
+            }
+        }
+        pcur.eat_punct(',');
+    }
+    attrs.prompt = FieldPromptAttr::Always(label);
+    Ok(())
 }
 
 fn parse_deprecated_opt(cur: &mut Cursor, span: Span) -> Result<String, DeriveError> {

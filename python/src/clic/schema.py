@@ -535,6 +535,10 @@ def _build_scope(
             "allow_cli": opt_meta.allow_cli,
             "hidden": opt_meta.hidden,
         }
+        if opt_meta.secret_file:
+            f_schema["secret_file"] = True
+        if opt_meta.prompt_confirm:
+            f_schema["prompt_confirm"] = True
         if opt_meta.trailing:
             f_schema["trailing"] = True
         if opt_meta.last:

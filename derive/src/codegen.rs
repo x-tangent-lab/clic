@@ -551,6 +551,8 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
         || inner.attrs.hidden
         || inner.attrs.deprecated.is_some()
         || inner.attrs.no_negate
+        || inner.attrs.secret_file
+        || inner.attrs.prompt_confirm
     {
         return Err(DeriveError::new(
             inner.span,
@@ -2217,7 +2219,19 @@ fn emit_field_spec(
         writeln!(out, "{indent}    prompt: {prompt_expr},").unwrap();
         writeln!(
             out,
+            "{indent}    prompt_confirm: {},",
+            field.attrs.prompt_confirm
+        )
+        .unwrap();
+        writeln!(
+            out,
             "{indent}    secret: <{val_ty} as ::clic::Value>::IS_SECRET,"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "{indent}    secret_file: {},",
+            field.attrs.secret_file
         )
         .unwrap();
         writeln!(out, "{indent}    allow_cli: {},", field.attrs.allow_cli).unwrap();
@@ -3476,6 +3490,8 @@ fn validate_fields(
                 || f.attrs.has_any_source_modifier()
                 || f.attrs.leaf_parser.is_some()
                 || f.attrs.deprecated.is_some()
+                || f.attrs.secret_file
+                || f.attrs.prompt_confirm
             {
                 return Err(DeriveError::new(
                     f.span,
@@ -3498,6 +3514,8 @@ fn validate_fields(
                 || !f.attrs.validate.is_empty()
                 || f.attrs.leaf_parser.is_some()
                 || matches!(f.attrs.env, FieldEnvAttr::Custom(_))
+                || f.attrs.secret_file
+                || f.attrs.prompt_confirm
             {
                 return Err(DeriveError::new(
                     f.span,

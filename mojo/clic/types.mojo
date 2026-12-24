@@ -2273,8 +2273,10 @@ struct Opt[
     no_config: Bool = False,
     prompt: Bool = False,
     prompt_label: String = "",
+    prompt_confirm: Bool = False,
     no_prompt: Bool = False,
     allow_cli: Bool = False,
+    secret_file: Bool = False,
     hidden: Bool = False,
     deprecated: String = "",
     is_deprecated: Bool = False,
@@ -2437,8 +2439,12 @@ struct Opt[
             )
         elif Self.prompt:
             parts.append('"prompt":{"mode":"always","label":null}')
+        comptime if Self.prompt_confirm:
+            parts.append('"prompt_confirm":true')
         comptime if Self.allow_cli:
             parts.append('"allow_cli":true')
+        comptime if Self.secret_file:
+            parts.append('"secret_file":true')
         comptime if Self.hidden:
             parts.append('"hidden":true')
         comptime if Self.deprecated.byte_length() > 0:

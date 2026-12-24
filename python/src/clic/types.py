@@ -533,6 +533,7 @@ class Opt:
     env: str | tuple[str, ...] | bool | None = None
     no_env: bool = False
     prompt: bool | str = False
+    prompt_confirm: bool = False
     no_prompt: bool = False
     cli_only: bool = False
     config_only: bool = False
@@ -540,6 +541,7 @@ class Opt:
     no_cli: bool = False
     no_config: bool = False
     allow_cli: bool = False
+    secret_file: bool = False
     min: int | float | None = None
     max: int | float | None = None
     gt: int | float | None = None
@@ -579,6 +581,7 @@ def opt(
     env: str | Sequence[str] | bool | None = None,
     no_env: bool = False,
     prompt: bool | str = False,
+    prompt_confirm: bool = False,
     no_prompt: bool = False,
     cli_only: bool = False,
     config_only: bool = False,
@@ -586,6 +589,7 @@ def opt(
     no_cli: bool = False,
     no_config: bool = False,
     allow_cli: bool = False,
+    secret_file: bool = False,
     min: int | float | None = None,
     max: int | float | None = None,
     gt: int | float | None = None,
@@ -642,6 +646,7 @@ def opt(
         env=norm_env,
         no_env=no_env,
         prompt=prompt,
+        prompt_confirm=prompt_confirm,
         no_prompt=no_prompt,
         cli_only=cli_only,
         config_only=config_only,
@@ -649,6 +654,7 @@ def opt(
         no_cli=no_cli,
         no_config=no_config,
         allow_cli=allow_cli,
+        secret_file=secret_file,
         min=min,
         max=max,
         gt=gt,
