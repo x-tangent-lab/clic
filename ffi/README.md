@@ -31,6 +31,12 @@ C-ABI bridge exposing `clic`'s unified CLI, environment variable, multi-format c
   "use_process_env": false,
   "cwd": "/path/to/cwd",
   "system_config_dir": "/etc",
+  "default_format": "toml",
+  "stdin": "port = 9000\n",
+  "config_layers": [
+    { "kind": "str", "format": "toml", "text": "port = 8080\n", "name": "preset", "before_discovered": true },
+    { "kind": "optional_file", "path": "./override.json" }
+  ],
   "interactive_tty": false,
   "custom_prompter": false,
   "mock_prompts": ["answer1", null],
@@ -112,7 +118,8 @@ Every callback receives NUL-terminated UTF-8 JSON and writes its UTF-8 JSON resp
 - Any field, subcommand, enum variant, or remap may set `"deprecated": true` or `"deprecated": "use --new-flag instead"` to annotate `--help` / `--print-default-config` and emit structured `"warnings"` entries with `"kind": "deprecated"` and exact source provenance when used.
 - Any remap may set `"hidden": true` to omit it from `--help`, shell completions, and typo suggestions while continuing to accept it on the CLI.
 - Subcommands support `"aliases": [...]`, `"hidden_aliases": [...]`, `"default": true` (default active subcommand when omitted on CLI), and `"external": true` (catch-all capturing unrecognized subcommand tokens and remaining arguments verbatim into `"args"`).
-- Fields support `"trailing": true` (final variadic positional stopping flag parsing), `"last": true` (final positional populated strictly after `--`), `"default_missing_value": "..."` (optional flag value when passed bare without `=value`), and `"delimiter": ","` (splitting CLI items and env values for list fields). Map flags also accept repeated `KEY=VALUE` entries alongside inline tables and dotted flags.
+- Fields support `"trailing": true` (final variadic positional stopping flag parsing), `"last": true` (final positional populated strictly after `--`), `"default_missing_value": "..."` (optional flag value when passed bare without `=value`), `"delimiter": ","` (splitting CLI items and env values for list fields), and `"env": { "mode": "custom", "value": ["NEW_VAR", "OLD_VAR"] }` (ordered fallback env var lists where the first present variable wins). Map flags also accept repeated `KEY=VALUE` entries alongside inline tables and dotted flags.
+- Command schemas support multi-stem discovery (`"config_name": [".apprc", "app"]` or `"config_names": [...]`) and `walk_up` stop markers (`"discover": { "walk_up": true, "stop_at": [".git"] }`). Explicit config flags (`-c` / `<PREFIX>_CONFIG`) accept stdin (`-`), format-hint prefixes (`toml:-`, `json:/dev/fd/63`), and extensionless files via the default format.
 
 ## Build & Test
 

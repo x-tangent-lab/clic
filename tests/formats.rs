@@ -280,8 +280,9 @@ fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
             user: true,
             walk_up: true,
             local: true,
+            stop_at: &[],
         },
-        config_name: None,
+        config_names: &[],
         interactive: false,
         overrides: OverrideSyntax::Flag,
         meta: MetaConfig::DEFAULT,
@@ -336,6 +337,7 @@ fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
             user: true,
             walk_up: false,
             local: false,
+            stop_at: &[],
         },
         ..spec
     };
@@ -735,5 +737,134 @@ fn config_format_serialize_roundtrips_and_enforces_format_invariants() {
             rn["ctrl"].node,
             Node::Scalar(Scalar::String("a\nb\t\"c\\d\x1b[31m".into()))
         );
+    }
+}
+
+#[test]
+fn discovery_xdg_dirs_multi_stem_stop_at_extensionless_and_yaml_inline() {
+    #[cfg(all(feature = "toml", feature = "json"))]
+    {
+        use std::ffi::OsString;
+
+        use clic::__private::schema::{
+            CommandSpec, Discover, EnvPrefix, MetaConfig, OverrideSyntax,
+        };
+        use clic::format::discover_files_in;
+
+        let dir = TempDir::new("discover_pr32");
+        let sys = dir.0.join("etc");
+        let xdg_hi = dir.0.join("xdg_hi");
+        let xdg_lo = dir.0.join("xdg_lo");
+        let outer = dir.0.join("outer");
+        let repo = outer.join("repo");
+        let sub = repo.join("crates/app");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let f_sys = dir.write("etc/myapp/config.toml", "layer = 'etc'\n");
+        let f_xdg_lo = dir.write("xdg_lo/myapp/config.toml", "layer = 'xdg_lo'\n");
+        let f_xdg_hi = dir.write("xdg_hi/myapp/config.json", "{\"layer\": \"xdg_hi\"}");
+        // Outer config above `.git` must NOT be discovered when `stop_at = [".git"]`.
+        let _f_outer = dir.write("outer/.myapprc.toml", "layer = 'outer'\n");
+        // Repo-root config alongside `.git` MUST be discovered.
+        let f_repo = dir.write("outer/repo/.myapprc.toml", "layer = 'repo'\n");
+        let f_local = dir.write("outer/repo/crates/app/myapp.json", "{\"layer\": \"local\"}");
+
+        let spec = CommandSpec {
+            name: "myapp",
+            version: None,
+            about: "",
+            env_prefix: EnvPrefix::Auto,
+            strict_env: false,
+            discover: Discover {
+                system: true,
+                user: false,
+                walk_up: true,
+                local: true,
+                stop_at: &[".git"],
+            },
+            config_names: &[".myapprc", "myapp"],
+            interactive: false,
+            overrides: OverrideSyntax::Flag,
+            meta: MetaConfig::DEFAULT,
+            redacted: clic::__private::schema::DEFAULT_REDACTED,
+            no_cli: false,
+            no_config: false,
+            no_env: false,
+            remaps: &[],
+            fields: &[],
+            subcommands: &[],
+            subcommand_required: false,
+        };
+        let registry = FormatRegistry::defaults();
+        let xdg_dirs_val = format!("{}:relative/ignored:{}", xdg_hi.display(), xdg_lo.display());
+        let found = discover_files_in(
+            &spec,
+            &registry,
+            &sub,
+            |k| (k == "XDG_CONFIG_DIRS").then(|| OsString::from(&xdg_dirs_val)),
+            &sys,
+        )
+        .unwrap();
+        // Order: system_root -> XDG_CONFIG_DIRS (lowest to highest) -> repo root -> local.
+        assert_eq!(found, vec![f_sys, f_xdg_lo, f_xdg_hi, f_repo, f_local]);
+
+        // Multi-stem ambiguity in the same directory errors explicitly.
+        dir.write("outer/repo/crates/app/.myapprc.toml", "layer = 'dup'\n");
+        let ambig = discover_files_in(&spec, &registry, &sub, |_| None, &sys).unwrap_err();
+        assert_eq!(ambig.kind(), ErrorKind::Usage);
+        assert!(
+            ambig.to_string().contains("multiple config files found"),
+            "{ambig}"
+        );
+
+        // Extensionless file parses using registry default format; explicit unknown ext still fails.
+        let rc_path = dir.write("outer/.myapprc", "{\"port\": 9191}\n");
+        let mut json_def_reg = FormatRegistry::defaults();
+        json_def_reg.set_default_format("json");
+        let parsed = json_def_reg.parse_file(&rc_path).unwrap();
+        assert_eq!(parsed["port"].node, Node::Scalar(Scalar::Int(9191)));
+
+        let bad_ext = dir.write("outer/bad.xml", "<cfg/>");
+        let err = json_def_reg.parse_file(&bad_ext).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+        assert!(
+            err.to_string().contains("unsupported config extension"),
+            "{err}"
+        );
+    }
+
+    // YAML-only inline parsing (`--no-default-features --features yaml`).
+    #[cfg(all(feature = "yaml", not(feature = "toml"), not(feature = "json")))]
+    {
+        use clic::format::parse_inline_value;
+
+        let origin = Origin::env("APP_TAGS", PathBuf::from("/work"));
+        let Node::List(items) = parse_inline_value("[\"a,b\", c]", &origin).unwrap() else {
+            panic!("expected YAML inline list");
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].node, Node::Scalar(Scalar::String("a,b".into())));
+        assert_eq!(items[1].node, Node::Scalar(Scalar::String("c".into())));
+
+        let Node::Table(map) =
+            parse_inline_value("{ host: \"127.0.0.1\", port: 8080 }", &origin).unwrap()
+        else {
+            panic!("expected YAML inline mapping");
+        };
+        assert_eq!(
+            map["host"].node,
+            Node::Scalar(Scalar::String("127.0.0.1".into()))
+        );
+        assert_eq!(map["port"].node, Node::Scalar(Scalar::Int(8080)));
+
+        let bad = parse_inline_value("[unclosed", &origin).unwrap();
+        assert!(matches!(
+            bad,
+            Node::Typed {
+                parse_error: Some(_),
+                ..
+            }
+        ));
     }
 }

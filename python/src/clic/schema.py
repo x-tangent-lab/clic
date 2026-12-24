@@ -154,7 +154,7 @@ def build_command_schema(
     remaps: Sequence[Remap] = (),
     strict_env: bool,
     discover: Discover | tuple[str, ...] | list[str] | None,
-    config_name: str | None,
+    config_name: str | Sequence[str] | None,
     interactive: bool,
     overrides: str,
     meta: Meta | None,
@@ -211,7 +211,10 @@ def build_command_schema(
     if version is not None:
         schema["version"] = version
     if config_name is not None:
-        schema["config_name"] = config_name
+        if isinstance(config_name, str):
+            schema["config_name"] = config_name
+        else:
+            schema["config_names"] = list(config_name)
     if meta is not None:
         schema["meta"] = meta.to_schema()
     if redacted is not None:
@@ -564,6 +567,12 @@ def _build_scope(
                     f"field `{f.name}` cannot combine `env=...` with `no_env`, `cli_only`, or `config_only`"
                 )
             f_schema["env"] = {"mode": "custom", "value": opt_meta.env}
+        elif isinstance(opt_meta.env, tuple):
+            if opt_meta.no_env or opt_meta.cli_only or opt_meta.config_only:
+                raise ValueError(
+                    f"field `{f.name}` cannot combine `env=...` with `no_env`, `cli_only`, or `config_only`"
+                )
+            f_schema["env"] = {"mode": "custom", "value": list(opt_meta.env)}
         elif opt_meta.no_env:
             f_schema["env"] = {"mode": "disabled"}
 

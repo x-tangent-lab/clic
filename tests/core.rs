@@ -389,7 +389,7 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         env_prefix: EnvPrefix::Auto,
         strict_env: false,
         discover: Discover::NONE,
-        config_name: None,
+        config_names: &[],
         interactive: false,
         overrides: OverrideSyntax::Flag,
         meta: full_meta,
@@ -930,7 +930,7 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
         env_prefix: EnvPrefix::Auto,
         strict_env: false,
         discover: Discover::NONE,
-        config_name: None,
+        config_names: &[],
         interactive: false,
         overrides: OverrideSyntax::Flag,
         meta: MetaConfig::DEFAULT,
@@ -1157,7 +1157,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
         env_prefix: EnvPrefix::Auto,
         strict_env: false,
         discover: Discover::NONE,
-        config_name: None,
+        config_names: &[],
         interactive: false,
         overrides: OverrideSyntax::Flag,
         meta: MetaConfig::DEFAULT,
@@ -3056,6 +3056,129 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     subcommands: &[],
                     subcommand_required: false,
                 }],
+                ..base
+            },
+        ),
+        (
+            "valid discover stop_at, multi config_names, and EnvBinding::CustomList",
+            true,
+            CommandSpec {
+                discover: Discover {
+                    walk_up: true,
+                    stop_at: &[".git", "Cargo.toml"],
+                    ..Discover::NONE
+                },
+                config_names: &[".matrixrc", "matrix"],
+                fields: &[FieldSpec {
+                    name: "token",
+                    long: "token",
+                    type_spec: TypeSpec::String,
+                    env: EnvBinding::CustomList(&["NEW_TOKEN", "OLD_TOKEN"]),
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid discover stop_at without walk_up",
+            false,
+            CommandSpec {
+                discover: Discover {
+                    local: true,
+                    stop_at: &[".git"],
+                    ..Discover::NONE
+                },
+                ..base
+            },
+        ),
+        (
+            "invalid discover stop_at containing path separator",
+            false,
+            CommandSpec {
+                discover: Discover {
+                    walk_up: true,
+                    stop_at: &["a/b"],
+                    ..Discover::NONE
+                },
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate discover stop_at marker",
+            false,
+            CommandSpec {
+                discover: Discover {
+                    walk_up: true,
+                    stop_at: &[".git", ".git"],
+                    ..Discover::NONE
+                },
+                ..base
+            },
+        ),
+        (
+            "invalid config_names entry `..`",
+            false,
+            CommandSpec {
+                config_names: &[".."],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate config_names stem",
+            false,
+            CommandSpec {
+                config_names: &["app", "app"],
+                ..base
+            },
+        ),
+        (
+            "invalid empty EnvBinding::CustomList",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "token",
+                    long: "token",
+                    type_spec: TypeSpec::String,
+                    env: EnvBinding::CustomList(&[]),
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid duplicate name inside EnvBinding::CustomList",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "token",
+                    long: "token",
+                    type_spec: TypeSpec::String,
+                    env: EnvBinding::CustomList(&["DUP_TOK", "DUP_TOK"]),
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid EnvBinding::CustomList colliding with another field env",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "a",
+                        long: "a",
+                        type_spec: TypeSpec::String,
+                        env: EnvBinding::CustomList(&["SHARED_A", "SHARED_B"]),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "b",
+                        long: "b",
+                        type_spec: TypeSpec::String,
+                        env: EnvBinding::Custom("SHARED_B"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
                 ..base
             },
         ),

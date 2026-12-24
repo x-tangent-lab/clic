@@ -1938,6 +1938,96 @@ def test_mojo_subcommand_aliases_default_external_and_cli_grammar_extensions() r
     assert_equal(ext_sub.args.value.items[0], "plugin-z")
 
 
+struct Pr32App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
+    var host: clic.Opt[String, default="def-host"]
+    var port: clic.Opt[UInt16, default=UInt16(8080)]
+    var layer: clic.Opt[String, default="def-layer"]
+    var token: clic.Opt[
+        String,
+        env="MOJO_NEW_TOK,MOJO_OLD_TOK,MOJOPR32_LEGACY_TOK",
+        default="none",
+    ]
+
+    def __init__(out self):
+        self.host = clic.Opt[String, default="def-host"]()
+        self.port = clic.Opt[UInt16, default=UInt16(8080)]()
+        self.layer = clic.Opt[String, default="def-layer"]()
+        self.token = clic.Opt[
+            String,
+            env="MOJO_NEW_TOK,MOJO_OLD_TOK,MOJOPR32_LEGACY_TOK",
+            default="none",
+        ]()
+
+    @staticmethod
+    def clic_command() -> clic.Command:
+        var stops: List[String] = [".git"]
+        var names: List[String] = [".mojopr32rc", "mojopr32"]
+        return clic.Command(
+            name="mojopr32",
+            discover=clic.Discover(walk_up=True, local=True, stop_at=stops^),
+            config_names=names^,
+        )
+
+
+def test_mojo_config_layers_stdin_discovery_and_env_fallbacks() raises:
+    var tmp = _make_temp_dir("pr32")
+    try:
+        var outer = tmp / "outer"
+        var repo = outer / "repo"
+        var sub = repo / "sub"
+        makedirs(sub, exist_ok=True)
+        makedirs(repo / ".git", exist_ok=True)
+        (outer / ".mojopr32rc.toml").write_text('host = "outer-ignored"\n')
+        (repo / ".mojopr32rc.toml").write_text(
+            'host = "repo-host"\nport = 7001\n'
+        )
+        var extless = sub / ".myrc"
+        extless.write_text('{"layer": "extless-json"}')
+
+        var opts = (
+            clic.ParseOptions()
+            .with_cwd(String(sub))
+            .with_default_format("json")
+            .with_base_config_str("toml", 'host = "base-preset"\n')
+            .with_optional_config_file(String(sub / "missing.toml"))
+            .with_config_str("json", '{"port": 7002}')
+            .with_stdin('{"port": 7777}')
+        )
+        var args1: List[String] = ["-c", String(extless), "-c", "-"]
+        var env1 = Dict[String, String]()
+        env1["MOJO_OLD_TOK"] = "fallback-ok"
+        env1["MOJOPR32_LEGACY_TOK"] = "lower"
+        var r1 = clic.parse_from[Pr32App](args1, env1, options=opts)
+        assert_true(r1.is_run())
+        assert_equal(r1.value.host.value, "repo-host")
+        assert_equal(r1.value.port.value, UInt16(7777))
+        assert_equal(r1.value.layer.value, "extless-json")
+        assert_equal(r1.value.token.value, "fallback-ok")
+        assert_equal(len(r1.warnings), 0)
+
+        var env2 = Dict[String, String]()
+        env2["MOJO_NEW_TOK"] = "primary-ok"
+        env2["MOJO_OLD_TOK"] = "fallback-ok"
+        var r2 = clic.parse_from[Pr32App](
+            List[String](), env2, cwd=String(sub)
+        )
+        assert_true(r2.is_run())
+        assert_equal(r2.value.token.value, "primary-ok")
+
+        var args3: List[String] = ["-c", "toml:-"]
+        var r3 = clic.parse_from[Pr32App](
+            args3,
+            options=clic.ParseOptions()
+            .with_cwd(String(sub))
+            .with_default_format("json")
+            .with_stdin("port = 9191\n"),
+        )
+        assert_true(r3.is_run())
+        assert_equal(r3.value.port.value, UInt16(9191))
+    finally:
+        _cleanup(tmp)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -1956,4 +2046,5 @@ def main() raises:
     test_mojo_container_validators_deprecations_and_hidden_remaps()
     test_mojo_structured_prompter_yaml_render_and_custom_format_serialize()
     test_mojo_subcommand_aliases_default_external_and_cli_grammar_extensions()
-    print("all 17 full-parity mojo clic test suites passed")
+    test_mojo_config_layers_stdin_discovery_and_env_fallbacks()
+    print("all 18 full-parity mojo clic test suites passed")

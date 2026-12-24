@@ -61,8 +61,10 @@ pub mod toml;
 pub mod yaml;
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
@@ -97,6 +99,7 @@ pub trait ConfigFormat: Send + Sync {
 #[derive(Default)]
 pub struct FormatRegistry {
     formats: Vec<Box<dyn ConfigFormat>>,
+    default_format: Option<String>,
 }
 
 impl FormatRegistry {
@@ -122,6 +125,30 @@ impl FormatRegistry {
     /// registrations take precedence if extensions overlap.
     pub fn register(&mut self, format: Box<dyn ConfigFormat>) {
         self.formats.push(format);
+    }
+
+    /// Sets the fallback format extension used when loading stdin (`-c -`) or
+    /// extensionless config files (such as `/dev/fd/N` or `.myapprc`).
+    pub fn set_default_format(&mut self, extension: impl Into<String>) {
+        self.default_format = Some(extension.into());
+    }
+
+    /// Explicit default format extension if set, otherwise the first
+    /// registered format extension.
+    pub fn default_format_name(&self) -> Option<&str> {
+        self.default_format.as_deref().or_else(|| {
+            self.formats
+                .first()
+                .and_then(|f| f.extensions().first().copied())
+        })
+    }
+
+    /// Finds the default [`ConfigFormat`] used for stdin and extensionless files.
+    pub fn default_format(&self) -> Option<&dyn ConfigFormat> {
+        match self.default_format.as_deref() {
+            Some(ext) => self.for_extension(ext),
+            None => self.formats.first().map(Box::as_ref),
+        }
     }
 
     /// All registered file extensions in registration order (case-insensitively deduplicated).
@@ -151,39 +178,209 @@ impl FormatRegistry {
             .map(Box::as_ref)
     }
 
+    fn resolve_format(
+        &self,
+        explicit_format: Option<&str>,
+        path_extension: Option<&str>,
+        origin_name: &str,
+    ) -> Result<&dyn ConfigFormat, Error> {
+        let unsupported = |label: &str, ext: &str| {
+            let supported = self.extensions().join(", ");
+            let message = if supported.is_empty() {
+                format!("unsupported {label} `{ext}` (no formats enabled)")
+            } else {
+                format!("unsupported {label} `{ext}` (expected one of: {supported})")
+            };
+            Err(Error::from_issue(
+                Issue::new(ErrorKind::Usage, message).with_origin(origin_name.to_owned()),
+            ))
+        };
+
+        if let Some(ext) = explicit_format {
+            return match self.for_extension(ext) {
+                Some(fmt) => Ok(fmt),
+                None => unsupported("config format", ext),
+            };
+        }
+        if let Some(ext) = path_extension
+            && !ext.is_empty()
+        {
+            return match self.for_extension(ext) {
+                Some(fmt) => Ok(fmt),
+                None => unsupported("config extension", ext),
+            };
+        }
+        if let Some(def_ext) = self.default_format.as_deref() {
+            return match self.for_extension(def_ext) {
+                Some(fmt) => Ok(fmt),
+                None => unsupported("default config format", def_ext),
+            };
+        }
+        self.formats.first().map(Box::as_ref).ok_or_else(|| {
+            Error::from_issue(
+                Issue::new(
+                    ErrorKind::Usage,
+                    "cannot parse extensionless config: no config formats enabled",
+                )
+                .with_origin(origin_name.to_owned()),
+            )
+        })
+    }
+
+    /// Parses in-memory config text using the format registered for `format_ext`.
+    pub fn parse_str(
+        &self,
+        format_ext: &str,
+        origin_name: &str,
+        folder: PathBuf,
+        text: &str,
+    ) -> Result<Table, Error> {
+        let format = self.resolve_format(Some(format_ext), None, origin_name)?;
+        parse_with_format(format, origin_name.to_owned(), folder, text.to_owned())
+    }
+
     /// Reads, parses, and validates a config file at `path`.
+    ///
+    /// Extensionless files (such as `/dev/fd/N` or `.myapprc`) fall back to
+    /// [`FormatRegistry::default_format`]; unknown explicit extensions are
+    /// rejected.
     pub fn parse_file(&self, path: &Path) -> Result<Table, Error> {
+        let fallback_cwd = env::current_dir().unwrap_or_default();
+        self.parse_file_with_options(path, None, &fallback_cwd)
+    }
+
+    pub(crate) fn parse_file_with_options(
+        &self,
+        path: &Path,
+        explicit_format: Option<&str>,
+        cwd: &Path,
+    ) -> Result<Table, Error> {
+        let origin_name = path.display().to_string();
         let io_err = |error: std::io::Error| {
             Error::from_issue(
                 Issue::new(ErrorKind::Io, error.to_string().trim_end())
-                    .with_origin(path.display().to_string()),
+                    .with_origin(origin_name.clone()),
             )
             .with_source(error)
         };
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default();
-        let Some(format) = self.for_extension(ext) else {
-            let supported = self.extensions().join(", ");
-            let message = if supported.is_empty() {
-                format!("unsupported config extension `{ext}` (no formats enabled)")
-            } else {
-                format!("unsupported config extension `{ext}` (expected one of: {supported})")
-            };
-            return Err(Error::from_issue(
-                Issue::new(ErrorKind::Usage, message).with_origin(path.display().to_string()),
-            ));
-        };
+        let path_ext = path.extension().and_then(|e| e.to_str());
+        let format = self.resolve_format(explicit_format, path_ext, &origin_name)?;
         let text = fs::read_to_string(path).map_err(&io_err)?;
-        let whole = path::absolute(path).map_err(&io_err)?;
-        let folder = whole.parent().unwrap_or(&whole).to_path_buf();
-        let origin = Origin::file(path.display().to_string(), folder, text);
-        let text = origin.text().unwrap_or_default();
-        let table = format.parse(&origin, text)?;
-        validate_no_table_in_list(&table)?;
-        Ok(table)
+        let folder = if is_fd_or_non_regular(path) {
+            cwd.to_path_buf()
+        } else {
+            let whole = path::absolute(path).map_err(&io_err)?;
+            whole.parent().unwrap_or(&whole).to_path_buf()
+        };
+        parse_with_format(format, origin_name, folder, text)
     }
+
+    pub(crate) fn parse_stdin(
+        &self,
+        explicit_format: Option<&str>,
+        cwd: &Path,
+        text: String,
+    ) -> Result<Table, Error> {
+        let format = self.resolve_format(explicit_format, None, "<stdin>")?;
+        parse_with_format(format, "<stdin>".to_owned(), cwd.to_path_buf(), text)
+    }
+
+    /// Splits an optional `<fmt>:<path>` prefix (such as `toml:-`,
+    /// `json:/dev/fd/63`, or `yaml:./myapprc`) whenever `<fmt>` matches a
+    /// registered format, contains no `/`, and does not shadow an existing
+    /// literal file on disk.
+    pub(crate) fn split_format_specifier(
+        &self,
+        raw: &OsStr,
+        cwd: &Path,
+    ) -> (Option<String>, PathBuf) {
+        let bytes = raw.as_bytes();
+        if let Some(colon) = bytes.iter().position(|&b| b == b':')
+            && colon > 0
+            && colon + 1 < bytes.len()
+            && let Ok(prefix) = std::str::from_utf8(&bytes[..colon])
+            && !prefix.contains('/')
+            && self.for_extension(prefix).is_some()
+        {
+            let rest = &bytes[colon + 1..];
+            let literal_exists = if rest == b"-" {
+                false
+            } else {
+                let raw_path = Path::new(raw);
+                let resolved = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    cwd.join(raw_path)
+                };
+                resolved.exists()
+            };
+            if !literal_exists {
+                return (
+                    Some(prefix.to_owned()),
+                    PathBuf::from(OsString::from_vec(rest.to_vec())),
+                );
+            }
+        }
+        (None, PathBuf::from(raw))
+    }
+
+    /// Splits a `:`-separated config path list (from `<PREFIX>_CONFIG`) while
+    /// recognizing `<fmt>:<path>` hints such as `json:/tmp/myrc:toml:-`.
+    pub(crate) fn split_config_env_list(
+        &self,
+        raw: &OsStr,
+        cwd: &Path,
+    ) -> Vec<(Option<String>, PathBuf)> {
+        let parts: Vec<&[u8]> = raw
+            .as_bytes()
+            .split(|&b| b == b':')
+            .filter(|p| !p.is_empty())
+            .collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < parts.len() {
+            let part = parts[i];
+            if i + 1 < parts.len()
+                && let Ok(prefix) = std::str::from_utf8(part)
+                && !prefix.contains('/')
+                && self.for_extension(prefix).is_some()
+            {
+                let literal_path = cwd.join(prefix);
+                if !literal_path.exists() {
+                    let target = PathBuf::from(OsString::from_vec(parts[i + 1].to_vec()));
+                    out.push((Some(prefix.to_owned()), target));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push((None, PathBuf::from(OsString::from_vec(part.to_vec()))));
+            i += 1;
+        }
+        out
+    }
+}
+
+fn is_fd_or_non_regular(path: &Path) -> bool {
+    if path.starts_with("/dev/fd") || path.starts_with("/proc/self/fd") {
+        return true;
+    }
+    match fs::metadata(path) {
+        Ok(meta) => !meta.is_file(),
+        Err(_) => false,
+    }
+}
+
+fn parse_with_format(
+    format: &dyn ConfigFormat,
+    origin_name: String,
+    folder: PathBuf,
+    text: String,
+) -> Result<Table, Error> {
+    let origin = Origin::file(origin_name, folder, text);
+    let text = origin.text().unwrap_or_default();
+    let table = format.parse(&origin, text)?;
+    validate_no_table_in_list(&table)?;
+    Ok(table)
 }
 
 /// Parses an inline CLI or environment value that may be written as structured
@@ -200,7 +397,11 @@ pub fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Erro
         {
             json::parse_inline_value(value, origin)?
         }
-        #[cfg(all(not(feature = "toml"), not(feature = "json")))]
+        #[cfg(all(not(feature = "toml"), not(feature = "json"), feature = "yaml"))]
+        {
+            yaml::parse_inline_value(value, origin)?
+        }
+        #[cfg(all(not(feature = "toml"), not(feature = "json"), not(feature = "yaml")))]
         {
             Node::typed(value)
         }
@@ -240,11 +441,28 @@ pub fn discover_files_in(
         }
     };
 
-    // 1. System: `<system_root>/<name>/config.<ext>`
-    if discover.system
-        && let Some(path) = find_single(&system_root.join(spec.name), "config", &extensions)?
-    {
-        push_unique(path);
+    // 1. System: `<system_root>/<name>/config.<ext>`, followed by any absolute
+    //    `$XDG_CONFIG_DIRS` entries ordered from lowest to highest XDG precedence.
+    if discover.system {
+        if let Some(path) =
+            find_single_stems(&system_root.join(spec.name), &["config"], &extensions)?
+        {
+            push_unique(path);
+        }
+        if let Some(raw_xdg) = env_lookup("XDG_CONFIG_DIRS")
+            && !raw_xdg.is_empty()
+        {
+            let xdg_dirs: Vec<PathBuf> = env::split_paths(&raw_xdg)
+                .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+                .collect();
+            for dir in xdg_dirs.into_iter().rev() {
+                if let Some(path) =
+                    find_single_stems(&dir.join(spec.name), &["config"], &extensions)?
+                {
+                    push_unique(path);
+                }
+            }
+        }
     }
 
     // 2. User (XDG):
@@ -261,33 +479,40 @@ pub fn discover_files_in(
                     .map(|home| PathBuf::from(home).join(".config"))
             });
         if let Some(dir) = user_dir
-            && let Some(path) = find_single(&dir.join(spec.name), "config", &extensions)?
+            && let Some(path) = find_single_stems(&dir.join(spec.name), &["config"], &extensions)?
         {
             push_unique(path);
         }
     }
 
-    let stem = spec.config_stem();
+    let stems = spec.config_stems();
 
     // 3. Walk-up: ancestor directories from top down to cwd's parent (or cwd if `local` is off),
-    //    stopping at filesystem (`st_dev`) or owner-UID (`st_uid`) boundaries.
+    //    stopping at filesystem (`st_dev`), owner-UID (`st_uid`), or `stop_at` boundaries.
     if discover.walk_up {
         let abs_cwd = path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        for dir in walk_up_ancestors(&abs_cwd, |p| {
-            fs::metadata(p).ok().map(|m| (m.dev(), m.uid()))
-        }) {
+        for dir in walk_up_ancestors(
+            &abs_cwd,
+            |p| fs::metadata(p).ok().map(|m| (m.dev(), m.uid())),
+            |p| {
+                discover
+                    .stop_at
+                    .iter()
+                    .any(|marker| fs::symlink_metadata(p.join(marker)).is_ok())
+            },
+        ) {
             if dir == abs_cwd && discover.local {
                 continue;
             }
-            if let Some(path) = find_single(dir, stem, &extensions)? {
+            if let Some(path) = find_single_stems(dir, stems, &extensions)? {
                 push_unique(path);
             }
         }
     }
 
-    // 4. Local: `<cwd>/<config_stem>.<ext>`
+    // 4. Local: `<cwd>/<stem>.<ext>` across all configured stems.
     if discover.local
-        && let Some(path) = find_single(cwd, stem, &extensions)?
+        && let Some(path) = find_single_stems(cwd, stems, &extensions)?
     {
         push_unique(path);
     }
@@ -295,15 +520,21 @@ pub fn discover_files_in(
     Ok(found)
 }
 
-/// Checks `dir/<stem>.<ext>` across all `extensions`, returning `Ok(None)` if
-/// absent, `Ok(Some(path))` if uniquely present, or `Err` if multiple formats
-/// exist simultaneously in `dir`.
-fn find_single(dir: &Path, stem: &str, extensions: &[&str]) -> Result<Option<PathBuf>, Error> {
+/// Checks `dir/<stem>.<ext>` across all `stems` and `extensions`, returning
+/// `Ok(None)` if absent, `Ok(Some(path))` if uniquely present, or `Err` if
+/// multiple matching config files exist simultaneously in `dir`.
+fn find_single_stems(
+    dir: &Path,
+    stems: &[&str],
+    extensions: &[&str],
+) -> Result<Option<PathBuf>, Error> {
     let mut matches = Vec::new();
-    for ext in extensions {
-        let candidate = dir.join(format!("{stem}.{ext}"));
-        if candidate.is_file() {
-            matches.push(candidate);
+    for stem in stems {
+        for ext in extensions {
+            let candidate = dir.join(format!("{stem}.{ext}"));
+            if candidate.is_file() && !matches.contains(&candidate) {
+                matches.push(candidate);
+            }
         }
     }
     match matches.len() {
@@ -328,10 +559,12 @@ fn find_single(dir: &Path, stem: &str, extensions: &[&str]) -> Result<Option<Pat
 
 /// Returns ancestor directories of `abs_cwd` ordered top-down (outermost to
 /// `abs_cwd`), stopping as soon as an ancestor lives on a different filesystem
-/// (`st_dev`) or is owned by a different user (`st_uid`) than `abs_cwd`.
+/// (`st_dev`), is owned by a different user (`st_uid`) than `abs_cwd`, or
+/// contains a configured `stop_at` marker (including the boundary directory).
 fn walk_up_ancestors(
     abs_cwd: &Path,
     mut dir_identity: impl FnMut(&Path) -> Option<(u64, u32)>,
+    mut is_stop_boundary: impl FnMut(&Path) -> bool,
 ) -> Vec<&Path> {
     let Some(base) = dir_identity(abs_cwd) else {
         return Vec::new();
@@ -342,6 +575,9 @@ fn walk_up_ancestors(
             break;
         }
         ancestors.push(dir);
+        if is_stop_boundary(dir) {
+            break;
+        }
     }
     ancestors.reverse();
     ancestors
@@ -353,18 +589,22 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn walk_up_stops_at_dev_uid_and_missing_boundaries() {
+    fn walk_up_stops_at_dev_uid_stop_at_and_missing_boundaries() {
         let cwd = Path::new("/home/alice/work/repo/sub");
 
         // Stops at UID change (`/home` owned by root).
-        let uid_bounded = walk_up_ancestors(cwd, |p| match p.to_str()? {
-            "/home/alice/work/repo/sub"
-            | "/home/alice/work/repo"
-            | "/home/alice/work"
-            | "/home/alice" => Some((1, 1000)),
-            "/home" | "/" => Some((1, 0)),
-            _ => None,
-        });
+        let uid_bounded = walk_up_ancestors(
+            cwd,
+            |p| match p.to_str()? {
+                "/home/alice/work/repo/sub"
+                | "/home/alice/work/repo"
+                | "/home/alice/work"
+                | "/home/alice" => Some((1, 1000)),
+                "/home" | "/" => Some((1, 0)),
+                _ => None,
+            },
+            |_| false,
+        );
         assert_eq!(
             uid_bounded,
             vec![
@@ -376,10 +616,14 @@ mod tests {
         );
 
         // Stops at filesystem device boundary (`/home/alice/work` on another mount).
-        let dev_bounded = walk_up_ancestors(cwd, |p| match p.to_str()? {
-            "/home/alice/work/repo/sub" | "/home/alice/work/repo" => Some((2, 1000)),
-            _ => Some((1, 1000)),
-        });
+        let dev_bounded = walk_up_ancestors(
+            cwd,
+            |p| match p.to_str()? {
+                "/home/alice/work/repo/sub" | "/home/alice/work/repo" => Some((2, 1000)),
+                _ => Some((1, 1000)),
+            },
+            |_| false,
+        );
         assert_eq!(
             dev_bounded,
             vec![
@@ -388,7 +632,22 @@ mod tests {
             ]
         );
 
+        // Stops at a `stop_at` marker (e.g. `.git` at `/home/alice/work/repo`),
+        // including the repo root directory itself and excluding outer ancestors.
+        let marker_bounded = walk_up_ancestors(
+            cwd,
+            |_| Some((1, 1000)),
+            |p| p == Path::new("/home/alice/work/repo"),
+        );
+        assert_eq!(
+            marker_bounded,
+            vec![
+                Path::new("/home/alice/work/repo"),
+                Path::new("/home/alice/work/repo/sub"),
+            ]
+        );
+
         // Missing cwd yields no ancestors.
-        assert!(walk_up_ancestors(cwd, |_| None).is_empty());
+        assert!(walk_up_ancestors(cwd, |_| None, |_| false).is_empty());
     }
 }

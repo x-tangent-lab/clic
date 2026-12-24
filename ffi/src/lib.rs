@@ -656,6 +656,59 @@ fn run_with_compiled(
     if let Some(sys_dir) = schema::opt_str(req, "system_config_dir")? {
         options = options.with_system_config_dir(PathBuf::from(sys_dir));
     }
+    if let Some(def_fmt) = schema::opt_str(req, "default_format")? {
+        options = options.with_default_format(def_fmt);
+    }
+    if let Some(stdin_text) = schema::opt_str(req, "stdin")? {
+        options = options.with_stdin(stdin_text);
+    }
+    if let Some(layers_entry) = req.get("config_layers")
+        && !matches!(layers_entry.node, Node::Scalar(Scalar::Null))
+    {
+        for item in schema::expect_list(layers_entry, "config_layers")? {
+            let obj = schema::expect_object(item, "config_layer")?;
+            let kind = schema::opt_str(obj, "kind")?
+                .ok_or_else(|| schema::schema_err("config_layer missing `kind`"))?;
+            let mut layer = match kind {
+                "str" => {
+                    let fmt = schema::opt_str(obj, "format")?
+                        .ok_or_else(|| schema::schema_err("`str` config_layer missing `format`"))?;
+                    let text = schema::opt_str(obj, "text")?
+                        .ok_or_else(|| schema::schema_err("`str` config_layer missing `text`"))?;
+                    let mut l = clic::ConfigLayer::str(fmt, text);
+                    if let Some(name) = schema::opt_str(obj, "name")? {
+                        l = l.with_name(name);
+                    }
+                    if let Some(base_dir) = schema::opt_str(obj, "base_dir")? {
+                        l = l.with_base_dir(PathBuf::from(base_dir));
+                    }
+                    l
+                }
+                "file" | "optional_file" => {
+                    let path = schema::opt_str(obj, "path")?
+                        .ok_or_else(|| schema::schema_err("file config_layer missing `path`"))?;
+                    let mut l = if kind == "optional_file" {
+                        clic::ConfigLayer::optional_file(PathBuf::from(path))
+                    } else {
+                        clic::ConfigLayer::file(PathBuf::from(path))
+                    };
+                    if let Some(fmt) = schema::opt_str(obj, "format")? {
+                        l = l.with_format(fmt);
+                    }
+                    l
+                }
+                other => {
+                    return Err(schema::schema_err(format!(
+                        "unknown config_layer kind `{other}` (expected `str`, `file`, or `optional_file`)"
+                    )));
+                }
+            };
+            if schema::opt_bool(obj, "before_discovered")?.unwrap_or(false) {
+                layer = layer.before_discovered();
+            }
+            options = options.with_config_layer(layer);
+        }
+    }
 
     if let Some(fmts_entry) = req.get("custom_formats")
         && !matches!(fmts_entry.node, Node::Scalar(Scalar::Null))

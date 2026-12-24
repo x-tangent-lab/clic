@@ -30,6 +30,7 @@ from .types import (
     ClicVariant,
     Color,
     Command,
+    ConfigLayer,
     Discover,
     Flatten,
     Format,
@@ -294,7 +295,12 @@ def _build_command_schema[
         parts.append('"remaps":' + _remaps_to_json(cmd.remaps))
     parts.append('"strict_env":' + ("true" if cmd.strict_env else "false"))
     parts.append('"discover":' + cmd.discover.to_json())
-    if cmd.config_name.byte_length() > 0:
+    if len(cmd.config_names) > 0:
+        var cn_parts = List[String]()
+        for i in range(len(cmd.config_names)):
+            cn_parts.append(json_quote(cmd.config_names[i]))
+        parts.append('"config_names":[' + _join(cn_parts, ",") + "]")
+    elif cmd.config_name.byte_length() > 0:
         parts.append('"config_name":' + json_quote(cmd.config_name))
     parts.append('"interactive":' + ("true" if cmd.interactive else "false"))
     parts.append('"overrides":' + json_quote(cmd.overrides))
@@ -459,6 +465,15 @@ def _run_internal[
         req_parts.append(
             '"system_config_dir":' + json_quote(opts.system_config_dir)
         )
+    if opts.default_format.byte_length() > 0:
+        req_parts.append('"default_format":' + json_quote(opts.default_format))
+    if opts.stdin:
+        req_parts.append('"stdin":' + json_quote(opts.stdin.value()))
+    if len(opts.config_layers) > 0:
+        var layer_parts = List[String]()
+        for i in range(len(opts.config_layers)):
+            layer_parts.append(opts.config_layers[i].to_json())
+        req_parts.append('"config_layers":[' + _join(layer_parts, ",") + "]")
 
     var formats = opts.formats.copy()
     if len(formats) > 0:

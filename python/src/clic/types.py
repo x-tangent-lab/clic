@@ -72,59 +72,172 @@ class Prompter(Protocol):
 
 
 @dataclass(frozen=True)
+class ConfigLayer:
+    """Programmatic configuration layer attached to [`ParseOptions`]."""
+
+    kind: str
+    before_discovered: bool = False
+    format: str | None = None
+    text: str | None = None
+    name: str | None = None
+    path: str | os.PathLike[str] | None = None
+    base_dir: str | os.PathLike[str] | None = None
+
+    @staticmethod
+    def file(
+        path: str | os.PathLike[str],
+        *,
+        format: str | None = None,
+        before_discovered: bool = False,
+    ) -> ConfigLayer:
+        return ConfigLayer(
+            kind="file",
+            path=path,
+            format=format,
+            before_discovered=before_discovered,
+        )
+
+    @staticmethod
+    def optional_file(
+        path: str | os.PathLike[str],
+        *,
+        format: str | None = None,
+        before_discovered: bool = False,
+    ) -> ConfigLayer:
+        return ConfigLayer(
+            kind="optional_file",
+            path=path,
+            format=format,
+            before_discovered=before_discovered,
+        )
+
+    @staticmethod
+    def str(
+        format: str,
+        text: str,
+        *,
+        name: str = "<memory>",
+        base_dir: str | os.PathLike[str] | None = None,
+        before_discovered: bool = False,
+    ) -> ConfigLayer:
+        return ConfigLayer(
+            kind="str",
+            format=format,
+            text=text,
+            name=name,
+            base_dir=base_dir,
+            before_discovered=before_discovered,
+        )
+
+    def to_request(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"kind": self.kind}
+        if self.before_discovered:
+            out["before_discovered"] = True
+        if self.format is not None:
+            out["format"] = self.format
+        if self.text is not None:
+            out["text"] = self.text
+        if self.name is not None:
+            out["name"] = self.name
+        if self.path is not None:
+            out["path"] = os.fspath(self.path)
+        if self.base_dir is not None:
+            out["base_dir"] = os.fspath(self.base_dir)
+        return out
+
+
+@dataclass(frozen=True)
 class ParseOptions:
     """Options controlling parsing via `parse`, `parse_details`, and `parse_from`."""
 
     cwd: str | os.PathLike[str] | None = None
     system_config_dir: str | os.PathLike[str] | None = None
     formats: tuple[ConfigFormat, ...] = ()
+    default_format: str | None = None
+    config_layers: tuple[ConfigLayer, ...] = ()
+    stdin: str | None = None
     prompter: Prompter | None = None
     mock_prompts: tuple[str | None, ...] | None = None
 
-    def with_cwd(self, cwd: str | os.PathLike[str]) -> ParseOptions:
+    def _replace(self, **changes: Any) -> ParseOptions:
         return ParseOptions(
-            cwd=cwd,
-            system_config_dir=self.system_config_dir,
-            formats=self.formats,
-            prompter=self.prompter,
-            mock_prompts=self.mock_prompts,
+            cwd=changes.get("cwd", self.cwd),
+            system_config_dir=changes.get(
+                "system_config_dir", self.system_config_dir
+            ),
+            formats=changes.get("formats", self.formats),
+            default_format=changes.get("default_format", self.default_format),
+            config_layers=changes.get("config_layers", self.config_layers),
+            stdin=changes.get("stdin", self.stdin),
+            prompter=changes.get("prompter", self.prompter),
+            mock_prompts=changes.get("mock_prompts", self.mock_prompts),
         )
+
+    def with_cwd(self, cwd: str | os.PathLike[str]) -> ParseOptions:
+        return self._replace(cwd=cwd)
 
     def with_system_config_dir(self, path: str | os.PathLike[str]) -> ParseOptions:
-        return ParseOptions(
-            cwd=self.cwd,
-            system_config_dir=path,
-            formats=self.formats,
-            prompter=self.prompter,
-            mock_prompts=self.mock_prompts,
-        )
+        return self._replace(system_config_dir=path)
 
     def with_format(self, fmt: ConfigFormat) -> ParseOptions:
-        return ParseOptions(
-            cwd=self.cwd,
-            system_config_dir=self.system_config_dir,
-            formats=(*self.formats, fmt),
-            prompter=self.prompter,
-            mock_prompts=self.mock_prompts,
+        return self._replace(formats=(*self.formats, fmt))
+
+    def with_default_format(self, extension: str) -> ParseOptions:
+        return self._replace(default_format=extension)
+
+    def with_config_layer(self, layer: ConfigLayer) -> ParseOptions:
+        return self._replace(config_layers=(*self.config_layers, layer))
+
+    def with_config_str(
+        self,
+        format: str,
+        text: str,
+        *,
+        name: str = "<memory>",
+        base_dir: str | os.PathLike[str] | None = None,
+    ) -> ParseOptions:
+        return self.with_config_layer(
+            ConfigLayer.str(format, text, name=name, base_dir=base_dir)
         )
+
+    def with_base_config_str(
+        self,
+        format: str,
+        text: str,
+        *,
+        name: str = "<memory>",
+        base_dir: str | os.PathLike[str] | None = None,
+    ) -> ParseOptions:
+        return self.with_config_layer(
+            ConfigLayer.str(
+                format, text, name=name, base_dir=base_dir, before_discovered=True
+            )
+        )
+
+    def with_config_file(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        format: str | None = None,
+    ) -> ParseOptions:
+        return self.with_config_layer(ConfigLayer.file(path, format=format))
+
+    def with_optional_config_file(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        format: str | None = None,
+    ) -> ParseOptions:
+        return self.with_config_layer(ConfigLayer.optional_file(path, format=format))
+
+    def with_stdin(self, text: str) -> ParseOptions:
+        return self._replace(stdin=text)
 
     def with_prompter(self, prompter: Prompter) -> ParseOptions:
-        return ParseOptions(
-            cwd=self.cwd,
-            system_config_dir=self.system_config_dir,
-            formats=self.formats,
-            prompter=prompter,
-            mock_prompts=None,
-        )
+        return self._replace(prompter=prompter, mock_prompts=None)
 
     def with_mock_prompts(self, answers: Sequence[str | None]) -> ParseOptions:
-        return ParseOptions(
-            cwd=self.cwd,
-            system_config_dir=self.system_config_dir,
-            formats=self.formats,
-            prompter=None,
-            mock_prompts=tuple(answers),
-        )
+        return self._replace(prompter=None, mock_prompts=tuple(answers))
 
 
 class exit:
@@ -305,14 +418,20 @@ class Discover:
     user: bool = False
     walk_up: bool = False
     local: bool = False
+    stop_at: str | Sequence[str] = ()
 
-    def to_schema(self) -> dict[str, bool]:
-        return {
+    def to_schema(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "system": self.system,
             "user": self.user,
             "walk_up": self.walk_up,
             "local": self.local,
         }
+        if isinstance(self.stop_at, str):
+            out["stop_at"] = [self.stop_at]
+        elif self.stop_at:
+            out["stop_at"] = list(self.stop_at)
+        return out
 
 
 @dataclass(frozen=True)
@@ -402,7 +521,7 @@ class Opt:
     delimiter: str | None = None
     cli: bool = False
     config: bool = False
-    env: str | bool | None = None
+    env: str | tuple[str, ...] | bool | None = None
     no_env: bool = False
     prompt: bool | str = False
     no_prompt: bool = False
@@ -440,7 +559,7 @@ def opt(
     delimiter: str | None = None,
     cli: bool = False,
     config: bool = False,
-    env: str | bool | None = None,
+    env: str | Sequence[str] | bool | None = None,
     no_env: bool = False,
     prompt: bool | str = False,
     no_prompt: bool = False,
@@ -475,6 +594,12 @@ def opt(
     else:
         norm_validate = tuple(validate)
 
+    norm_env: str | tuple[str, ...] | bool | None
+    if env is None or isinstance(env, (bool, str)):
+        norm_env = env
+    else:
+        norm_env = tuple(env)
+
     return Opt(
         short=short,
         long=long,
@@ -489,7 +614,7 @@ def opt(
         delimiter=delimiter,
         cli=cli,
         config=config,
-        env=env,
+        env=norm_env,
         no_env=no_env,
         prompt=prompt,
         no_prompt=no_prompt,

@@ -311,7 +311,7 @@ const SPEC: CommandSpec = CommandSpec {
     env_prefix: EnvPrefix::Auto,
     strict_env: false,
     discover: Discover::NONE,
-    config_name: None,
+    config_names: &[],
     interactive: false,
     overrides: OverrideSyntax::Flag,
     meta: MetaConfig {
@@ -899,12 +899,12 @@ fn cli_and_env_schema_guided_literals_negative_positionals_and_builtins() {
         panic!("expected serve table");
     };
     let mut ctx = ReadCtx::new();
-    #[cfg(any(feature = "toml", feature = "json"))]
+    #[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
     assert_eq!(
         Vec::<String>::read(&serve["allow"], &mut ctx),
         Some(vec!["a".into(), "b".into(), "[::1]:8080".into()])
     );
-    #[cfg(not(any(feature = "toml", feature = "json")))]
+    #[cfg(not(any(feature = "toml", feature = "json", feature = "yaml")))]
     assert_eq!(
         Vec::<String>::read(&serve["allow"], &mut ctx),
         Some(vec!["[\"a\",\"b\"]".into(), "[::1]:8080".into()])
@@ -1229,7 +1229,7 @@ fn cli_usage_errors_never_echo_inline_values() {
         env_prefix: EnvPrefix::Auto,
         strict_env: false,
         discover: Discover::NONE,
-        config_name: None,
+        config_names: &[],
         interactive: false,
         overrides: OverrideSyntax::Both,
         meta: MetaConfig::DEFAULT,
@@ -1313,7 +1313,7 @@ fn cli_preserves_non_utf8_inline_values_and_paths() {
         env_prefix: EnvPrefix::Auto,
         strict_env: false,
         discover: Discover::NONE,
-        config_name: None,
+        config_names: &[],
         interactive: false,
         overrides: OverrideSyntax::Both,
         meta: MetaConfig::DEFAULT,

@@ -83,6 +83,7 @@ pub struct DiscoverAttrs {
     pub user: bool,
     pub walk_up: bool,
     pub local: bool,
+    pub stop_at: Vec<String>,
 }
 
 pub enum VersionAttr {
@@ -170,7 +171,7 @@ pub struct ContainerAttrs {
     pub env_prefix: EnvPrefixAttr,
     pub strict_env: bool,
     pub discover: DiscoverAttrs,
-    pub config_name: Option<String>,
+    pub config_names: Vec<String>,
     pub interactive: bool,
     pub overrides: OverrideSyntaxAttr,
     pub meta: MetaAttrs,
@@ -192,7 +193,7 @@ impl Default for ContainerAttrs {
             env_prefix: EnvPrefixAttr::Auto,
             strict_env: false,
             discover: DiscoverAttrs::default(),
-            config_name: None,
+            config_names: Vec::new(),
             interactive: false,
             overrides: OverrideSyntaxAttr::Flag,
             meta: MetaAttrs::default(),
@@ -219,7 +220,7 @@ pub enum DefaultAttr {
 
 pub enum FieldEnvAttr {
     Default,
-    Custom(String),
+    Custom(Vec<String>),
     Disabled,
 }
 
@@ -1053,11 +1054,29 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
                         "user" => attrs.discover.user = true,
                         "walk_up" => attrs.discover.walk_up = true,
                         "local" => attrs.discover.local = true,
+                        "stop_at" => {
+                            let markers =
+                                expect_eq_string_or_list(&mut dcur, layer.span(), "stop_at")?;
+                            for marker in markers {
+                                if marker.is_empty()
+                                    || marker == "."
+                                    || marker == ".."
+                                    || marker.contains('/')
+                                    || marker.contains('\0')
+                                {
+                                    return Err(DeriveError::new(
+                                        layer.span(),
+                                        "`stop_at` marker must be a non-empty name without `/`, `.`, or `..`",
+                                    ));
+                                }
+                                attrs.discover.stop_at.push(marker);
+                            }
+                        }
                         other => {
                             return Err(DeriveError::new(
                                 layer.span(),
                                 format!(
-                                    "unknown discovery layer `{other}` (expected `system`, `user`, `walk_up`, or `local`)"
+                                    "unknown discovery layer `{other}` (expected `system`, `user`, `walk_up`, `local`, or `stop_at`)"
                                 ),
                             ));
                         }
@@ -1066,14 +1085,21 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
                 }
             }
             "config_name" => {
-                let val = expect_eq_string(&mut cur, key.span(), "config_name")?;
-                if val.is_empty() {
-                    return Err(DeriveError::new(
-                        key.span(),
-                        "`config_name` must not be empty",
-                    ));
+                let vals = expect_eq_string_or_list(&mut cur, key.span(), "config_name")?;
+                for val in vals {
+                    if val.is_empty()
+                        || val == "."
+                        || val == ".."
+                        || val.contains('/')
+                        || val.contains('\0')
+                    {
+                        return Err(DeriveError::new(
+                            key.span(),
+                            "`config_name` stem must be non-empty without `/`, `.`, or `..`",
+                        ));
+                    }
+                    attrs.config_names.push(val);
                 }
-                attrs.config_name = Some(val);
             }
             "interactive" => {
                 attrs.interactive = true;
@@ -1332,14 +1358,16 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                             "conflicting source restriction attributes: cannot combine `env = ...` with `cli_only` or `config_only`",
                         ));
                     }
-                    let val = expect_string_lit(&mut cur, key.span(), "env")?;
-                    if val.is_empty() {
-                        return Err(DeriveError::new(
-                            key.span(),
-                            "`env` variable name must not be empty",
-                        ));
+                    let vals = expect_string_or_list(&mut cur, key.span(), "env")?;
+                    for val in &vals {
+                        if val.is_empty() || val.contains('=') || val.contains('\0') {
+                            return Err(DeriveError::new(
+                                key.span(),
+                                "`env` variable name must be non-empty without `=` or NUL",
+                            ));
+                        }
                     }
-                    attrs.env = FieldEnvAttr::Custom(val);
+                    attrs.env = FieldEnvAttr::Custom(vals);
                 } else {
                     set_layer_opt_in(attrs, LayerKind::Env, key.span())?;
                 }
@@ -1823,6 +1851,54 @@ fn expect_eq_string(cur: &mut Cursor, span: Span, name: &str) -> Result<String, 
         ));
     }
     expect_string_lit(cur, span, name)
+}
+
+fn expect_eq_string_or_list(
+    cur: &mut Cursor,
+    span: Span,
+    name: &str,
+) -> Result<Vec<String>, DeriveError> {
+    if !cur.eat_punct('=') {
+        return Err(DeriveError::new(
+            span,
+            format!("expected `{name} = \"...\"` or `{name} = [\"...\", ...]"),
+        ));
+    }
+    expect_string_or_list(cur, span, name)
+}
+
+fn expect_string_or_list(
+    cur: &mut Cursor,
+    span: Span,
+    name: &str,
+) -> Result<Vec<String>, DeriveError> {
+    match cur.next() {
+        Some(TokenTree::Literal(lit)) => Ok(vec![parse_string_lit(&lit)?]),
+        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Bracket => {
+            let mut inner = Cursor::new(group.stream());
+            let mut out = Vec::new();
+            while !inner.is_eof() {
+                out.push(expect_string_lit(&mut inner, group.span(), name)?);
+                if !inner.eat_punct(',') && !inner.is_eof() {
+                    return Err(DeriveError::new(
+                        inner.last_span(),
+                        format!("expected `,` between `{name}` entries"),
+                    ));
+                }
+            }
+            if out.is_empty() {
+                return Err(DeriveError::new(
+                    group.span(),
+                    format!("`{name}` list must not be empty"),
+                ));
+            }
+            Ok(out)
+        }
+        _ => Err(DeriveError::new(
+            span,
+            format!("expected string literal or `[\"...\"]` list for `{name}`"),
+        )),
+    }
 }
 
 fn expect_string_lit(cur: &mut Cursor, span: Span, name: &str) -> Result<String, DeriveError> {
