@@ -1291,6 +1291,84 @@ def test_mojo_prompt_secret_fails_closed() raises:
     assert_true("secret prompting is not supported" in res.err.message)
 
 
+struct FlatNoConfigMojo(ClicSubcommand, Copyable, Defaultable, Deinitable):
+    var no_cfg_val: Opt[String, default = Optional[String]("ok")]
+
+    def __init__(out self):
+        self.no_cfg_val = Opt[String, default = Optional[String]("ok")]()
+
+    @staticmethod
+    def clic_subcommand() -> SubcommandInfo:
+        return SubcommandInfo(no_config=True)
+
+
+struct Pr14MojoApp(ClicCommand, Copyable, Defaultable, Deinitable):
+    var ratio: Opt[Float64, default = Optional[Float64](1.5)]
+    var bounded: Opt[Optional[Float64], min_float=0.0]
+    var flat: Flatten[FlatNoConfigMojo]
+    var port: UInt16
+
+    def __init__(out self):
+        self.ratio = Opt[Float64, default = Optional[Float64](1.5)]()
+        self.bounded = Opt[Optional[Float64], min_float=0.0]()
+        self.flat = Flatten[FlatNoConfigMojo]()
+        self.port = UInt16(0)
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="mpr14", interactive=True)
+
+
+def test_mojo_abi_v2_floats_no_config_and_prompting() raises:
+    # 1. Non-finite floats decode properly instead of turning into null.
+    var pos_inf = Float64(1.0) / Float64(0.0)
+    var inf_args: List[String] = ["--ratio=inf", "--port", "80"]
+    var inf_res = clic.parse_from[Pr14MojoApp](inf_args)
+    assert_true(inf_res.is_run())
+    assert_true(inf_res.value.ratio.value == pos_inf)
+
+    var ninf_args: List[String] = ["--ratio=-inf", "--port", "80"]
+    var ninf_res = clic.parse_from[Pr14MojoApp](ninf_args)
+    assert_true(ninf_res.is_run())
+    assert_true(ninf_res.value.ratio.value == -pos_inf)
+
+    var nan_args: List[String] = ["--ratio=nan", "--port", "80"]
+    var nan_res = clic.parse_from[Pr14MojoApp](nan_args)
+    assert_true(nan_res.is_run())
+    assert_true(nan_res.value.ratio.value != nan_res.value.ratio.value)
+    assert_false(Bool(nan_res.value.bounded.value))
+
+    # Direct `check()` rejects `NaN` when `min_float=0.0` is set.
+    var bad_nan = Pr14MojoApp()
+    bad_nan.port = UInt16(80)
+    bad_nan.bounded.value = Optional[Float64](Float64(0.0) / Float64(0.0))
+    var nan_err = clic.check(bad_nan)
+    assert_true(Bool(nan_err))
+    assert_equal(nan_err.value().kind, "validation")
+
+    # 2. Flattened `no_config=True` rejects config-file entries during materialization.
+    var tmp = OsPath("/tmp/clic-mojo-pr14-nocfg")
+    _cleanup(tmp)
+    makedirs(tmp)
+    try:
+        var cfg = tmp / "bad.toml"
+        cfg.write_text('no_cfg_val = "from-file"\n')
+        var cfg_args: List[String] = ["-c", String(cfg), "--port", "80"]
+        var cfg_res = clic.parse_from[Pr14MojoApp](cfg_args)
+        assert_true(cfg_res.is_err())
+        assert_equal(cfg_res.err.kind, "operation")
+    finally:
+        _cleanup(tmp)
+
+    # 3. Interactive prompt validation rejects `u16` overflow and negative values.
+    var mocks: List[String] = ["70000", "-1", "443"]
+    var prompted = clic.parse_from[Pr14MojoApp](
+        List[String](), mock_prompts=mocks^
+    )
+    assert_true(prompted.is_run())
+    assert_equal(prompted.value.port, UInt16(443))
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -1304,4 +1382,5 @@ def main() raises:
     test_mojo_uint64_max_and_flattened_no_cli()
     test_mojo_no_negate_dotted_bool_and_inline_merge()
     test_mojo_prompt_secret_fails_closed()
-    print("all 12 full-parity mojo clic test suites passed")
+    test_mojo_abi_v2_floats_no_config_and_prompting()
+    print("all 13 full-parity mojo clic test suites passed")

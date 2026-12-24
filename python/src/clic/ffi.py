@@ -8,8 +8,9 @@ import os
 import pathlib
 import sys
 from typing import Any, Callable
+import weakref
 
-EXPECTED_ABI_VERSION = 1
+EXPECTED_ABI_VERSION = 2
 
 _LIB: ctypes.CDLL | None = None
 
@@ -23,6 +24,7 @@ _CLIC_CB = ctypes.CFUNCTYPE(
 
 class _ClicHooks(ctypes.Structure):
     _fields_ = [
+        ("struct_size", ctypes.c_size_t),
         ("user_data", ctypes.c_void_p),
         ("prompt_cb", _CLIC_CB),
         ("format_cb", _CLIC_CB),
@@ -69,14 +71,52 @@ def _load_lib() -> ctypes.CDLL:
         raise RuntimeError(
             f"incompatible libclic_ffi ABI version {ver} (expected {EXPECTED_ABI_VERSION})"
         )
+    lib.clic_compile_schema.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.clic_compile_schema.restype = ctypes.c_void_p
+    lib.clic_free_schema.argtypes = [ctypes.c_void_p]
+    lib.clic_free_schema.restype = None
     lib.clic_run_with_hooks.argtypes = [ctypes.c_char_p, ctypes.POINTER(_ClicHooks)]
     lib.clic_run_with_hooks.restype = ctypes.c_void_p
+    lib.clic_run_compiled.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_ClicHooks),
+    ]
+    lib.clic_run_compiled.restype = ctypes.c_void_p
     lib.clic_validate_with_hooks.argtypes = [ctypes.c_char_p, ctypes.POINTER(_ClicHooks)]
     lib.clic_validate_with_hooks.restype = ctypes.c_void_p
+    lib.clic_validate_compiled.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_ClicHooks),
+    ]
+    lib.clic_validate_compiled.restype = ctypes.c_void_p
     lib.clic_free.argtypes = [ctypes.c_void_p]
     lib.clic_free.restype = None
     _LIB = lib
     return lib
+
+
+def _free_schema_handle(lib: ctypes.CDLL, handle: int) -> None:
+    if handle:
+        lib.clic_free_schema(ctypes.c_void_p(handle))
+
+
+class CompiledSchema:
+    """Opaque compiled `clic-ffi` schema handle released automatically on GC."""
+
+    __slots__ = ("_handle", "_finalizer", "__weakref__")
+
+    def __init__(self, lib: ctypes.CDLL, handle: int) -> None:
+        self._handle = handle
+        self._finalizer = weakref.finalize(self, _free_schema_handle, lib, handle)
+
+    @property
+    def handle(self) -> ctypes.c_void_p:
+        return ctypes.c_void_p(self._handle)
 
 
 def _wrap_callback(
@@ -100,37 +140,63 @@ def _wrap_callback(
         except BaseException as exc:  # noqa: BLE001
             pending_exc.append(exc)
             resp = {"err": f"{type(exc).__name__}: {exc}"}
-        raw = json.dumps(resp).encode("utf-8")
+        raw = json.dumps(resp, allow_nan=False).encode("utf-8")
         write_res(rust_ctx, raw, len(raw))
 
     return _CLIC_CB(_trampoline)
+
+
+def ffi_compile_schema(
+    schema: dict[str, Any],
+) -> tuple[CompiledSchema | None, dict[str, Any]]:
+    lib = _load_lib()
+    raw_in = json.dumps(schema, allow_nan=False).encode("utf-8")
+    out_handle = ctypes.c_void_p()
+    ptr = lib.clic_compile_schema(raw_in, ctypes.byref(out_handle))
+    if not ptr:
+        raise RuntimeError("clic_compile_schema returned a null pointer")
+    try:
+        raw_out = ctypes.string_at(ptr).decode("utf-8")
+    finally:
+        lib.clic_free(ptr)
+    result = json.loads(raw_out)
+    assert isinstance(result, dict)
+    if result.get("status") == "ok" and out_handle.value:
+        return CompiledSchema(lib, int(out_handle.value)), result
+    return None, result
 
 
 def _call_with_hooks(
     fn_name: str,
     payload: dict[str, Any],
     *,
+    compiled: CompiledSchema | None = None,
     prompt_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     format_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     validate_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     lib = _load_lib()
     fn = getattr(lib, fn_name)
-    raw_in = json.dumps(payload).encode("utf-8")
+    raw_in = json.dumps(payload, allow_nan=False).encode("utf-8")
     pending_exc: list[BaseException] = []
     if prompt_handler is None and format_handler is None and validate_handler is None:
-        ptr = fn(raw_in, None)
+        hooks_arg = None
     else:
         p_cb = _wrap_callback(prompt_handler, pending_exc)
         f_cb = _wrap_callback(format_handler, pending_exc)
         v_cb = _wrap_callback(validate_handler, pending_exc)
         hooks = _ClicHooks(
+            struct_size=ctypes.sizeof(_ClicHooks),
             user_data=None,
             prompt_cb=p_cb,
             format_cb=f_cb,
             validate_cb=v_cb,
         )
-        ptr = fn(raw_in, ctypes.byref(hooks))
+        hooks_arg = ctypes.byref(hooks)
+    if compiled is not None:
+        ptr = fn(compiled.handle, raw_in, hooks_arg)
+    else:
+        ptr = fn(raw_in, hooks_arg)
     if not ptr:
         if pending_exc:
             raise pending_exc[0]
@@ -162,6 +228,24 @@ def ffi_run(
     )
 
 
+def ffi_run_compiled(
+    compiled: CompiledSchema,
+    payload: dict[str, Any],
+    *,
+    prompt_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    format_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    validate_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return _call_with_hooks(
+        "clic_run_compiled",
+        payload,
+        compiled=compiled,
+        prompt_handler=prompt_handler,
+        format_handler=format_handler,
+        validate_handler=validate_handler,
+    )
+
+
 def ffi_validate(
     payload: dict[str, Any],
     *,
@@ -170,5 +254,19 @@ def ffi_validate(
     return _call_with_hooks(
         "clic_validate_with_hooks",
         payload,
+        validate_handler=validate_handler,
+    )
+
+
+def ffi_validate_compiled(
+    compiled: CompiledSchema,
+    payload: dict[str, Any],
+    *,
+    validate_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return _call_with_hooks(
+        "clic_validate_compiled",
+        payload,
+        compiled=compiled,
         validate_handler=validate_handler,
     )

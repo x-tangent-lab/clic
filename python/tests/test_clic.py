@@ -455,14 +455,14 @@ def test_nested_subcommands_yaml_and_schema_collision_checks(
     assert isinstance(out, Run)
     assert out.value.cmd.action == Migrate(dry_run=True, steps=3)
 
-    # Duplicate/colliding built-in flag is caught immediately by clic schema validation.
-    @clic.command(name="bad")
-    @dataclass
-    class BadCli:
-        config: str = "x"
-
+    # Duplicate/colliding built-in flag is caught eagerly at `@clic.command` decoration time.
     with pytest.raises(ClicError) as err:
-        BadCli.parse_from([])
+
+        @clic.command(name="bad")
+        @dataclass
+        class BadCli:
+            config: str = "x"
+
     assert err.value.kind == "usage"
     assert "collides with built-in `--config`" in str(err.value)
 
@@ -656,17 +656,17 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
     class BadOther:
         to: str = ""
 
-    @clic.command(
-        name="badproxy",
-        remaps=[clic.Remap("forwards.{1}.{2}", "other.{2}.{1}")],
-    )
-    @dataclass
-    class BadProxy:
-        forwards: dict[str, Fwd] = field(default_factory=dict)
-        other: BadOther = field(default_factory=BadOther)
-
     with pytest.raises(ClicError) as col:
-        BadProxy.parse_from([])
+
+        @clic.command(
+            name="badproxy",
+            remaps=[clic.Remap("forwards.{1}.{2}", "other.{2}.{1}")],
+        )
+        @dataclass
+        class BadProxy:
+            forwards: dict[str, Fwd] = field(default_factory=dict)
+            other: BadOther = field(default_factory=BadOther)
+
     assert col.value.kind == "usage"
     assert "other.to" in col.value.message
 
@@ -731,13 +731,13 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
         assert reloaded_sec.value.token.expose() == "<redacted>"
         assert reloaded_sec.value.ephemeral is None
 
-    @clic.command(name="badred", redacted="")
-    @dataclass
-    class BadRedacted:
-        name: str = "ok"
-
     with pytest.raises(ClicError) as bad_red_err:
-        BadRedacted.parse_from([])
+
+        @clic.command(name="badred", redacted="")
+        @dataclass
+        class BadRedacted:
+            name: str = "ok"
+
     assert bad_red_err.value.kind == "usage"
     assert "redacted" in bad_red_err.value.message
 
@@ -1227,29 +1227,29 @@ def test_no_negate_dotted_bools_inline_merge_and_inactive_subcommand() -> None:
         App.parse_from(["--tag", "false", "--other", "x"])
     assert bad_rel.value.kind == "validation"
 
-    # `no_negate` on a non-bool field is rejected by schema validation.
-    @clic.command(name="badnoneg")
-    @dataclass
-    class BadNoNeg:
-        name: Annotated[str, clic.opt(no_negate=True)] = "x"
-
+    # `no_negate` on a non-bool field is rejected eagerly at decoration time.
     with pytest.raises(ClicError) as bad_schema:
-        BadNoNeg.parse_from([])
+
+        @clic.command(name="badnoneg")
+        @dataclass
+        class BadNoNeg:
+            name: Annotated[str, clic.opt(no_negate=True)] = "x"
+
     assert bad_schema.value.kind == "usage"
 
-    # Remaps on a nested struct are rejected.
+    # Remaps on a nested struct are rejected eagerly at decoration time.
     @clic.subcommand(remaps=(clic.Remap("port", "p"),))
     @dataclass
     class BadNestedRemap:
         port: int = 8080
 
-    @clic.command(name="badnested")
-    @dataclass
-    class BadNestedApp:
-        inner: BadNestedRemap = field(default_factory=BadNestedRemap)
-
     with pytest.raises(ClicError) as bad_nested:
-        BadNestedApp.parse_from([])
+
+        @clic.command(name="badnested")
+        @dataclass
+        class BadNestedApp:
+            inner: BadNestedRemap = field(default_factory=BadNestedRemap)
+
     assert bad_nested.value.kind == "usage"
 
 
@@ -1300,3 +1300,92 @@ def test_compound_secret_defaults_and_fail_closed_prompt_secret() -> None:
     assert sec_err.value.kind == "io"
     assert "secret prompting is not supported" in sec_err.value.message
     assert prompter.called_line is False
+
+
+def test_compiled_schema_floats_defaults_no_config_and_prompting(
+    tmp_path: pathlib.Path,
+) -> None:
+    import math
+
+    class Mode(Enum):
+        FAST = "fast"
+        SAFE = "safe"
+
+    @clic.subcommand(no_config=True)
+    @dataclass
+    class FlatNoCfg:
+        secret_flag: str = "init"
+
+    @dataclass
+    class LocalTarget:
+        pass
+
+    @dataclass
+    class SshTarget:
+        host: str
+        port: int = 22
+
+    @clic.command(name="pypr14", interactive=True)
+    @dataclass
+    class PyPr14:
+        ratio: float = 1.5
+        opt_ratio: Annotated[float | None, clic.opt(min=0.0)] = None
+        flat: Annotated[FlatNoCfg, clic.opt(flatten=True)] = field(
+            default_factory=FlatNoCfg
+        )
+        tags: list[str] = field(default_factory=lambda: ["alpha", "beta"])
+        pair: tuple[str, int] = ("k", 7)
+        target: LocalTarget | SshTarget = field(
+            default_factory=lambda: SshTarget(host="prod", port=22)
+        )
+        port: Annotated[int, clic.opt(bits="u16")] = 8080
+        modes: list[Mode] = field(default_factory=lambda: [Mode.FAST])
+
+    # 1. Non-finite floats round-trip cleanly instead of becoming `None`.
+    res_inf = PyPr14.parse_from(["--ratio=inf"])
+    assert isinstance(res_inf, Run)
+    assert math.isinf(res_inf.value.ratio) and res_inf.value.ratio > 0
+
+    res_ninf = PyPr14.parse_from(["--ratio=-inf"])
+    assert isinstance(res_ninf, Run)
+    assert math.isinf(res_ninf.value.ratio) and res_ninf.value.ratio < 0
+
+    res_nan = PyPr14.parse_from(["--ratio=nan"])
+    assert isinstance(res_nan, Run)
+    assert math.isnan(res_nan.value.ratio)
+    assert res_nan.value.opt_ratio is None
+
+    # Direct `validate()` rejects `NaN` when `min=0.0` is set, and accepts `inf`.
+    PyPr14(ratio=float("nan"), opt_ratio=float("inf")).validate()
+    with pytest.raises(ClicError) as nan_err:
+        PyPr14(opt_ratio=float("nan")).validate()
+    assert nan_err.value.kind == "validation"
+
+    # 2. Flattened `no_config=True` rejects config-file entries during materialization.
+    cfg = tmp_path / "bad.toml"
+    cfg.write_text('secret_flag = "from-file"\n', encoding="utf-8")
+    with pytest.raises(ClicError) as nocfg_err:
+        PyPr14.parse_from(["-c", str(cfg)])
+    assert nocfg_err.value.kind == "operation"
+
+    # 3. Compound defaults render in `--print-default-config` and `--print-config`.
+    for fmt in ("toml", "json"):
+        tpl = PyPr14.parse_from(["--print-default-config", fmt])
+        assert isinstance(tpl, Exit)
+        assert "alpha" in tpl.stdout and "beta" in tpl.stdout
+        assert "prod" in tpl.stdout and "22" in tpl.stdout
+
+    # 4. Interactive prompting validates `u16` width/unsigned and `list[Mode]` without custom validators.
+    @clic.command(name="pyprompt14", interactive=True)
+    @dataclass
+    class PromptApp:
+        port: Annotated[int, clic.opt(bits="u16")]
+        modes: list[Mode]
+
+    prompted = PromptApp.parse_from(
+        [],
+        mock_prompts=["70000", "-1", "443", "fast,bogus", "fast,safe"],
+    )
+    assert isinstance(prompted, Run)
+    assert prompted.value.port == 443
+    assert prompted.value.modes == [Mode.FAST, Mode.SAFE]

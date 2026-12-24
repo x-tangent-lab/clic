@@ -9,7 +9,12 @@ import pathlib
 import sys
 from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 
-from .ffi import ffi_run, ffi_validate
+from .ffi import (
+    CompiledSchema,
+    ffi_compile_schema,
+    ffi_run_compiled,
+    ffi_validate_compiled,
+)
 from .schema import (
     ScopePlan,
     ValidatorMap,
@@ -132,7 +137,12 @@ def command(
             localns=caller_locals,
         )
 
+        compiled_schema, compile_resp = ffi_compile_schema(schema_dict)
+        if compiled_schema is None:
+            raise _parse_error_response(compile_resp)
+
         setattr(cls, "__clic_schema__", schema_dict)
+        setattr(cls, "__clic_compiled__", compiled_schema)
         setattr(cls, "__clic_plan__", scope_plan)
         setattr(cls, "__clic_validators__", validators)
 
@@ -158,7 +168,7 @@ def command(
                 mock_prompts=mock_prompts,
             )
             return _run_pure(
-                schema_dict,
+                compiled_schema,
                 scope_plan,
                 validators,
                 args,
@@ -172,7 +182,7 @@ def command(
             sub_cls: type[Any], *, options: ParseOptions | None = None
         ) -> Parsed[Any]:
             return _run_process(
-                schema_dict,
+                compiled_schema,
                 scope_plan,
                 validators,
                 options if options is not None else ParseOptions(),
@@ -181,14 +191,14 @@ def command(
         @classmethod
         def parse(sub_cls: type[Any], *, options: ParseOptions | None = None) -> Any:
             return _run_process(
-                schema_dict,
+                compiled_schema,
                 scope_plan,
                 validators,
                 options if options is not None else ParseOptions(),
             ).value
 
         def validate(self: Any) -> None:
-            _validate_instance(schema_dict, scope_plan, validators, self)
+            _validate_instance(compiled_schema, scope_plan, validators, self)
 
         setattr(cls, "parse_from", parse_from)
         setattr(cls, "parse_details", parse_details)
@@ -238,14 +248,14 @@ def parse_from(
 
 def validate(instance: Any) -> None:
     """Runs declarative Rust and custom Python validators on an instantiated command."""
-    schema_dict = getattr(type(instance), "__clic_schema__", None)
+    compiled_schema = getattr(type(instance), "__clic_compiled__", None)
     scope_plan = getattr(type(instance), "__clic_plan__", None)
     validators = getattr(type(instance), "__clic_validators__", None)
-    if schema_dict is None or scope_plan is None or validators is None:
+    if compiled_schema is None or scope_plan is None or validators is None:
         raise TypeError(
             f"{type(instance).__name__} is not decorated with @clic.command"
         )
-    _validate_instance(schema_dict, scope_plan, validators, instance)
+    _validate_instance(compiled_schema, scope_plan, validators, instance)
 
 
 def _merge_options(
@@ -375,7 +385,7 @@ def _make_format_handler(
 
 
 def _run_pure(
-    schema_dict: dict[str, Any],
+    compiled_schema: CompiledSchema,
     scope_plan: ScopePlan,
     validators: ValidatorMap,
     args: Sequence[str],
@@ -390,7 +400,6 @@ def _run_pure(
     validate_handler = _make_validate_handler(validators)
 
     req: dict[str, Any] = {
-        "schema": schema_dict,
         "args": [str(a) for a in args],
         "interactive_tty": interactive_tty,
     }
@@ -409,7 +418,8 @@ def _run_pure(
     elif options.mock_prompts is not None:
         req["mock_prompts"] = list(options.mock_prompts)
 
-    resp = ffi_run(
+    resp = ffi_run_compiled(
+        compiled_schema,
         req,
         prompt_handler=prompt_handler,
         format_handler=fmt_handler,
@@ -440,14 +450,14 @@ def _run_pure(
 
 
 def _run_process(
-    schema_dict: dict[str, Any],
+    compiled_schema: CompiledSchema,
     scope_plan: ScopePlan,
     validators: ValidatorMap,
     options: ParseOptions,
 ) -> Parsed[Any]:
     try:
         outcome = _run_pure(
-            schema_dict,
+            compiled_schema,
             scope_plan,
             validators,
             sys.argv[1:],
@@ -476,15 +486,15 @@ def _run_process(
 
 
 def _validate_instance(
-    schema_dict: dict[str, Any],
+    compiled_schema: CompiledSchema,
     scope_plan: ScopePlan,
     validators: ValidatorMap,
     instance: Any,
 ) -> None:
     values, active_subs = serialize_scope(scope_plan, instance)
-    resp = ffi_validate(
+    resp = ffi_validate_compiled(
+        compiled_schema,
         {
-            "schema": schema_dict,
             "values": values,
             "subcommands": active_subs,
         },

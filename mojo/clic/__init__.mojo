@@ -12,8 +12,8 @@ from std.sys import argv, exit, stderr
 from .ffi import (
     ClicHooks,
     WriteResultFn,
-    ffi_run,
-    ffi_validate,
+    ffi_run_compiled,
+    ffi_validate_compiled,
     fn_ptr_addr,
     write_callback_json,
 )
@@ -375,7 +375,6 @@ def _run_internal[
         arg_parts.append(json_quote(args[i]))
 
     var req_parts = List[String]()
-    req_parts.append('"schema":' + schema)
     req_parts.append('"args":[' + _join(arg_parts, ",") + "]")
     if use_process_env:
         req_parts.append('"use_process_env":true')
@@ -439,7 +438,7 @@ def _run_internal[
 
     var doc: JsonDoc
     try:
-        doc = ffi_run("{" + _join(req_parts, ",") + "}", hooks)
+        doc = ffi_run_compiled(schema, "{" + _join(req_parts, ",") + "}", hooks)
     except e:
         keep(hctx)
         keep(validators)
@@ -562,9 +561,7 @@ def check[
         sub_parts.append(json_quote(active_subs[i]))
 
     var req = (
-        '{"schema":'
-        + schema
-        + ',"values":{'
+        '{"values":{'
         + _join(entries, ",")
         + '},"subcommands":['
         + _join(sub_parts, ",")
@@ -579,7 +576,7 @@ def check[
     )
     var doc: JsonDoc
     try:
-        doc = ffi_validate(req, hooks)
+        doc = ffi_validate_compiled(schema, req, hooks)
     except e:
         keep(hctx)
         keep(validators)
