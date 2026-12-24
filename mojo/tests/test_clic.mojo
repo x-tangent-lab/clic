@@ -1783,6 +1783,161 @@ def test_mojo_structured_prompter_yaml_render_and_custom_format_serialize() rais
     assert_true("# Default configuration template for mojopr23" in yd_out.stdout)
 
 
+struct Pr31Serve(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
+    var port: clic.Opt[UInt16, short="p", default = Optional[UInt16](8080)]
+
+    def __init__(out self):
+        self.port = clic.Opt[
+            UInt16, short="p", default = Optional[UInt16](8080)
+        ]()
+
+    @staticmethod
+    def clic_subcommand() -> clic.SubcommandInfo:
+        var aliases: List[String] = ["s", "srv"]
+        var hidden: List[String] = ["old-s"]
+        return clic.SubcommandInfo(
+            name="serve",
+            aliases=aliases,
+            hidden_aliases=hidden,
+            default=True,
+        )
+
+
+struct Pr31Run(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
+    var files: clic.Opt[clic.Seq[String], positional=True, default_empty=True]
+    var extra: clic.Opt[
+        clic.Seq[String], positional=True, last=True, default_empty=True
+    ]
+
+    def __init__(out self):
+        self.files = clic.Opt[
+            clic.Seq[String], positional=True, default_empty=True
+        ]()
+        self.extra = clic.Opt[
+            clic.Seq[String], positional=True, last=True, default_empty=True
+        ]()
+
+    @staticmethod
+    def clic_subcommand() -> clic.SubcommandInfo:
+        return clic.SubcommandInfo(name="run")
+
+
+struct Pr31Exec(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
+    var argv: clic.Opt[
+        clic.Seq[String], positional=True, trailing=True, default_empty=True
+    ]
+
+    def __init__(out self):
+        self.argv = clic.Opt[
+            clic.Seq[String], positional=True, trailing=True, default_empty=True
+        ]()
+
+    @staticmethod
+    def clic_subcommand() -> clic.SubcommandInfo:
+        return clic.SubcommandInfo(name="exec")
+
+
+struct Pr31External(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
+    var args: clic.Opt[clic.Seq[String], default_empty=True]
+
+    def __init__(out self):
+        self.args = clic.Opt[clic.Seq[String], default_empty=True]()
+
+    @staticmethod
+    def clic_subcommand() -> clic.SubcommandInfo:
+        return clic.SubcommandInfo(name="external", external=True)
+
+
+struct Pr31App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
+    var color_mode: clic.Opt[
+        clic.Maybe[String],
+        short="C",
+        default_missing_value = Optional[String]("always"),
+    ]
+    var headers: clic.Opt[clic.Map[String], short="H", default_empty=True]
+    var tags: clic.Opt[clic.Seq[String], delimiter=",", default_empty=True]
+    var cmd: clic.Subcommand[
+        Pr31Serve, Pr31Run, Pr31Exec, Pr31External, required=True
+    ]
+
+    def __init__(out self):
+        self.color_mode = clic.Opt[
+            clic.Maybe[String],
+            short="C",
+            default_missing_value = Optional[String]("always"),
+        ]()
+        self.headers = clic.Opt[
+            clic.Map[String], short="H", default_empty=True
+        ]()
+        self.tags = clic.Opt[
+            clic.Seq[String], delimiter=",", default_empty=True
+        ]()
+        self.cmd = clic.Subcommand[
+            Pr31Serve, Pr31Run, Pr31Exec, Pr31External, required=True
+        ]()
+
+    @staticmethod
+    def clic_command() -> clic.Command:
+        return clic.Command(name="mojopr31")
+
+
+def test_mojo_subcommand_aliases_default_external_and_cli_grammar_extensions() raises:
+    var env = Dict[String, String]()
+    env["MOJOPR31_SERVE__PORT"] = "7272"
+    var args1: List[String] = [
+        "--color-mode",
+        "-H",
+        "A=1",
+        "-H",
+        "B=2",
+        "--tags",
+        "x,y",
+        "--tags",
+        "z",
+    ]
+    var r1 = clic.parse_from[Pr31App](args1, env)
+    assert_true(r1.is_run())
+    assert_equal(r1.value.color_mode.value.value(), "always")
+    assert_equal(r1.value.headers.value.get("A"), "1")
+    assert_equal(r1.value.headers.value.get("B"), "2")
+    assert_equal(len(r1.value.tags.value), 3)
+    assert_equal(r1.value.tags.value.items[0], "x")
+    assert_equal(r1.value.tags.value.items[2], "z")
+    assert_true(r1.value.cmd.is_a[Pr31Serve]())
+    assert_equal(r1.value.cmd.get[Pr31Serve]().port.value, 7272)
+
+    var alias_args: List[String] = ["old-s", "-p", "9005"]
+    var r_alias = clic.parse_from[Pr31App](alias_args)
+    assert_true(r_alias.is_run())
+    assert_true(r_alias.value.cmd.is_a[Pr31Serve]())
+    assert_equal(r_alias.value.cmd.get[Pr31Serve]().port.value, 9005)
+
+    var last_args: List[String] = ["run", "a.mojo", "--", "--nocapture", "-v"]
+    var r_last = clic.parse_from[Pr31App](last_args)
+    assert_true(r_last.is_run())
+    assert_true(r_last.value.cmd.is_a[Pr31Run]())
+    var run_sub = r_last.value.cmd.get[Pr31Run]()
+    assert_equal(len(run_sub.files.value), 1)
+    assert_equal(len(run_sub.extra.value), 2)
+    assert_equal(run_sub.extra.value.items[0], "--nocapture")
+
+    var trail_args: List[String] = ["exec", "echo", "--help", "-H", "raw"]
+    var r_trail = clic.parse_from[Pr31App](trail_args)
+    assert_true(r_trail.is_run())
+    assert_true(r_trail.value.cmd.is_a[Pr31Exec]())
+    var exec_sub = r_trail.value.cmd.get[Pr31Exec]()
+    assert_equal(len(exec_sub.argv.value), 4)
+    assert_equal(exec_sub.argv.value.items[1], "--help")
+
+    var ext_args: List[String] = ["plugin-z", "--help", "--x=1"]
+    var r_ext = clic.parse_from[Pr31App](ext_args)
+    assert_true(r_ext.is_run())
+    assert_true(r_ext.value.cmd.is_a[Pr31External]())
+    var ext_sub = r_ext.value.cmd.get[Pr31External]()
+    assert_equal(len(ext_sub.args.value), 3)
+    assert_equal(ext_sub.args.value.items[0], "plugin-z")
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -1800,4 +1955,5 @@ def main() raises:
     test_mojo_custom_leaf_parser()
     test_mojo_container_validators_deprecations_and_hidden_remaps()
     test_mojo_structured_prompter_yaml_render_and_custom_format_serialize()
-    print("all 16 full-parity mojo clic test suites passed")
+    test_mojo_subcommand_aliases_default_external_and_cli_grammar_extensions()
+    print("all 17 full-parity mojo clic test suites passed")

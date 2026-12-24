@@ -3730,3 +3730,384 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_delimiter() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    // 1. Subcommand aliases, hidden_aliases, default subcommand, external catch-all,
+    //    default_missing_value, repeated map flags, and delimiter across CLI & env.
+    #[derive(Debug, PartialEq, Clic)]
+    enum Cmd {
+        /// Run HTTP server
+        #[clic(default, alias = "s", alias = "srv", hidden_alias = "legacy-run")]
+        Serve {
+            #[clic(short = 'p', default = 8080)]
+            port: u16,
+            #[clic(positional)]
+            bind: Option<String>,
+        },
+        /// Show status
+        #[clic(alias = "st")]
+        Status,
+        #[clic(external)]
+        External(Vec<OsString>),
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(
+        name = "pr31",
+        remap("color_mode" => "colour", short = 'K'),
+    )]
+    struct App {
+        /// Color mode with optional value
+        #[clic(short = 'C', default_missing_value = "always")]
+        color_mode: Option<String>,
+        /// Repeated HTTP headers
+        #[clic(short = 'H', long = "header", default)]
+        headers: BTreeMap<String, String>,
+        /// Repeated numeric port-name map
+        #[clic(short = 'P', default)]
+        ports: BTreeMap<u16, String>,
+        /// Secret map values
+        #[clic(short = 'S', allow_cli, default)]
+        secrets: BTreeMap<String, Secret<String>>,
+        /// Delimited list shared across CLI and env
+        #[clic(delimiter = ',', default)]
+        tags: Vec<String>,
+        #[clic(subcommand)]
+        cmd: Cmd,
+    }
+
+    // 1a. Omitting subcommand activates `#[clic(default)]` (`Serve`) and loads its env bindings!
+    let Outcome::Run(def_run) = App::parse_from(
+        Vec::<&str>::new(),
+        [
+            ("PR31_SERVE__PORT", "7070"),
+            ("PR31_TAGS", "alpha,beta,gamma"),
+        ],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        def_run.value.cmd,
+        Cmd::Serve {
+            port: 7070,
+            bind: None
+        }
+    );
+    assert_eq!(def_run.value.tags, ["alpha", "beta", "gamma"]);
+
+    // 1b. Passing a flag belonging to the default subcommand without naming `serve` activates `Serve`.
+    let Outcome::Run(def_flag) =
+        App::parse_from(["--port", "9091"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        def_flag.value.cmd,
+        Cmd::Serve {
+            port: 9091,
+            bind: None
+        }
+    );
+    let Outcome::Run(def_short) = App::parse_from(["-p9092"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        def_short.value.cmd,
+        Cmd::Serve {
+            port: 9092,
+            bind: None
+        }
+    );
+
+    // 1c. Visible and hidden subcommand aliases resolve cleanly.
+    for alias in ["s", "srv", "legacy-run"] {
+        let Outcome::Run(r) =
+            App::parse_from([alias, "-p", "8111"], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected Run for alias {alias}");
+        };
+        assert_eq!(
+            r.value.cmd,
+            Cmd::Serve {
+                port: 8111,
+                bind: None
+            }
+        );
+    }
+    let Outcome::Run(st_run) = App::parse_from(["st"], Vec::<(&str, &str)>::new()).unwrap() else {
+        panic!("expected Run for `st`");
+    };
+    assert_eq!(st_run.value.cmd, Cmd::Status);
+
+    // 1d. `--help` and completions show visible aliases, `[default]`, `--color-mode[=<string>]`,
+    //     and omit `hidden_alias` and `external`.
+    let Outcome::Exit { stdout: help, .. } =
+        App::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    assert!(help.contains("[COMMAND]"), "{help}");
+    assert!(help.contains("[default; aliases: s, srv]"), "{help}");
+    assert!(!help.contains("legacy-run"), "{help}");
+    assert!(!help.contains("external"), "{help}");
+    assert!(help.contains("--color-mode[=<string>]"), "{help}");
+    assert!(help.contains("--colour[=<string>]"), "{help}");
+
+    #[cfg(feature = "completions")]
+    for shell in ["bash", "zsh", "fish"] {
+        let Outcome::Exit { stdout: comp, .. } =
+            App::parse_from(["--completions", shell], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected completions Exit");
+        };
+        assert!(
+            comp.contains("srv"),
+            "missing visible alias in {shell}:\n{comp}"
+        );
+        assert!(
+            !comp.contains("legacy-run"),
+            "hidden alias leaked into {shell}:\n{comp}"
+        );
+        assert!(
+            !comp.contains("external"),
+            "external leaked into {shell}:\n{comp}"
+        );
+    }
+
+    // 1e. `default_missing_value`: bare `--color-mode` / `-C` / remapped `--colour` use `"always"`
+    //     without stealing the next token (`status` subcommand!). Explicit `=` / attached value overrides.
+    let Outcome::Run(bare_opt) =
+        App::parse_from(["--color-mode", "status"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(bare_opt.value.color_mode.as_deref(), Some("always"));
+    assert_eq!(bare_opt.value.cmd, Cmd::Status);
+
+    let Outcome::Run(short_opt) =
+        App::parse_from(["-C", "status"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(short_opt.value.color_mode.as_deref(), Some("always"));
+    assert_eq!(short_opt.value.cmd, Cmd::Status);
+
+    let Outcome::Run(remap_opt) =
+        App::parse_from(["--colour", "status"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(remap_opt.value.color_mode.as_deref(), Some("always"));
+    assert_eq!(remap_opt.value.cmd, Cmd::Status);
+
+    let Outcome::Run(eq_opt) =
+        App::parse_from(["--color-mode=never", "status"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(eq_opt.value.color_mode.as_deref(), Some("never"));
+
+    let Outcome::Run(attached_opt) =
+        App::parse_from(["-Cauto", "status"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(attached_opt.value.color_mode.as_deref(), Some("auto"));
+
+    // 1f. Repeated map flags `-H KEY=VALUE`, typed `MapKey` `-P 80=http`, secret map `-S`,
+    //     merging over env without clobbering siblings, and rejecting malformed entries.
+    let Outcome::Run(map_run) = App::parse_from(
+        [
+            "-H",
+            "Accept=application/json",
+            "--header=X-Trace=1=2",
+            "-H",
+            "Accept=text/plain",
+            "-P",
+            "80=http",
+            "-P",
+            "443=https",
+            "-S",
+            "api=MAP_SECRET_CANARY",
+            "--tags",
+            "a,b",
+            "--tags",
+            "c",
+            "status",
+        ],
+        [("PR31_HEADERS__FROM_ENV", "kept")],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(map_run.value.headers["Accept"], "text/plain");
+    assert_eq!(map_run.value.headers["X-Trace"], "1=2");
+    assert_eq!(map_run.value.headers["from_env"], "kept");
+    assert_eq!(map_run.value.ports[&80], "http");
+    assert_eq!(map_run.value.ports[&443], "https");
+    assert_eq!(map_run.value.secrets["api"].expose(), "MAP_SECRET_CANARY");
+    assert_eq!(map_run.value.tags, ["a", "b", "c"]);
+
+    // Malformed `-H` without `=` or with empty key fails with usage error.
+    let bad_map =
+        App::parse_from(["-H", "no_equals", "status"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(bad_map.kind(), ErrorKind::Usage);
+    let bad_key =
+        App::parse_from(["-H", "=val", "status"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(bad_key.kind(), ErrorKind::Usage);
+
+    // Delimiter with empty string sets empty list; explicit inline TOML list preserves commas.
+    let Outcome::Run(empty_tags) =
+        App::parse_from(["--tags=", "status"], [("PR31_TAGS", "x,y")]).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert!(empty_tags.value.tags.is_empty());
+
+    #[cfg(feature = "toml")]
+    {
+        let Outcome::Run(inline_tags) =
+            App::parse_from(["status"], [("PR31_TAGS", r#"["a,b", "c"]"#)]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(inline_tags.value.tags, ["a,b", "c"]);
+    }
+
+    // 2. `#[clic(external)]` captures unknown subcommand + all remaining args verbatim,
+    //    including `--help`, `-v`, `--`, and non-UTF-8 Unix bytes, even when paired with
+    //    a `#[clic(default)]` subcommand in the same enum!
+    #[derive(Debug, PartialEq, Clic)]
+    enum ExtCmd {
+        #[clic(default)]
+        Known {
+            #[clic(default = 80)]
+            port: u16,
+        },
+        #[clic(external)]
+        External(Vec<OsString>),
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "extapp")]
+    struct ExtApp {
+        #[clic(short = 'v', count)]
+        verbose: u8,
+        #[clic(subcommand)]
+        cmd: ExtCmd,
+    }
+
+    let raw_non_utf8 = OsString::from_vec(b"raw-\xff-arg".to_vec());
+    let ext_args = vec![
+        OsString::from("-v"),
+        OsString::from("custom-plugin"),
+        OsString::from("--help"),
+        OsString::from("--"),
+        OsString::from("-x"),
+        raw_non_utf8.clone(),
+    ];
+    let Outcome::Run(ext_run) = ExtApp::parse_from(ext_args, Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected External Run, not root --help");
+    };
+    assert_eq!(ext_run.value.verbose, 1);
+    assert_eq!(
+        ext_run.value.cmd,
+        ExtCmd::External(vec![
+            OsString::from("custom-plugin"),
+            OsString::from("--help"),
+            OsString::from("--"),
+            OsString::from("-x"),
+            raw_non_utf8,
+        ])
+    );
+
+    // Omitting subcommand still enters `Known` via `#[clic(default)]`.
+    let Outcome::Run(ext_def) =
+        ExtApp::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected default Known Run");
+    };
+    assert_eq!(ext_def.value.cmd, ExtCmd::Known { port: 80 });
+
+    // 3. `#[clic(positional, trailing)]` captures everything after first positional verbatim.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "runner")]
+    struct TrailingApp {
+        #[clic(short = 'q')]
+        quiet: bool,
+        #[clic(positional, trailing, default)]
+        command: Vec<OsString>,
+    }
+
+    let raw_trail = OsString::from_vec(b"bytes-\xfe".to_vec());
+    let trail_args = vec![
+        OsString::from("-q"),
+        OsString::from("echo"),
+        OsString::from("--help"),
+        OsString::from("-q"),
+        OsString::from("--"),
+        OsString::from("{not=toml}"),
+        raw_trail.clone(),
+    ];
+    let Outcome::Run(trail_run) =
+        TrailingApp::parse_from(trail_args, Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected TrailingApp Run");
+    };
+    assert!(trail_run.value.quiet);
+    assert_eq!(
+        trail_run.value.command,
+        vec![
+            OsString::from("echo"),
+            OsString::from("--help"),
+            OsString::from("-q"),
+            OsString::from("--"),
+            OsString::from("{not=toml}"),
+            raw_trail,
+        ]
+    );
+
+    // 4. `#[clic(positional, last)]` collects strictly arguments after `--`.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "testrunner")]
+    struct LastApp {
+        #[clic(short = 'v')]
+        verbose: bool,
+        #[clic(positional, default)]
+        files: Vec<String>,
+        #[clic(positional, last, default)]
+        extra: Vec<String>,
+    }
+
+    let Outcome::Run(last_run) = LastApp::parse_from(
+        ["-v", "a.rs", "b.rs", "--", "--nocapture", "-v"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected LastApp Run");
+    };
+    assert!(last_run.value.verbose);
+    assert_eq!(last_run.value.files, ["a.rs", "b.rs"]);
+    assert_eq!(last_run.value.extra, ["--nocapture", "-v"]);
+
+    let Outcome::Run(no_dash) = LastApp::parse_from(["a.rs"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected LastApp Run without --");
+    };
+    assert_eq!(no_dash.value.files, ["a.rs"]);
+    assert!(no_dash.value.extra.is_empty());
+
+    let Outcome::Exit { stdout: lhelp, .. } =
+        LastApp::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected LastApp help");
+    };
+    assert!(lhelp.contains("[FILES]... [-- [EXTRA]...]"), "{lhelp}");
+}
