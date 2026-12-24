@@ -9,6 +9,8 @@ C-ABI bridge exposing `clic`'s unified CLI, environment variable, multi-format c
 - Supports synchronous host callbacks via versioned `ClicHooks` (`struct_size == sizeof(ClicHooks)`) for custom config formats, custom prompters, live custom field validators, and custom leaf parsers.
 - All strings returned by `clic_*` entrypoints are heap-allocated NUL-terminated UTF-8 JSON and must be freed with `clic_free`.
 
+For the cross-language specification and C-ABI design rationale, see [`docs/spec.md`](../../docs/spec.md) and [`docs/adr/0003-json-c-abi-and-bounded-schema-arena.md`](../../docs/adr/0003-json-c-abi-and-bounded-schema-arena.md).
+
 ## C ABI Entrypoints
 
 - `uint32_t clic_abi_version(void)` — returns `CLIC_ABI_VERSION` (`3`).

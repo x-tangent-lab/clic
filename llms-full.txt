@@ -156,8 +156,10 @@ For full runnable programs, see [`crates/clic/examples/demo.rs`](crates/clic/exa
 
 ## Documentation
 
-- **Specification & layer order:** [`SPEC.md`](SPEC.md), [`crates/clic/src/run.rs`](crates/clic/src/run.rs)
-- **Full Rust API & attribute reference:** `cargo doc --all-features --no-deps --open`
+- **Documentation index & guide:** [`docs/README.md`](docs/README.md), [`docs/guide.md`](docs/guide.md)
+- **Specification & architecture decisions:** [`docs/spec.md`](docs/spec.md), [`docs/adr/`](docs/adr/)
+- **Reference manuals:** [`docs/reference/attributes.md`](docs/reference/attributes.md), [`docs/reference/cli-and-env.md`](docs/reference/cli-and-env.md), [`docs/reference/introspection.md`](docs/reference/introspection.md)
+- **Rust API docs:** `cargo doc --all-features --no-deps --open`
 - **Agent-readable documentation:** [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt)
 - **Changelog & security:** [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md)
 
@@ -166,71 +168,1010 @@ For full runnable programs, see [`crates/clic/examples/demo.rs`](crates/clic/exa
 `clic` welcomes bug reports and feature requests via GitHub Issues and does not accept external pull requests (see [`CONTRIBUTING.md`](CONTRIBUTING.md)). Dual-licensed under [`MIT`](LICENSE-MIT) or [`Apache-2.0`](LICENSE-APACHE).
 
 ---
-<!-- Source: SPEC.md (Architectural Specification & Invariants) -->
+<!-- Source: docs/spec.md (Normative Specification & Invariants) -->
 
 # clic Specification
 
-Architectural invariants, scope boundaries, and cross-cutting contracts for `clic`.
+Normative specification of `clic`'s scope, data model, layer precedence, schema validation contract, secret and terminal safety guarantees, diagnostic contract, and cross-language C-ABI bridge.
 
-Detailed references:
+For attribute lookup tables, CLI/env grammar details, introspection flags, and task recipes, see [`reference/attributes.md`](reference/attributes.md), [`reference/cli-and-env.md`](reference/cli-and-env.md), [`reference/introspection.md`](reference/introspection.md), and [`guide.md`](guide.md).
 
-- User overview, feature flags, and runnable examples: [`README.md`](README.md)
-- `#[derive(Clic)]` naming and attribute reference: [`crates/clic/src/lib.rs`](crates/clic/src/lib.rs)
-- Layer precedence and auto-discovery order: [`crates/clic/src/run.rs`](crates/clic/src/run.rs)
-- Formats, CLI grammar, env mapping, option packs, prompting, and exit codes: module headers in [`crates/clic/src/format/mod.rs`](crates/clic/src/format/mod.rs), [`crates/clic/src/cli.rs`](crates/clic/src/cli.rs), [`crates/clic/src/env.rs`](crates/clic/src/env.rs), [`crates/clic/src/packs.rs`](crates/clic/src/packs.rs), [`crates/clic/src/prompt.rs`](crates/clic/src/prompt.rs), and [`crates/clic/src/error.rs`](crates/clic/src/error.rs)
+---
 
-## 1. Core Invariants
+## 1. Scope and Non-Goals
 
-1. **One schema:** A single root `#[derive(Clic)]` struct (or FFI JSON schema compiled into the same `CommandSpec`) drives CLI parsing, config file keys, environment variable bindings, interactive prompts, defaults, validation, `--help`, config templates, and shell completions.
-2. **Format-agnostic tree, merge first, materialize once:** Every layer writes into one origin-tracked tree (`Table`, `List`, `Scalar`, `Typed`) carrying provenance (`file:line`, `env VAR`, `cli arg`, `prompt`, or `default`). Type conversion, defaults, declarative constraints, cross-field relations, and custom validators run once on the merged tree and collect all independent errors together.
-3. **Minimal dependencies:** `clic` owns its CLI parser, env mapper, RFC 8259 JSON parser, line-oriented Unix terminal prompter, schema/remap collision engine, zero-dependency `clic-derive` proc-macro, and zero-dependency `clic-ffi` C-ABI bridge. Its only default third-party dependency is `toml`.
+`clic` gathers, merges, validates, and materializes typed application configuration from four input surfaces — config files, environment variables, CLI arguments, and optional TTY prompts — driven by one typed schema.
 
-## 2. Out of Scope
+### In Scope
 
-- Full-screen TUIs, multi-pane forms, fuzzy-search widgets, or interactive editing of dynamic `BTreeMap<String, Struct>` tables (callers plug custom UIs into `clic::Prompter`).
-- Application-specific domain logic or knowledge of downstream projects.
-- List-of-tables merging (`[[items]]` / `[{...}]` is forbidden across all formats; named tables use `BTreeMap<String, T>` with explicit ordering via `clic::ordered`).
-- Non-Unix platforms (`clic` enforces `#[cfg(unix)]` at compile time and targets Linux and macOS).
+- A single command schema defining CLI options, positionals, subcommands, config file keys, environment variable bindings, defaults, declarative constraints, cross-field relations, custom validators, help text, default config templates, JSON Schema export, and shell completions.
+- Origin-tracked merging across TOML, JSON, YAML, and caller-supplied formats (`ConfigFormat`) with full multi-error collection.
+- Unix targets (`Linux` and `macOS`), enforced at compile time via `#[cfg(unix)]`.
+- Native Rust (`clic`), C ABI (`clic-ffi`), Python (`x-tangent-lab-clic`), and Mojo (`x-tangent-lab-clic-mojo`) sharing one core engine.
 
-## 3. Cross-Cutting Design Contracts
+### Out of Scope
 
-### Tree & shape rules
+- Full-screen TUIs, multi-pane forms, fuzzy-search pickers, or interactive editing of dynamic map entries (callers attach custom UIs through `Prompter`).
+- Application-specific domain logic or awareness of downstream projects.
+- Positional list-of-tables merging (`[[items]]` / `[{...}]`); structured collections use named tables (`BTreeMap<K, V>`) with optional explicit ordering via `clic::ordered`.
+- Non-Unix platforms (Windows is rejected at compile time).
 
-- Structs and maps materialize only from tables; lists and tuples materialize only from lists; lists of tables are refused across all formats and inline overrides.
-- `Null` (from JSON or YAML) removes an inherited key from lower layers or yields `None` for `Option<T>`.
-- Duplicate keys are rejected as syntax errors in every built-in config format (TOML, JSON, YAML).
-- Tree and key-path nesting depth is capped uniformly at `128` across config parsers, CLI dotted flags, environment variables, and programmatic `set_at`.
-- Relative `clic::Path` and `clic::Written` values resolve against the folder of the specific config file that wrote that entry, or `cwd` for env/CLI/prompt entries. `clic::Path`, `PathBuf`, and `OsString` preserve non-UTF-8 Unix bytes losslessly.
-- `discover(walk_up)` stops walking ancestor directories at filesystem (`st_dev`) or owner (`st_uid`) boundaries.
+---
 
-### Compile-time & runtime schema validation
+## 2. Core Architectural Invariants
 
-- `assert_valid_spec` (compile-time `const fn` in `#[derive(Clic)]`) and `validate_command_spec` (runtime validator in `clic-ffi`) enforce the same invariants:
-  - No duplicate field keys, long flags, short flags, subcommand names, or environment variable bindings in any active command path.
-  - No collisions with active built-in meta-flags or boolean `--no-<flag>` negations, and no global/subcommand option shadowing.
-  - At most one trailing variadic positional per scope.
-  - Non-empty `redacted` marker.
-  - Every `min`/`max`/`non_empty` constraint fits its field's type (`min <= max`, integer bounds fit integers, float bounds fit floats, `non_empty` fits strings/paths/lists/maps).
-  - `conflicts_with` and `requires` target existing fields in scope and never declare or target fields with an active default value, keeping `parse_from` and direct `.validate()` consistent.
-  - `#[clic(default)]` / `#[clic(default = ...)]` is rejected on nested `#[derive(Clic)]` struct fields (defaults belong on the nested struct's own fields; an all-defaulted nested struct is optional automatically).
-  - Remap rules (`#[clic(remap(...))]`) expand static captures through one shared `const fn` trie engine and reject leading dynamic wildcards, leaf/branch collisions, dynamic/static sibling clashes, non-leaf `short` flags, hard-disabled CLI targets, and self-remaps.
+1. **One schema:** A single root `#[derive(Clic)]` struct in Rust — or a JSON schema compiled into the same `CommandSpec` in `clic-ffi` — drives parsing, discovery, prompting, validation, `--help`, `--print-config*`, `--print-default-config`, `--print-schema`, and `--completions`.
+2. **Format-agnostic tree, merge first, materialize once:** Every source layer writes into one origin-tracked tree (`Table`, `List`, `Scalar`, `Typed`). Type conversion, default substitution, source-layer checks, declarative constraints, cross-field relations, and custom validators execute once against the final merged tree and collect all independent issues into a single `Error`.
+3. **Minimal dependency graph:** `clic` owns its CLI parser, environment mapper, RFC 8259 JSON parser (with exact byte/line spans), line-oriented Unix terminal prompter, compile-time and runtime schema/remap collision engine, zero-dependency `clic-derive` proc-macro, shared zero-dependency `clic-syntax` crate, and zero-dependency `clic-ffi` C-ABI bridge. Its only default third-party runtime dependency is `toml` (with `saphyr` and `serde` opt-in).
 
-### Secrets & interactive terminal safety
+---
 
-- `Secret<T>` redacts itself in `Debug` (`"<redacted>"`), omits `Display`, refuses CLI arguments unless `allow_cli` is set, redacts values in `--print-config` / `--print-default-config` / `--help` with the command's `redacted` marker, and rejects loading a secret equal to that marker with `ErrorKind::Validation` unless overridden by a higher layer.
-- Config-file error snippets are suppressed for lines belonging to a secret entry (and for syntax errors in files parsed for a command holding secrets) so sibling errors never echo a secret on the same line.
-- Interactive prompting fails before issuing any prompt when an active scope is missing a required field that cannot be prompted.
-- Secret prompts disable terminal echo via POSIX `termios` + `sigaction` on macOS and Linux (`gnu`/`musl` on supported architectures), falling back to `stty` on other Unix targets; if echo cannot be disabled, prompting returns an I/O error rather than reading plaintext, and Ctrl-C (`SIGINT`) / EOF restores terminal state and returns `ErrorKind::Cancelled`.
+## 3. Data Model and Origin-Tracked Tree
 
-### Rendering & round-trip contract
+Every input layer translates into a recursive tree rooted at `Table = BTreeMap<String, Entry>`.
 
-- `--print-config [toml|json]` omits config-restricted fields (`cli_only`, `env_only`, `no_config`, and fields in `no_config` scopes without `config` opt-in), resolves `-v`/`-q` verbosity flags into the effective `verbosity` level with CLI provenance, evaluates schema default expressions via `Value::to_node`, sanitizes all TOML-forbidden control characters in comments, formats extreme finite floats without scientific-notation loss, and fails explicitly with `ErrorKind::Operation` on non-finite floats in JSON output.
+### Nodes and Scalars
 
-### Workspace & language bindings contract
+| Construct | Variants / Fields | Role |
+|---|---|---|
+| `Node` | `Table(Table)`, `List(Vec<Entry>)`, `Scalar(Scalar)`, `Typed { value: String, parse_error: Option<String> }` | Format-agnostic value representation. Structured config parsers produce `Table`, `List`, and `Scalar`; CLI, env, and prompt values produce `Typed` (or inline-parsed `Table`/`List`/`Scalar` for structured targets). |
+| `Scalar` | `String(String)`, `OsString(OsString)`, `Int(i128)`, `Uint(u128)`, `Float(f64)`, `Bool(bool)`, `Null` | Typed leaf values preserving full 128-bit integer ranges and lossless non-UTF-8 Unix bytes (`OsString`). |
+| `Entry` | `node: Node`, `from: Rc<Origin>`, `at: Option<usize>` | Pairs each node with provenance and an optional byte offset into config source text. |
+| `Origin` | `kind: SourceKind`, `name: String`, `folder: Option<PathBuf>`, `text: Option<String>`, secret-line set, `from_secret_file: bool` | Tracks `SourceKind` (`Default`, `File`, `Env`, `Cli`, `Prompt`), file line-start index, base directory for relative path resolution, and secret-line redaction state. |
 
-- Workspace crates: `crates/clic/` (`x-tangent-lab-clic`, core library), `crates/clic-syntax/` (`x-tangent-lab-clic-syntax`, internal shared kebab/remap helpers), `crates/clic-derive/` (`x-tangent-lab-clic-derive`, internal proc-macro re-exported by `clic`), and `crates/clic-ffi/` (`x-tangent-lab-clic-ffi`, C-ABI bridge).
-- `clic-ffi` compiles schemas into an arena-owned `CompiledCommand` inside a bounded cache (freeing all allocations on rejection or eviction) and fails closed if a host validator callback returns no response.
-- Native single-struct bindings (`bindings/python/` and `bindings/mojo/`) delegate parsing, discovery, layering, validation, help, templates, completions, and prompting to `clic-ffi`, load `libclic_ffi` exclusively from `CLIC_FFI_LIB` or beside their own package directory, and keep their package manifests and lockfiles version-synced with `Cargo.toml`.
+### Merge and Shape Rules
+
+- **Recursive table merge (`lay`):** When both lower and upper entries at a key are `Node::Table`, keys merge recursively; upper keys overwrite lower keys while preserving untouched lower keys.
+- **Whole-value replacement:** Lists, tuples, scalars, and typed values replace lower entries whole (lists are never concatenated across layers). Within the CLI layer, repeating a list flag (`--tag a --tag b`) replaces any lower-layer list on the first occurrence and appends subsequent CLI occurrences.
+- **Null unsetting:** `Scalar::Null` (from JSON or YAML) removes an inherited key from lower layers and strips null keys recursively inside newly inserted tables so `null` behaves identically whether or not a lower layer existed.
+- **No lists of tables:** Lists hold plain scalars or nested lists only. Any `Node::Table` inside a `Node::List` (at any nesting depth, from any config format or inline CLI/env override) is rejected with `ErrorKind::Deserialize`.
+- **Duplicate-key rejection:** Every built-in config format (TOML, JSON, YAML) rejects duplicate keys within the same table as `ErrorKind::Syntax`.
+- **Uniform depth cap (`MAX_TREE_DEPTH = 128`):** Tree and key-path nesting depth is capped at `128` across config parsers, dotted CLI paths, `__`-nested environment variables, and `set_at`.
+- **Relative path resolution:** Relative `clic::Path` and `clic::Written` values resolve against `Origin::folder()` — the absolute parent directory of the specific regular config file that wrote that entry, or `cwd` for environment variables, CLI arguments, prompts, stdin (`-`), and non-regular files (`/dev/fd/N`, `/proc/self/fd/N`, FIFOs). Plain `PathBuf` (Rust), `pathlib.Path` (Python), and `std.pathlib.Path` (Mojo) preserve the literal string without directory joining.
+- **Non-UTF-8 Unix bytes:** `clic::Path`, `PathBuf`, and `OsString` preserve arbitrary non-UTF-8 Unix byte sequences losslessly from CLI arguments and environment variables.
+
+---
+
+## 4. Layer Precedence and Execution Pipeline
+
+For a normal run, `clic` resolves configuration in strict lowest-to-highest precedence order:
+
+```text
+1. Schema defaults (explicit `default` / `default = expr` and implicit type defaults)
+2. Programmatic base layers (`ConfigLayer::before_discovered`) in registration order
+3. Auto-discovered config files (opt-in `discover(...)`, skipped on `--no-config`):
+     3a. `system`: `<system_config_dir>/<name>/config.<ext>`, then `$XDG_CONFIG_DIRS` (lowest -> highest)
+     3b. `user`: `$XDG_CONFIG_HOME/<name>/config.<ext>` (fallback `$HOME/.config/<name>/config.<ext>`)
+     3c. `walk_up`: ancestor directories top-down to `cwd`, stopping at `st_dev`, `st_uid`, or `stop_at` boundaries
+     3d. `local`: `./<config_stem>.<ext>`
+4. Programmatic overlay layers (`ConfigLayer` without `before_discovered`) in registration order
+5. `<PREFIX>_CONFIG` environment variable (`:`-separated list, left-to-right)
+6. `-c` / `--config` CLI flags (left-to-right; supports `-` for stdin once and `<fmt>:<path>` hints)
+7. Environment variables (custom `env = ...` fallbacks, then `<PREFIX>_*` with `__` nesting)
+8. CLI arguments (flags, dotted overrides, bare overrides, remaps, positionals, `--unset`) left-to-right
+9. Interactive prompts (TTY-only, when enabled) for remaining missing required fields
+```
+
+### Pipeline Ordering Rules
+
+- **Early meta-actions:** `--version`, `--help` / `-h` / `help`, `--print-default-config`, `--print-schema`, and `--completions` execute immediately after CLI scanning and return `Outcome::Exit { stdout, code: 0 }` without loading config files, reading environment variables, or prompting.
+- **Late meta-actions (`--print-config`, `--print-config-diff`):** Run the full pipeline (config layers, env, CLI, interactive prompts, and materialization/validation), then render the effective configuration and return `Outcome::Exit { stdout, code: 0 }`.
+- **Disabled config surface (`no_config`):** When the root command sets `no_config` and no descendant field opts back in with `config` / `config_only`, `spec.accepts_config()` is `false`: no config layers are loaded and `-c`/`--config`, `--no-config`, `<PREFIX>_CONFIG`, and `--print-default-config` are disabled automatically.
+- **Interactive subcommand selection:** When prompting selects a subcommand that was not given on the CLI, `clic` re-parses environment variables for that active subcommand and merges them **below** existing CLI and prompt entries (`merge_env_below_cli`) before prompting for the subcommand's remaining fields.
+- **Inactive subcommand hygiene:** Environment variables and config sections belonging to inactive sibling subcommands are ignored. CLI dotted/bare entries targeting an inactive sibling subcommand fail with `ErrorKind::Usage`.
+
+For exact discovery paths, ambiguity errors, `<fmt>:<path>` rules, and CLI/env syntax, see [`reference/cli-and-env.md`](reference/cli-and-env.md).
+
+---
+
+## 5. Type System, Naming, and Materialization Contract
+
+### Canonical Surface Mapping
+
+Every struct field derives one deterministic name per surface unless overridden by attributes:
+
+| Schema Identifier | Config Key | CLI Flag | Env Var (prefix `APP`) |
+|---|---|---|---|
+| `read_timeout` | `read_timeout` | `--read-timeout` | `APP_READ_TIMEOUT` |
+| `net.read_timeout` | `net.read_timeout` | `--net.read-timeout` | `APP_NET__READ_TIMEOUT` |
+| `routes["api"].to` | `routes.api.to` | `--routes.api.to` | `APP_ROUTES__API__TO` |
+| Enum variant `DbMigrate` | `db_migrate` (subcommand) / `db-migrate` (value enum) | `db-migrate` | `APP_DB_MIGRATE__*` |
+
+### Implicit Defaults
+
+Only the following types are optional without an explicit `default` attribute:
+
+- `bool` (`false`)
+- `Option<T>` (`None`)
+- Standard option packs: `Verbosity` (`LogLevel::Warn`), `Color` (`Color::Auto`), `Format` (`Format::Text`)
+- `Box<T>` and `Arc<T>` when `T` has an implicit default
+- Nested `#[derive(Clic)]` structs whose fields all have explicit or implicit defaults and have no required subcommand
+- Single-field newtype `#[derive(Clic)]` structs wrapping an implicitly-defaulted `T`
+- Any field marked `count` (`0`)
+
+`Vec<T>`, sets, maps, arrays, `String`, numbers, `LogLevel`, `Secret<T>`, and `Serde<T>` have **no** implicit default and must be provided or annotated with `default`.
+
+### Single-Pass Validation and `.validate()` Parity
+
+Materialization executes in a single pass over the merged tree using `ReadCtx`:
+
+1. **Source-layer enforcement:** Every entry is checked against effective scope and field source rules (`cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `no_env`, and opt-ins `cli`, `config`, `env`, `allow_cli`, `secret_file`). Disallowed sources fail with `ErrorKind::Operation`.
+2. **Type conversion & unknown-key checks:** Every struct rejects unknown config keys with `ErrorKind::Deserialize` and a nearest-match suggestion. Maps validate keys via `MapKey`.
+3. **Declarative constraints:** `min`, `max`, `gt`, `lt` (including full `i128` / `u128` / `f64`), `non_empty`, `min_len`, `max_len`, and `unique` run on every materialized value.
+4. **Cross-field relations:** `conflicts_with` and `requires` check sibling and dotted nested paths (supporting explicitly-provided defaulted fields).
+5. **Custom validators:** Field-level, variant-level, and container-level `validate` callbacks run after their target values materialize.
+6. **Direct `.validate()` parity:** Calling `cli.validate()` (Rust / Python) or `clic.validate(cli)` / `clic.check(cli)` (Mojo) runs steps 3–5 recursively on directly constructed instances without applying source-layer restrictions.
+
+---
+
+## 6. Compile-Time and Runtime Schema Validation Contract
+
+`assert_valid_spec` (a `const fn` invoked by `#[derive(Clic)]` at compile time) and `validate_command_spec` (invoked by `clic-ffi` when compiling a JSON schema) enforce the same set of invariants:
+
+- **No duplicate identifiers:** No duplicate field keys, long flags, short flags, subcommand names/aliases, or explicit environment variable bindings in any active command path.
+- **No built-in or negation collisions:** No user field or remap collides with an active built-in long/short flag (`MetaConfig`), `<PREFIX>_CONFIG`, a sibling boolean's automatic `--no-<flag>` negation, or a `secret_file` field's `--<flag>-file` flag.
+- **No shadowing across subcommand depth:** Subcommand flags and short flags cannot shadow flags defined on any enclosing ancestor command.
+- **Positional invariants:** At most one variadic positional (`Vec<T>`) per scope, and no regular positional may appear after a variadic or `trailing` positional. `last` positionals only collect tokens after `--`.
+- **Subcommand invariants:** At most one `default` subcommand and at most one `external` catch-all subcommand per enum. Subcommand enums cannot use multi-field tuple variants (only unit, struct, or 1-field newtype wrapping a `#[derive(Clic)]` struct, or an `external` list variant).
+- **Constraint compatibility:** Every constraint matches its field's type (`min <= max`, integer bounds on integer types, float bounds on floats, `non_empty` / `min_len` / `max_len` on strings/paths/collections, `unique` on lists/tuples).
+- **Relation targets:** Every `conflicts_with` and `requires` target resolves to an existing field in scope (sibling or dotted path) and never targets a missing or incompatible path.
+- **Nested struct defaults:** `#[clic(default)]` and `#[clic(default = ...)]` are rejected on nested `#[derive(Clic)]` struct fields; defaults belong on the nested struct's own fields, or wrap the nested struct in `Option<T>` when the entire group is optional.
+- **Non-empty `redacted` marker:** `redacted = ""` is rejected so blank inputs can never match the redaction sentinel.
+- **Boolean-only `no_negate`:** `no_negate` is valid only on boolean fields.
+- **Remap trie invariants:** Both compile-time and runtime validation expand static captures through the same `const fn` trie engine (max `16` path segments, max `8` captures `{1}`..=`{8}` or `*`, never mixed in one pattern) and reject:
+  - Leading dynamic captures (`"*"` at root) or dynamic captures placed directly under an existing static struct or `BTreeMap`.
+  - Leaf/branch prefix collisions and dynamic/static sibling clashes.
+  - `short` flags on multi-segment or dynamic remaps.
+  - Remaps targeting hard field-level `no_cli` fields, self-remaps, or remaps attached to non-root/non-subcommand structs.
+
+---
+
+## 7. Secrets and Interactive Terminal Safety Contract
+
+### Secret Handling (`Secret<T>`)
+
+- **Display and Debug:** `Secret<T>` formats as `"<redacted>"` in `Debug` (and Python `str`/`repr`, Mojo `Writable`) and intentionally omits `Display` in Rust; callers retrieve the inner value explicitly via `.expose()`.
+- **CLI refusal by default:** Passing a `Secret<T>` field on the command line fails with `ErrorKind::Operation` unless the field sets `allow_cli` or loads a path via `secret_file` (`--<flag>-file <path>`).
+- **File-backed secrets (`secret_file`):** Enables `<VAR>_FILE` environment variables and `--<flag>-file <path>` CLI flags. Files are read relative to `cwd`, strip at most one trailing `\n` or `\r\n`, and reject setting both `<VAR>` and `<VAR>_FILE` simultaneously (`ErrorKind::Usage`). Syntax errors inside a secret file never echo raw bytes.
+- **Redaction sentinel enforcement:** `--help`, `--print-default-config`, and `--print-config` replace secret values with the command's `redacted` marker (default `"<redacted>"`). Loading a secret value equal to the `redacted` marker from any layer is rejected with `ErrorKind::Validation` (or re-prompted interactively) unless overridden by a higher layer.
+- **Diagnostic snippet suppression:** Every config-file line belonging to a secret field is marked in `Origin` so sibling errors on the same line omit the raw source snippet (retaining `file:line`). Syntax errors in any config file parsed for a command containing at least one secret strip all source-line snippets. CLI error origins for secrets omit the raw argument value (`cli` instead of `` `--token=secret` ``).
+- **Memory zeroing:** Interactive secret prompt buffers (`PromptLine`) and secret file text buffers are volatile-zeroed with a `SeqCst` compiler fence before drop.
+
+### Interactive Prompting
+
+- **Activation gate:** Prompting runs only when **both** conditions hold:
+  1. Requested via `interactive` on the root command, `prompt` on a field, or the `--interactive` CLI flag.
+  2. Active session: `Prompter::is_interactive()` returns `true` (`TerminalPrompter` requires `stderr` to be a TTY and either `stdin` to be a TTY or `/dev/tty` openable for reading), `CI` env var is unset/empty, and `--no-interactive` was not passed.
+- **Stream separation:** `TerminalPrompter` writes prompts and inline errors (`  ! ...`) to `stderr` and reads from `stdin` (falling back to `/dev/tty` when `stdin` is piped), leaving `stdout` clean for pipelines such as `tool --interactive --print-config > config.toml`.
+- **Fail-fast before first prompt:** If an active scope is missing any required field that cannot be prompted (`no_prompt`, `config_only`, `env_only`, or a non-promptable type such as an empty required map), prompting fails immediately without issuing any prompt.
+- **Fail-closed no-echo secrets:** `Prompter::prompt_secret` fails closed with `io::ErrorKind::Unsupported` by default. `TerminalPrompter` disables terminal echo directly via POSIX `termios` + `sigaction` on macOS and Linux (`gnu`/`musl` on `x86_64`, `aarch64`, `x86`, `arm`, `riscv64`, `riscv32`, `loongarch64`), falling back to `stty -echo` on other Unix targets. If echo cannot be disabled, prompting returns `ErrorKind::Io` rather than reading plaintext.
+- **Cancellation and re-prompting:** Ctrl-C (`SIGINT`) and EOF (`Ctrl-D`) restore terminal state and return `ErrorKind::Cancelled` (exit code `130`). Parse, constraint, or custom validator failures report the message and re-prompt immediately; fields with `prompt(confirm)` require matching double-entry input.
+
+---
+
+## 8. Diagnostics, Rendering, and Exit-Code Contract
+
+- **Multi-issue collection:** Parsing and validation collect all independent `Issue`s into one `Error`. Each `Issue` carries `kind: ErrorKind`, `origin`, `path`, `line`, and `message`.
+- **Error categories and exit codes:**
+
+| `ErrorKind` | `as_str()` | Exit Code |
+|---|---|---|
+| `Usage` | `"usage"` | `2` (`clic::exit::USAGE`) |
+| `Io`, `Syntax`, `Operation`, `Deserialize`, `Validation`, `Order` | `"io"`, `"syntax"`, `"operation"`, `"deserialize"`, `"validation"`, `"order"` | `1` (`clic::exit::ERROR`) |
+| `Cancelled` | `"cancelled"` | `130` (`clic::exit::signaled(2)`) |
+
+  When an `Error` contains multiple issues, `Error::exit_code()` resolves by precedence: `Cancelled (130)` > `Usage (2)` > `ERROR (1)`.
+- **Non-fatal warnings:** `Warning` carries `kind: WarningKind` (`UnknownEnv`, `Deprecated`, `Other`), `origin`, `path`, `line`, and `message`. Process entrypoints print warnings to `stderr`.
+- **Machine-readable and colored output:** `Error`, `Issue`, and `Warning` expose `.to_json()` (compact RFC 8259 JSON, plus `serde::Serialize` under the `serde` feature) and `.display_colored()` (ANSI escape styling). `write_outcome_colored` never inserts ANSI codes into machine-readable outputs (`--print-config*`, `--print-default-config`, `--print-schema`, `--completions`, `--version`).
+- **Rendering round-trip contract:**
+  - `--print-config [fmt]` and `--print-config-diff [fmt]` omit config-restricted fields (`cli_only`, `env_only`, `no_config` without `config` opt-in), resolve `-v`/`-q` verbosity flags into the effective `verbosity` level with winning provenance, evaluate default expressions via `Value::to_node`, sanitize all TOML-forbidden control characters in comments, format finite floats without scientific-notation loss, and fail explicitly with `ErrorKind::Operation` on non-finite floats in JSON output.
+  - `--print-schema` emits a valid JSON Schema Draft 2020-12 document (`https://json-schema.org/draft/2020-12/schema`).
+
+For full output formats, flags, and offline renderer signatures, see [`reference/introspection.md`](reference/introspection.md).
+
+---
+
+## 9. Workspace Layout and Cross-Language Parity Contract
+
+### Repository Workspace
+
+| Path | Package | Role |
+|---|---|---|
+| `crates/clic/` | `x-tangent-lab-clic` (`clic`) | Core Rust library |
+| `crates/clic-syntax/` | `x-tangent-lab-clic-syntax` (`clic_syntax`) | Internal zero-dependency kebab-case and remap-pattern syntax helpers |
+| `crates/clic-derive/` | `x-tangent-lab-clic-derive` (`clic_derive`) | Internal zero-dependency `#[derive(Clic)]` proc-macro |
+| `crates/clic-ffi/` | `x-tangent-lab-clic-ffi` (`clic_ffi`) | Panic-safe C-ABI bridge (`cdylib`, `rlib`, `staticlib`, `clic_ffi.h`) |
+| `bindings/python/` | `x-tangent-lab-clic` (`import clic`) | Zero-dependency Python `@dataclass` bindings |
+| `bindings/mojo/` | `x-tangent-lab-clic-mojo` (`import clic`) | Zero-dependency Mojo compile-time reflected struct bindings |
+
+### C-ABI v3 and Binding Invariants
+
+- **ABI handshake:** `clic_abi_version()` returns `3` (`CLIC_ABI_VERSION`). Bindings verify this version at load time and fail closed on mismatch. `ClicHooks` carries `struct_size == sizeof(ClicHooks)` checked on every call.
+- **Panic safety:** Every `extern "C"` entrypoint wraps execution in `catch_unwind` and converts panics into structured JSON error payloads (`status: "error"`, `kind: "operation"`).
+- **Arena ownership & bounded cache:** `clic-ffi` compiles JSON schemas into an arena-owned `CompiledCommand` (`_arena: SchemaArena` dropped last so all borrowed `&'static` slices/strings free cleanly on rejection, handle free, or cache eviction). One-shot `clic_run*` / `clic_validate*` calls share a `64`-entry FIFO cache (`MAX_CACHED_SCHEMAS = 64`); callers needing explicit lifetime control compile once with `clic_compile_schema` and reuse the thread-safe `ClicSchema` handle.
+- **Fail-closed host callbacks:** Declaring a custom validator (`validate_cb`), custom leaf parser (`parse_cb`), custom format (`format_cb`), or custom prompter (`prompt_cb`) without providing the corresponding callback — or returning an empty response from the host callback — fails closed with a structured error.
+- **Native library discovery:** Bindings never load `libclic_ffi` from the current working directory.
+  - Python checks `CLIC_FFI_LIB` (fail-closed if set and missing), then beside `clic/ffi.py`.
+  - Mojo checks `CLIC_FFI_LIB` (fail-closed if set and missing), then process-linked/preloaded symbols, then `<exe_dir>/libclic_ffi.{so,dylib}`, `<exe_dir>/../lib/libclic_ffi.{so,dylib}`, and finally beside `clic/ffi.mojo`.
+- **Version synchronization:** Root `Cargo.toml`, `bindings/python/pyproject.toml` + `uv.lock`, and `bindings/mojo/pyproject.toml` + `uv.lock` share one release version verified in CI.
+
+---
+<!-- Source: docs/guide.md (User Guide & Recipes) -->
+
+# clic User Guide
+
+Task-oriented recipes for configuring real applications with `clic`. Examples use Rust; for exact Python and Mojo attribute spellings, see [`reference/attributes.md`](reference/attributes.md).
+
+---
+
+## 1. Layered Config Files and Auto-Discovery
+
+Enable opt-in auto-discovery on the root command with `discover(...)` and customize local filenames with `config_name`:
+
+```rust
+use clic::{Clic, ConfigLayer, ParseOptions};
+
+#[derive(Debug, Clic)]
+#[clic(
+    name = "svc",
+    discover(system, user, walk_up, local, stop_at = [".git"]),
+    config_name = [".svcrc", "svc"],
+)]
+struct Config {
+    #[clic(default = 8080)]
+    port: u16,
+    #[clic(default = "127.0.0.1")]
+    host: String,
+}
+```
+
+- `walk_up` scans ancestors top-down to `cwd` and stops after including a directory containing `.git` (or on filesystem `st_dev` / owner `st_uid` boundaries).
+- Users can pass explicit files via `SVC_CONFIG=/etc/a.toml:/etc/b.json`, `-c prod.toml`, `-c -` (stdin), or `<fmt>:<path>` for extensionless files (`-c toml:-`, `-c json:/dev/fd/63`).
+- Users can skip auto-discovery with `--no-config`.
+
+Attach embedded presets (below discovered files) or programmatic overlays (above discovered files, below `SVC_CONFIG` and `-c`) with `ParseOptions`:
+
+```rust
+let opts = ParseOptions::new()
+    .with_config_layer(
+        ConfigLayer::str("toml", "port = 9000\n")
+            .with_name("preset")
+            .before_discovered(),
+    )
+    .with_optional_config_file("/run/secrets/overrides.toml")
+    .with_default_format("toml");
+
+let cfg = Config::parse_with_options(opts);
+```
+
+---
+
+## 2. Subcommands, Aliases, Default, and External Commands
+
+Model nested command trees with `#[derive(Clic)]` enums and `#[clic(subcommand)]`:
+
+```rust
+use std::ffi::OsString;
+use clic::Clic;
+
+#[derive(Debug, Clic)]
+enum Command {
+    /// Start the HTTP server
+    #[clic(default, alias = "run", hidden_alias = "s")]
+    Serve {
+        #[clic(short = 'p', default = 8080)]
+        port: u16,
+    },
+    /// Database maintenance
+    Db {
+        #[clic(subcommand)]
+        action: DbCommand,
+    },
+    /// Forward unknown subcommands verbatim
+    #[clic(external)]
+    External(Vec<OsString>),
+}
+
+#[derive(Debug, Clic)]
+enum DbCommand {
+    Migrate {
+        #[clic(default = false)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Clic)]
+#[clic(name = "svc")]
+struct Cli {
+    #[clic(subcommand)]
+    cmd: Command,
+}
+```
+
+- Marking `Serve` with `#[clic(default)]` activates `Serve` automatically when no subcommand is passed on the CLI.
+- Marking `External(Vec<OsString>)` with `#[clic(external)]` captures unrecognized subcommand verbs and all following tokens verbatim (including flags like `--help` intended for the wrapped tool).
+- Wrap the subcommand field in `Option<Command>` when a command can run with no active subcommand.
+
+---
+
+## 3. Named Collections (`BTreeMap`) and Explicit Ordering
+
+Because `clic` forbids positional lists of tables so layers can merge individual items by name, model collections of structured entries as `BTreeMap<K, V>` and pair them with an optional `order: Option<Vec<String>>` when execution order matters:
+
+```rust
+use std::collections::BTreeMap;
+use clic::{Clic, ordered};
+
+#[derive(Debug, Default, Clic)]
+struct Target {
+    #[clic(default = "127.0.0.1:80")]
+    addr: String,
+    tls: bool,
+}
+
+#[derive(Debug, Clic)]
+#[clic(name = "proxy")]
+struct Proxy {
+    #[clic(default)]
+    routes: BTreeMap<String, Target>,
+    order: Option<Vec<String>>,
+}
+```
+
+Users can configure routes from TOML (`[routes.api] addr = "..."`), environment (`PROXY_ROUTES__API__ADDR=...`), or CLI (`--routes.api.addr=...`, `--routes api='{ addr = "..." }'`, or `--routes k=v` for scalar maps). Resolve active items in explicit order with `clic::ordered`:
+
+```rust
+let active: Vec<Target> = ordered(proxy.routes, proxy.order)?;
+```
+
+- Keys omitted from `order` are dropped.
+- Unknown or duplicate keys in `order` return `ErrorKind::Order`.
+- When `order` is `None`, zero or one entry succeeds and two or more entries return `ErrorKind::Order`.
+
+---
+
+## 4. Secrets, File-Backed Secrets, and Interactive Prompting
+
+Wrap sensitive fields in `Secret<T>`:
+
+```rust
+use clic::{Clic, Secret};
+
+#[derive(Debug, Clic)]
+#[clic(name = "deploy", interactive, redacted = "***")]
+struct Deploy {
+    #[clic(env = ["DEPLOY_TOKEN", "LEGACY_TOKEN"], secret_file, prompt(confirm))]
+    token: Secret<String>,
+}
+```
+
+- **Environment & files:** `DEPLOY_TOKEN` takes precedence over `LEGACY_TOKEN`. With `secret_file`, callers can also pass `DEPLOY_TOKEN_FILE=/run/secrets/token`, `LEGACY_TOKEN_FILE=...`, or `--token-file /run/secrets/token` without placing secret bytes in argv. Setting both `DEPLOY_TOKEN` and `DEPLOY_TOKEN_FILE` fails with `ErrorKind::Usage`.
+- **Safe CLI refusal:** `--token mysecret` fails unless the field explicitly opts into `allow_cli`.
+- **Interactive prompts:** When running on a TTY (with `CI` unset and `--no-interactive` absent), missing `token` prompts on `stderr` with terminal echo disabled and requires a second matching confirmation line (`prompt(confirm)`).
+- **Redaction sentinel:** Any secret equal to `redacted` (`"***"`, default `"<redacted>"`) is rejected so unmodified `--print-default-config` templates cannot be deployed accidentally.
+- **Reading the value:** Call `deploy.token.expose()` where the plaintext is needed; `Debug` always prints `"<redacted>"`.
+
+To attach a custom UI or test double, implement `clic::Prompter` and pass it via `ParseOptions::new().with_prompter(...)`. Override `Prompter::prompt(&mut self, request: &PromptRequest<'_>)` to inspect structured metadata (`path`, `label`, `kind`, `choices`, `default`, `is_required`, `is_secret`).
+
+---
+
+## 5. Avoiding CLI Flag Collisions
+
+`clic` rejects collisions between user fields and built-in flags at compile time (Rust) or schema compile time (FFI). Choose the strategy that fits the command:
+
+1. **Namespace `clic`-specific meta-flags:** `#[clic(meta(prefix))]` renames `clic`-specific flags to `--clic-print-config`, `--clic-unset`, `--clic-completions`, etc., while keeping `--help`, `--version`, and `--config` unprefixed.
+2. **Rename or disable individual meta-flags:** `#[clic(meta(config = "cfg", short_config = false, unset = false))]` frees `-c`, `--config`, and `--unset` for user fields.
+3. **Reserve `--...` for built-ins with bare overrides:** `#[clic(overrides = "bare")]` exposes user fields as `port=9000` / `routes.web.to=10.0.0.1:80`, eliminating all clashes between user keys and `--` flags. Use `overrides = "both"` to allow both styles.
+4. **Remap deep paths to ergonomics flags:** `#[clic(remap("routes.web.to" => "to", short = 't', exclusive))]` exposes `-t` / `--to` and rejects `--routes.web.to` with a hint pointing at `--to`.
+5. **Restrict sources:** `#[clic(no_cli)]` or `#[clic(config_only)]` removes a field from the CLI flag namespace altogether. Setting `no_config` on the root without any `config` opt-in disables `-c` / `--config` automatically.
+
+---
+
+## 6. Custom Types, Validators, and Config Formats
+
+### Leaf Parsers (`from_str`, `parse`, macros, and `Serde<T>`)
+
+- **One-off field using `FromStr`:** `#[clic(from_str)]` works on any `FromStr` leaf and composes through `Option`, `Secret`, `Box`, `Arc`, `Vec`, sets, arrays, and maps.
+- **Custom parser function:** `#[clic(parse = parse_duration)]` accepts `fn(&str) -> Result<T, E>` where `E: Display`, composing through the same containers.
+- **Reusable domain type:** Implement `Value` or `MapKey` once across all structs with `clic::impl_value_from_str!(Port, "port");` or `clic::impl_map_key_from_str!(Region, "region");`.
+- **Existing `serde::Deserialize` types:** Enable the `serde` feature and wrap the field in `clic::Serde<T>`.
+
+### Validators
+
+Validators compose at three levels and run during both parsing and direct `.validate()`:
+
+- **Field level:** `#[clic(validate = check_port)]` (`fn(&T) -> Result<(), E>` where `E: ToString`). Runs live during interactive prompting so invalid answers re-prompt immediately.
+- **Variant level:** `#[clic(validate = check_serve)]` on an enum variant (`fn(&Enum) -> Result<(), E>`).
+- **Container level:** `#[clic(validate = check_cli)]` on a named struct, newtype struct, or enum (`fn(&Self) -> Result<(), E>`).
+
+### Custom Config Formats
+
+Implement `clic::ConfigFormat` (`extensions()` and `parse()`, plus optional `serialize()` for `--print-config <ext>`) and register it via `ParseOptions::new().with_format(MyFormat)`. See [`crates/clic/examples/custom_format.rs`](../crates/clic/examples/custom_format.rs) for a complete runnable implementation.
+
+---
+
+## 7. Option Packs and Clean Process Lifecycle
+
+Embed standard option packs via `#[clic(flatten)]` (auto-flattened in Python and Mojo):
+
+```rust
+use std::process::ExitCode;
+use clic::{Clic, Color, Format, Verbosity, write_outcome_colored};
+use std::io::{self, IsTerminal};
+
+#[derive(Debug, Clic)]
+#[clic(name = "tool", version)]
+struct Tool {
+    #[clic(flatten)]
+    verbosity: Verbosity, // -v/-vv/-vvv, -q/--quiet, --verbosity
+    #[clic(flatten)]
+    color: Color,         // --color auto|always|never
+    #[clic(flatten)]
+    format: Format,       // --format text|json
+}
+
+fn main() -> ExitCode {
+    let result = Tool::try_parse();
+    let use_stdout = Color::Auto.use_color(io::stdout().is_terminal());
+    let use_stderr = Color::Auto.use_color(io::stderr().is_terminal());
+    let parsed = match write_outcome_colored(
+        result,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+        use_stdout,
+        use_stderr,
+    ) {
+        Ok(p) => p,
+        Err(code) => return ExitCode::from(code),
+    };
+    let _ = (parsed.value.verbosity.level(), parsed.value.color, parsed.value.format);
+    ExitCode::SUCCESS
+}
+```
+
+Using `try_parse` + `write_outcome` / `write_outcome_colored` returns `ExitCode` instead of calling `std::process::exit`, ensuring Rust destructors run on `--help`, `--version`, and errors.
+
+---
+
+## 8. Deterministic Testing
+
+`parse_from` and `parse_with` never read process `argv`, process `env`, or process `stdin`, never touch real terminals (defaulting to `NoPrompt`), and never call `process::exit`:
+
+```rust
+use clic::{Clic, Outcome, ParseOptions};
+
+let opts = ParseOptions::new()
+    .with_cwd("/tmp/test-project")
+    .with_system_config_dir("/tmp/test-etc")
+    .with_base_config_str("toml", "port = 7000\n")
+    .with_stdin("host = \"0.0.0.0\"\n")
+    .with_help_width(80);
+
+let Outcome::Run(parsed) = Config::parse_with(
+    ["-c", "-", "--port", "9000"],
+    [("SVC_HOST", "localhost")],
+    opts,
+)? else {
+    panic!("expected Outcome::Run");
+};
+assert_eq!(parsed.value.port, 9000);
+assert!(parsed.value.validate().is_ok());
+```
+
+Combine `.with_prompter(MockPrompter)` to test interactive flows, re-prompt loops, confirmation prompts, and cancellation (`Ok(None)` -> `ErrorKind::Cancelled`) without allocating a PTY.
+
+---
+<!-- Source: docs/reference/attributes.md (Schema & Attribute Reference) -->
+
+# Schema & Attribute Reference
+
+Complete attribute, type, default, and `ParseOptions` / `ConfigLayer` lookup across Rust (`#[derive(Clic)]`), Python (`@clic.command`), and Mojo (`ClicCommand` / `Opt`).
+
+---
+
+## 1. Root Command Attributes
+
+| Purpose | Rust `#[clic(...)]` | Python `@clic.command(...)` | Mojo `Command(...)` |
+|---|---|---|---|
+| Command name | `name = "..."` | `name="..."` | `name="..."` |
+| Version string | `version` / `version = "..."` | `version="..."` | `version="..."` |
+| Summary text | `about = "..."` (or `///` doc) | `about="..."` (or docstring) | `about="..."` |
+| Pre-/post-help text | `before_help = "..."`, `after_help = "..."` | `before_help="..."`, `after_help="..."` | `before_help="..."`, `after_help="..."` |
+| Env var prefix | `env_prefix = "APP"` | `env_prefix="APP"` | `env_prefix="APP"` |
+| Disable auto env / CLI / config | `no_env`, `no_cli`, `no_config` | `no_env=True`, `no_cli=True`, `no_config=True` | `no_env=True`, `no_cli=True`, `no_config=True` |
+| CLI argument remaps | `remap("from" => "to", ...)` (repeatable) | `remaps=(Remap(...),)` | `remaps=[Remap(...)]` |
+| Fail on unknown `<PREFIX>_*` | `strict_env` | `strict_env=True` | `strict_env=True` |
+| Auto-discovery layers | `discover(system, user, walk_up, local, stop_at = [...])` | `discover=Discover(...)` or tuple | `discover=Discover(...)` |
+| Local / walk-up stems | `config_name = "s"` or `["a", "b"]` | `config_name="s"` or `("a", "b")` | `config_name="s"` or `config_names=[...]` |
+| Interactive prompting | `interactive` | `interactive=True` | `interactive=True` |
+| CLI override syntax | `overrides = "flag" \| "bare" \| "both"` | `overrides="flag"\|"bare"\|"both"` | `overrides="flag"\|"bare"\|"both"` |
+| Built-in meta-flags | `meta(...)` | `meta=Meta(...)` | `meta=Meta(...)` |
+| Secret redaction marker | `redacted = "<redacted>"` | `redacted="<redacted>"` | `redacted=Optional(...)` |
+| Container validator | `validate = fn` (repeatable) | `validate=fn` or `(fn1, fn2)` | Implement `ClicValidate` |
+
+Nested structs (non-root), flattened structs, and newtype/enum containers:
+
+- **Rust:** Nested/flattened named structs accept `about`, `before_help`, `after_help`, `no_cli`, `no_config`, `no_env`, `validate` (subcommand structs also accept `remap`). Newtype structs and enums accept container `validate` only.
+- **Python:** Use `@clic.subcommand(...)` on subcommand or nested section dataclasses, and `@clic.variant(...)` on value-enum payload dataclasses.
+- **Mojo:** Implement `ClicSubcommand` returning `SubcommandInfo(...)`, `ClicVariant` returning `VariantInfo(...)`, `ClicValidate` for container validation, or wrap a flattened struct in `Flatten[S, no_cli=..., no_config=..., no_env=...]`.
+
+---
+
+## 2. Subcommand & Enum Variant Attributes
+
+| Purpose | Rust `#[clic(...)]` on variant | Python `@clic.subcommand` / `@clic.variant` | Mojo `SubcommandInfo` / `VariantInfo` |
+|---|---|---|---|
+| CLI / variant name | `name = "..."` | `name="..."` | `name="..."` |
+| Summary text | `///` doc | docstring | `about="..."` |
+| Pre-/post-help text | `before_help = "..."`, `after_help = "..."` | `before_help="..."`, `after_help="..."` | `before_help="..."`, `after_help="..."` |
+| Visible / hidden aliases | `alias = "..."`, `hidden_alias = "..."` | `aliases=(...)`, `hidden_aliases=(...)` | `aliases=[...]`, `hidden_aliases=[...]` |
+| Hide subcommand | `hidden` | `hidden=True` | `hidden=True` |
+| Default subcommand | `default` | `default=True` | `default=True` |
+| Catch-all external verb | `external` (on `V(Vec<OsString \| String>)`) | `external=True` | `external=True` |
+| Scope source disables | `no_cli`, `no_config`, `no_env` | `no_cli=True`, `no_config=True`, `no_env=True` | `no_cli=True`, `no_config=True`, `no_env=True` |
+| Subcommand remaps | `remap(...)` | `remaps=(Remap(...),)` | `remaps=[Remap(...)]` |
+| Deprecation notice | `deprecated` / `deprecated = "..."` | `deprecated=True \| "..."` | `is_deprecated=True` / `deprecated="..."` |
+| Variant validator | `validate = fn` | `validate=fn` | Implement `ClicValidate` |
+| Newtype value-enum variant | 1-field tuple variant `Remote(String)` | `@clic.variant(newtype=True)` | `VariantInfo(newtype=True)` |
+
+---
+
+## 3. Field Attributes
+
+| Category | Purpose | Rust `#[clic(...)]` | Python `clic.opt(...)` | Mojo `Opt[T, ...]` |
+|---|---|---|---|---|
+| **Naming & help** | Short / long flag | `short = 'p'`, `long = "..."` | `short="p"`, `long="..."` | `short="p"`, `long="..."` |
+| | Description | `///` doc | `doc="..."` | `doc="..."` |
+| | Custom `--help` section | `help_heading = "..."` | `help_heading="..."` | `help_heading="..."` |
+| | Placeholder label | `value_name = "..."` | `value_name="..."` | `value_name="..."` |
+| | Completion hint | `value_hint = "path"\|"dir"\|"command"\|"hostname"` | `value_hint="..."` | `value_hint="..."` |
+| | Hide from help/completions | `hidden` | `hidden=True` | `hidden=True` |
+| | Deprecate field | `deprecated` / `deprecated = "..."` | `deprecated=True \| "..."` | `is_deprecated=True` / `deprecated="..."` |
+| **Structure** | Positional argument | `positional`, `trailing`, `last` | `positional=True`, `trailing=True`, `last=True` | `positional=True`, `trailing=True`, `last=True` |
+| | Subcommand enum field | `subcommand` | `subcommand=True` | `Subcommand[*Variants, required=True]` |
+| | Flatten child struct / pack | `flatten` | `flatten=True` (packs auto-flatten) | `Flatten[S, ...]` (packs auto-flatten) |
+| | Countable flag (`-vvv`) | `count` | `count=True` | `count=True` |
+| | Optional bare flag value | `default_missing_value = "..."` | `default_missing_value="..."` | `default_missing_value="..."` |
+| | List split delimiter | `delimiter = ','` | `delimiter=","` | `delimiter=","` |
+| | Disable `--no-<flag>` | `no_negate` | `no_negate=True` | `no_negate=True` |
+| **Defaults** | Fallback value | `default` / `default = expr` | Dataclass default / `default_factory` | `default=...` / `default_empty=True` |
+| **Sources** | Opt into CLI / config / env | `cli`, `config`, `env` | `cli=True`, `config=True`, `env=True` | `cli=True`, `config=True`, `env_opt_in=True` |
+| | Custom env var(s) | `env = "VAR"` / `env = ["A", "B"]` | `env="VAR"` / `env=("A", "B")` | `env="VAR"` (comma-separated for fallbacks) |
+| | Restrict / disable source | `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `no_env` | Same boolean kwargs | Same boolean params |
+| | Secret CLI / file opt-in | `allow_cli`, `secret_file` | `allow_cli=True`, `secret_file=True` | `allow_cli=True`, `secret_file=True` |
+| **Prompting** | Force / customize prompt | `prompt`, `prompt = "Label"`, `prompt(confirm, label = "...")` | `prompt=True \| "Label"`, `prompt_confirm=True` | `prompt=True`, `prompt_label="..."`, `prompt_confirm=True` |
+| | Never prompt | `no_prompt` | `no_prompt=True` | `no_prompt=True` |
+| **Validation** | Numeric bounds | `min`, `max`, `gt`, `lt` | `min`, `max`, `gt`, `lt` | `min`/`max`/`gt`/`lt` (+ `*_i128`, `*_u128`, `*_float`) |
+| | Length & uniqueness | `non_empty`, `min_len`, `max_len`, `unique` | `non_empty=True`, `min_len`, `max_len`, `unique=True` | `non_empty=True`, `min_len`, `max_len`, `unique=True` |
+| | Cross-field relations | `conflicts_with = "f"`, `requires = "f"` | `conflicts_with="f" \| (...)`, `requires="f" \| (...)` | `conflicts_with="a,b"`, `requires="a,b"` |
+| | Custom leaf parser | `from_str`, `parse = fn` | `parse=fn` | `parse=fn`, `type_name="..."` |
+| | Custom validator | `validate = fn` (repeatable) | `validate=fn` or `(fn1, fn2)` | `validate=fn` |
+| **Binding-specific** | Integer width / choices | Native Rust types / enums | `bits="u8".."u128"\|"i8".."i128"\|"f32"\|"f64"` | `choices="a,b,c"` |
+
+---
+
+## 4. Supported Types
+
+### Rust (`Value` and `MapKey`)
+
+- **Primitives & strings:** `bool`, `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `f32`, `f64`, `char`, `String`, `Cow<'static, str>`, `OsString`.
+- **Non-zero integers:** All 12 `std::num::NonZero*` types (`NonZeroI8`..`NonZeroI128`, `NonZeroIsize`, `NonZeroU8`..`NonZeroU128`, `NonZeroUsize`).
+- **Network & paths:** `IpAddr`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, `PathBuf` (literal), `clic::Path` (config-relative), `clic::Written` (raw text + origin folder).
+- **Wrappers & containers:** `Option<T>`, `Secret<T>`, `Box<T>`, `Arc<T>`, `Serde<T>` (`serde` feature), `Vec<T>`, `BTreeSet<T>`, `HashSet<T, S>`, `[T; N]`, `BTreeMap<K, V>`, `HashMap<K, V, S>`, `(A, B)`, `(A, B, C)`.
+- **Derived & packs:** `#[derive(Clic)]` named structs, 1-field newtype structs, unit/payload enums, `LogLevel`, `Verbosity`, `Color`, `Format`, plus `impl_value_from_str!`.
+- **Supported `MapKey` types:** `String`, `Cow<'static, str>`, `PathBuf`, `OsString`, `char`, all 12 integer primitives, all 12 `NonZero*` types, `IpAddr`, `Ipv4Addr`, `Ipv6Addr`, `SocketAddr`, derived pure unit enums, and `impl_map_key_from_str!`.
+
+### Python
+
+- **Primitives & stdlib leaves:** `bool`, `int` (default `i64`, override via `bits`), `float` (default `f64`, override via `bits="f32"`), `str`, `UUID`, `Decimal`, `ipaddress.IPv4Address` / `IPv6Address` / `IPv4Network` / `IPv6Network` / `IPv4Interface` / `IPv6Interface`, `datetime.date`, `datetime.time`, `datetime.datetime`, `datetime.timedelta` (accepts duration strings with `us`, `µs`, `ms`, `s`, `m`, `h`, `d`).
+- **Paths & wrappers:** `clic.Path` (config-relative), `pathlib.Path` (literal), `clic.Written`, `Optional[T]` / `T | None`, `clic.Secret[T]`, PEP 695 `type` aliases.
+- **Collections & enums:** `list[T]`, `set[T]`, `frozenset[T]`, `tuple[T, ...]` (variadic), `tuple[T1, T2, ...]` (fixed), `dict[str, V]`, `Literal[...]`, `Enum` / `StrEnum`, dataclass unions (algebraic payload value enums and subcommands), `Verbosity`, `Color`, `Format`.
+
+### Mojo
+
+- **Primitives & paths:** All 12 integer widths (`Int8`..`Int128`, `Int`, `UInt8`..`UInt128`, `UInt`), `Float32`, `Float64`, `Bool`, `String`, `clic.Path` (config-relative), `std.pathlib.Path` (literal), `clic.Written`.
+- **Wrappers & collections:** `Optional[T]`, `List[T]`, `Set[T]`, `Dict[String, V]` (built-in leaf types), `clic.Map[V]` (arbitrary struct/nested values), `clic.Seq[T]`, `clic.Maybe[T]`, `clic.Tup[*Ts]`, `clic.Secret[T]`, `clic.ValueEnum[*Variants]`, `clic.Subcommand[*Variants, required=True]`, `clic.Flatten[S, ...]`, `Verbosity`, `Color`, `Format`.
+
+---
+
+## 5. Entrypoints, `ParseOptions`, and `ConfigLayer`
+
+### Rust `Clic` Trait Methods
+
+| Method | Process I/O & Exit | Purpose |
+|---|---|---|
+| `parse()` / `parse_details()` | Reads process args/env, prints output/warnings/errors, calls `process::exit` | Standard `main()` entrypoint (`parse_details` returns `Parsed<T>` with `value`, `files`, `warnings`). |
+| `parse_with_options(opts)` / `parse_details_with(opts)` | Same as above | Process entrypoint with custom `ParseOptions`. |
+| `try_parse()` / `try_parse_with(opts)` | Reads process args/env; attaches `TerminalPrompter` when `interactive` is enabled; **never exits** | Pair with `write_outcome` / `write_outcome_colored` for `fn main() -> ExitCode`. |
+| `parse_from(args, env)` / `parse_with(args, env, opts)` | Pure (no process args/env/TTY/exit) | Library embedding and unit tests. |
+| `validate(&self)` | Pure | Runs declarative bounds, relations, and custom validators on a directly constructed struct. |
+
+### `ParseOptions` & `ConfigLayer` Builders
+
+- **`ParseOptions` (Rust):** `new()`, `with_formats(registry)`, `with_format(fmt)`, `with_default_format(ext)`, `with_cwd(path)`, `with_system_config_dir(dir)`, `with_prompter(p)`, `with_config_layer(layer)`, `with_config_str(fmt, text)`, `with_base_config_str(fmt, text)`, `with_config_file(path)`, `with_optional_config_file(path)`, `with_stdin(text)`, `with_help_width(cols)`, plus accessors `formats()`, `cwd()`, `system_config_dir()`.
+- **`ConfigLayer` (Rust):** `file(path)`, `optional_file(path)`, `str(fmt, text)`, modifiers `before_discovered()`, `with_name(label)`, `with_format(ext)`, `with_base_dir(dir)`.
+- **Python & Mojo:** Expose equivalent `ParseOptions(...)` fields (`cwd`, `system_config_dir`, `formats`, `default_format`, `config_layers`, `stdin`, `help_width`, `prompter`, `mock_prompts`) and `ConfigLayer.file(...)` / `ConfigLayer.optional_file(...)` / `ConfigLayer.str(...)` factories.
+
+---
+<!-- Source: docs/reference/cli-and-env.md (CLI, Environment & Config Discovery Reference) -->
+
+# CLI, Environment, and Config Discovery Reference
+
+Complete syntax and resolution rules for CLI tokens, remaps, built-in meta-flags, environment variables, configuration formats, and file auto-discovery.
+
+---
+
+## 1. CLI Token Grammar
+
+### Flags and Values (`overrides = "flag"` or `"both"`)
+
+- **Long flags:** `--port 8080` or `--port=8080`. Underscores and hyphens inside long/dotted flag segments match schema keys (`read_timeout` -> `--read-timeout`).
+- **Short flags:** `-p 8080` or attached `-p8080`.
+- **Clustered short flags:** Booleans and countable flags cluster (`-vq`, `-vvv`). A value-taking short flag may end a cluster (`-vp8080` or `-vp 8080`).
+- **Boolean negation:** Every `bool` flag automatically accepts `--no-<flag>` as well as `--<flag>=true` / `--<flag>=false`, unless the field sets `no_negate`.
+- **Countable flags (`count`):** Each occurrence increments by `1` (`-v` -> `1`, `-vvv` -> `3`). Passing `--verbose=3` sets the count directly.
+- **Optional flag values (`default_missing_value`):** Passing `--flag` or `-f` bare applies `default_missing_value`. Explicit values must be attached (`--flag=val` or `-fval`) so a following positional or subcommand is never swallowed.
+- **Lists (`Vec<T>`, sets, arrays):**
+  - Repeating a flag (`--tag a --tag b`) replaces any lower-layer list on the first CLI occurrence and appends subsequent CLI occurrences.
+  - Inline array syntax (`--tag='["a", "b"]'`) sets the list whole.
+  - When `delimiter = ','` is set, CLI values without a leading `[` split on the delimiter (`--tag a,b`).
+- **Dotted nested overrides:** Target any nested struct, subcommand, or map leaf via `--section.key=value` or `--routes.api.target=10.0.0.1:80`. Quoted path segments (`--routes."api.v1".target=...`) escape dots or special characters using TOML/JSON basic-string escapes (`\"`, `\\`, `\n`, `\r`, `\t`, `\b`, `\f`, `\uXXXX`).
+- **Map flags (`BTreeMap`, `HashMap`):** Accept dotted paths (`--labels.env=prod`), inline tables (`--routes.api='{ to = "127.0.0.1:80" }'`), or repeated `KEY=VALUE` entries (`--labels env=prod --labels tier=web`).
+- **Removing inherited keys (`--unset`):** `--unset <dotted.path>` removes an entry written by a lower layer or an earlier CLI argument. Fails with `ErrorKind::Operation` if nothing exists at that path or an intermediate segment is not a table.
+- **Secret file flags (`secret_file`):** For a `Secret<T>` field with `secret_file`, `--<flag>-file <path>` (or dotted `--section.<flag>-file <path>`) loads the secret from `<path>` relative to `cwd`, stripping at most one trailing `\n` or `\r\n`.
+
+### Bare Overrides (`overrides = "bare"` or `"both"`)
+
+- `"flag"` (default): Standard POSIX `--long` / `-s` flags.
+- `"bare"`: User fields accept `key=value` / `section.key=value` tokens only; `--...` flags are reserved exclusively for built-in meta-flags.
+- `"both"`: Accepts both POSIX flags and bare `key=value` overrides.
+
+### Positionals, `--`, and Subcommands
+
+- **Regular positionals (`positional`):** Filled in declaration order. A final `Vec<T>` positional collects remaining positionals.
+- **Trailing variadic positional (`trailing`):** Stops flag parsing after the first token captured into the trailing positional, passing subsequent flag-like tokens (`--foo`) verbatim into the list.
+- **Post-separator positionals (`last`):** Populated strictly from tokens appearing after `--`.
+- **End-of-flags (`--`):** Marks all following tokens as positional arguments.
+- **Subcommands:** Matched by canonical kebab-case name, visible `alias`, or `hidden_alias`. Global options may appear before or after the subcommand name. Unrecognized subcommand verbs route to an `external` variant if declared, otherwise fail with `ErrorKind::Usage` and a typo suggestion.
+
+---
+
+## 2. CLI Argument Remapping (`remap`)
+
+Remaps rewrite concise CLI flags into canonical schema paths on root commands and subcommands.
+
+### Pattern Syntax
+
+- **Concrete leaf or prefix:** `remap("routes.web.to" => "to", short = 't')` or `remap("routes.web" => "web")`.
+- **Single-wildcard capture (`*`):** Captures a `BTreeMap` key or static segment (`remap("routes.*" => "r.*")`).
+- **Numbered captures (`{1}`..=`{8}`):** Capture and reorder up to `8` segments (`remap("routes.{1}.{2}" => "route.{2}.{1}")`). Wildcard `*` and numbered `{n}` cannot be mixed in the same pattern.
+- **Limits:** Maximum `16` segments per path (`MAX_REMAP_SEGS = 16`), maximum `8` captures (`MAX_REMAP_CAPTURES = 8`).
+
+### Modifiers
+
+| Modifier | Effect |
+|---|---|
+| `short = 't'` | Attaches a short flag (valid only on single-segment concrete remaps). |
+| `exclusive` | Rejects the original canonical CLI path with a hint pointing to the remapped flag. |
+| `hidden` | Accepts the remap on the CLI while omitting it from `--help`, completions, and typo suggestions. |
+| `deprecated` / `deprecated = "..."` | Annotates `--help` and emits `WarningKind::Deprecated` when invoked. |
+
+Boolean remaps automatically inherit `--no-<alias>` negation unless the target field sets `no_negate`.
+
+---
+
+## 3. Built-In Meta-Flags (`meta(...)`)
+
+| Setting | Default Flag | Short | Active When | Disableable |
+|---|---|---|---|---|
+| `help` | `--help` | `-h` (`short_help`) | Always | Short only (`short_help = false`) |
+| `version` | `--version` | `-V` (`short_version`) | Command sets `version` | Short only (`short_version = false`) |
+| `config` | `--config` | `-c` (`short_config`) | `spec.accepts_config()` | Yes (`config = false` also disables `-c` and `<PREFIX>_CONFIG`) |
+| `no_config` | `--no-config` | — | `discover.any()` and `accepts_config()` | Yes |
+| `unset` | `--unset` | — | Always | Yes |
+| `interactive` | `--interactive` | — | `interactive` feature | Yes |
+| `no_interactive` | `--no-interactive` | — | `interactive` feature | Yes |
+| `print_config` | `--print-config` | — | Always | Yes |
+| `print_config_diff` | `--print-config-diff` | — | Always | Yes |
+| `print_default_config` | `--print-default-config` | — | `spec.accepts_config()` | Yes |
+| `print_schema` | `--print-schema` | — | Always | Yes |
+| `completions` | `--completions` | — | `completions` feature | Yes |
+| `help_subcommand` | `help` (verb) | — | Scope has non-external subcommands | Yes |
+
+- **`prefix` / `prefix = "my"`:** Prefixes `clic`-specific flags (`no_config`, `unset`, `interactive`, `no_interactive`, `print_config`, `print_config_diff`, `print_default_config`, `print_schema`, `completions`) with `--<prefix>-*` (bare `prefix` uses `"clic"`). Universal `--help`, `--version`, `--config`, and `help` stay unprefixed unless explicitly renamed.
+- **Renaming `interactive`:** Setting `interactive = "ask"` automatically sets `no_interactive = "no-ask"` unless `no_interactive` is explicitly specified.
+
+---
+
+## 4. Environment Variable Mapping
+
+- **Default prefix:** `name` converted to `SCREAMING_SNAKE_CASE` (`my-svc` -> `MY_SVC`). Override with `env_prefix = "APP"` (trailing `_` trimmed) or disable automatic prefixed bindings with `no_env`.
+- **Single `_` vs double `__`:** Single `_` separates words within a field name (`APP_READ_TIMEOUT`). Double `__` descends into nested structs, active subcommands, and maps (`APP_SERVE__ROUTES__API__TARGET`). Dynamic map keys parsed from env segments are lowercased.
+- **Explicit bindings & fallbacks:** `env = "API_TOKEN"` binds an unprefixed variable. `env = ["NEW_VAR", "OLD_VAR"]` checks variables in order; the first present variable wins.
+- **File-backed secrets (`secret_file`):** For any bound variable `<VAR>` (prefixed or explicit), `<VAR>_FILE` loads the secret from disk relative to `cwd` (stripping at most one trailing `\n` or `\r\n`). Setting both `<VAR>` and `<VAR>_FILE` fails with `ErrorKind::Usage`.
+- **Lists in env:** Inline array syntax (`APP_TAGS='["a", "b"]'`) parses as a list; if `delimiter` is set and the value does not begin with `[`, it splits on the delimiter (`APP_TAGS=a,b`).
+- **Explicit config file list (`<PREFIX>_CONFIG`):** `:`-separated list of file paths evaluated left-to-right. Supports `<fmt>:<path>` hints (such as `json:/tmp/myrc:toml:-`) whenever `<fmt>` matches a registered format extension, contains no `/`, and does not shadow an existing literal file.
+- **Inactive subcommands:** Prefixed and explicit env vars belonging to inactive sibling subcommands are silently ignored.
+- **Unknown `<PREFIX>_*` variables:** Emit `WarningKind::UnknownEnv` with a nearest-match suggestion by default, or fail with `ErrorKind::Deserialize` under `strict_env`.
+
+---
+
+## 5. Config Formats and Auto-Discovery
+
+### Built-In Formats
+
+| Format | Extensions | Cargo Feature | Default | Notes |
+|---|---|---|---|---|
+| TOML | `toml` | `toml` | On | Exact key/value line spans; rejects duplicate keys. |
+| JSON | `json` | `json` | On | Built-in zero-dependency RFC 8259 parser with line spans; `null` unsets keys; rejects duplicate keys. |
+| YAML | `yaml`, `yml` | `yaml` | Off | YAML 1.2 via `saphyr` with anchors/aliases; `null` unsets keys; rejects duplicate keys. |
+| Custom | Caller-defined | — | — | Implement `ConfigFormat` and register on `FormatRegistry` / `ParseOptions::with_format`. |
+
+- **Format selection for explicit files (`-c` / `<PREFIX>_CONFIG`):**
+  1. `<fmt>:<path>` prefix if `<fmt>` is a registered format without `/` and no literal file with that full name exists.
+  2. File path extension (ASCII case-insensitive); unknown explicit extensions fail with `ErrorKind::Usage`.
+  3. Extensionless files (`.myapprc`, `/dev/fd/63`) and stdin (`-`) use `FormatRegistry::default_format()` (set via `with_default_format`, or the first registered format).
+  4. Stdin (`-`) may be read at most once per parse invocation.
+
+### Auto-Discovery Order (`discover(...)`)
+
+Files are loaded from lowest to highest precedence, deduplicated by absolute path, and skipped when absent. If two matching files exist in the same directory (for example `svc.toml` and `svc.json`, or `.svcrc.toml` and `svc.toml`), discovery fails explicitly with `ErrorKind::Usage`.
+
+1. **`system`:**
+   - `<system_config_dir>/<name>/config.<ext>` (default `<system_config_dir>` is `/etc`).
+   - Every absolute directory in `$XDG_CONFIG_DIRS` (colon-separated) in reverse order (lowest-to-highest precedence per the XDG Base Directory specification): `<dir>/<name>/config.<ext>`.
+2. **`user`:**
+   - `$XDG_CONFIG_HOME/<name>/config.<ext>` (used only when `$XDG_CONFIG_HOME` is non-empty and absolute), otherwise `$HOME/.config/<name>/config.<ext>`.
+3. **`walk_up`:**
+   - Ancestor directories of `cwd` ordered outermost-to-innermost, checking `<dir>/<stem>.<ext>` for each stem in `config_name` (default `[name]`).
+   - Stops walking upward when crossing a filesystem (`st_dev`) or owner (`st_uid`) boundary, or immediately after including a directory containing any `stop_at` marker (checked via `symlink_metadata`).
+4. **`local`:**
+   - `<cwd>/<stem>.<ext>` for each stem in `config_name` (when both `walk_up` and `local` are enabled, `cwd` is checked once at the `local` stage).
+
+---
+<!-- Source: docs/reference/introspection.md (Introspection, Diagnostics & Exit Codes Reference) -->
+
+# Introspection, Diagnostics, and Exit Codes Reference
+
+Complete reference for built-in CLI meta-actions, offline Rust renderers, structured diagnostics (plain text, ANSI, JSON), typo suggestions, and standardized exit codes.
+
+---
+
+## 1. Help and Version
+
+- **`-h` (compact help):** Renders single-line summaries (first line of `about` and field doc comments), usage synopsis, options, and subcommands.
+- **`--help` (detailed help):** Preserves full multi-line paragraphs for `about`, `before_help`, `after_help`, and field/subcommand docs, plus defaults, bound constraints, possible enum values, environment variable names, deprecation tags, and custom `help_heading` sections.
+- **`help [subcommand...]` subcommand:** Active in scopes with non-external subcommands (configurable or disableable via `meta(help_subcommand = ...)`). Prints detailed help for the targeted subcommand path.
+- **Line wrapping:** Honors the `COLUMNS` environment variable (positive integer) first, then `ParseOptions::with_help_width(cols)`, then detected `stdout` terminal width on process entrypoints (`try_parse` / `parse`).
+- **`-V` / `--version`:** Active when the command sets `version`. Prints `<name> <version>\n` to `stdout` and exits `0`.
+
+---
+
+## 2. Effective Configuration (`--print-config` & `--print-config-diff`)
+
+Both flags run the full layering, prompting, and validation pipeline, then emit the effective configuration to `stdout` and exit `0`:
+
+- **`--print-config [fmt]`:** Prints all config-eligible keys in the active command scope (including defaults).
+- **`--print-config-diff [fmt]`:** Prints only keys that differ from defaults (entries not originating from `SourceKind::Default`).
+- **Format selection:** Defaults to `toml` (`--print-config=toml` or `--print-config toml`). Supports `toml`, `json`, `yaml` (when `yaml` feature is enabled), and any registered custom `ConfigFormat` implementing `serialize()`.
+- **TOML provenance comments:**
+  - Lists loaded config files in precedence order (`# Config files loaded (lowest -> highest precedence):`).
+  - Notes active subcommands (`# Active subcommand: ...`).
+  - Appends per-key provenance (`# default`, `# from file.toml:4`, `# from env APP_PORT`, `# from cli --port 9000`, `# from prompt`).
+  - Sanitizes TOML-forbidden control characters (`U+0000..=U+0008`, `U+000A..=U+001F`, `U+007F`) so every comment line remains valid TOML.
+- **Redaction and special cases:**
+  - `Secret<T>` fields emit the command's `redacted` marker (default `"<redacted>"`) and omit raw CLI argument values from provenance (`# from cli`).
+  - Config-restricted fields (`cli_only`, `env_only`, `no_config`, or fields in `no_config` scopes without `config` opt-in) are omitted.
+  - Flattened `Verbosity` packs resolve `-v`/`-q`/`--verbosity` into the effective `verbosity` level with the winning layer's provenance.
+  - Non-finite floats (`NaN`, `±Infinity`) fail explicitly with `ErrorKind::Operation` when rendering JSON output (RFC 8259 forbids non-finite JSON numbers).
+
+---
+
+## 3. Default Config Templates and JSON Schema
+
+- **`--print-default-config [fmt]`:** Generates a starter configuration template from the schema, evaluated default expressions (`Value::to_node`), and `///` doc comments (scoped to any subcommand path preceding the flag). Secret fields emit the command's `redacted` marker. Active only when `spec.accepts_config()` is `true`.
+- **`--print-schema`:** Emits a JSON Schema Draft 2020-12 document (`"$schema": "https://json-schema.org/draft/2020-12/schema"`) describing valid configuration files for the root command or active subcommand path, including types, defaults, enum variants, numeric/length/uniqueness constraints, descriptions, and `deprecated` annotations.
+
+---
+
+## 4. Shell Completions (`--completions <shell>`)
+
+Enabled by the default `completions` Cargo feature. Generates a self-contained completion script for:
+
+- `bash`
+- `zsh`
+- `fish`
+
+Unknown shell names fail with `ErrorKind::Usage`. Generated scripts complete:
+
+- Root and arbitrarily nested subcommands plus visible `alias`es (omitting `hidden` subcommands and `hidden_alias`es).
+- Long flags, short flags, boolean `--no-<flag>` negations, `--<flag>-file` secret-file flags, and visible `remap(...)` aliases.
+- Built-in active meta-flags (respecting `meta(...)` prefixes, renames, and disables).
+- Enum variant values and shell-specific completion directives for `value_hint` (`"path"`, `"dir"`, `"command"`, `"hostname"`) and path-typed fields.
+
+---
+
+## 5. Offline Rust Renderers and Output Helpers
+
+All offline renderers live at the crate root (`clic::*`) and produce deterministic strings without running a full parse:
+
+| Function | Signature | Purpose |
+|---|---|---|
+| `render_help` | `fn render_help<T: Clic>() -> String` | Detailed `--help` text for root command `T`. |
+| `render_help_for` | `fn render_help_for<T: Clic>(subcommand_path: &[&str]) -> String` | Detailed `--help` text for a nested subcommand path. |
+| `render_version` | `fn render_version<T: Clic>() -> String` | `--version` line for `T`. |
+| `render_completions` | `fn render_completions<T: Clic>(shell: &str) -> Result<String, Error>` | Completion script for `"bash"`, `"zsh"`, or `"fish"`. |
+| `render_default_config` | `fn render_default_config<T: Clic>(format: Option<&str>) -> Result<String, Error>` | Default template in `None`/`Some("toml")`, `Some("json")`, or `Some("yaml")`. |
+| `render_schema` | `fn render_schema<T: Clic>() -> String` | JSON Schema Draft 2020-12 document for `T`. |
+| `write_outcome` | `fn write_outcome<T>(result, stdout, stderr) -> Result<Parsed<T>, u8>` | Writes warnings/errors/meta-output without ANSI colors and returns exit code on `Err`. |
+| `write_outcome_colored` | `fn write_outcome_colored<T>(result, stdout, stderr, color_stdout, color_stderr) -> Result<Parsed<T>, u8>` | Same as `write_outcome`, applying ANSI styling to help (`stdout`) and warnings/errors (`stderr`) while leaving machine-readable meta outputs untouched. |
+
+---
+
+## 6. Structured Diagnostics and Colors
+
+### `Error`, `Issue`, and `Warning`
+
+- **`Error`:** `kind()`, `issues()`, `help()`, `exit_code()`, `to_json()`, `display_colored()`, `Display`, `std::error::Error`.
+- **`Issue`:** `kind()`, `origin()`, `path()`, `line()`, `message()`, `to_json()`, `display_colored()`, `Display`.
+- **`Warning`:** `kind()`, `origin()`, `path()`, `line()`, `message()`, `to_json()`, `display_colored()`, `Display`.
+
+JSON schemas returned by `.to_json()` (and `serde::Serialize` when the `serde` feature is enabled):
+
+```json
+// Issue
+{ "kind": "validation", "origin": "app.toml:4", "path": ["serve", "port"], "line": "4 | port = 0", "message": "..." }
+
+// Error
+{ "kind": "validation", "exit_code": 1, "message": "...", "issues": [ ... ], "help": null }
+
+// Warning
+{ "kind": "unknown_env", "origin": "env APP_PROT", "path": [], "line": null, "message": "...", "formatted": "warning: ..." }
+```
+
+### Terminal Color Detection (`Color::Auto`)
+
+Process entrypoints resolve ANSI color enablement through `Color::use_color(is_terminal)` (checking `--color` and `<PREFIX>_COLOR` if the command defines a `color` field):
+
+1. `Color::Always` -> `true`; `Color::Never` -> `false`.
+2. `Color::Auto`:
+   - Non-empty `NO_COLOR` -> `false`.
+   - Non-empty `CLICOLOR_FORCE` (other than `"0"`) -> `true`.
+   - `CLICOLOR=0` -> `false`.
+   - `TERM=dumb` -> `false`.
+   - Otherwise `is_terminal`.
+
+### Typo Suggestions (`clic::suggest`)
+
+`suggest(input, candidates)` computes case-insensitive Optimal String Alignment (Damerau-Levenshtein) distance with an adaptive threshold `(len / 2).clamp(1, 3)` for inputs of length `2..=128`, powering nearest-match hints on unknown CLI flags, subcommands, config keys, environment variables, and enum variants.
+
+---
+
+## 7. Exit Codes (`clic::exit`)
+
+| Constant / Helper | Value / Behavior | Meaning |
+|---|---|---|
+| `exit::OK` | `0` | Normal success or completed built-in meta-action (`--help`, `--version`, `--print-config*`, `--print-default-config`, `--print-schema`, `--completions`). |
+| `exit::ERROR` | `1` | I/O, config syntax, tree operation, deserialization, validation, or ordering error. |
+| `exit::USAGE` | `2` | CLI usage error (unknown flag, missing subcommand, invalid flag combination). |
+| `exit::FAILED` | `125` | Wrapper command failed to launch or run a child program (matching `env` / `timeout`). |
+| `exit::exited(code: i32) -> u8` | Clamps `< 0` or `> 255` to `255` | Shell-compatible child exit status. |
+| `exit::signaled(signal: i32) -> u8` | `<= 0` -> `255`, else `exited(128 + signal)` | Shell-compatible signal termination (`SIGINT` = `2` -> `130`, matching `ErrorKind::Cancelled`). |
+
+---
+<!-- Source: docs/adr/0001-format-agnostic-tree-and-no-list-of-tables.md (ADR 0001: Format-Agnostic Tree & No Lists of Tables) -->
+
+# ADR 0001: Format-Agnostic Origin-Tracked Tree and No Lists of Tables
+
+Scope: Explains why `clic` merges all inputs into one format-agnostic tree before materialization and forbids lists of tables across every format.
+
+## Status
+
+Accepted
+
+## Context
+
+Applications using `clic` combine settings from multiple heterogeneous layers: TOML, JSON, YAML, custom formats, environment variables, CLI flags, and interactive prompts. Merging already-deserialized Rust structs per layer loses provenance (`file:line` vs `env VAR` vs CLI flag), breaks partial overrides on required fields across layers, and makes multi-error reporting inconsistent.
+
+Positional lists of structured objects (`[[routes]]` in TOML or `[{"host": ...}]` in JSON/YAML) compound the problem: there is no unambiguous key to override one field of element 2 from an environment variable or CLI flag, nor to merge a local config file onto a system config file without silently overwriting or duplicating list entries.
+
+## Decision
+
+1. **Merge into one origin-tracked tree (`Table = BTreeMap<String, Entry>`):** Every parser and layer writes into `Node::{Table, List, Scalar, Typed}` paired with `Rc<Origin>` and optional byte offset. Recursive table merging (`lay`), `Null` key removal, and `--unset` execute on this tree before type conversion runs once.
+2. **Forbid lists of tables everywhere:** `validate_no_table_in_list` rejects any `Node::Table` inside a `Node::List` (at any depth) across all config formats and inline CLI/env values with `ErrorKind::Deserialize`.
+3. **Model structured collections as named maps (`BTreeMap<K, V>`):** Each entry has a stable key (`[routes.api]`, `APP_ROUTES__API__ADDR`, `--routes.api.addr`), allowing surgical overrides across layers. When deterministic execution order matters, callers pair the map with an optional `order: Option<Vec<String>>` validated by `clic::ordered`.
+
+## Consequences
+
+- Every diagnostic and `--print-config` comment reports exact provenance (`file:line`, `env VAR`, `cli`, `prompt`, `default`) regardless of how many layers participated.
+- Relative `clic::Path` and `clic::Written` values resolve against the directory of the exact config file that supplied that leaf entry.
+- Adding a new config format only requires implementing `ConfigFormat::parse` into `Table`; merging, validation, provenance, and redaction work automatically.
+- Schemas that traditionally used `[[items]]` arrays of tables must instead name entries under a map (and supply `order` when sequence matters).
+
+---
+<!-- Source: docs/adr/0002-zero-dependency-derive-and-syntax-crate.md (ADR 0002: Zero-Dependency Derive & Syntax Crate) -->
+
+# ADR 0002: Zero-Dependency Derive Macro and Shared `clic-syntax` Crate
+
+Scope: Explains why `clic-derive` uses zero third-party proc-macro crates and shares syntax logic with `clic` via `clic-syntax`.
+
+## Status
+
+Accepted
+
+## Context
+
+Procedural macros in Rust commonly depend on `syn`, `quote`, and `proc-macro2`, which add tens of thousands of lines of compile-time code and duplicate runtime string/pattern logic (kebab-case conversion, remap pattern validation) between the proc-macro crate and the runtime library. In `clic`, both compile-time `#[derive(Clic)]` expansion and runtime `clic-ffi` JSON schema compilation must enforce identical naming and remap-pattern syntax rules without drifting apart.
+
+## Decision
+
+1. **Hand-written zero-dependency `clic-derive`:** `crates/clic-derive` parses Rust struct/enum token streams directly using `proc_macro` alone, emitting static `CommandSpec` descriptors and `const` assertions calling `clic`'s shared `const fn` validator (`assert_valid_spec`).
+2. **Internal zero-dependency `clic-syntax` crate:** `crates/clic-syntax` extracts pure kebab-case conversion (`kebab`) and remap pattern parsing (`remap_pattern`, enforcing `MAX_REMAP_SEGS = 16` and `MAX_REMAP_CAPTURES = 8`) with zero dependencies so both `clic-derive` and `clic` depend on one single source of truth.
+3. **Single `const fn` collision engine:** All schema and remap trie checks live in `clic`'s `const fn` validators so compile-time Rust derives and runtime `clic-ffi` schema compilation execute the same rules.
+
+## Consequences
+
+- Clean builds avoid pulling `syn`, `quote`, or `proc-macro2` into the build graph.
+- Naming conversions and remap syntax cannot diverge between `#[derive(Clic)]`, runtime parsing, and `clic-ffi`.
+- `clic-derive` must explicitly handle Rust syntax constructs (`#[doc = ...]`, raw identifiers, generics, attributes) directly on `proc_macro::TokenStream`, covered by dedicated derive and `compile_fail` tests.
+
+---
+<!-- Source: docs/adr/0003-json-c-abi-and-bounded-schema-arena.md (ADR 0003: JSON C ABI & Bounded Schema Arena) -->
+
+# ADR 0003: Panic-Safe JSON C ABI and Bounded Schema Arena
+
+Scope: Explains the design of `clic-ffi` (`clic_ffi.h`, ABI v3) for exposing `clic` to Python, Mojo, and other non-Rust host languages.
+
+## Status
+
+Accepted
+
+## Context
+
+Non-Rust bindings (Python, Mojo, C/C++) need the exact same CLI parsing, config discovery, layering, validation, help rendering, completions, and interactive prompting behavior as Rust without reimplementing the engine in each language. Exposing dozens of Rust structs directly over FFI creates fragile ABI coupling, memory-ownership leaks on error paths, and cross-allocator deallocation bugs. Meanwhile, `clic`'s core `CommandSpec` expects `&'static` slices and strings designed for Rust's compile-time `const` descriptors.
+
+## Decision
+
+1. **JSON wire protocol over a narrow C ABI (ABI v3):** `crates/clic-ffi` exports a small panic-safe C surface (`clic_abi_version`, `clic_compile_schema`, `clic_free_schema`, `clic_run*`, `clic_validate*`, `clic_free`). Every `extern "C"` entrypoint wraps execution in `catch_unwind` and returns heap-allocated NUL-terminated UTF-8 JSON freed via `clic_free`.
+2. **Synchronous versioned callbacks (`ClicHooks`):** Host custom formats, prompters, validators, and leaf parsers use one uniform callback signature taking a JSON request and invoking a Rust-provided `write_result(rust_ctx, ptr, len)` writer so host languages never allocate memory that Rust must free. `ClicHooks.struct_size == sizeof(ClicHooks)` guards ABI compatibility.
+3. **Arena-owned `CompiledCommand` and bounded FIFO cache:** Compiling a JSON schema allocates all strings and slices in a dedicated `SchemaArena` stored as the last field of `CompiledCommand` (ensuring Rust drops `spec` and `root` before freeing backing allocations). Invalid schemas, freed `ClicSchema` handles, and evicted entries from the 64-slot one-shot cache (`MAX_CACHED_SCHEMAS = 64`) release every allocation cleanly without `Box::leak`.
+
+## Consequences
+
+- Python and Mojo bindings stay thin and zero-dependency while sharing 100% of `clic`'s core logic and error messages.
+- Long-running host processes running dynamic schemas cannot leak memory across repeated compiles or validation failures.
+- Serialization crosses JSON per parse invocation, which is negligible relative to CLI startup and config file I/O; callers running tight validation loops reuse a precompiled `ClicSchema` handle via `clic_compile_schema`.
+
+---
+<!-- Source: docs/adr/0004-fail-closed-secrets-and-unix-tty-prompting.md (ADR 0004: Fail-Closed Secrets & Unix TTY Prompting) -->
+
+# ADR 0004: Fail-Closed Secrets and Direct Unix TTY Prompting
+
+Scope: Explains why `clic` restricts secret inputs, suppresses secret line snippets, and implements no-echo terminal prompting directly via Unix `termios` and `sigaction`.
+
+## Status
+
+Accepted
+
+## Context
+
+CLI configuration libraries routinely leak credentials in four ways:
+1. Users pass secrets on the command line where `ps` and shell history record them.
+2. Config parse or validation errors print the offending source line, exposing a secret stored on that line (or on a sibling field sharing a compact JSON/TOML line).
+3. Templates generated with a placeholder like `"<redacted>"` get committed or deployed unchanged without failing validation.
+4. Interactive password prompts silently fall back to echoing plaintext when terminal control fails or leave the terminal stuck in `-echo` mode after `SIGINT`.
+
+## Decision
+
+1. **Fail-closed `Secret<T>` surface:** `Secret<T>` omits `Display`, redacts `Debug`, rejects CLI arguments unless `allow_cli` is explicitly set, supports file-backed secret loading (`secret_file` -> `<VAR>_FILE` / `--<flag>-file`), rejects values equal to the command's `redacted` marker, and volatile-zeros interactive prompt and secret-file buffers on drop.
+2. **Line-level and file-level snippet suppression:** `mark_secret_lines` records every line containing a secret in `Origin` so sibling errors on the same line omit raw source snippets while keeping `file:line`. Syntax errors in files parsed for a command with secrets strip all source snippets.
+3. **Direct Unix `termios` + `sigaction` with fail-closed fallback:** `TerminalPrompter` writes prompts to `stderr`, reads from `stdin` (or `/dev/tty` when `stdin` is piped), and disables echo directly via POSIX `termios` + `sigaction` on macOS and Linux (`gnu`/`musl` on `x86_64`, `aarch64`, `x86`, `arm`, `riscv64`, `riscv32`, `loongarch64`), falling back to `stty -echo` on other Unix targets. On `SIGINT` or EOF, terminal settings are restored before returning `ErrorKind::Cancelled` (exit `130`). If echo cannot be disabled, prompting returns `ErrorKind::Io` instead of reading plaintext. Custom `Prompter::prompt_secret` defaults to `io::ErrorKind::Unsupported`.
+
+## Consequences
+
+- `clic` requires zero third-party terminal crates while guaranteeing terminal state restoration on Ctrl-C and EOF across Linux and macOS.
+- Platform support is restricted to Unix (`#[cfg(unix)]`).
+- Callers that intentionally need plaintext CLI secret flags or custom prompter secret entry must opt in explicitly (`allow_cli`, implementing `Prompter::prompt_secret`).
 
 ---
 <!-- Source: bindings/python/README.md (Python Bindings) -->
@@ -253,7 +1194,7 @@ The package imports as `import clic` and bundles `libclic_ffi` inside platform w
 - **Typed & packaged:** ships PEP 561 `py.typed`, `@dataclass_transform` metadata, optional `ClicCommand` typed base mixin, `ErrorKind` / `WarningKind` `StrEnum`s, standalone `sdist` builds, and editable installs (`pip install -e`).
 - **Shared core engine:** uses `libclic_ffi` for layering, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), collision-checked CLI argument remapping (`Remap`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
 
-For the layer precedence order and discovered config file locations, see [`crates/clic/src/run.rs`](../../crates/clic/src/run.rs).
+For the full specification, layer precedence order, and config discovery rules, see [`docs/spec.md`](../../docs/spec.md) and [`docs/reference/cli-and-env.md`](../../docs/reference/cli-and-env.md).
 
 ## Examples
 
@@ -403,7 +1344,7 @@ Zero-dependency Mojo bindings for `clic` driven by compile-time struct reflectio
 - **One schema (`@fieldwise_init struct`):** root options, nested structs, generic `Optional[T]` / `List[T]` / `Set[T]`, `Dict[String, V]` / `Map[V]` named collections, variadic `Tup[*Ts]` tuples, all 12 integer widths (`Int`..`Int128`, `UInt`..`UInt128`), `std.pathlib.Path` (literal) vs `clic.Path` (config-relative), unit and payload `ValueEnum[*Variants]`, positionals, unbounded variadic `Subcommand[*Variants]`, defaults, declarative bounds, custom `validate` callbacks, and docs live in one reflected Mojo struct.
 - **Shared core engine:** uses `libclic_ffi` for layering, provenance comments (`--print-config`), starter templates (`--print-default-config`), JSON Schema export (`--print-schema`), shell completions (`--completions`), `Secret[T]` redaction and `*_FILE` secret loading, `Path` / `Written` relative resolution, option packs (`Verbosity`/`LogLevel`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), CLI argument remapping (`Remap`), `Meta` / `MetaFlag` prefixing/renames/disables, `overrides="bare"|"both"`, `ArcPointer`-owned `ConfigFormat` / `FormatSpec` and `Prompter` / `PrompterSpec` hooks, live re-prompting custom validators, typed `raises ClicError`, and direct `clic.validate(cli)`.
 
-For the layer precedence order and discovered config file locations, see [`crates/clic/src/run.rs`](../../crates/clic/src/run.rs).
+For the full specification, layer precedence order, and config discovery rules, see [`docs/spec.md`](../../docs/spec.md) and [`docs/reference/cli-and-env.md`](../../docs/reference/cli-and-env.md).
 
 ## Examples
 
@@ -578,6 +1519,8 @@ C-ABI bridge exposing `clic`'s unified CLI, environment variable, multi-format c
 - Compiles and validates JSON command schemas once into reusable opaque `ClicSchema` handles (`clic_compile_schema` / `clic_free_schema`) or runs one-shot requests (`clic_run` / `clic_validate`).
 - Supports synchronous host callbacks via versioned `ClicHooks` (`struct_size == sizeof(ClicHooks)`) for custom config formats, custom prompters, live custom field validators, and custom leaf parsers.
 - All strings returned by `clic_*` entrypoints are heap-allocated NUL-terminated UTF-8 JSON and must be freed with `clic_free`.
+
+For the cross-language specification and C-ABI design rationale, see [`docs/spec.md`](../../docs/spec.md) and [`docs/adr/0003-json-c-abi-and-bounded-schema-arena.md`](../../docs/adr/0003-json-c-abi-and-bounded-schema-arena.md).
 
 ## C ABI Entrypoints
 
