@@ -331,6 +331,7 @@ const SPEC: CommandSpec = CommandSpec {
             name: "serve",
             config_key: "serve",
             about: "Start server",
+            deprecated: None,
             no_cli: false,
             no_config: false,
             no_env: false,
@@ -343,6 +344,7 @@ const SPEC: CommandSpec = CommandSpec {
             name: "check",
             config_key: "check",
             about: "Check config",
+            deprecated: None,
             no_cli: false,
             no_config: false,
             no_env: false,
@@ -1209,6 +1211,7 @@ fn cli_usage_errors_never_echo_inline_values() {
         to: &[RemapSegment::Literal("tok")],
         short: None,
         exclusive: true,
+        ..RemapSpec::PLACEHOLDER
     }];
 
     let base = CommandSpec {

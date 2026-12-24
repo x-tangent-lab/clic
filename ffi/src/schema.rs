@@ -115,6 +115,15 @@ impl Drop for SchemaArena {
     }
 }
 
+/// One container validator registered on a [`ScopePlan`].
+pub struct ScopeValidator {
+    pub id: &'static str,
+    /// When `Some`, this validator was lifted from a flattened sub-struct and
+    /// depends only on the listed materialized field names, so it still runs
+    /// even if unrelated sibling fields in the enclosing scope failed.
+    pub fields: Option<&'static [&'static str]>,
+}
+
 /// Evaluation plan for one struct or subcommand scope.
 pub struct ScopePlan {
     pub items: Vec<ScopeItem>,
@@ -126,6 +135,7 @@ pub struct ScopePlan {
     pub no_config: bool,
     pub no_env: bool,
     pub remaps_spec: &'static [RemapSpec],
+    pub validators: Vec<ScopeValidator>,
 }
 
 impl ScopePlan {
@@ -216,7 +226,7 @@ pub struct FieldPlan {
     pub constraints: &'static [Constraint],
     pub conflicts_with: &'static [&'static str],
     pub requires: &'static [&'static str],
-    pub validator_id: Option<&'static str>,
+    pub validator_ids: Vec<&'static str>,
 }
 
 /// Integer width tag for exact typed parsing and bounds checking.
@@ -276,6 +286,7 @@ pub struct VariantPlan {
     pub name: &'static str,
     pub payload: Option<TypePlan>,
     pub has_config_descendant: bool,
+    pub validators: Vec<&'static str>,
 }
 
 /// Dynamic type tree mirroring [`TypeSpec`] with exact width and struct plans.
@@ -305,6 +316,7 @@ pub enum TypePlan {
     Enum {
         variants: Vec<VariantPlan>,
         spec: &'static [VariantSpec],
+        validators: Vec<&'static str>,
     },
     Struct(ScopePlan),
 }
@@ -463,6 +475,7 @@ fn parse_scope(
     let scope_no_env = opt_bool(table, "no_env")?.unwrap_or(false) || implicit_no_env;
     let remaps = parse_remaps(table.get("remaps"), arena)?;
     let remaps_spec = arena.alloc_slice(remaps);
+    let validators = parse_scope_validators(table, arena)?;
 
     let mut items = Vec::new();
     let mut field_specs = Vec::new();
@@ -484,6 +497,7 @@ fn parse_scope(
                 let field_default_no_config =
                     opt_bool(ftable, "default_no_config")?.unwrap_or(false);
                 let field_default_no_env = opt_bool(ftable, "default_no_env")?.unwrap_or(false);
+                let pack_deprecated = parse_deprecated(ftable.get("deprecated"), arena)?;
                 let (base_fields, kind, primary_key) = match pack_name {
                     "verbosity" => (Verbosity::FIELDS, PackKind::Verbosity, "verbosity"),
                     "color" => (Color::FIELDS, PackKind::Color, "color"),
@@ -535,6 +549,9 @@ fn parse_scope(
                     } else if (scope_no_env || field_default_no_env) && !f.opt_in_env {
                         f.default_no_env = true;
                     }
+                    if f.deprecated.is_none() {
+                        f.deprecated = pack_deprecated;
+                    }
                     field_specs.push(f);
                 }
                 items.push(ScopeItem::Pack {
@@ -569,11 +586,13 @@ fn parse_scope(
                     .as_str(),
             );
             let about = arena.alloc_str(opt_str(stable, "about")?.unwrap_or(""));
+            let deprecated = parse_deprecated(stable.get("deprecated"), arena)?;
             let scope = parse_scope(stable, false, arena)?;
             sub_specs.push(SubcommandSpec {
                 name: sub_name,
                 config_key,
                 about,
+                deprecated,
                 no_cli: scope.no_cli,
                 no_config: scope.no_config,
                 no_env: scope.no_env,
@@ -602,6 +621,7 @@ fn parse_scope(
         no_config: scope_no_config,
         no_env: scope_no_env,
         remaps_spec,
+        validators,
     })
 }
 
@@ -698,13 +718,14 @@ fn parse_field(
     let prompt = parse_prompt_mode(table.get("prompt"), arena)?;
     let allow_cli = opt_bool(table, "allow_cli")?.unwrap_or(false);
     let hidden = opt_bool(table, "hidden")?.unwrap_or(false);
+    let deprecated = parse_deprecated(table.get("deprecated"), arena)?;
     let no_negate = opt_bool(table, "no_negate")?.unwrap_or(false);
     let constraints = arena.alloc_slice(parse_constraints(table.get("constraints"))?);
     let conflicts = parse_str_list(table.get("conflicts_with"), arena)?;
     let conflicts_with = arena.alloc_slice(conflicts);
     let reqs = parse_str_list(table.get("requires"), arena)?;
     let requires = arena.alloc_slice(reqs);
-    let validator_id = opt_str(table, "validator")?.map(|s| arena.alloc_str(s));
+    let validator_ids = parse_validators(table, arena)?;
 
     let opt_in_cli = parse_opt_in(table, "cli", "opt_in_cli")?
         || source == SourceRule::CliOnly
@@ -750,6 +771,7 @@ fn parse_field(
         secret,
         allow_cli,
         hidden,
+        deprecated,
         no_negate,
         constraints,
         conflicts_with,
@@ -778,7 +800,7 @@ fn parse_field(
         constraints,
         conflicts_with,
         requires,
-        validator_id,
+        validator_ids,
     };
 
     Ok((plan, spec))
@@ -901,12 +923,15 @@ fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeS
                 .get("variants")
                 .ok_or_else(|| schema_err("`enum` type requires `variants`"))?;
             let list = expect_list(vars_entry, "variants")?;
+            let enum_validators = parse_validators(table, arena)?;
             let mut plans = Vec::with_capacity(list.len());
             let mut specs = Vec::with_capacity(list.len());
             for v in list {
                 let vtable = expect_object(v, "variant")?;
                 let vname = arena.alloc_str(req_str(vtable, "name")?);
                 let vdoc = arena.alloc_str(opt_str(vtable, "doc")?.unwrap_or(""));
+                let vdeprecated = parse_deprecated(vtable.get("deprecated"), arena)?;
+                let vvalidators = parse_validators(vtable, arena)?;
                 let (payload_plan, payload_spec) = match vtable.get("payload") {
                     None
                     | Some(Entry {
@@ -923,11 +948,13 @@ fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeS
                     name: vname,
                     payload: payload_plan,
                     has_config_descendant,
+                    validators: vvalidators,
                 });
                 specs.push(VariantSpec {
                     name: vname,
                     doc: vdoc,
                     payload: payload_spec,
+                    deprecated: vdeprecated,
                 });
             }
             let allocated = arena.alloc_slice(specs);
@@ -935,6 +962,7 @@ fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeS
                 TypePlan::Enum {
                     variants: plans,
                     spec: allocated,
+                    validators: enum_validators,
                 },
                 TypeSpec::Enum(allocated),
             ))
@@ -1268,6 +1296,8 @@ fn parse_remaps(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<Vec<Re
             None => None,
         };
         let exclusive = opt_bool(rtable, "exclusive")?.unwrap_or(false);
+        let hidden = opt_bool(rtable, "hidden")?.unwrap_or(false);
+        let deprecated = parse_deprecated(rtable.get("deprecated"), arena)?;
         let from_segs: Vec<RemapSegment> = from_owned
             .into_iter()
             .map(|seg| match seg {
@@ -1287,6 +1317,8 @@ fn parse_remaps(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<Vec<Re
             to: arena.alloc_slice(to_segs),
             short,
             exclusive,
+            hidden,
+            deprecated,
         });
     }
     Ok(out)
@@ -1358,6 +1390,105 @@ fn parse_constraints(entry: Option<&Entry>) -> Result<Vec<Constraint>, Error> {
             "max_float" => out.push(Constraint::MaxF64(req_f64(ctable, "value")?)),
             "non_empty" => out.push(Constraint::NonEmpty),
             other => return Err(schema_err(format!("unknown constraint kind `{other}`"))),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_deprecated(
+    entry: Option<&Entry>,
+    arena: &mut SchemaArena,
+) -> Result<Option<&'static str>, Error> {
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    match &entry.node {
+        Node::Scalar(Scalar::Null) | Node::Scalar(Scalar::Bool(false)) => Ok(None),
+        Node::Scalar(Scalar::Bool(true)) => Ok(Some("")),
+        Node::Scalar(Scalar::String(s)) => Ok(Some(arena.alloc_str(s))),
+        other => Err(schema_err(format!(
+            "expected boolean or string for `deprecated`, found {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn parse_validators(table: &Table, arena: &mut SchemaArena) -> Result<Vec<&'static str>, Error> {
+    let mut ids = Vec::new();
+    if let Some(single) = opt_str(table, "validator")? {
+        if single.is_empty() {
+            return Err(schema_err("`validator` id must not be empty"));
+        }
+        ids.push(arena.alloc_str(single));
+    }
+    for id in parse_str_list(table.get("validators"), arena)? {
+        if id.is_empty() {
+            return Err(schema_err("`validators` entries must not be empty"));
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn parse_scope_validators(
+    table: &Table,
+    arena: &mut SchemaArena,
+) -> Result<Vec<ScopeValidator>, Error> {
+    let mut out = Vec::new();
+    if let Some(single) = opt_str(table, "validator")? {
+        if single.is_empty() {
+            return Err(schema_err("`validator` id must not be empty"));
+        }
+        out.push(ScopeValidator {
+            id: arena.alloc_str(single),
+            fields: None,
+        });
+    }
+    let Some(entry) = table.get("validators") else {
+        return Ok(out);
+    };
+    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+        return Ok(out);
+    }
+    let list = expect_list(entry, "validators")?;
+    for item in list {
+        match &item.node {
+            Node::Scalar(Scalar::String(s)) => {
+                if s.is_empty() {
+                    return Err(schema_err("`validators` entries must not be empty"));
+                }
+                out.push(ScopeValidator {
+                    id: arena.alloc_str(s),
+                    fields: None,
+                });
+            }
+            Node::Table(vtable) => {
+                let id = req_str(vtable, "id")?;
+                if id.is_empty() {
+                    return Err(schema_err("`validators` entry `id` must not be empty"));
+                }
+                let fields = match vtable.get("fields") {
+                    None
+                    | Some(Entry {
+                        node: Node::Scalar(Scalar::Null),
+                        ..
+                    }) => None,
+                    Some(fentry) => {
+                        let list = parse_str_list(Some(fentry), arena)?;
+                        Some(arena.alloc_slice(list))
+                    }
+                };
+                out.push(ScopeValidator {
+                    id: arena.alloc_str(id),
+                    fields,
+                });
+            }
+            other => {
+                return Err(schema_err(format!(
+                    "expected string or object inside `validators`, found {}",
+                    other.type_name()
+                )));
+            }
         }
     }
     Ok(out)

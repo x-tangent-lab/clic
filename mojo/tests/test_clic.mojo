@@ -1471,6 +1471,189 @@ def test_mojo_custom_leaf_parser() raises:
     assert_equal(prompted.value.grace.value.secs, 30)
 
 
+struct Pr22Range(Copyable, Defaultable, Deinitable, clic.ClicValidate):
+    var lo: clic.Opt[UInt16, default = Optional[UInt16](1)]
+    var hi: clic.Opt[UInt16, default = Optional[UInt16](10)]
+
+    def __init__(out self):
+        self.lo = clic.Opt[UInt16, default = Optional[UInt16](1)]()
+        self.hi = clic.Opt[UInt16, default = Optional[UInt16](10)]()
+
+    def validate(self) raises:
+        if self.lo.value > self.hi.value:
+            raise Error("lo must be <= hi")
+
+
+struct Pr22Flat(Copyable, Defaultable, Deinitable, clic.ClicValidate):
+    var min_w: clic.Opt[UInt16, default = Optional[UInt16](1)]
+    var max_w: clic.Opt[UInt16, default = Optional[UInt16](4)]
+
+    def __init__(out self):
+        self.min_w = clic.Opt[UInt16, default = Optional[UInt16](1)]()
+        self.max_w = clic.Opt[UInt16, default = Optional[UInt16](4)]()
+
+    def validate(self) raises:
+        if self.min_w.value > self.max_w.value:
+            raise Error("min_w must be <= max_w")
+
+
+struct Pr22OldServe(
+    Copyable, Defaultable, Deinitable, clic.ClicSubcommand, clic.ClicValidate
+):
+    var workers: clic.Opt[UInt16, default = Optional[UInt16](2)]
+
+    def __init__(out self):
+        self.workers = clic.Opt[UInt16, default = Optional[UInt16](2)]()
+
+    @staticmethod
+    def clic_subcommand() -> clic.SubcommandInfo:
+        return clic.SubcommandInfo(name="old-serve", deprecated="use serve")
+
+    def validate(self) raises:
+        if self.workers.value == 13:
+            raise Error("unlucky worker count")
+
+
+struct Pr22Fast(Copyable, Defaultable, Deinitable):
+    def __init__(out self):
+        pass
+
+
+struct Pr22LegacyMode(
+    Copyable, Defaultable, Deinitable, clic.ClicVariant, clic.ClicValidate
+):
+    var value: UInt16
+
+    def __init__(out self):
+        self.value = 1
+
+    @staticmethod
+    def clic_variant() -> clic.VariantInfo:
+        return clic.VariantInfo(
+            name="legacy-mode", newtype=True, deprecated="use fast"
+        )
+
+    def validate(self) raises:
+        if self.value == 0:
+            raise Error("legacy-mode value must be > 0")
+
+
+struct Pr22App(
+    Copyable, Defaultable, Deinitable, clic.ClicCommand, clic.ClicValidate
+):
+    var port: clic.Opt[UInt16, default = Optional[UInt16](8080)]
+    var old_host: clic.Opt[Optional[String], deprecated="use --port"]
+    var range: Pr22Range
+    var flat: clic.Flatten[Pr22Flat]
+    var mode: clic.Opt[
+        clic.ValueEnum[Pr22Fast, Pr22LegacyMode], default_empty=True
+    ]
+    var cmd: clic.Subcommand[Pr22OldServe, required=False]
+
+    def __init__(out self):
+        self.port = clic.Opt[UInt16, default = Optional[UInt16](8080)]()
+        self.old_host = clic.Opt[Optional[String], deprecated="use --port"]()
+        self.range = Pr22Range()
+        self.flat = clic.Flatten[Pr22Flat]()
+        self.mode = clic.Opt[
+            clic.ValueEnum[Pr22Fast, Pr22LegacyMode], default_empty=True
+        ]()
+        self.cmd = clic.Subcommand[Pr22OldServe, required=False]()
+
+    @staticmethod
+    def clic_command() -> clic.Command:
+        var remaps = List[clic.Remap]()
+        remaps.append(
+            clic.Remap(
+                "port",
+                "legacy-port",
+                hidden=True,
+                deprecated="use --port",
+            )
+        )
+        return clic.Command(name="mojopr22", remaps=remaps)
+
+    def validate(self) raises:
+        if self.port.value == 9999 and self.cmd.is_a[Pr22OldServe]():
+            raise Error("port 9999 forbidden with old-serve")
+
+
+def test_mojo_container_validators_deprecations_and_hidden_remaps() raises:
+    # 1. Clean defaults emit zero warnings.
+    var clean = clic.parse_from[Pr22App](List[String]())
+    assert_true(clean.is_run())
+    assert_equal(len(clean.warnings), 0)
+
+    # 2. `--help` omits hidden remap and shows deprecation annotations.
+    var help_args: List[String] = ["--help"]
+    var help_out = clic.parse_from[Pr22App](help_args)
+    assert_true(help_out.is_exit())
+    assert_false("legacy-port" in help_out.stdout)
+    assert_true("deprecated: use --port" in help_out.stdout)
+    assert_true("deprecated: use serve" in help_out.stdout)
+
+    # 3. Hidden deprecated remap + deprecated field/variant/subcommand emit `deprecated` warnings.
+    var dep_args: List[String] = [
+        "--legacy-port=4040",
+        "--old-host=h",
+        "--mode={ legacy-mode = 5 }",
+        "old-serve",
+    ]
+    var dep = clic.parse_from[Pr22App](dep_args)
+    assert_true(dep.is_run())
+    assert_equal(dep.value.port.value, 4040)
+    assert_equal(len(dep.warnings), 4)
+    for i in range(len(dep.warnings)):
+        assert_equal(dep.warnings[i].kind, "deprecated")
+
+    # 4. Container validators run on root (with active subcommand), nested, flat, subcommand, and variant.
+    var bad_args: List[String] = [
+        "--range.lo=20",
+        "--range.hi=5",
+        "--min-w=8",
+        "--max-w=2",
+        "--mode={ legacy-mode = 0 }",
+    ]
+    var bad = clic.parse_from[Pr22App](bad_args)
+    assert_true(bad.is_err())
+    assert_equal(bad.err.kind, "validation")
+    assert_true("lo must be <= hi" in bad.err.message)
+    assert_true("min_w must be <= max_w" in bad.err.message)
+    assert_true("legacy-mode value must be > 0" in bad.err.message)
+
+    var bad_root_args: List[String] = ["--port=9999", "old-serve"]
+    var bad_root = clic.parse_from[Pr22App](bad_root_args)
+    assert_true(bad_root.is_err())
+    assert_true("port 9999 forbidden with old-serve" in bad_root.err.message)
+
+    var bad_sub_args: List[String] = ["old-serve", "--workers=13"]
+    var bad_sub = clic.parse_from[Pr22App](bad_sub_args)
+    assert_true(bad_sub.is_err())
+    assert_true("unlucky worker count" in bad_sub.err.message)
+
+    # 5. Direct `check` invokes all container validators cleanly.
+    var direct = Pr22App()
+    direct.port.value = 9999
+    direct.range.lo.value = 9
+    direct.range.hi.value = 1
+    direct.flat.value.min_w.value = 7
+    direct.flat.value.max_w.value = 2
+    var lm = Pr22LegacyMode()
+    lm.value = 0
+    direct.mode.value = clic.ValueEnum[Pr22Fast, Pr22LegacyMode].of(lm^)
+    var os = Pr22OldServe()
+    os.workers.value = 13
+    direct.cmd = clic.Subcommand[Pr22OldServe, required=False].of(os^)
+    var cerr = clic.check(direct)
+    assert_true(Bool(cerr))
+    assert_equal(cerr.value().kind, "validation")
+    assert_true("port 9999 forbidden with old-serve" in cerr.value().message)
+    assert_true("lo must be <= hi" in cerr.value().message)
+    assert_true("min_w must be <= max_w" in cerr.value().message)
+    assert_true("legacy-mode value must be > 0" in cerr.value().message)
+    assert_true("unlucky worker count" in cerr.value().message)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -1486,4 +1669,5 @@ def main() raises:
     test_mojo_prompt_secret_fails_closed()
     test_mojo_abi_v2_floats_no_config_and_prompting()
     test_mojo_custom_leaf_parser()
-    print("all 14 full-parity mojo clic test suites passed")
+    test_mojo_container_validators_deprecations_and_hidden_remaps()
+    print("all 15 full-parity mojo clic test suites passed")

@@ -58,31 +58,37 @@ impl LogLevel {
             name: "quiet",
             doc: "Suppress all log output",
             payload: None,
+            deprecated: None,
         },
         VariantSpec {
             name: "error",
             doc: "Only errors",
             payload: None,
+            deprecated: None,
         },
         VariantSpec {
             name: "warn",
             doc: "Warnings and errors",
             payload: None,
+            deprecated: None,
         },
         VariantSpec {
             name: "info",
             doc: "Informational messages",
             payload: None,
+            deprecated: None,
         },
         VariantSpec {
             name: "debug",
             doc: "Debug diagnostics",
             payload: None,
+            deprecated: None,
         },
         VariantSpec {
             name: "trace",
             doc: "Verbose trace output",
             payload: None,
+            deprecated: None,
         },
     ];
 
@@ -160,6 +166,7 @@ impl Verbosity {
             secret: false,
             allow_cli: false,
             hidden: false,
+            deprecated: None,
             no_negate: false,
             constraints: &[],
             conflicts_with: &["quiet"],
@@ -191,6 +198,7 @@ impl Verbosity {
             secret: false,
             allow_cli: false,
             hidden: false,
+            deprecated: None,
             no_negate: false,
             constraints: &[],
             conflicts_with: &["verbose"],
@@ -222,6 +230,7 @@ impl Verbosity {
             secret: false,
             allow_cli: false,
             hidden: false,
+            deprecated: None,
             no_negate: false,
             constraints: &[],
             conflicts_with: &[],
@@ -475,16 +484,19 @@ impl Color {
             name: "auto",
             doc: "Colorize when writing to a terminal (honors NO_COLOR / CLICOLOR_FORCE)",
             payload: None,
+            deprecated: None,
         },
         VariantSpec {
             name: "always",
             doc: "Always emit ANSI colors",
             payload: None,
+            deprecated: None,
         },
         VariantSpec {
             name: "never",
             doc: "Never emit ANSI colors",
             payload: None,
+            deprecated: None,
         },
     ];
 
@@ -509,6 +521,7 @@ impl Color {
         secret: false,
         allow_cli: false,
         hidden: false,
+        deprecated: None,
         no_negate: false,
         constraints: &[],
         conflicts_with: &[],
@@ -642,11 +655,13 @@ impl Format {
             name: "text",
             doc: "Human-readable plain text",
             payload: None,
+            deprecated: None,
         },
         VariantSpec {
             name: "json",
             doc: "Machine-readable JSON",
             payload: None,
+            deprecated: None,
         },
     ];
 
@@ -671,6 +686,7 @@ impl Format {
         secret: false,
         allow_cli: false,
         hidden: false,
+        deprecated: None,
         no_negate: false,
         constraints: &[],
         conflicts_with: &[],

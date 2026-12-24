@@ -10,7 +10,7 @@ use crate::kebab::to_kebab_case;
 use crate::parse::{
     BoundNum, DefaultAttr, DeriveError, EnumItem, EnvPrefixAttr, FieldDef, FieldEnvAttr,
     FieldPromptAttr, LeafParserAttr, MetaAttrs, MetaFlagAttr, OverrideSyntaxAttr, RemapAttr,
-    RemapSegAttr, StructItem, VariantDef, VariantKind, strip_raw_ident,
+    RemapSegAttr, StructBody, StructItem, VariantDef, VariantKind, strip_raw_ident,
 };
 
 const SPLICE_PREFIX: &str = "__clic_derive_splice_";
@@ -134,24 +134,28 @@ fn parse_marker_idx(ident: &str, prefix: &str) -> Option<usize> {
 }
 
 pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
+    let fields = match &item.body {
+        StructBody::Named(fields) => fields,
+        StructBody::Newtype(inner) => return expand_newtype_struct(item, inner),
+    };
     validate_fields(
-        &item.fields,
+        fields,
         item.attrs.overrides != OverrideSyntaxAttr::Bare,
         item.attrs.no_cli,
         &item.attrs.remaps,
     )?;
 
-    let subcommand = item.fields.iter().find(|f| f.attrs.subcommand);
+    let subcommand = fields.iter().find(|f| f.attrs.subcommand);
     let scope_defaults = (item.attrs.no_cli, item.attrs.no_config, item.attrs.no_env);
 
     let ident = &item.ident;
     let mut out = CodeBuf::new();
     writeln!(out, "const _: () = {{").unwrap();
 
-    emit_leaf_adapters(&mut out, "S", &item.fields);
-    emit_fields_const(&mut out, "S", "__FIELDS", &item.fields, scope_defaults);
-    emit_default_checks(&mut out, "S", &item.fields);
-    emit_constraint_checks(&mut out, "S", &item.fields);
+    emit_leaf_adapters(&mut out, "S", fields);
+    emit_fields_const(&mut out, "S", "__FIELDS", fields, scope_defaults);
+    emit_default_checks(&mut out, "S", fields);
+    emit_constraint_checks(&mut out, "S", fields);
     emit_remaps_const(&mut out, "__REMAPS", &item.attrs.remaps);
     writeln!(
         out,
@@ -211,7 +215,15 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
             )
             .unwrap();
         }
-        emit_read_fields_body(&mut out, "S", "Self", "__FIELDS", &item.fields, false);
+        emit_read_fields_body(
+            &mut out,
+            "S",
+            "Self",
+            "__FIELDS",
+            fields,
+            false,
+            &item.attrs.validators,
+        );
         if item.attrs.no_config {
             writeln!(out, "            }})").unwrap();
         }
@@ -221,7 +233,7 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
             "        fn validate_flattened(&self, __ctx: &mut ::clic::value::ReadCtx) {{\n            <Self as ::clic::Value>::validate_into(self, __ctx);\n        }}"
         )
         .unwrap();
-        emit_flattened_field_active(&mut out, "S", &item.fields);
+        emit_flattened_field_active(&mut out, "S", fields);
         writeln!(out, "    }}").unwrap();
     }
 
@@ -334,8 +346,9 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
         "S",
         "Self",
         "__FIELDS",
-        &item.fields,
+        fields,
         subcommand.is_some(),
+        &item.attrs.validators,
     );
     if item.attrs.no_config {
         writeln!(out, "            }})").unwrap();
@@ -346,14 +359,21 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
         "        fn validate_into(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
     )
     .unwrap();
-    emit_validate_fields_body(&mut out, "S", &item.fields, true, "            ");
+    emit_validate_fields_body(
+        &mut out,
+        "S",
+        fields,
+        &item.attrs.validators,
+        true,
+        "            ",
+    );
     writeln!(out, "        }}").unwrap();
     writeln!(
         out,
         "        fn to_node(&self) -> ::core::option::Option<::clic::tree::Node> {{"
     )
     .unwrap();
-    emit_struct_to_node_body(&mut out, &item.fields, true, "            ");
+    emit_struct_to_node_body(&mut out, fields, true, "            ");
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
@@ -449,7 +469,7 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
     writeln!(out, "            }};").unwrap();
     writeln!(
         out,
-        "            if !__SUB_VALID {{\n                ::core::panic!(\"clic: subcommand newtype variant must wrap a #[derive(Clic)] struct\");\n            }}"
+        "            if !__SUB_VALID {{\n                ::core::panic!(\"clic: subcommand enum variants must be unit, named struct, or single-field newtype wrapping a #[derive(Clic)] struct\");\n            }}"
     )
     .unwrap();
     writeln!(
@@ -480,6 +500,370 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
     }
     writeln!(out, "}};").unwrap();
 
+    Ok(out.into_token_stream())
+}
+
+fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStream, DeriveError> {
+    if item.attrs.has_root_attr
+        || item.attrs.about.is_some()
+        || item.attrs.no_cli
+        || item.attrs.no_config
+        || item.attrs.no_env
+        || !item.attrs.remaps.is_empty()
+    {
+        return Err(DeriveError::new(
+            item.span,
+            "newtype structs only support container-level `#[clic(validate = ...)]`",
+        ));
+    }
+    if inner.attrs.short.is_some()
+        || inner.attrs.long.is_some()
+        || inner.attrs.positional
+        || inner.attrs.subcommand
+        || inner.attrs.flatten
+        || inner.attrs.count
+        || !matches!(inner.attrs.default, DefaultAttr::None)
+        || inner.attrs.has_any_source_modifier()
+        || !inner.attrs.conflicts_with.is_empty()
+        || !inner.attrs.requires.is_empty()
+        || inner.attrs.hidden
+        || inner.attrs.deprecated.is_some()
+        || inner.attrs.no_negate
+    {
+        return Err(DeriveError::new(
+            inner.span,
+            "newtype inner field only supports `min`, `max`, `non_empty`, `from_str`, `parse`, and `validate`",
+        ));
+    }
+
+    let ident = &item.ident;
+    let is_adapter = inner.attrs.leaf_parser.is_some();
+    let unwrap = if is_adapter { ".map(|__w| __w.0)" } else { "" };
+    let has_constraints =
+        inner.attrs.min.is_some() || inner.attrs.max.is_some() || inner.attrs.non_empty;
+    let constraints_expr = constraints_slice_expr(inner);
+    let has_any_check =
+        has_constraints || !inner.attrs.validate.is_empty() || !item.attrs.validators.is_empty();
+
+    let mut out = CodeBuf::new();
+    writeln!(out, "const _: () = {{").unwrap();
+
+    emit_leaf_adapters(&mut out, "N", std::slice::from_ref(inner));
+    emit_constraint_checks(&mut out, "N", std::slice::from_ref(inner));
+
+    let val_ty = field_value_ty(&mut out, "N", 0, inner);
+
+    writeln!(out, "    impl ::clic::__private::Sealed for {ident} {{}}").unwrap();
+    writeln!(out, "    impl ::clic::Value for {ident} {{").unwrap();
+    out.with_span(inner.span, |out| {
+        writeln!(
+            out,
+            "        const TYPE_SPEC: ::clic::__private::schema::TypeSpec = <{val_ty} as ::clic::Value>::TYPE_SPEC;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const HAS_IMPLICIT_DEFAULT: bool = <{val_ty} as ::clic::Value>::HAS_IMPLICIT_DEFAULT;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const IMPLICIT_DEFAULT_DISPLAY: ::core::option::Option<&'static str> = <{val_ty} as ::clic::Value>::IMPLICIT_DEFAULT_DISPLAY;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const IS_SECRET: bool = <{val_ty} as ::clic::Value>::IS_SECRET;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const IS_SCOPE: bool = <{val_ty} as ::clic::Value>::IS_SCOPE;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const SCOPE_FIELDS: &'static [::clic::__private::schema::FieldSpec] = <{val_ty} as ::clic::Value>::SCOPE_FIELDS;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const SCOPE_SUBCOMMANDS: &'static [::clic::__private::schema::SubcommandSpec] = <{val_ty} as ::clic::Value>::SCOPE_SUBCOMMANDS;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const SCOPE_SUBCOMMAND_REQUIRED: bool = <{val_ty} as ::clic::Value>::SCOPE_SUBCOMMAND_REQUIRED;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const SCOPE_NO_CLI: bool = <{val_ty} as ::clic::Value>::SCOPE_NO_CLI;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const SCOPE_NO_CONFIG: bool = <{val_ty} as ::clic::Value>::SCOPE_NO_CONFIG;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const SCOPE_NO_ENV: bool = <{val_ty} as ::clic::Value>::SCOPE_NO_ENV;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        const SCOPE_REMAPS: &'static [::clic::__private::schema::RemapSpec] = <{val_ty} as ::clic::Value>::SCOPE_REMAPS;"
+        )
+        .unwrap();
+    });
+
+    // `implicit_default`
+    writeln!(
+        out,
+        "        fn implicit_default() -> ::core::option::Option<Self> {{"
+    )
+    .unwrap();
+    if !has_any_check {
+        writeln!(
+            out,
+            "            <{val_ty} as ::clic::Value>::implicit_default(){unwrap}.map(Self)"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "            let __inner = <{val_ty} as ::clic::Value>::implicit_default(){unwrap}?;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "            let mut __ctx = ::clic::value::ReadCtx::new();"
+        )
+        .unwrap();
+        writeln!(out, "            let __self = Self(__inner);").unwrap();
+        if has_constraints {
+            writeln!(
+                out,
+                "            let _ = __ctx.check_value_constraints(&__self.0, {constraints_expr});"
+            )
+            .unwrap();
+        }
+        for validate_path in &inner.attrs.validate {
+            out.with_span(validate_path[0].span(), |out| {
+                let vpath = out.splice(validate_path);
+                writeln!(
+                    out,
+                    "            if let ::core::result::Result::Err(__msg) = ({vpath})(&__self.0) {{\n                __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)));\n            }}"
+                )
+                .unwrap();
+            });
+        }
+        for validate_path in &item.attrs.validators {
+            out.with_span(validate_path[0].span(), |out| {
+                let vpath = out.splice(validate_path);
+                writeln!(
+                    out,
+                    "            if let ::core::result::Result::Err(__msg) = ({vpath})(&__self) {{\n                __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)));\n            }}"
+                )
+                .unwrap();
+            });
+        }
+        writeln!(
+            out,
+            "            if __ctx.finish().is_ok() {{ ::core::option::Option::Some(__self) }} else {{ ::core::option::Option::None }}"
+        )
+        .unwrap();
+    }
+    writeln!(out, "        }}").unwrap();
+
+    // `read`
+    writeln!(
+        out,
+        "        fn read(\n            __entry: &::clic::tree::Entry,\n            __ctx: &mut ::clic::value::ReadCtx,\n        ) -> ::core::option::Option<Self> {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "            let __inner = __ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| <{val_ty} as ::clic::Value>::read(__entry, __c)){unwrap}?;"
+    )
+    .unwrap();
+    writeln!(out, "            let mut __ok = true;").unwrap();
+    if has_constraints {
+        writeln!(
+            out,
+            "            if !__ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| ::clic::CheckConstraints::check_constraints(&__inner, __entry, {constraints_expr}, __c)) {{ __ok = false; }}"
+        )
+        .unwrap();
+    }
+    for validate_path in &inner.attrs.validate {
+        out.with_span(validate_path[0].span(), |out| {
+            let vpath = out.splice(validate_path);
+            writeln!(
+                out,
+                "            if let ::core::result::Result::Err(__msg) = ({vpath})(&__inner) {{\n                __ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| __c.error(__entry, ::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)));\n                __ok = false;\n            }}"
+            )
+            .unwrap();
+        });
+    }
+    writeln!(out, "            let __self = Self(__inner);").unwrap();
+    for validate_path in &item.attrs.validators {
+        out.with_span(validate_path[0].span(), |out| {
+            let vpath = out.splice(validate_path);
+            writeln!(
+                out,
+                "            if let ::core::result::Result::Err(__msg) = ({vpath})(&__self) {{\n                __ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| __c.error(__entry, ::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)));\n                __ok = false;\n            }}"
+            )
+            .unwrap();
+        });
+    }
+    writeln!(
+        out,
+        "            if __ok {{ ::core::option::Option::Some(__self) }} else {{ ::core::option::Option::None }}"
+    )
+    .unwrap();
+    writeln!(out, "        }}").unwrap();
+
+    // `read_scope` (when wrapping a `#[derive(Clic)]` scope struct)
+    if !is_adapter {
+        writeln!(
+            out,
+            "        fn read_scope(\n            __table: &::clic::tree::Table,\n            __active_subcommands: &[::std::string::String],\n            __container: ::core::option::Option<&::clic::tree::Entry>,\n            __ctx: &mut ::clic::value::ReadCtx,\n        ) -> ::core::option::Option<Self> {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "            let __inner = <{val_ty} as ::clic::Value>::read_scope(__table, __active_subcommands, __container, __ctx)?;"
+        )
+        .unwrap();
+        writeln!(out, "            let mut __ok = true;").unwrap();
+        if has_constraints {
+            writeln!(
+                out,
+                "            if !__ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| __c.check_value_constraints(&__inner, {constraints_expr})) {{ __ok = false; }}"
+            )
+            .unwrap();
+        }
+        for validate_path in &inner.attrs.validate {
+            emit_container_validator_check(
+                &mut out,
+                validate_path,
+                "&__inner",
+                "__container",
+                "            ",
+            );
+        }
+        writeln!(out, "            let __self = Self(__inner);").unwrap();
+        for validate_path in &item.attrs.validators {
+            emit_container_validator_check(
+                &mut out,
+                validate_path,
+                "&__self",
+                "__container",
+                "            ",
+            );
+        }
+        writeln!(
+            out,
+            "            if __ok {{ ::core::option::Option::Some(__self) }} else {{ ::core::option::Option::None }}"
+        )
+        .unwrap();
+        writeln!(out, "        }}").unwrap();
+    }
+
+    // `validate_into`
+    writeln!(
+        out,
+        "        fn validate_into(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "            __ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| {{"
+    )
+    .unwrap();
+    if has_constraints {
+        writeln!(
+            out,
+            "                let _ = __c.check_value_constraints(&self.0, {constraints_expr});"
+        )
+        .unwrap();
+    }
+    for validate_path in &inner.attrs.validate {
+        out.with_span(validate_path[0].span(), |out| {
+            let vpath = out.splice(validate_path);
+            writeln!(
+                out,
+                "                if let ::core::result::Result::Err(__msg) = ({vpath})(&self.0) {{\n                    __c.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__c.path().to_vec()));\n                }}"
+            )
+            .unwrap();
+        });
+    }
+    if is_adapter {
+        writeln!(out, "                let _ = __c;").unwrap();
+    } else {
+        writeln!(
+            out,
+            "                <{val_ty} as ::clic::Value>::validate_into(&self.0, __c);"
+        )
+        .unwrap();
+    }
+    for validate_path in &item.attrs.validators {
+        out.with_span(validate_path[0].span(), |out| {
+            let vpath = out.splice(validate_path);
+            writeln!(
+                out,
+                "                if let ::core::result::Result::Err(__msg) = ({vpath})(self) {{\n                    __c.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__c.path().to_vec()));\n                }}"
+            )
+            .unwrap();
+        });
+    }
+    writeln!(out, "            }});").unwrap();
+    writeln!(out, "        }}").unwrap();
+
+    // `is_active`
+    writeln!(out, "        fn is_active(&self) -> bool {{").unwrap();
+    if is_adapter {
+        let adapter = leaf_adapter_name("N", 0);
+        writeln!(out, "            {adapter}::__is_active(&self.0)").unwrap();
+    } else {
+        writeln!(
+            out,
+            "            <{val_ty} as ::clic::Value>::is_active(&self.0)"
+        )
+        .unwrap();
+    }
+    writeln!(out, "        }}").unwrap();
+
+    // `to_node`
+    writeln!(
+        out,
+        "        fn to_node(&self) -> ::core::option::Option<::clic::tree::Node> {{"
+    )
+    .unwrap();
+    if is_adapter {
+        writeln!(out, "            ::core::option::Option::None").unwrap();
+    } else {
+        writeln!(
+            out,
+            "            <{val_ty} as ::clic::Value>::to_node(&self.0)"
+        )
+        .unwrap();
+    }
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+
+    // Forward `CheckConstraints` via zero-cost inherent-vs-trait dispatch so
+    // `#[clic(min = ...)]` / `#[clic(non_empty)]` on fields of type `Self` work
+    // whenever the inner type implements `CheckConstraints` while still
+    // compiling cleanly when wrapping a struct/enum/custom type.
+    writeln!(
+        out,
+        "    struct __ClicConstraintRef<'a, T>(&'a T);\n    impl<T: ::clic::CheckConstraints> __ClicConstraintRef<'_, T> {{\n        #[allow(dead_code)]\n        fn __check(\n            &self,\n            __entry: &::clic::tree::Entry,\n            __constraints: &[::clic::__private::schema::Constraint],\n            __ctx: &mut ::clic::value::ReadCtx,\n        ) -> bool {{\n            ::clic::CheckConstraints::check_constraints(self.0, __entry, __constraints, __ctx)\n        }}\n    }}\n    trait __ClicConstraintFallback {{\n        #[allow(dead_code)]\n        fn __check(\n            &self,\n            _entry: &::clic::tree::Entry,\n            _constraints: &[::clic::__private::schema::Constraint],\n            _ctx: &mut ::clic::value::ReadCtx,\n        ) -> bool {{\n            true\n        }}\n    }}\n    impl<T> __ClicConstraintFallback for __ClicConstraintRef<'_, T> {{}}\n    impl ::clic::CheckConstraints for {ident} {{\n        fn check_constraints(\n            &self,\n            __entry: &::clic::tree::Entry,\n            __constraints: &[::clic::__private::schema::Constraint],\n            __ctx: &mut ::clic::value::ReadCtx,\n        ) -> bool {{\n            __ClicConstraintRef(&self.0).__check(__entry, __constraints, __ctx)\n        }}\n    }}"
+    )
+    .unwrap();
+
+    writeln!(out, "}};").unwrap();
     Ok(out.into_token_stream())
 }
 
@@ -539,6 +923,29 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
                         )
                         .unwrap();
                     }
+                });
+            }
+            VariantKind::Tuple(elems) => {
+                emit_remaps_const(&mut out, &format!("__V{i}_REMAPS"), &v.remaps);
+                out.with_span(v.span, |out| {
+                    let elem_specs: Vec<String> = elems
+                        .iter()
+                        .map(|ty| {
+                            let ty_s = out.splice(ty);
+                            writeln!(
+                                out,
+                                "    const _: () = ::clic::__private::schema::assert_no_nested_remaps(<{ty_s} as ::clic::Value>::SCOPE_REMAPS);"
+                            )
+                            .unwrap();
+                            format!("<{ty_s} as ::clic::Value>::TYPE_SPEC")
+                        })
+                        .collect();
+                    writeln!(
+                        out,
+                        "    const __V{i}_TUPLE_SPEC: ::clic::__private::schema::TypeSpec = ::clic::__private::schema::TypeSpec::Tuple(&[{}]);",
+                        elem_specs.join(", ")
+                    )
+                    .unwrap();
                 });
             }
             VariantKind::Struct(fields) => {
@@ -610,13 +1017,17 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
                     let ty_s = out.splice(ty);
                     format!("::core::option::Option::Some(&<{ty_s} as ::clic::Value>::TYPE_SPEC)")
                 }
+                VariantKind::Tuple(_) => {
+                    format!("::core::option::Option::Some(&__V{i}_TUPLE_SPEC)")
+                }
                 VariantKind::Struct(_) => {
                     format!("::core::option::Option::Some(&__V{i}_STRUCT_SPEC)")
                 }
             };
+            let dep_expr = opt_str(v.deprecated.as_deref());
             writeln!(
                 out,
-                "        ::clic::__private::schema::VariantSpec {{ name: {}, doc: {}, payload: {payload_expr} }},",
+                "        ::clic::__private::schema::VariantSpec {{ name: {}, doc: {}, payload: {payload_expr}, deprecated: {dep_expr} }},",
                 rust_str(&v.cli_name),
                 rust_str(&v.doc)
             )
@@ -635,7 +1046,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
         out.with_span(v.span, |out| {
             let (fields_expr, subs_expr, req_expr, no_cli_expr, no_config_expr, no_env_expr) =
                 match &v.kind {
-                    VariantKind::Unit => (
+                    VariantKind::Unit | VariantKind::Tuple(_) => (
                         "&[]".to_owned(),
                         "&[]".to_owned(),
                         "false".to_owned(),
@@ -666,9 +1077,10 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
                         v.no_env.to_string(),
                     ),
                 };
+            let dep_expr = opt_str(v.deprecated.as_deref());
             writeln!(
                 out,
-                "        ::clic::__private::schema::SubcommandSpec {{\n            name: {},\n            config_key: {},\n            about: {},\n            no_cli: {no_cli_expr},\n            no_config: {no_config_expr},\n            no_env: {no_env_expr},\n            remaps: __V{i}_REMAPS,\n            fields: {fields_expr},\n            subcommands: {subs_expr},\n            subcommand_required: {req_expr},\n        }},",
+                "        ::clic::__private::schema::SubcommandSpec {{\n            name: {},\n            config_key: {},\n            about: {},\n            deprecated: {dep_expr},\n            no_cli: {no_cli_expr},\n            no_config: {no_config_expr},\n            no_env: {no_env_expr},\n            remaps: __V{i}_REMAPS,\n            fields: {fields_expr},\n            subcommands: {subs_expr},\n            subcommand_required: {req_expr},\n        }},",
                 rust_str(&v.cli_name),
                 rust_str(&v.config_key),
                 rust_str(&v.doc)
@@ -679,7 +1091,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
     writeln!(out, "    ];").unwrap();
 
     // Compile-time check that every newtype variant wraps a `#[derive(Clic)]` struct
-    // when this enum is used as a `Subcommand`.
+    // and no multi-field tuple variants exist when this enum is used as a `Subcommand`.
     let mut scope_checks = vec!["true".to_owned()];
     for (i, v) in item.variants.iter().enumerate() {
         match &v.kind {
@@ -688,6 +1100,9 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
                 let ty_s = out.splice(ty);
                 let check = out.span_wrap(v.span, &format!("<{ty_s} as ::clic::Value>::IS_SCOPE"));
                 scope_checks.push(check);
+            }
+            VariantKind::Tuple(_) => {
+                scope_checks.push("false".to_owned());
             }
             VariantKind::Struct(_) => {
                 scope_checks.push(format!("__V{i}_SUB_VALID"));
@@ -721,19 +1136,40 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
         rust_str(&enum_label)
     )
     .unwrap();
-    writeln!(out, "            match __variant {{").unwrap();
+    writeln!(out, "            let __res = match __variant {{").unwrap();
     for (i, v) in item.variants.iter().enumerate() {
         emit_value_variant_arm(&mut out, i, v);
     }
     writeln!(out, "                _ => ::core::option::Option::None,").unwrap();
-    writeln!(out, "            }}").unwrap();
+    writeln!(out, "            }};").unwrap();
+    if item.validators.is_empty() {
+        writeln!(out, "            __res").unwrap();
+    } else {
+        writeln!(out, "            let __val = __res?;").unwrap();
+        writeln!(out, "            let mut __ok = true;").unwrap();
+        for validate_path in &item.validators {
+            out.with_span(validate_path[0].span(), |out| {
+                let vpath = out.splice(validate_path);
+                writeln!(
+                    out,
+                    "            if let ::core::result::Result::Err(__msg) = ({vpath})(&__val) {{\n                __ctx.error(__entry, ::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg));\n                __ok = false;\n            }}"
+                )
+                .unwrap();
+            });
+        }
+        writeln!(
+            out,
+            "            if __ok {{ ::core::option::Option::Some(__val) }} else {{ ::core::option::Option::None }}"
+        )
+        .unwrap();
+    }
     writeln!(out, "        }}").unwrap();
     writeln!(
         out,
         "        fn validate_into(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
     )
     .unwrap();
-    emit_enum_validate_body(&mut out, &item.variants, false);
+    emit_enum_validate_body(&mut out, &item.variants, &item.validators, false);
     writeln!(out, "        }}").unwrap();
     writeln!(
         out,
@@ -789,14 +1225,33 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
     .unwrap();
     writeln!(out, "            }};").unwrap();
     writeln!(out, "            __ctx.pop();").unwrap();
-    writeln!(out, "            __res").unwrap();
+    if item.validators.is_empty() {
+        writeln!(out, "            __res").unwrap();
+    } else {
+        writeln!(out, "            let __val = __res?;").unwrap();
+        writeln!(out, "            let mut __ok = true;").unwrap();
+        for validate_path in &item.validators {
+            emit_container_validator_check(
+                &mut out,
+                validate_path,
+                "&__val",
+                "__sub_entry",
+                "            ",
+            );
+        }
+        writeln!(
+            out,
+            "            if __ok {{ ::core::option::Option::Some(__val) }} else {{ ::core::option::Option::None }}"
+        )
+        .unwrap();
+    }
     writeln!(out, "        }}").unwrap();
     writeln!(
         out,
         "        fn validate_subcommand(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
     )
     .unwrap();
-    emit_enum_validate_body(&mut out, &item.variants, true);
+    emit_enum_validate_body(&mut out, &item.variants, &item.validators, true);
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
@@ -867,20 +1322,175 @@ fn emit_value_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
     let name_lit = rust_str(&v.cli_name);
     match &v.kind {
         VariantKind::Unit => {
+            writeln!(out, "                {name_lit} => {{").unwrap();
             writeln!(
                 out,
-                "                {name_lit} => {{\n                    if __ctx.check_source(__entry, ::clic::__private::schema::SourceRule::Any)\n                        && ::clic::value::check_unit_variant_payload(__entry, __payload, {name_lit}, __ctx)\n                    {{\n                        ::core::option::Option::Some(Self::{v_ident})\n                    }} else {{\n                        ::core::option::Option::None\n                    }}\n                }}"
+                "                    if __ctx.check_source(__entry, ::clic::__private::schema::SourceRule::Any)\n                        && ::clic::value::check_unit_variant_payload(__entry, __payload, {name_lit}, __ctx)\n                    {{"
+            )
+            .unwrap();
+            if v.validators.is_empty() {
+                writeln!(
+                    out,
+                    "                        ::core::option::Option::Some(Self::{v_ident})"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "                        let __built = Self::{v_ident};"
+                )
+                .unwrap();
+                writeln!(out, "                        let mut __ok = true;").unwrap();
+                for validate_path in &v.validators {
+                    out.with_span(validate_path[0].span(), |out| {
+                        let vpath = out.splice(validate_path);
+                        writeln!(
+                            out,
+                            "                        if let ::core::result::Result::Err(__msg) = ({vpath})(&__built) {{\n                            __ctx.error(__entry, ::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg));\n                            __ok = false;\n                        }}"
+                        )
+                        .unwrap();
+                    });
+                }
+                writeln!(
+                    out,
+                    "                        if __ok {{ ::core::option::Option::Some(__built) }} else {{ ::core::option::Option::None }}"
+                )
+                .unwrap();
+            }
+            writeln!(
+                out,
+                "                    }} else {{\n                        ::core::option::Option::None\n                    }}\n                }}"
             )
             .unwrap();
         }
         VariantKind::Newtype(ty) => {
             out.with_span(v.span, |out| {
                 let ty_s = out.splice(ty);
+                writeln!(out, "                {name_lit} => {{").unwrap();
                 writeln!(
                     out,
-                    "                {name_lit} => {{\n                    let ::core::option::Option::Some(__p) = __payload else {{\n                        __ctx.error(__entry, ::clic::ErrorKind::Deserialize, ::std::format!(\"variant `{{}}` requires a value\", {name_lit}));\n                        return ::core::option::Option::None;\n                    }};\n                    __ctx.push({name_lit});\n                    let __src_ok = if ::clic::__private::schema::type_has_config_opt_in(&<{ty_s} as ::clic::Value>::TYPE_SPEC) {{\n                        __ctx.check_source_allow_config_container(__p, ::clic::__private::schema::SourceRule::Any)\n                    }} else {{\n                        __ctx.check_source(__p, ::clic::__private::schema::SourceRule::Any)\n                    }};\n                    let __val = if __src_ok {{\n                        <{ty_s} as ::clic::Value>::read(__p, __ctx)\n                    }} else {{\n                        ::core::option::Option::None\n                    }};\n                    __ctx.pop();\n                    __val.map(Self::{v_ident})\n                }}"
+                    "                    let ::core::option::Option::Some(__p) = __payload else {{\n                        __ctx.error(__entry, ::clic::ErrorKind::Deserialize, ::std::format!(\"variant `{{}}` requires a value\", {name_lit}));\n                        return ::core::option::Option::None;\n                    }};\n                    __ctx.push({name_lit});\n                    let __src_ok = if ::clic::__private::schema::type_has_config_opt_in(&<{ty_s} as ::clic::Value>::TYPE_SPEC) {{\n                        __ctx.check_source_allow_config_container(__p, ::clic::__private::schema::SourceRule::Any)\n                    }} else {{\n                        __ctx.check_source(__p, ::clic::__private::schema::SourceRule::Any)\n                    }};\n                    let __val = if __src_ok {{\n                        <{ty_s} as ::clic::Value>::read(__p, __ctx)\n                    }} else {{\n                        ::core::option::Option::None\n                    }};"
                 )
                 .unwrap();
+                if v.validators.is_empty() {
+                    writeln!(out, "                    __ctx.pop();").unwrap();
+                    writeln!(out, "                    __val.map(Self::{v_ident})").unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "                    let __out = match __val {{\n                        ::core::option::Option::Some(__inner) => {{\n                            let __built = Self::{v_ident}(__inner);\n                            let mut __ok = true;"
+                    )
+                    .unwrap();
+                    for validate_path in &v.validators {
+                        out.with_span(validate_path[0].span(), |out| {
+                            let vpath = out.splice(validate_path);
+                            writeln!(
+                                out,
+                                "                            if let ::core::result::Result::Err(__msg) = ({vpath})(&__built) {{\n                                __ctx.error(__p, ::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg));\n                                __ok = false;\n                            }}"
+                            )
+                            .unwrap();
+                        });
+                    }
+                    writeln!(
+                        out,
+                        "                            if __ok {{ ::core::option::Option::Some(__built) }} else {{ ::core::option::Option::None }}\n                        }}\n                        ::core::option::Option::None => ::core::option::Option::None,\n                    }};\n                    __ctx.pop();\n                    __out"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "                }}").unwrap();
+            });
+        }
+        VariantKind::Tuple(elems) => {
+            let n = elems.len();
+            out.with_span(v.span, |out| {
+                writeln!(out, "                {name_lit} => {{").unwrap();
+                writeln!(
+                    out,
+                    "                    let ::core::option::Option::Some(__p) = __payload else {{\n                        __ctx.error(__entry, ::clic::ErrorKind::Deserialize, ::std::format!(\"variant `{{}}` requires a tuple of length {n}\", {name_lit}));\n                        return ::core::option::Option::None;\n                    }};"
+                )
+                .unwrap();
+                writeln!(out, "                    __ctx.push({name_lit});").unwrap();
+                writeln!(
+                    out,
+                    "                    let __src_ok = if ::clic::__private::schema::type_has_config_opt_in(&__V{idx}_TUPLE_SPEC) {{\n                        __ctx.check_source_allow_config_container(__p, ::clic::__private::schema::SourceRule::Any)\n                    }} else {{\n                        __ctx.check_source(__p, ::clic::__private::schema::SourceRule::Any)\n                    }};"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "                    let __out = if !__src_ok {{\n                        ::core::option::Option::None\n                    }} else if let ::core::option::Option::Some(__items) = ::clic::value::read_tuple_items(__p, {n}, __ctx) {{"
+                )
+                .unwrap();
+                for (ei, ety) in elems.iter().enumerate() {
+                    let ty_s = out.splice(ety);
+                    writeln!(out, "                        __ctx.push(\"{ei}\");").unwrap();
+                    writeln!(
+                        out,
+                        "                        let __e{ei} = {{\n                            let __item = &__items[{ei}];\n                            let __esrc = if ::clic::__private::schema::type_has_config_opt_in(&<{ty_s} as ::clic::Value>::TYPE_SPEC) {{\n                                __ctx.check_source_allow_config_container(__item, ::clic::__private::schema::SourceRule::Any)\n                            }} else {{\n                                __ctx.check_source(__item, ::clic::__private::schema::SourceRule::Any)\n                            }};\n                            if __esrc {{\n                                __ctx.with_secret(<{ty_s} as ::clic::Value>::IS_SECRET, |__c| <{ty_s} as ::clic::Value>::read(__item, __c))\n                            }} else {{\n                                ::core::option::Option::None\n                            }}\n                        }};"
+                    )
+                    .unwrap();
+                    writeln!(out, "                        __ctx.pop();").unwrap();
+                }
+                let tuple_vars: Vec<String> = (0..n).map(|ei| format!("__e{ei}")).collect();
+                let some_pats: Vec<String> = (0..n)
+                    .map(|ei| format!("::core::option::Option::Some(__e{ei})"))
+                    .collect();
+                writeln!(
+                    out,
+                    "                        match ({}) {{",
+                    tuple_vars.join(", ")
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "                            ({}) => {{",
+                    some_pats.join(", ")
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "                                let __built = Self::{v_ident}({});",
+                    tuple_vars.join(", ")
+                )
+                .unwrap();
+                if v.validators.is_empty() {
+                    writeln!(
+                        out,
+                        "                                ::core::option::Option::Some(__built)"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(out, "                                let mut __ok = true;").unwrap();
+                    for validate_path in &v.validators {
+                        out.with_span(validate_path[0].span(), |out| {
+                            let vpath = out.splice(validate_path);
+                            writeln!(
+                                out,
+                                "                                if let ::core::result::Result::Err(__msg) = ({vpath})(&__built) {{\n                                    __ctx.error(__p, ::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg));\n                                    __ok = false;\n                                }}"
+                            )
+                            .unwrap();
+                        });
+                    }
+                    writeln!(
+                        out,
+                        "                                if __ok {{ ::core::option::Option::Some(__built) }} else {{ ::core::option::Option::None }}"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "                            }}").unwrap();
+                writeln!(
+                    out,
+                    "                            _ => ::core::option::Option::None,"
+                )
+                .unwrap();
+                writeln!(out, "                        }}").unwrap();
+                writeln!(
+                    out,
+                    "                    }} else {{\n                        ::core::option::Option::None\n                    }};"
+                )
+                .unwrap();
+                writeln!(out, "                    __ctx.pop();").unwrap();
+                writeln!(out, "                    __out").unwrap();
+                writeln!(out, "                }}").unwrap();
             });
         }
         VariantKind::Struct(fields) => {
@@ -938,6 +1548,7 @@ fn emit_value_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
                 &format!("__V{idx}_FIELDS"),
                 fields,
                 has_sub,
+                &v.validators,
             );
             if v.no_config {
                 writeln!(out, "                            }})").unwrap();
@@ -961,29 +1572,81 @@ fn emit_subcommand_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
     let key_lit = rust_str(&v.config_key);
     match &v.kind {
         VariantKind::Unit => {
+            writeln!(out, "                {key_lit} => {{").unwrap();
             writeln!(
                 out,
-                "                {key_lit} => {{\n                    ::clic::value::check_unknown_keys(__table, &[], &[], __ctx);\n                    ::core::option::Option::Some(Self::{v_ident})\n                }}"
+                "                    ::clic::value::check_unknown_keys(__table, &[], &[], __ctx);"
             )
             .unwrap();
+            if v.validators.is_empty() {
+                writeln!(
+                    out,
+                    "                    ::core::option::Option::Some(Self::{v_ident})"
+                )
+                .unwrap();
+            } else {
+                writeln!(out, "                    let __built = Self::{v_ident};").unwrap();
+                writeln!(out, "                    let mut __ok = true;").unwrap();
+                for validate_path in &v.validators {
+                    emit_container_validator_check(
+                        out,
+                        validate_path,
+                        "&__built",
+                        "__sub_entry",
+                        "                    ",
+                    );
+                }
+                writeln!(
+                    out,
+                    "                    if __ok {{ ::core::option::Option::Some(__built) }} else {{ ::core::option::Option::None }}"
+                )
+                .unwrap();
+            }
+            writeln!(out, "                }}").unwrap();
         }
         VariantKind::Newtype(ty) => {
             out.with_span(v.span, |out| {
                 let ty_s = out.splice(ty);
-                if v.no_config {
-                    writeln!(
-                        out,
-                        "                {key_lit} => __ctx.with_scope_no_config(true, |__ctx| <{ty_s} as ::clic::Value>::read_scope(__table, __tail, __sub_entry, __ctx)).map(Self::{v_ident}),"
+                writeln!(out, "                {key_lit} => {{").unwrap();
+                let read_call = if v.no_config {
+                    format!(
+                        "__ctx.with_scope_no_config(true, |__ctx| <{ty_s} as ::clic::Value>::read_scope(__table, __tail, __sub_entry, __ctx))"
                     )
-                    .unwrap();
+                } else {
+                    format!("<{ty_s} as ::clic::Value>::read_scope(__table, __tail, __sub_entry, __ctx)")
+                };
+                if v.validators.is_empty() {
+                    writeln!(out, "                    {read_call}.map(Self::{v_ident})").unwrap();
                 } else {
                     writeln!(
                         out,
-                        "                {key_lit} => <{ty_s} as ::clic::Value>::read_scope(__table, __tail, __sub_entry, __ctx).map(Self::{v_ident}),"
+                        "                    match {read_call} {{\n                        ::core::option::Option::Some(__inner) => {{\n                            let __built = Self::{v_ident}(__inner);\n                            let mut __ok = true;"
+                    )
+                    .unwrap();
+                    for validate_path in &v.validators {
+                        emit_container_validator_check(
+                            out,
+                            validate_path,
+                            "&__built",
+                            "__sub_entry",
+                            "                            ",
+                        );
+                    }
+                    writeln!(
+                        out,
+                        "                            if __ok {{ ::core::option::Option::Some(__built) }} else {{ ::core::option::Option::None }}\n                        }}\n                        ::core::option::Option::None => ::core::option::Option::None,\n                    }}"
                     )
                     .unwrap();
                 }
+                writeln!(out, "                }}").unwrap();
             });
+        }
+        VariantKind::Tuple(_) => {
+            writeln!(
+                out,
+                "                {key_lit} => ::core::option::Option::None,"
+            )
+            .unwrap();
         }
         VariantKind::Struct(fields) => {
             let has_sub = fields.iter().any(|f| f.attrs.subcommand);
@@ -1015,6 +1678,7 @@ fn emit_subcommand_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
                 &format!("__V{idx}_FIELDS"),
                 fields,
                 has_sub,
+                &v.validators,
             );
             if v.no_config {
                 writeln!(out, "                    }})").unwrap();
@@ -1108,10 +1772,11 @@ fn emit_remaps_const(out: &mut CodeBuf, const_name: &str, remaps: &[RemapAttr]) 
             Some((ch, _)) => format!("::core::option::Option::Some({ch:?})"),
             None => "::core::option::Option::None".to_owned(),
         };
+        let dep_expr = opt_str(remap.deprecated.as_deref());
         writeln!(
             out,
-            "        ::clic::__private::schema::RemapSpec {{ from: {from_expr}, to: {to_expr}, short: {short_expr}, exclusive: {} }},",
-            remap.exclusive
+            "        ::clic::__private::schema::RemapSpec {{ from: {from_expr}, to: {to_expr}, short: {short_expr}, exclusive: {}, hidden: {}, deprecated: {dep_expr} }},",
+            remap.exclusive, remap.hidden
         )
         .unwrap();
     }
@@ -1279,6 +1944,14 @@ fn emit_fields_const(
                     )
                     .unwrap();
                 }
+                if let Some(dep) = &field.attrs.deprecated {
+                    writeln!(
+                        out,
+                        "            if __f.deprecated.is_none() {{ __f.deprecated = ::core::option::Option::Some({}); }}",
+                        rust_str(dep)
+                    )
+                    .unwrap();
+                }
                 writeln!(out, "            __arr[__idx] = __f;").unwrap();
                 writeln!(out, "            __idx += 1;").unwrap();
                 writeln!(out, "            __j += 1;").unwrap();
@@ -1409,6 +2082,12 @@ fn emit_field_spec(
         .unwrap();
         writeln!(out, "{indent}    allow_cli: {},", field.attrs.allow_cli).unwrap();
         writeln!(out, "{indent}    hidden: {},", field.attrs.hidden).unwrap();
+        writeln!(
+            out,
+            "{indent}    deprecated: {},",
+            opt_str(field.attrs.deprecated.as_deref())
+        )
+        .unwrap();
         writeln!(out, "{indent}    no_negate: {},", field.attrs.no_negate).unwrap();
         writeln!(out, "{indent}    constraints: {constraints_expr},").unwrap();
         writeln!(out, "{indent}    conflicts_with: {conflicts_expr},").unwrap();
@@ -1549,6 +2228,42 @@ fn emit_enum_to_node_body(out: &mut CodeBuf, variants: &[VariantDef]) {
                     .unwrap();
                 });
             }
+            VariantKind::Tuple(elems) => {
+                out.with_span(v.span, |out| {
+                    let bindings: Vec<String> =
+                        (0..elems.len()).map(|i| format!("__e{i}")).collect();
+                    writeln!(
+                        out,
+                        "                Self::{v_ident}({}) => {{",
+                        bindings.join(", ")
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "                    let __origin = ::clic::tree::Origin::default_origin();"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "                    let mut __items = ::std::vec::Vec::with_capacity({});",
+                        elems.len()
+                    )
+                    .unwrap();
+                    for (ei, ety) in elems.iter().enumerate() {
+                        let ty_s = out.splice(ety);
+                        writeln!(
+                            out,
+                            "                    __items.push(::clic::tree::Entry::new(<{ty_s} as ::clic::Value>::to_node(__e{ei})?, ::std::rc::Rc::clone(&__origin), ::core::option::Option::None));"
+                        )
+                        .unwrap();
+                    }
+                    writeln!(
+                        out,
+                        "                    let mut __tbl = ::clic::tree::Table::new();\n                    __tbl.insert(::std::string::String::from({name_lit}), ::clic::tree::Entry::new(::clic::tree::Node::List(__items), __origin, ::core::option::Option::None));\n                    ::core::option::Option::Some(::clic::tree::Node::Table(__tbl))\n                }}"
+                    )
+                    .unwrap();
+                });
+            }
             VariantKind::Struct(fields) => {
                 if fields.is_empty() {
                     writeln!(
@@ -1608,7 +2323,7 @@ fn emit_field_validator_expr(
         "                    let __val = __ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| <{val_ty} as ::clic::Value>::read(__entry, __c)){unwrap};"
     )
     .unwrap();
-    if has_constraints || field.attrs.validate.is_some() {
+    if has_constraints || !field.attrs.validate.is_empty() {
         writeln!(
             out,
             "                    if let ::core::option::Option::Some(__v) = &__val {{"
@@ -1621,7 +2336,7 @@ fn emit_field_validator_expr(
             )
             .unwrap();
         }
-        if let Some(validate_path) = &field.attrs.validate {
+        for validate_path in &field.attrs.validate {
             out.with_span(validate_path[0].span(), |out| {
                 let vpath = out.splice(validate_path);
                 writeln!(
@@ -1646,6 +2361,23 @@ fn emit_field_validator_expr(
     .unwrap();
 }
 
+fn emit_container_validator_check(
+    out: &mut CodeBuf,
+    validate_path: &[TokenTree],
+    val_expr: &str,
+    container_expr: &str,
+    indent: &str,
+) {
+    out.with_span(validate_path[0].span(), |out| {
+        let vpath = out.splice(validate_path);
+        writeln!(
+            out,
+            "{indent}if let ::core::result::Result::Err(__msg) = ({vpath})({val_expr}) {{\n{indent}    let __text = ::std::string::ToString::to_string(&__msg);\n{indent}    match {container_expr} {{\n{indent}        ::core::option::Option::Some(__c_entry) => __ctx.error(__c_entry, ::clic::ErrorKind::Validation, __text),\n{indent}        ::core::option::Option::None => __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, __text).with_path(__ctx.path().to_vec())),\n{indent}    }}\n{indent}    __ok = false;\n{indent}}}"
+        )
+        .unwrap();
+    });
+}
+
 fn emit_read_fields_body(
     out: &mut CodeBuf,
     scope_tag: &str,
@@ -1653,10 +2385,31 @@ fn emit_read_fields_body(
     fields_const: &str,
     fields: &[FieldDef],
     include_subcommand: bool,
+    validators: &[Vec<TokenTree>],
 ) {
     if fields.is_empty() {
-        writeln!(out, "            let _ = (__table, __container, __ctx);").unwrap();
-        writeln!(out, "            ::core::option::Option::Some({ctor} {{}})").unwrap();
+        writeln!(out, "            let _ = __table;").unwrap();
+        if validators.is_empty() {
+            writeln!(out, "            let _ = (__container, __ctx);").unwrap();
+            writeln!(out, "            ::core::option::Option::Some({ctor} {{}})").unwrap();
+        } else {
+            writeln!(out, "            let __built = {ctor} {{}};").unwrap();
+            writeln!(out, "            let mut __ok = true;").unwrap();
+            for validate_path in validators {
+                emit_container_validator_check(
+                    out,
+                    validate_path,
+                    "&__built",
+                    "__container",
+                    "            ",
+                );
+            }
+            writeln!(
+                out,
+                "            if __ok {{ ::core::option::Option::Some(__built) }} else {{ ::core::option::Option::None }}"
+            )
+            .unwrap();
+        }
         return;
     }
 
@@ -1787,7 +2540,7 @@ fn emit_read_fields_body(
                 )
                 .unwrap();
             }
-            if let Some(validate_path) = &f.attrs.validate {
+            for validate_path in &f.attrs.validate {
                 out.with_span(validate_path[0].span(), |out| {
                     let vpath = out.splice(validate_path);
                     writeln!(
@@ -1898,11 +2651,25 @@ fn emit_read_fields_body(
         "            if !__ok {{ return ::core::option::Option::None; }}"
     )
     .unwrap();
-    writeln!(out, "            ::core::option::Option::Some({ctor} {{").unwrap();
+    writeln!(out, "            let __built = {ctor} {{").unwrap();
     for (i, f) in fields.iter().enumerate() {
         writeln!(out, "                {}: __f{i}?,", f.ident).unwrap();
     }
-    writeln!(out, "            }})").unwrap();
+    writeln!(out, "            }};").unwrap();
+    for validate_path in validators {
+        emit_container_validator_check(
+            out,
+            validate_path,
+            "&__built",
+            "__container",
+            "            ",
+        );
+    }
+    writeln!(
+        out,
+        "            if __ok {{ ::core::option::Option::Some(__built) }} else {{ ::core::option::Option::None }}"
+    )
+    .unwrap();
 }
 
 fn emit_default_validate(
@@ -1911,7 +2678,7 @@ fn emit_default_validate(
     has_constraints: bool,
     constraints_expr: &str,
 ) {
-    if !has_constraints && f.attrs.validate.is_none() {
+    if !has_constraints && f.attrs.validate.is_empty() {
         writeln!(out, "                    ::core::option::Option::Some(__v)").unwrap();
         return;
     }
@@ -1923,7 +2690,7 @@ fn emit_default_validate(
         )
         .unwrap();
     }
-    if let Some(validate_path) = &f.attrs.validate {
+    for validate_path in &f.attrs.validate {
         out.with_span(validate_path[0].span(), |out| {
             let vpath = out.splice(validate_path);
             writeln!(
@@ -2014,10 +2781,11 @@ fn emit_validate_fields_body(
     out: &mut CodeBuf,
     scope_tag: &str,
     fields: &[FieldDef],
+    validators: &[Vec<TokenTree>],
     use_self: bool,
     indent: &str,
 ) {
-    if fields.is_empty() {
+    if fields.is_empty() && validators.is_empty() {
         writeln!(out, "{indent}let _ = __ctx;").unwrap();
         return;
     }
@@ -2154,7 +2922,7 @@ fn emit_validate_fields_body(
                 )
                 .unwrap();
             }
-            if let Some(validate_path) = &f.attrs.validate {
+            for validate_path in &f.attrs.validate {
                 out.with_span(validate_path[0].span(), |out| {
                     let vpath = out.splice(validate_path);
                     writeln!(
@@ -2177,70 +2945,171 @@ fn emit_validate_fields_body(
             writeln!(out, "{indent}__ctx.pop();").unwrap();
         });
     }
+
+    for validate_path in validators {
+        out.with_span(validate_path[0].span(), |out| {
+            let vpath = out.splice(validate_path);
+            writeln!(
+                out,
+                "{indent}if let ::core::result::Result::Err(__msg) = ({vpath})(self) {{\n{indent}    __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__ctx.path().to_vec()));\n{indent}}}"
+            )
+            .unwrap();
+        });
+    }
 }
 
-fn emit_enum_validate_body(out: &mut CodeBuf, variants: &[VariantDef], use_config_key: bool) {
-    let has_payload = variants
+fn emit_enum_validate_body(
+    out: &mut CodeBuf,
+    variants: &[VariantDef],
+    enum_validators: &[Vec<TokenTree>],
+    use_config_key: bool,
+) {
+    let has_variant_work = variants
         .iter()
-        .any(|v| !matches!(v.kind, VariantKind::Unit));
-    if !has_payload {
+        .any(|v| !matches!(v.kind, VariantKind::Unit) || !v.validators.is_empty());
+    if !has_variant_work && enum_validators.is_empty() {
         writeln!(out, "            let _ = __ctx;").unwrap();
         return;
     }
-    let has_unit = variants.iter().any(|v| matches!(v.kind, VariantKind::Unit));
-    writeln!(out, "            match self {{").unwrap();
-    for (vi, v) in variants.iter().enumerate() {
-        let v_ident = &v.ident;
-        let seg = rust_str(if use_config_key {
-            &v.config_key
-        } else {
-            &v.cli_name
-        });
-        match &v.kind {
-            VariantKind::Unit => {}
-            VariantKind::Newtype(ty) => {
-                out.with_span(v.span, |out| {
-                    let ty_s = out.splice(ty);
-                    writeln!(
-                        out,
-                        "                Self::{v_ident}(__p) => {{\n                    __ctx.push({seg});\n                    <{ty_s} as ::clic::Value>::validate_into(__p, __ctx);\n                    __ctx.pop();\n                }}"
-                    )
-                    .unwrap();
-                });
-            }
-            VariantKind::Struct(fields) => {
-                if fields.is_empty() {
-                    writeln!(out, "                Self::{v_ident} {{}} => {{}}").unwrap();
-                } else {
-                    let bindings: Vec<String> = fields
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| format!("{}: __f{i}", f.ident))
-                        .collect();
-                    writeln!(
-                        out,
-                        "                Self::{v_ident} {{ {} }} => {{",
-                        bindings.join(", ")
-                    )
-                    .unwrap();
-                    writeln!(out, "                    __ctx.push({seg});").unwrap();
-                    emit_validate_fields_body(
-                        out,
-                        &format!("V{vi}"),
-                        fields,
-                        false,
-                        "                    ",
-                    );
-                    writeln!(out, "                    __ctx.pop();").unwrap();
-                    writeln!(out, "                }}").unwrap();
+    if has_variant_work {
+        let has_skipped_unit = variants
+            .iter()
+            .any(|v| matches!(v.kind, VariantKind::Unit) && v.validators.is_empty());
+        writeln!(out, "            match self {{").unwrap();
+        for (vi, v) in variants.iter().enumerate() {
+            let v_ident = &v.ident;
+            let seg = rust_str(if use_config_key {
+                &v.config_key
+            } else {
+                &v.cli_name
+            });
+            match &v.kind {
+                VariantKind::Unit => {
+                    if !v.validators.is_empty() {
+                        writeln!(out, "                Self::{v_ident} => {{").unwrap();
+                        if use_config_key {
+                            writeln!(out, "                    __ctx.push({seg});").unwrap();
+                        }
+                        for validate_path in &v.validators {
+                            out.with_span(validate_path[0].span(), |out| {
+                                let vpath = out.splice(validate_path);
+                                writeln!(
+                                    out,
+                                    "                    if let ::core::result::Result::Err(__msg) = ({vpath})(self) {{\n                        __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__ctx.path().to_vec()));\n                    }}"
+                                )
+                                .unwrap();
+                            });
+                        }
+                        if use_config_key {
+                            writeln!(out, "                    __ctx.pop();").unwrap();
+                        }
+                        writeln!(out, "                }}").unwrap();
+                    }
+                }
+                VariantKind::Newtype(ty) => {
+                    out.with_span(v.span, |out| {
+                        let ty_s = out.splice(ty);
+                        writeln!(out, "                Self::{v_ident}(__p) => {{").unwrap();
+                        writeln!(out, "                    __ctx.push({seg});").unwrap();
+                        writeln!(
+                            out,
+                            "                    <{ty_s} as ::clic::Value>::validate_into(__p, __ctx);"
+                        )
+                        .unwrap();
+                        for validate_path in &v.validators {
+                            out.with_span(validate_path[0].span(), |out| {
+                                let vpath = out.splice(validate_path);
+                                writeln!(
+                                    out,
+                                    "                    if let ::core::result::Result::Err(__msg) = ({vpath})(self) {{\n                        __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__ctx.path().to_vec()));\n                    }}"
+                                )
+                                .unwrap();
+                            });
+                        }
+                        writeln!(out, "                    __ctx.pop();").unwrap();
+                        writeln!(out, "                }}").unwrap();
+                    });
+                }
+                VariantKind::Tuple(elems) => {
+                    out.with_span(v.span, |out| {
+                        let bindings: Vec<String> =
+                            (0..elems.len()).map(|i| format!("__e{i}")).collect();
+                        writeln!(
+                            out,
+                            "                Self::{v_ident}({}) => {{",
+                            bindings.join(", ")
+                        )
+                        .unwrap();
+                        writeln!(out, "                    __ctx.push({seg});").unwrap();
+                        for (ei, ety) in elems.iter().enumerate() {
+                            let ty_s = out.splice(ety);
+                            writeln!(out, "                    __ctx.push(\"{ei}\");").unwrap();
+                            writeln!(
+                                out,
+                                "                    <{ty_s} as ::clic::Value>::validate_into(__e{ei}, __ctx);"
+                            )
+                            .unwrap();
+                            writeln!(out, "                    __ctx.pop();").unwrap();
+                        }
+                        for validate_path in &v.validators {
+                            out.with_span(validate_path[0].span(), |out| {
+                                let vpath = out.splice(validate_path);
+                                writeln!(
+                                    out,
+                                    "                    if let ::core::result::Result::Err(__msg) = ({vpath})(self) {{\n                        __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__ctx.path().to_vec()));\n                    }}"
+                                )
+                                .unwrap();
+                            });
+                        }
+                        writeln!(out, "                    __ctx.pop();").unwrap();
+                        writeln!(out, "                }}").unwrap();
+                    });
+                }
+                VariantKind::Struct(fields) => {
+                    if fields.is_empty() && v.validators.is_empty() {
+                        writeln!(out, "                Self::{v_ident} {{}} => {{}}").unwrap();
+                    } else {
+                        let bindings: Vec<String> = fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| format!("{}: __f{i}", f.ident))
+                            .collect();
+                        writeln!(
+                            out,
+                            "                Self::{v_ident} {{ {} }} => {{",
+                            bindings.join(", ")
+                        )
+                        .unwrap();
+                        writeln!(out, "                    __ctx.push({seg});").unwrap();
+                        emit_validate_fields_body(
+                            out,
+                            &format!("V{vi}"),
+                            fields,
+                            &v.validators,
+                            false,
+                            "                    ",
+                        );
+                        writeln!(out, "                    __ctx.pop();").unwrap();
+                        writeln!(out, "                }}").unwrap();
+                    }
                 }
             }
         }
+        if has_skipped_unit {
+            writeln!(out, "                _ => {{}}").unwrap();
+        }
+        writeln!(out, "            }}").unwrap();
     }
-    if has_unit {
-        writeln!(out, "                _ => {{}}").unwrap();
+    for validate_path in enum_validators {
+        out.with_span(validate_path[0].span(), |out| {
+            let vpath = out.splice(validate_path);
+            writeln!(
+                out,
+                "            if let ::core::result::Result::Err(__msg) = ({vpath})(self) {{\n                __ctx.push_issue(::clic::Issue::new(::clic::ErrorKind::Validation, ::std::string::ToString::to_string(&__msg)).with_path(__ctx.path().to_vec()));\n            }}"
+            )
+            .unwrap();
+        });
     }
-    writeln!(out, "            }}").unwrap();
 }
 
 fn emit_meta_config_expr(meta: &MetaAttrs, root_interactive: bool) -> String {
@@ -2363,10 +3232,11 @@ fn validate_fields(
                 || !matches!(f.attrs.default, DefaultAttr::None)
                 || f.attrs.has_any_source_modifier()
                 || f.attrs.leaf_parser.is_some()
+                || f.attrs.deprecated.is_some()
             {
                 return Err(DeriveError::new(
                     f.span,
-                    "`#[clic(subcommand)]` cannot be combined with flag, positional, flatten, default, parser, or source attributes (place `no_cli`/`no_config`/`no_env` on the command or subcommand variants instead)",
+                    "`#[clic(subcommand)]` cannot be combined with flag, positional, flatten, default, parser, deprecated, or source attributes (place `no_cli`/`no_config`/`no_env`/`deprecated` on the command or subcommand variants instead)",
                 ));
             }
             continue;
@@ -2379,7 +3249,7 @@ fn validate_fields(
                 || f.attrs.min.is_some()
                 || f.attrs.max.is_some()
                 || f.attrs.non_empty
-                || f.attrs.validate.is_some()
+                || !f.attrs.validate.is_empty()
                 || f.attrs.leaf_parser.is_some()
                 || matches!(f.attrs.env, FieldEnvAttr::Custom(_))
             {

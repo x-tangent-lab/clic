@@ -77,7 +77,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::error::{Error, ErrorKind, Issue, suggest};
+use crate::error::{
+    Error, ErrorKind, Issue, Warning, WarningKind, format_deprecated_message, suggest,
+};
 use crate::format::parse_inline_value;
 use crate::remap::{
     ExpandedSeg, RemapMatch, TargetCursor, expand_scope_remaps, find_exclusive_remap_hint,
@@ -136,6 +138,9 @@ pub struct CliParse {
     pub meta: Option<MetaAction>,
     /// Ordered mutations to apply onto the merged tree.
     pub ops: Vec<CliOp>,
+    /// Non-fatal warnings emitted while scanning CLI arguments (such as
+    /// deprecated remap aliases).
+    pub warnings: Vec<Warning>,
 }
 
 /// Parses `args` (without `argv[0]`) against `spec`.
@@ -148,6 +153,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
         interactive: None,
         meta: None,
         ops: Vec::new(),
+        warnings: Vec::new(),
     };
 
     match parse_args_inner(spec, args, cwd, &mut out) {
@@ -372,7 +378,8 @@ fn parse_args_inner(
                     None => next_str_arg(args, &mut idx, long_flag)?,
                 };
                 let origin = Origin::cli(format!("--{flag_part} {raw_path}"), cwd.to_path_buf());
-                let path = resolve_unset_path(spec, &active_subs, &raw_path, &origin)?;
+                let path =
+                    resolve_unset_path(spec, &active_subs, &raw_path, &origin, &mut out.warnings)?;
                 out.ops.push(CliOp::Unset { path, origin });
                 continue;
             }
@@ -484,6 +491,12 @@ fn parse_args_inner(
                                 ));
                             }
                             let origin = Origin::cli(long_flag, cwd.to_path_buf());
+                            push_deprecated_remap_warning(
+                                &mut out.warnings,
+                                long_flag,
+                                &matched.canonical_prefix,
+                                matched.deprecated,
+                            );
                             out.ops.push(CliOp::Set {
                                 path: matched.canonical_prefix,
                                 entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
@@ -657,9 +670,16 @@ fn parse_args_inner(
                     return Err(usage_err(&short_flag, format!("unknown option `-{ch}`")));
                 }
                 if let Some(matched) = match_cli_remap_short(spec, &active_subs, ch) {
+                    let short_flag = format!("-{ch}");
                     let countable = matched.leaf_field.is_some_and(|f| f.countable);
                     if countable {
-                        let origin = Origin::cli(format!("-{ch}"), cwd.to_path_buf());
+                        push_deprecated_remap_warning(
+                            &mut out.warnings,
+                            &short_flag,
+                            &matched.canonical_prefix,
+                            matched.deprecated,
+                        );
+                        let origin = Origin::cli(&short_flag, cwd.to_path_buf());
                         out.ops.push(CliOp::Count {
                             path: matched.canonical_prefix,
                             origin,
@@ -667,7 +687,13 @@ fn parse_args_inner(
                         continue;
                     }
                     if matched.cursor.is_bool() {
-                        let origin = Origin::cli(format!("-{ch}"), cwd.to_path_buf());
+                        push_deprecated_remap_warning(
+                            &mut out.warnings,
+                            &short_flag,
+                            &matched.canonical_prefix,
+                            matched.deprecated,
+                        );
+                        let origin = Origin::cli(&short_flag, cwd.to_path_buf());
                         out.ops.push(CliOp::Set {
                             path: matched.canonical_prefix,
                             entry: Entry::new(Node::Scalar(Scalar::Bool(true)), origin, None),
@@ -675,7 +701,6 @@ fn parse_args_inner(
                         continue;
                     }
                     let inline = rest_inline(rest_bytes);
-                    let short_flag = format!("-{ch}");
                     let mut cur = CliCursor {
                         spec,
                         args,
@@ -766,12 +791,19 @@ fn parse_args_inner(
 
             if let Some((segments, safe_flag, raw_disp, val)) = bare_parsed {
                 if let Some(matched) = match_cli_remap(spec, &active_subs, &segments) {
+                    let deprecated = matched.deprecated;
                     let Some(resolved) = resolve_remap_match(matched, true) else {
                         return Err(usage_err(
                             &safe_flag,
                             format!("option `{safe_flag}` is not enabled on the CLI"),
                         ));
                     };
+                    push_deprecated_remap_warning(
+                        &mut out.warnings,
+                        &safe_flag,
+                        &resolved.path,
+                        deprecated,
+                    );
                     let mut cur = CliCursor {
                         spec,
                         args,
@@ -1061,8 +1093,9 @@ fn handle_dotted_long_flag(
     raw_flag: &str,
     inline_val: Option<InlineVal<'_>>,
 ) -> Result<(), Error> {
-    let mut fallback: Option<(ResolvedPath<'_>, bool)> = None;
+    let mut fallback: Option<(ResolvedPath<'_>, bool, Option<&'static str>)> = None;
     if let Some(matched) = match_cli_remap(cur.spec, active_subs, segments) {
+        let deprecated = matched.deprecated;
         let Some(resolved) = resolve_remap_match(matched, true) else {
             return Err(usage_err(
                 safe_flag,
@@ -1070,9 +1103,15 @@ fn handle_dotted_long_flag(
             ));
         };
         if resolved.type_spec.is_some() {
+            push_deprecated_remap_warning(
+                &mut cur.out.warnings,
+                safe_flag,
+                &resolved.path,
+                deprecated,
+            );
             return emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, true);
         }
-        fallback = Some((resolved, true));
+        fallback = Some((resolved, true, deprecated));
     } else if let Some(resolved) = resolve_schema_path(cur.spec, active_subs, segments, true) {
         if let Some(hint) = find_exclusive_remap_hint(cur.spec, &resolved.path) {
             return Err(usage_err(
@@ -1083,7 +1122,7 @@ fn handle_dotted_long_flag(
         if resolved.type_spec.is_some() {
             return emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, false);
         }
-        fallback = Some((resolved, false));
+        fallback = Some((resolved, false, None));
     }
 
     // Dotted boolean negation: `--no-nested.tls` / `--no-routes.web.tls` or
@@ -1092,6 +1131,7 @@ fn handle_dotted_long_flag(
         Some(DottedNegation::Allowed {
             resolved,
             via_remap,
+            remap_deprecated,
         }) => {
             if !via_remap && let Some(hint) = find_exclusive_remap_hint(cur.spec, &resolved.path) {
                 return Err(usage_err(
@@ -1105,6 +1145,12 @@ fn handle_dotted_long_flag(
                     format!("negated flag `{safe_flag}` does not take a value"),
                 ));
             }
+            push_deprecated_remap_warning(
+                &mut cur.out.warnings,
+                safe_flag,
+                &resolved.path,
+                remap_deprecated,
+            );
             let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
             cur.out.ops.push(CliOp::Set {
                 path: resolved.path,
@@ -1121,7 +1167,8 @@ fn handle_dotted_long_flag(
         None => {}
     }
 
-    if let Some((resolved, via_remap)) = fallback {
+    if let Some((resolved, via_remap, deprecated)) = fallback {
+        push_deprecated_remap_warning(&mut cur.out.warnings, safe_flag, &resolved.path, deprecated);
         return emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, via_remap);
     }
 
@@ -1173,6 +1220,7 @@ enum DottedNegation<'a> {
     Allowed {
         resolved: ResolvedPath<'a>,
         via_remap: bool,
+        remap_deprecated: Option<&'static str>,
     },
     Disabled,
 }
@@ -1211,18 +1259,21 @@ fn try_negatable_dotted<'a>(
     active_subs: &[&'a SubcommandSpec],
     cand: &[String],
 ) -> Option<DottedNegation<'a>> {
-    if let Some(matched) = match_cli_remap(spec, active_subs, cand)
-        && let Some(resolved) = resolve_remap_match(matched, true)
-        && resolved.type_spec.is_some_and(TypeSpec::is_bool)
-    {
-        return Some(if resolved.leaf_field.is_none_or(|f| !f.no_negate) {
-            DottedNegation::Allowed {
-                resolved,
-                via_remap: true,
-            }
-        } else {
-            DottedNegation::Disabled
-        });
+    if let Some(matched) = match_cli_remap(spec, active_subs, cand) {
+        let remap_deprecated = matched.deprecated;
+        if let Some(resolved) = resolve_remap_match(matched, true)
+            && resolved.type_spec.is_some_and(TypeSpec::is_bool)
+        {
+            return Some(if resolved.leaf_field.is_none_or(|f| !f.no_negate) {
+                DottedNegation::Allowed {
+                    resolved,
+                    via_remap: true,
+                    remap_deprecated,
+                }
+            } else {
+                DottedNegation::Disabled
+            });
+        }
     }
     if let Some(resolved) = resolve_schema_path(spec, active_subs, cand, true)
         && resolved.type_spec.is_some_and(TypeSpec::is_bool)
@@ -1231,6 +1282,7 @@ fn try_negatable_dotted<'a>(
             DottedNegation::Allowed {
                 resolved,
                 via_remap: false,
+                remap_deprecated: None,
             }
         } else {
             DottedNegation::Disabled
@@ -1277,11 +1329,18 @@ fn handle_remap_flag(
     raw_flag: &str,
     inline_val: Option<InlineVal<'_>>,
 ) -> Result<(), Error> {
+    let deprecated = matched.deprecated;
     if matched.extra_tail.is_empty() {
         if let Some(field) = matched.leaf_field
             && matched.cursor.type_spec() == Some(&field.type_spec)
         {
             if field.countable && inline_val.is_none() {
+                push_deprecated_remap_warning(
+                    &mut cur.out.warnings,
+                    safe_flag,
+                    &matched.canonical_prefix,
+                    deprecated,
+                );
                 let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
                 cur.out.ops.push(CliOp::Count {
                     path: matched.canonical_prefix,
@@ -1290,6 +1349,12 @@ fn handle_remap_flag(
                 return Ok(());
             }
             if field.type_spec.is_bool() && inline_val.is_none() {
+                push_deprecated_remap_warning(
+                    &mut cur.out.warnings,
+                    safe_flag,
+                    &matched.canonical_prefix,
+                    deprecated,
+                );
                 let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
                 cur.out.ops.push(CliOp::Set {
                     path: matched.canonical_prefix,
@@ -1298,6 +1363,12 @@ fn handle_remap_flag(
                 return Ok(());
             }
         } else if matched.cursor.is_bool() && inline_val.is_none() {
+            push_deprecated_remap_warning(
+                &mut cur.out.warnings,
+                safe_flag,
+                &matched.canonical_prefix,
+                deprecated,
+            );
             let origin = Origin::cli(safe_flag, cur.cwd.to_path_buf());
             cur.out.ops.push(CliOp::Set {
                 path: matched.canonical_prefix,
@@ -1312,6 +1383,7 @@ fn handle_remap_flag(
             format!("option `{safe_flag}` is not enabled on the CLI"),
         ));
     };
+    push_deprecated_remap_warning(&mut cur.out.warnings, safe_flag, &resolved.path, deprecated);
     let target = CliValueTarget {
         path: resolved.path,
         type_spec: resolved.type_spec,
@@ -1319,6 +1391,26 @@ fn handle_remap_flag(
         via_remap: true,
     };
     push_typed_cli_value(cur, target, safe_flag, raw_flag, inline_val)
+}
+
+fn push_deprecated_remap_warning(
+    warnings: &mut Vec<Warning>,
+    safe_flag: &str,
+    path: &[String],
+    deprecated: Option<&'static str>,
+) {
+    let Some(note) = deprecated else {
+        return;
+    };
+    let warning = Warning::typed(
+        WarningKind::Deprecated,
+        format_deprecated_message(&format!("option `{safe_flag}`"), note),
+    )
+    .with_origin(format!("`{safe_flag}`"))
+    .with_path(path.to_vec());
+    if !warnings.contains(&warning) {
+        warnings.push(warning);
+    }
 }
 
 fn push_typed_cli_value(
@@ -1835,6 +1927,7 @@ fn resolve_unset_path(
     active_subs: &[&SubcommandSpec],
     raw_path: &str,
     origin: &Rc<Origin>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Vec<String>, Error> {
     let Some((segments, trailing)) = parse_key_path(raw_path) else {
         return Err(Error::from_issue(
@@ -1848,10 +1941,12 @@ fn resolve_unset_path(
                 .with_origin(origin.name().to_owned()),
         ));
     }
-    if let Some(matched) = match_cli_remap(spec, active_subs, &segments)
-        && let Some(resolved) = resolve_remap_match(matched, false)
-    {
-        return Ok(resolved.path);
+    if let Some(matched) = match_cli_remap(spec, active_subs, &segments) {
+        let deprecated = matched.deprecated;
+        if let Some(resolved) = resolve_remap_match(matched, false) {
+            push_deprecated_remap_warning(warnings, raw_path, &resolved.path, deprecated);
+            return Ok(resolved.path);
+        }
     }
     Ok(resolve_schema_path(spec, active_subs, &segments, false)
         .map_or(segments, |resolved| resolved.path))
@@ -2123,7 +2218,10 @@ fn collect_remap_root_candidates(
         return;
     }
     for exp in expand_scope_remaps(scope_name, fields, subcommands, remaps, None) {
-        if exp.is_secret && !exp.allow_cli {
+        if exp.hidden || (exp.is_secret && !exp.allow_cli) {
+            continue;
+        }
+        if exp.leaf_field.is_some_and(|f| f.hidden) {
             continue;
         }
         if let Some(ExpandedSeg::Literal(root)) = exp.alias.first().copied() {

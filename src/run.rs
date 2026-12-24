@@ -79,16 +79,18 @@ use std::process;
 
 use crate::cli::{MetaAction, apply_cli_ops, check_inactive_subcommand_cli_entries, parse_args};
 use crate::env::parse_env;
-use crate::error::{Error, ErrorKind, Issue, exit};
+use crate::error::{
+    Error, ErrorKind, Issue, Warning, WarningKind, exit, format_deprecated_message,
+};
 use crate::format::{ConfigFormat, FormatRegistry, discover_files_in};
 use crate::prompt::{NoPrompt, PromptRun, Prompter, prompt_missing_with_hook};
 use crate::render::{
     render_completions, render_help, render_print_config, render_print_default_config,
     render_usage_hint, render_version,
 };
-use crate::schema::CommandSpec;
+use crate::schema::{CommandSpec, FieldSpec, SubcommandSpec, TypeSpec};
 use crate::tree::{
-    Entry, Node, SourceKind, Table, lay, mark_secret_lines, validate_no_table_in_list,
+    Entry, Node, Scalar, SourceKind, Table, lay, mark_secret_lines, validate_no_table_in_list,
 };
 use crate::value::{ReadCtx, Value};
 use crate::{Outcome, Parsed};
@@ -448,6 +450,7 @@ where
     }
 
     let mut env_warnings = env_parsed.warnings;
+    let cli_warnings = cli.warnings;
 
     // Layer files, environment, and CLI operations into one tree.
     let mut tree = Table::new();
@@ -526,11 +529,217 @@ where
         });
     }
 
+    let mut warnings = env_warnings;
+    warnings.extend(cli_warnings);
+    collect_deprecation_warnings(spec, &active_subcommands, &tree, &mut warnings);
+
     Ok(Outcome::Run(Parsed {
         value,
         files: loaded_files,
-        warnings: env_warnings,
+        warnings,
     }))
+}
+
+fn collect_deprecation_warnings(
+    spec: &CommandSpec,
+    active_subcommands: &[String],
+    tree: &Table,
+    warnings: &mut Vec<Warning>,
+) {
+    let mut path = Vec::new();
+    walk_scope_deprecations(
+        spec.fields,
+        spec.subcommands,
+        active_subcommands,
+        tree,
+        &mut path,
+        false,
+        spec.redacted,
+        warnings,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_scope_deprecations(
+    fields: &[FieldSpec],
+    subcommands: &[SubcommandSpec],
+    active_subcommands: &[String],
+    table: &Table,
+    path: &mut Vec<String>,
+    in_secret: bool,
+    redacted: &'static str,
+    warnings: &mut Vec<Warning>,
+) {
+    for field in fields {
+        let Some(entry) = table.get(field.name) else {
+            continue;
+        };
+        if entry.from.kind() == SourceKind::Default {
+            continue;
+        }
+        let field_secret = in_secret || field.secret || field.type_spec.is_secret();
+        path.push(field.name.to_owned());
+        if let Some(note) = field.deprecated {
+            warnings.push(entry.warning_maybe_secret(
+                WarningKind::Deprecated,
+                path.clone(),
+                format_deprecated_message(&format!("field `{}`", field.name), note),
+                field_secret,
+            ));
+        }
+        walk_type_deprecations(
+            entry,
+            &field.type_spec,
+            path,
+            field_secret,
+            redacted,
+            warnings,
+        );
+        path.pop();
+    }
+
+    if let Some((head, tail)) = active_subcommands.split_first()
+        && let Some(sub) = subcommands.iter().find(|s| s.config_key == head)
+    {
+        path.push(sub.config_key.to_owned());
+        if let Some(note) = sub.deprecated {
+            warnings.push(
+                Warning::typed(
+                    WarningKind::Deprecated,
+                    format_deprecated_message(&format!("subcommand `{}`", sub.name), note),
+                )
+                .with_path(path.clone()),
+            );
+        }
+        let empty = Table::new();
+        let sub_table = match table.get(head) {
+            Some(Entry {
+                node: Node::Table(t),
+                ..
+            }) => t,
+            _ => &empty,
+        };
+        walk_scope_deprecations(
+            sub.fields,
+            sub.subcommands,
+            tail,
+            sub_table,
+            path,
+            in_secret,
+            redacted,
+            warnings,
+        );
+        path.pop();
+    }
+}
+
+fn walk_type_deprecations(
+    entry: &Entry,
+    ty: &TypeSpec,
+    path: &mut Vec<String>,
+    in_secret: bool,
+    redacted: &'static str,
+    warnings: &mut Vec<Warning>,
+) {
+    match ty {
+        TypeSpec::Optional(inner) => {
+            if !matches!(entry.node, Node::Scalar(Scalar::Null)) {
+                walk_type_deprecations(entry, inner, path, in_secret, redacted, warnings);
+            }
+        }
+        TypeSpec::Secret(inner) => {
+            walk_type_deprecations(entry, inner, path, true, redacted, warnings);
+        }
+        TypeSpec::Struct(fields) => {
+            if let Node::Table(map) = &entry.node {
+                walk_scope_deprecations(fields, &[], &[], map, path, in_secret, redacted, warnings);
+            }
+        }
+        TypeSpec::Map(val_ty) => {
+            if let Node::Table(map) = &entry.node {
+                for (key, item) in map {
+                    let seg = if in_secret {
+                        redacted.to_owned()
+                    } else {
+                        key.clone()
+                    };
+                    path.push(seg);
+                    walk_type_deprecations(item, val_ty, path, in_secret, redacted, warnings);
+                    path.pop();
+                }
+            }
+        }
+        TypeSpec::List(elem_ty) => {
+            if let Node::List(items) = &entry.node {
+                for (idx, item) in items.iter().enumerate() {
+                    path.push(idx.to_string());
+                    walk_type_deprecations(item, elem_ty, path, in_secret, redacted, warnings);
+                    path.pop();
+                }
+            }
+        }
+        TypeSpec::Tuple(elems) => {
+            if let Node::List(items) = &entry.node {
+                for (idx, (item, elem_ty)) in items.iter().zip(elems.iter()).enumerate() {
+                    path.push(idx.to_string());
+                    walk_type_deprecations(item, elem_ty, path, in_secret, redacted, warnings);
+                    path.pop();
+                }
+            }
+        }
+        TypeSpec::Enum(variants) => match &entry.node {
+            Node::Scalar(Scalar::String(s)) | Node::Typed { value: s, .. } => {
+                let lower = s.to_ascii_lowercase();
+                if let Some(variant) = variants.iter().find(|v| {
+                    v.payload.is_none()
+                        && (v.name.eq_ignore_ascii_case(s)
+                            || crate::remap::cli_seg_eq(v.name, &lower))
+                }) && let Some(note) = variant.deprecated
+                {
+                    warnings.push(entry.warning_maybe_secret(
+                        WarningKind::Deprecated,
+                        path.clone(),
+                        format_deprecated_message(&format!("variant `{}`", variant.name), note),
+                        in_secret,
+                    ));
+                }
+            }
+            Node::Table(map) => {
+                for (key, payload_entry) in map {
+                    let lower = key.to_ascii_lowercase();
+                    let Some(variant) = variants.iter().find(|v| {
+                        v.name == key
+                            || v.name.eq_ignore_ascii_case(key)
+                            || crate::remap::cli_seg_eq(v.name, &lower)
+                    }) else {
+                        continue;
+                    };
+                    if let Some(note) = variant.deprecated {
+                        warnings.push(payload_entry.warning_maybe_secret(
+                            WarningKind::Deprecated,
+                            path.clone(),
+                            format_deprecated_message(&format!("variant `{}`", variant.name), note),
+                            in_secret,
+                        ));
+                    }
+                    if let Some(payload_ty) = variant.payload {
+                        path.push(variant.name.to_owned());
+                        walk_type_deprecations(
+                            payload_entry,
+                            payload_ty,
+                            path,
+                            in_secret,
+                            redacted,
+                            warnings,
+                        );
+                        path.pop();
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
 }
 
 fn merge_env_below_cli(dst: &mut Table, src: Table) {

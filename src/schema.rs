@@ -355,6 +355,12 @@ pub struct RemapSpec {
     /// When `true`, the original canonical CLI path matched by `from` is rejected
     /// on the CLI in favor of `to`.
     pub exclusive: bool,
+    /// When `true`, this remap is accepted on the CLI but omitted from `--help`,
+    /// shell completions, and typo suggestions.
+    pub hidden: bool,
+    /// Optional deprecation notice (`Some("")` for a bare deprecation without
+    /// a custom replacement note).
+    pub deprecated: Option<&'static str>,
 }
 
 impl RemapSpec {
@@ -366,6 +372,8 @@ impl RemapSpec {
         to: &[],
         short: None,
         exclusive: false,
+        hidden: false,
+        deprecated: None,
     };
 }
 
@@ -713,6 +721,7 @@ pub struct SubcommandSpec {
     /// Snake_case section name used in config files and env vars (such as `"db_migrate"`).
     pub config_key: &'static str,
     pub about: &'static str,
+    pub deprecated: Option<&'static str>,
     pub no_cli: bool,
     pub no_config: bool,
     pub no_env: bool,
@@ -873,6 +882,7 @@ pub struct VariantSpec {
     pub name: &'static str,
     pub doc: &'static str,
     pub payload: Option<&'static TypeSpec>,
+    pub deprecated: Option<&'static str>,
 }
 
 /// Structural shape of a field's type for help, template, completion, and
@@ -1057,6 +1067,9 @@ pub struct FieldSpec {
     pub secret: bool,
     pub allow_cli: bool,
     pub hidden: bool,
+    /// Optional deprecation notice (`Some("")` for a bare deprecation without
+    /// a custom replacement note).
+    pub deprecated: Option<&'static str>,
     /// Disables automatic `--no-<flag>` boolean negation for this field.
     pub no_negate: bool,
     pub constraints: &'static [Constraint],
@@ -1104,6 +1117,7 @@ impl PartialEq for FieldSpec {
             && self.secret == other.secret
             && self.allow_cli == other.allow_cli
             && self.hidden == other.hidden
+            && self.deprecated == other.deprecated
             && self.no_negate == other.no_negate
             && self.constraints == other.constraints
             && self.conflicts_with == other.conflicts_with
@@ -1140,6 +1154,7 @@ impl FieldSpec {
         secret: false,
         allow_cli: false,
         hidden: false,
+        deprecated: None,
         no_negate: false,
         constraints: &[],
         conflicts_with: &[],

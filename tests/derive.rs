@@ -2366,12 +2366,35 @@ fn main() {}
             "bad_tuple_struct",
             r#"use clic::Clic;
 #[derive(Clic)]
-struct App(u16);
+struct App(u16, String);
 fn main() {}
 "#,
             2,
             3,
-            "requires a struct with named fields",
+            "newtype pattern",
+        ),
+        (
+            "bad_newtype_root_attr",
+            r#"use clic::Clic;
+#[derive(Clic)]
+#[clic(name = "bad")]
+struct App(u16);
+fn main() {}
+"#,
+            2,
+            4,
+            "container-level",
+        ),
+        (
+            "bad_newtype_field_attr",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App(#[clic(short = 'p')] u16);
+fn main() {}
+"#,
+            2,
+            3,
+            "newtype inner field",
         ),
         (
             "bad_unknown_container_attr",
@@ -3231,4 +3254,469 @@ fn derive_custom_leaf_parsers_and_std_types() {
         panic!("expected Run");
     };
     assert_eq!(prompted.value.timeout, Duration::from_secs(15));
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
+    use clic::{ParseOptions, WarningKind};
+    use std::collections::BTreeMap;
+
+    fn check_even_port(p: &Port) -> Result<(), &'static str> {
+        if !p.0.is_multiple_of(2) {
+            Err("port must be even")
+        } else {
+            Ok(())
+        }
+    }
+
+    fn parse_upper_tag(raw: &str) -> Result<String, &'static str> {
+        if raw.is_empty() {
+            Err("tag cannot be empty")
+        } else {
+            Ok(raw.to_ascii_uppercase())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(validate = check_even_port)]
+    struct Port(#[clic(min = 1, max = 65535)] u16);
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct UpperTag(#[clic(parse = parse_upper_tag)] String);
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct SecretPin(Secret<u16>);
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct InnerScope {
+        #[clic(default = "inner-ok")]
+        label: String,
+    }
+
+    // Newtype wrapping a non-`CheckConstraints` derived struct compiles cleanly
+    // and forwards scope metadata for nested & subcommand usage.
+    #[derive(Debug, PartialEq, Clic)]
+    struct WrappedScope(InnerScope);
+
+    fn check_range(r: &Range) -> Result<(), &'static str> {
+        if r.lo > r.hi {
+            Err("lo must be <= hi")
+        } else {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(validate = check_range)]
+    struct Range {
+        #[clic(default = 1)]
+        lo: u16,
+        #[clic(default = 10)]
+        hi: u16,
+    }
+
+    fn check_flat_bounds(b: &FlatBounds) -> Result<(), &'static str> {
+        if b.min_workers > b.max_workers {
+            Err("min_workers must be <= max_workers")
+        } else {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(validate = check_flat_bounds)]
+    struct FlatBounds {
+        #[clic(default = 1)]
+        min_workers: u16,
+        #[clic(default = 4)]
+        max_workers: u16,
+    }
+
+    fn check_schedule_enum(s: &Schedule) -> Result<(), &'static str> {
+        if let Schedule::Every(0, _) = s {
+            Err("interval count must be positive")
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_every_unit(s: &Schedule) -> Result<(), &'static str> {
+        if let Schedule::Every(_, unit) = s
+            && !matches!(unit.as_str(), "s" | "m" | "h")
+        {
+            return Err("interval unit must be s, m, or h");
+        }
+        Ok(())
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(validate = check_schedule_enum)]
+    enum Schedule {
+        Never,
+        #[clic(validate = check_every_unit)]
+        Every(u64, String),
+        Window(u16, u16, bool),
+        #[clic(deprecated = "use `every` instead")]
+        Legacy(u32, String),
+    }
+
+    fn check_cmd_enum(c: &Cmd) -> Result<(), &'static str> {
+        if let Cmd::Span { start, end } = c
+            && *start == 0
+            && *end == 0
+        {
+            return Err("span cannot be 0..0");
+        }
+        Ok(())
+    }
+
+    fn check_range_cmd(c: &Cmd) -> Result<(), &'static str> {
+        if let Cmd::Span { start, end } = c
+            && start > end
+        {
+            return Err("start must be <= end");
+        }
+        Ok(())
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(validate = check_cmd_enum)]
+    enum Cmd {
+        #[clic(deprecated = "use `span` instead")]
+        OldServe,
+        #[clic(validate = check_range_cmd)]
+        Span {
+            #[clic(default = 1)]
+            start: u16,
+            #[clic(default = 5)]
+            end: u16,
+        },
+        Wrapped(WrappedScope),
+    }
+
+    fn check_app_one(a: &App) -> Result<(), &'static str> {
+        if a.port.0 == 65000 && a.tls {
+            Err("port 65000 cannot use tls")
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_app_two(a: &App) -> Result<(), &'static str> {
+        if a.port.0 == 65000 && a.range.hi > 100 {
+            Err("port 65000 requires range.hi <= 100")
+        } else {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(
+        name = "pr22",
+        validate = check_app_one,
+        validate = check_app_two,
+        remap("port" => "legacy-port", short = 'L', hidden, deprecated = "use --port"),
+        remap("tls" => "old-tls", deprecated = "use --tls"),
+    )]
+    struct App {
+        #[clic(min = 1024, default = Port(8080))]
+        port: Port,
+        #[clic(default = false)]
+        tls: bool,
+        tag: Option<UpperTag>,
+        pin: Option<SecretPin>,
+        #[clic(default)]
+        ports: Vec<Port>,
+        #[clic(default)]
+        named_ports: BTreeMap<String, Port>,
+        range: Range,
+        #[clic(flatten)]
+        bounds: FlatBounds,
+        inner_scope: WrappedScope,
+        #[clic(default = Schedule::Every(30, "s".into()))]
+        schedule: Schedule,
+        #[clic(deprecated = "use `port` instead")]
+        old_host: Option<String>,
+        #[clic(deprecated)]
+        old_secret: Option<Secret<String>>,
+        #[clic(subcommand)]
+        cmd: Option<Cmd>,
+    }
+
+    // 1. Clean baseline with defaults emits ZERO warnings (omitted deprecated fields stay silent).
+    let Outcome::Run(base) =
+        App::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(base.value.port, Port(8080));
+    assert_eq!(base.value.schedule, Schedule::Every(30, "s".into()));
+    assert_eq!(base.value.inner_scope.0.label, "inner-ok");
+    assert!(base.warnings.is_empty(), "{:?}", base.warnings);
+
+    // 2. Newtypes (with outer `min`, inner `parse`, `SecretPin`, `Vec<Port>`, `BTreeMap<_, Port>`),
+    //    multi-field tuple variants (inline TOML & JSON), and wrapped subcommand newtype all work.
+    let Outcome::Run(parsed) = App::parse_from(
+        [
+            "--port=8444",
+            "--tag=alpha",
+            "--ports=2000",
+            "--ports=2002",
+            "--named-ports.web=4000",
+            "--schedule={ window = [8, 17, true] }",
+            "wrapped",
+            "--label=sub-ok",
+        ],
+        [("PR22_PIN", "1234")],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(parsed.value.port, Port(8444));
+    assert_eq!(parsed.value.tag, Some(UpperTag("ALPHA".into())));
+    assert_eq!(*parsed.value.pin.as_ref().unwrap().0.expose(), 1234);
+    assert_eq!(parsed.value.ports, [Port(2000), Port(2002)]);
+    assert_eq!(parsed.value.named_ports["web"], Port(4000));
+    assert_eq!(parsed.value.schedule, Schedule::Window(8, 17, true));
+    assert_eq!(
+        parsed.value.cmd,
+        Some(Cmd::Wrapped(WrappedScope(InnerScope {
+            label: "sub-ok".into()
+        })))
+    );
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+
+    // `SecretPin` still refuses CLI arguments by default.
+    let sec_cli_err = App::parse_from(["--pin=1234"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(sec_cli_err.kind(), ErrorKind::Operation);
+
+    // 3. Newtype inner bounds, outer bounds, container validator, and tuple variant multi-error collection.
+    let multi_err = App::parse_from(
+        [
+            "--port=801",
+            "--range.lo=20",
+            "--range.hi=5",
+            "--min-workers=8",
+            "--max-workers=2",
+            "--schedule={ every = [\"bad\", 42] }",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    let multi_msg = multi_err.to_string();
+    assert!(multi_msg.contains("port must be even"), "{multi_msg}");
+    assert!(multi_msg.contains("lo must be <= hi"), "{multi_msg}");
+    assert!(
+        multi_msg.contains("min_workers must be <= max_workers"),
+        "{multi_msg}"
+    );
+    assert!(multi_msg.contains("`schedule.every.0`"), "{multi_msg}");
+    assert!(multi_msg.contains("`schedule.every.1`"), "{multi_msg}");
+
+    // Outer `min = 1024` on `Port` delegates through `CheckConstraints` to `u16`.
+    let outer_min_err = App::parse_from(["--port=800"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(outer_min_err.kind(), ErrorKind::Validation);
+    assert!(
+        outer_min_err.to_string().contains("at least 1024"),
+        "{outer_min_err}"
+    );
+
+    // Repeatable container validators on root collect ALL failing validators together.
+    let two_root_err = App::parse_from(
+        ["--port=65000", "--tls", "--range.hi=200"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    let two_msg = two_root_err.to_string();
+    assert!(two_msg.contains("cannot use tls"), "{two_msg}");
+    assert!(two_msg.contains("range.hi <= 100"), "{two_msg}");
+
+    // Enum-level and variant-level validators run during parsing AND direct `.validate()`.
+    let enum_err = App::parse_from(
+        ["--schedule={ every = [0, \"bad\"] }"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(enum_err.kind(), ErrorKind::Validation);
+    assert!(
+        enum_err.to_string().contains("interval unit must be"),
+        "{enum_err}"
+    );
+
+    let sub_var_err = App::parse_from(
+        ["span", "--start=10", "--end=2"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(sub_var_err.kind(), ErrorKind::Validation);
+    assert!(
+        sub_var_err.to_string().contains("start must be <= end"),
+        "{sub_var_err}"
+    );
+
+    let sub_enum_err =
+        App::parse_from(["span", "--start=0", "--end=0"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(sub_enum_err.kind(), ErrorKind::Validation);
+    assert!(
+        sub_enum_err.to_string().contains("cannot be 0..0"),
+        "{sub_enum_err}"
+    );
+
+    // Direct `.validate()` checks newtype inner/container validators, nested/flat/root validators,
+    // tuple variant validators, and subcommand variant/enum validators in one pass.
+    let direct_bad = App {
+        port: Port(65000),
+        tls: true,
+        tag: None,
+        pin: None,
+        ports: vec![Port(0), Port(3)],
+        named_ports: BTreeMap::new(),
+        range: Range { lo: 300, hi: 200 },
+        bounds: FlatBounds {
+            min_workers: 5,
+            max_workers: 1,
+        },
+        inner_scope: WrappedScope(InnerScope { label: "ok".into() }),
+        schedule: Schedule::Every(0, "days".into()),
+        old_host: None,
+        old_secret: None,
+        cmd: Some(Cmd::Span { start: 9, end: 3 }),
+    };
+    let direct_err = direct_bad.validate().unwrap_err();
+    let dmsg = direct_err.to_string();
+    assert!(dmsg.contains("cannot use tls"), "{dmsg}");
+    assert!(dmsg.contains("range.hi <= 100"), "{dmsg}");
+    assert!(dmsg.contains("at least 1"), "{dmsg}");
+    assert!(dmsg.contains("port must be even"), "{dmsg}");
+    assert!(dmsg.contains("lo must be <= hi"), "{dmsg}");
+    assert!(
+        dmsg.contains("min_workers must be <= max_workers"),
+        "{dmsg}"
+    );
+    assert!(dmsg.contains("interval unit must be"), "{dmsg}");
+    assert!(dmsg.contains("interval count must be positive"), "{dmsg}");
+    assert!(dmsg.contains("start must be <= end"), "{dmsg}");
+
+    // 4. Deprecation warnings across config files (with line snippet + secret snippet redaction),
+    //    env vars, hidden & visible remaps (long, short, negated), enum variants, and subcommands.
+    let dir = temp_dir("pr22_deprecations");
+    let cfg = dir.join("app.toml");
+    fs::write(
+        &cfg,
+        "old_host = \"legacy.local\"\nold_secret = \"TOP_SECRET_CANARY_42\"\n[schedule]\nlegacy = [5, \"m\"]\n",
+    )
+    .unwrap();
+    let Outcome::Run(dep_run) = App::parse_with(
+        [
+            "-c",
+            cfg.to_str().unwrap(),
+            "--legacy-port=4040",
+            "--no-old-tls",
+            "old-serve",
+        ],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_cwd(&dir),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(dep_run.value.port, Port(4040));
+    assert!(!dep_run.value.tls);
+    assert_eq!(dep_run.value.schedule, Schedule::Legacy(5, "m".into()));
+    assert_eq!(dep_run.value.cmd, Some(Cmd::OldServe));
+
+    assert!(
+        dep_run
+            .warnings
+            .iter()
+            .all(|w| w.kind() == WarningKind::Deprecated),
+        "{:?}",
+        dep_run.warnings
+    );
+
+    let w_remap = dep_run
+        .warnings
+        .iter()
+        .find(|w| w.message().contains("`--legacy-port`"))
+        .expect("missing hidden deprecated remap warning");
+    assert_eq!(w_remap.origin(), Some("`--legacy-port`"));
+    assert_eq!(w_remap.path(), ["port"]);
+    assert!(w_remap.message().contains("use --port"));
+
+    let w_neg = dep_run
+        .warnings
+        .iter()
+        .find(|w| w.message().contains("`--no-old-tls`"))
+        .expect("missing negated deprecated remap warning");
+    assert_eq!(w_neg.path(), ["tls"]);
+
+    let w_field = dep_run
+        .warnings
+        .iter()
+        .find(|w| w.path() == ["old_host"])
+        .expect("missing deprecated field warning");
+    assert!(
+        w_field.line().is_some_and(|l| l.contains("old_host =")),
+        "expected source line snippet: {w_field:?}"
+    );
+    assert!(w_field.message().contains("use `port` instead"));
+
+    let w_secret = dep_run
+        .warnings
+        .iter()
+        .find(|w| w.path() == ["old_secret"])
+        .expect("missing deprecated secret field warning");
+    assert!(
+        w_secret.line().is_none(),
+        "secret deprecation warning must not attach raw line snippet: {w_secret:?}"
+    );
+    assert!(
+        w_secret.origin().is_some_and(|o| o.contains("app.toml:2")),
+        "expected file:line origin for secret deprecation: {w_secret:?}"
+    );
+    assert!(
+        !w_secret.to_string().contains("TOP_SECRET_CANARY_42"),
+        "secret value leaked in deprecation warning: {w_secret}"
+    );
+
+    let w_variant = dep_run
+        .warnings
+        .iter()
+        .find(|w| w.message().contains("variant `legacy`"))
+        .expect("missing deprecated variant warning");
+    assert_eq!(w_variant.path(), ["schedule"]);
+    assert!(w_variant.message().contains("use `every` instead"));
+
+    let w_sub = dep_run
+        .warnings
+        .iter()
+        .find(|w| w.message().contains("subcommand `old-serve`"))
+        .expect("missing deprecated subcommand warning");
+    assert_eq!(w_sub.path(), ["old_serve"]);
+    assert!(w_sub.message().contains("use `span` instead"));
+
+    // Deprecated short remap (`-L 4042`) also emits deprecation warning; hidden remap is NOT suggested on typo.
+    let Outcome::Run(short_run) =
+        App::parse_from(["-L", "4042"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(short_run.value.port, Port(4042));
+    assert!(
+        short_run
+            .warnings
+            .iter()
+            .any(|w| w.kind() == WarningKind::Deprecated && w.origin() == Some("`-L`")),
+        "{:?}",
+        short_run.warnings
+    );
+
+    let typo_err = App::parse_from(["--legacy-por"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert!(
+        !typo_err.to_string().contains("legacy-port"),
+        "hidden remap leaked into typo suggestion: {typo_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

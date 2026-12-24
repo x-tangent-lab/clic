@@ -2914,7 +2914,13 @@ impl<T: CheckConstraints> CheckConstraints for Arc<T> {
     }
 }
 
-fn read_tuple_items<'a>(entry: &'a Entry, len: usize, ctx: &mut ReadCtx) -> Option<&'a [Entry]> {
+/// Validates that `entry` is a list of exact length `len` and returns its items.
+#[doc(hidden)]
+pub fn read_tuple_items<'a>(
+    entry: &'a Entry,
+    len: usize,
+    ctx: &mut ReadCtx,
+) -> Option<&'a [Entry]> {
     match &entry.node {
         Node::List(items) if items.len() == len => Some(items.as_slice()),
         Node::List(items) => {

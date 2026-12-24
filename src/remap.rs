@@ -91,6 +91,8 @@ pub(crate) struct ConstExpanded {
     pub leaf_field: Option<&'static FieldSpec>,
     pub short: Option<char>,
     pub exclusive: bool,
+    pub hidden: bool,
+    pub deprecated: Option<&'static str>,
     pub is_secret: bool,
     pub allow_cli: bool,
 }
@@ -125,6 +127,8 @@ pub struct ExpandedRemap {
     pub leaf_field: Option<&'static FieldSpec>,
     pub short: Option<char>,
     pub exclusive: bool,
+    pub hidden: bool,
+    pub deprecated: Option<&'static str>,
     pub is_secret: bool,
     pub allow_cli: bool,
 }
@@ -138,6 +142,8 @@ impl ExpandedRemap {
             leaf_field: c.leaf_field,
             short: c.short,
             exclusive: c.exclusive,
+            hidden: c.hidden,
+            deprecated: c.deprecated,
             is_secret: c.is_secret,
             allow_cli: c.allow_cli,
         }
@@ -851,6 +857,8 @@ impl WalkState {
             leaf_field: self.leaf_field,
             short: remap.short,
             exclusive: remap.exclusive,
+            hidden: remap.hidden,
+            deprecated: remap.deprecated,
             is_secret: self.is_secret,
             allow_cli: self.allow_cli,
         }
@@ -1879,6 +1887,8 @@ fn to_const_expanded(exp: &ExpandedRemap) -> ConstExpanded {
         leaf_field: exp.leaf_field,
         short: exp.short,
         exclusive: exp.exclusive,
+        hidden: exp.hidden,
+        deprecated: exp.deprecated,
         is_secret: exp.is_secret,
         allow_cli: exp.allow_cli,
     }
@@ -1898,6 +1908,7 @@ pub struct RemapMatch {
     pub extra_tail: Vec<String>,
     pub cursor: TargetCursor,
     pub leaf_field: Option<&'static FieldSpec>,
+    pub deprecated: Option<&'static str>,
     pub is_secret: bool,
     pub allow_cli: bool,
 }
@@ -1956,6 +1967,7 @@ pub fn match_cli_remap_short(
             extra_tail: Vec::new(),
             cursor: exp.cursor,
             leaf_field: exp.leaf_field,
+            deprecated: exp.deprecated,
             is_secret: exp.is_secret,
             allow_cli: exp.allow_cli,
         }
@@ -2025,6 +2037,7 @@ fn match_in_expanded(expanded: &[ExpandedRemap], segments: &[String]) -> Option<
             extra_tail: segments[exp.alias.len()..].to_vec(),
             cursor: exp.cursor,
             leaf_field: exp.leaf_field,
+            deprecated: exp.deprecated,
             is_secret: exp.is_secret,
             allow_cli: exp.allow_cli,
         });
