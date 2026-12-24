@@ -25,13 +25,20 @@ pub enum Item {
 
 pub struct StructItem {
     pub ident: String,
+    pub span: Span,
     pub doc: String,
     pub attrs: ContainerAttrs,
-    pub fields: Vec<FieldDef>,
+    pub body: StructBody,
+}
+
+pub enum StructBody {
+    Named(Vec<FieldDef>),
+    Newtype(Box<FieldDef>),
 }
 
 pub struct EnumItem {
     pub ident: String,
+    pub validators: Vec<Vec<TokenTree>>,
     pub variants: Vec<VariantDef>,
 }
 
@@ -41,6 +48,8 @@ pub struct VariantDef {
     pub cli_name: String,
     pub config_key: String,
     pub doc: String,
+    pub deprecated: Option<String>,
+    pub validators: Vec<Vec<TokenTree>>,
     pub no_cli: bool,
     pub no_config: bool,
     pub no_env: bool,
@@ -51,6 +60,7 @@ pub struct VariantDef {
 pub enum VariantKind {
     Unit,
     Newtype(Vec<TokenTree>),
+    Tuple(Vec<Vec<TokenTree>>),
     Struct(Vec<FieldDef>),
 }
 
@@ -144,6 +154,8 @@ pub struct RemapAttr {
     pub to: Vec<RemapSegAttr>,
     pub short: Option<(char, Span)>,
     pub exclusive: bool,
+    pub hidden: bool,
+    pub deprecated: Option<String>,
 }
 
 pub struct ContainerAttrs {
@@ -163,6 +175,7 @@ pub struct ContainerAttrs {
     pub no_config: bool,
     pub no_env: bool,
     pub remaps: Vec<RemapAttr>,
+    pub validators: Vec<Vec<TokenTree>>,
 }
 
 impl Default for ContainerAttrs {
@@ -184,6 +197,7 @@ impl Default for ContainerAttrs {
             no_config: false,
             no_env: false,
             remaps: Vec::new(),
+            validators: Vec::new(),
         }
     }
 }
@@ -254,11 +268,12 @@ pub struct FieldAttrs {
     pub min: Option<BoundNum>,
     pub max: Option<BoundNum>,
     pub non_empty: bool,
-    pub validate: Option<Vec<TokenTree>>,
+    pub validate: Vec<Vec<TokenTree>>,
     pub leaf_parser: Option<LeafParserAttr>,
     pub conflicts_with: Vec<String>,
     pub requires: Vec<String>,
     pub hidden: bool,
+    pub deprecated: Option<String>,
     pub no_negate: bool,
 }
 
@@ -282,11 +297,12 @@ impl Default for FieldAttrs {
             min: None,
             max: None,
             non_empty: false,
-            validate: None,
+            validate: Vec::new(),
             leaf_parser: None,
             conflicts_with: Vec::new(),
             requires: Vec::new(),
             hidden: false,
+            deprecated: None,
             no_negate: false,
         }
     }
@@ -430,15 +446,20 @@ pub fn parse_item(input: TokenStream) -> Result<Item, DeriveError> {
             for group in clic_attr_groups(&raw_attrs)? {
                 parse_container_attrs(group, &mut attrs)?;
             }
-            let fields = match cur.next() {
+            let body = match cur.next() {
                 Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
-                    parse_named_fields(g.stream())?
+                    StructBody::Named(parse_named_fields(g.stream())?)
                 }
-                Some(TokenTree::Punct(p)) if p.as_char() == ';' => Vec::new(),
+                Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+                    let field = parse_newtype_field(g)?;
+                    cur.eat_punct(';');
+                    StructBody::Newtype(Box::new(field))
+                }
+                Some(TokenTree::Punct(p)) if p.as_char() == ';' => StructBody::Named(Vec::new()),
                 Some(other) => {
                     return Err(DeriveError::new(
                         other.span(),
-                        "#[derive(Clic)] requires a struct with named fields",
+                        "#[derive(Clic)] requires a named struct or single-field newtype struct",
                     ));
                 }
                 None => {
@@ -450,19 +471,16 @@ pub fn parse_item(input: TokenStream) -> Result<Item, DeriveError> {
             };
             Ok(Item::Struct(Box::new(StructItem {
                 ident,
+                span,
                 doc,
                 attrs,
-                fields,
+                body,
             })))
         }
         "enum" => {
+            let mut validators = Vec::new();
             for group in clic_attr_groups(&raw_attrs)? {
-                if !group.stream().is_empty() {
-                    return Err(DeriveError::new(
-                        group.span(),
-                        "container-level `#[clic(...)]` attributes are only supported on structs",
-                    ));
-                }
+                parse_enum_container_attrs(group, &mut validators)?;
             }
             let Some(TokenTree::Group(body)) = cur.next() else {
                 return Err(DeriveError::new(span, "expected enum body `{ ... }`"));
@@ -474,7 +492,11 @@ pub fn parse_item(input: TokenStream) -> Result<Item, DeriveError> {
                 ));
             }
             let variants = parse_variants(body.stream())?;
-            Ok(Item::Enum(EnumItem { ident, variants }))
+            Ok(Item::Enum(EnumItem {
+                ident,
+                validators,
+                variants,
+            }))
         }
         _ => Err(DeriveError::new(
             kw.span(),
@@ -569,6 +591,89 @@ fn skip_visibility(cur: &mut Cursor) {
     }
 }
 
+fn parse_newtype_field(tuple: Group) -> Result<FieldDef, DeriveError> {
+    let mut cur = Cursor::new(tuple.stream());
+    let raw_attrs = parse_outer_attrs(&mut cur)?;
+    if cur.is_eof() {
+        return Err(DeriveError::new(
+            tuple.span(),
+            "#[derive(Clic)] tuple structs must have exactly one inner field (newtype pattern); use a named struct for multiple fields",
+        ));
+    }
+    let doc = extract_doc(&raw_attrs);
+    let mut attrs = FieldAttrs::default();
+    for group in clic_attr_groups(&raw_attrs)? {
+        parse_field_attrs(group, &mut attrs)?;
+    }
+    skip_visibility(&mut cur);
+    let ty = collect_type_tokens(&mut cur);
+    if ty.is_empty() {
+        return Err(DeriveError::new(
+            tuple.span(),
+            "expected inner field type in newtype struct",
+        ));
+    }
+    let field_span = ty[0].span();
+    cur.eat_punct(',');
+    if !cur.is_eof() {
+        return Err(DeriveError::new(
+            tuple.span(),
+            "#[derive(Clic)] tuple structs must have exactly one inner field (newtype pattern); use a named struct for multiple fields",
+        ));
+    }
+    Ok(FieldDef {
+        ident: "0".to_owned(),
+        key: "0".to_owned(),
+        span: field_span,
+        ty,
+        doc,
+        attrs,
+    })
+}
+
+fn parse_enum_container_attrs(
+    group: Group,
+    validators: &mut Vec<Vec<TokenTree>>,
+) -> Result<(), DeriveError> {
+    let mut cur = Cursor::new(group.stream());
+    while !cur.is_eof() {
+        let Some(TokenTree::Ident(key)) = cur.next() else {
+            return Err(DeriveError::new(
+                cur.last_span(),
+                "expected attribute name in `#[clic(...)]`",
+            ));
+        };
+        match key.to_string().as_str() {
+            "validate" => {
+                if !cur.eat_punct('=') {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected `validate = path::to::fn`",
+                    ));
+                }
+                let path = collect_expr_tokens(&mut cur);
+                if path.is_empty() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected validator function path after `validate =`",
+                    ));
+                }
+                validators.push(path);
+            }
+            other => {
+                return Err(DeriveError::new(
+                    key.span(),
+                    format!(
+                        "unsupported enum container attribute `#[clic({other})]` (only `validate = ...` is supported on enums)"
+                    ),
+                ));
+            }
+        }
+        cur.eat_punct(',');
+    }
+    Ok(())
+}
+
 fn parse_named_fields(stream: TokenStream) -> Result<Vec<FieldDef>, DeriveError> {
     let mut cur = Cursor::new(stream);
     let mut fields = Vec::new();
@@ -652,17 +757,39 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
                     unreachable!()
                 };
                 let mut tcur = Cursor::new(tuple.stream());
-                let _inner_attrs = parse_outer_attrs(&mut tcur)?;
-                skip_visibility(&mut tcur);
-                let ty = collect_type_tokens(&mut tcur);
-                tcur.eat_punct(',');
-                if ty.is_empty() || !tcur.is_eof() {
-                    return Err(DeriveError::new(
-                        tuple.span(),
-                        "#[derive(Clic)] tuple variants must have exactly one payload type",
-                    ));
+                let mut elems = Vec::new();
+                while !tcur.is_eof() {
+                    let elem_attrs = parse_outer_attrs(&mut tcur)?;
+                    if tcur.is_eof() {
+                        break;
+                    }
+                    if let Some(bad) = clic_attr_groups(&elem_attrs)?.first() {
+                        return Err(DeriveError::new(
+                            bad.span(),
+                            "`#[clic(...)]` attributes are not supported on individual tuple variant elements; place `validate` or `deprecated` on the variant instead",
+                        ));
+                    }
+                    skip_visibility(&mut tcur);
+                    let ty = collect_type_tokens(&mut tcur);
+                    if ty.is_empty() {
+                        return Err(DeriveError::new(
+                            tuple.span(),
+                            "expected payload type in tuple variant",
+                        ));
+                    }
+                    elems.push(ty);
+                    tcur.eat_punct(',');
                 }
-                VariantKind::Newtype(ty)
+                match elems.len() {
+                    0 => {
+                        return Err(DeriveError::new(
+                            tuple.span(),
+                            "#[derive(Clic)] empty tuple variants are not supported; use a unit variant instead",
+                        ));
+                    }
+                    1 => VariantKind::Newtype(elems.into_iter().next().unwrap()),
+                    _ => VariantKind::Tuple(elems),
+                }
             }
             _ => VariantKind::Unit,
         };
@@ -679,6 +806,8 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
             cli_name,
             config_key,
             doc,
+            deprecated: variant_attrs.deprecated,
+            validators: variant_attrs.validators,
             no_cli: variant_attrs.no_cli,
             no_config: variant_attrs.no_config,
             no_env: variant_attrs.no_env,
@@ -698,6 +827,8 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
 #[derive(Default)]
 struct VariantAttrs {
     explicit_name: Option<String>,
+    deprecated: Option<String>,
+    validators: Vec<Vec<TokenTree>>,
     no_cli: bool,
     no_config: bool,
     no_env: bool,
@@ -720,6 +851,25 @@ fn parse_variant_attrs(group: Group, attrs: &mut VariantAttrs) -> Result<(), Der
                     return Err(DeriveError::new(key.span(), "`name` must not be empty"));
                 }
                 attrs.explicit_name = Some(val);
+            }
+            "deprecated" => {
+                attrs.deprecated = Some(parse_deprecated_opt(&mut cur, key.span())?);
+            }
+            "validate" => {
+                if !cur.eat_punct('=') {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected `validate = path::to::fn`",
+                    ));
+                }
+                let path = collect_expr_tokens(&mut cur);
+                if path.is_empty() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected validator function path after `validate =`",
+                    ));
+                }
+                attrs.validators.push(path);
             }
             "no_cli" => attrs.no_cli = true,
             "no_config" => attrs.no_config = true,
@@ -749,7 +899,7 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
         let key_str = key.to_string();
         if !matches!(
             key_str.as_str(),
-            "about" | "no_cli" | "no_config" | "no_env" | "remap"
+            "about" | "no_cli" | "no_config" | "no_env" | "remap" | "validate"
         ) {
             attrs.has_root_attr = true;
         }
@@ -796,6 +946,22 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
             }
             "remap" => {
                 attrs.remaps.push(parse_remap_attr(&mut cur, key.span())?);
+            }
+            "validate" => {
+                if !cur.eat_punct('=') {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected `validate = path::to::fn`",
+                    ));
+                }
+                let path = collect_expr_tokens(&mut cur);
+                if path.is_empty() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected validator function path after `validate =`",
+                    ));
+                }
+                attrs.validators.push(path);
             }
             "strict_env" => {
                 attrs.strict_env = true;
@@ -1154,7 +1320,7 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                         "expected validator function path after `validate =`",
                     ));
                 }
-                attrs.validate = Some(path);
+                attrs.validate.push(path);
             }
             "from_str" => {
                 if attrs.leaf_parser.is_some() {
@@ -1196,6 +1362,9 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 attrs.requires.push(other);
             }
             "hidden" => attrs.hidden = true,
+            "deprecated" => {
+                attrs.deprecated = Some(parse_deprecated_opt(&mut cur, key.span())?);
+            }
             "no_negate" => attrs.no_negate = true,
             other => {
                 return Err(DeriveError::new(
@@ -1405,6 +1574,8 @@ fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveErr
 
     let mut short: Option<(char, Span)> = None;
     let mut exclusive = false;
+    let mut hidden = false;
+    let mut deprecated: Option<String> = None;
     while !rcur.is_eof() {
         if !rcur.eat_punct(',') {
             return Err(DeriveError::new(
@@ -1418,7 +1589,7 @@ fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveErr
         let Some(TokenTree::Ident(opt)) = rcur.next() else {
             return Err(DeriveError::new(
                 rcur.last_span(),
-                "expected `short = 'x'` or `exclusive` in `remap(...)`",
+                "expected `short = 'x'`, `exclusive`, `hidden`, or `deprecated` in `remap(...)`",
             ));
         };
         match opt.to_string().as_str() {
@@ -1458,11 +1629,34 @@ fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveErr
                     exclusive = true;
                 }
             }
+            "hidden" => {
+                if rcur.eat_punct('=') {
+                    match rcur.next() {
+                        Some(TokenTree::Ident(id)) if id.to_string() == "true" => {
+                            hidden = true;
+                        }
+                        Some(TokenTree::Ident(id)) if id.to_string() == "false" => {
+                            hidden = false;
+                        }
+                        _ => {
+                            return Err(DeriveError::new(
+                                opt.span(),
+                                "expected `true` or `false` after `hidden =`",
+                            ));
+                        }
+                    }
+                } else {
+                    hidden = true;
+                }
+            }
+            "deprecated" => {
+                deprecated = Some(parse_deprecated_opt(&mut rcur, opt.span())?);
+            }
             other => {
                 return Err(DeriveError::new(
                     opt.span(),
                     format!(
-                        "unknown option `{other}` in `remap(...)` (expected `short` or `exclusive`)"
+                        "unknown option `{other}` in `remap(...)` (expected `short`, `exclusive`, `hidden`, or `deprecated`)"
                     ),
                 ));
             }
@@ -1491,7 +1685,17 @@ fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveErr
         to,
         short,
         exclusive,
+        hidden,
+        deprecated,
     })
+}
+
+fn parse_deprecated_opt(cur: &mut Cursor, span: Span) -> Result<String, DeriveError> {
+    if cur.eat_punct('=') {
+        expect_string_lit(cur, span, "deprecated")
+    } else {
+        Ok(String::new())
+    }
 }
 
 fn collect_type_tokens(cur: &mut Cursor) -> Vec<TokenTree> {

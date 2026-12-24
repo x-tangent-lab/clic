@@ -71,8 +71,10 @@ pub mod __private {
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// Derives [`Clic`], [`Value`], [`Flatten`] (on structs), and [`Subcommand`]
-/// (on enums), checking CLI flag collisions at compile time.
+/// Derives [`Clic`], [`Value`], [`Flatten`] (on named structs), [`Value`] +
+/// [`CheckConstraints`] (on single-field newtype structs), and [`Value`] +
+/// [`Subcommand`] (on enums, including multi-field tuple variants for value
+/// enums), checking CLI flag collisions at compile time.
 ///
 /// Doc comments (`///`) on structs, fields, and enum variants automatically
 /// populate `--help`, interactive prompt labels, and `--print-default-config`
@@ -112,12 +114,20 @@ use std::path::PathBuf;
 ///   in the command opts into config files, `-c`/`--config`, `--no-config`,
 ///   `<PREFIX>_CONFIG`, and `--print-default-config` are disabled automatically
 ///   (freeing `-c`/`--config` for user fields).
-/// - `remap("canonical.path" => "cli.alias", short = 'x', exclusive)` —
+/// - `remap("canonical.path" => "cli.alias", short = 'x', exclusive, hidden, deprecated)` —
 ///   Repeatable CLI argument remapping rule supporting concrete leaves, concrete
 ///   prefixes, dynamic `BTreeMap` captures (`*`), and reordered captures
 ///   (`{1}`..=`{8}`). `exclusive` rejects the original canonical CLI path with
-///   a hint to the remapped flag. All collisions (including against built-ins,
-///   fields, subcommands, and other remaps) are checked at compile time.
+///   a hint to the remapped flag. `hidden` omits the remap from `--help`,
+///   completions, and typo suggestions while still accepting it on the CLI.
+///   `deprecated` / `deprecated = "..."` emits a [`WarningKind::Deprecated`]
+///   warning when the remap is used. All collisions (including against
+///   built-ins, fields, subcommands, and other remaps) are checked at compile
+///   time.
+/// - `validate = path::to::fn` — Repeatable container-level validator
+///   `fn(&Self) -> Result<(), E>` where `E: ToString`, supported on named
+///   structs, newtype structs, and enums. Runs after field materialization in
+///   both `parse*` and [`Clic::validate`].
 /// - `strict_env` — Promotes unknown `<PREFIX>_*` env var warnings to hard
 ///   [`ErrorKind::Deserialize`] errors.
 /// - `discover(system, user, walk_up, local)` — Opt-in config file
@@ -176,7 +186,7 @@ use std::path::PathBuf;
 /// - `allow_cli` — Allows a [`Secret<T>`] field to be passed on the CLI.
 /// - `min = <n>` / `max = <n>` / `non_empty` — Built-in declarative bounds.
 /// - `validate = path::to::fn` — Custom validator `fn(&T) -> Result<(), E>`
-///   where `E: ToString`.
+///   where `E: ToString` (repeatable).
 /// - `from_str` — Parses the field's leaf type via [`std::str::FromStr`]
 ///   (composing through `Option`, `Secret`, `Box`, `Arc`, `Vec`, `BTreeSet`,
 ///   `HashSet`, `[T; N]`, `BTreeMap`, and `HashMap`).
@@ -187,6 +197,10 @@ use std::path::PathBuf;
 ///   (repeatable).
 /// - `hidden` — Omits the option from `--help` and completions while still
 ///   accepting it.
+/// - `deprecated` / `deprecated = "..."` — Marks the option as deprecated in
+///   `--help` and `--print-default-config` and emits a structured
+///   [`WarningKind::Deprecated`] warning with source provenance when explicitly
+///   supplied.
 /// - `no_negate` — Disables automatic `--no-<flag>` negation on a `bool` field
 ///   (useful for flags like `no_cache: bool` or when pairing `proxy: bool`
 ///   with a custom `no_proxy` option).
@@ -194,10 +208,16 @@ use std::path::PathBuf;
 /// # Variant attributes (`#[clic(...)]` on enum variants)
 ///
 /// - `name = "..."` — Overrides the derived kebab-case CLI / variant name.
+/// - `deprecated` / `deprecated = "..."` — Marks a value-enum variant or
+///   subcommand as deprecated, annotating `--help` and emitting a structured
+///   [`WarningKind::Deprecated`] warning when selected.
+/// - `validate = path::to::fn` — Repeatable variant-level validator
+///   `fn(&Enum) -> Result<(), E>` running when that variant is active (in both
+///   `parse*` and [`Clic::validate`]).
 /// - `no_cli` / `no_config` / `no_env` — Scope-level source defaults for a
 ///   subcommand variant.
-/// - `remap("from" => "to", short = 'x', exclusive)` — Subcommand-scoped CLI
-///   argument remap (repeatable).
+/// - `remap("from" => "to", short = 'x', exclusive, hidden, deprecated)` —
+///   Subcommand-scoped CLI argument remap (repeatable).
 ///
 /// # Example
 ///
@@ -634,6 +654,43 @@ use std::path::PathBuf;
 ///     #[clic(flatten, parse = parse_s)]
 ///     v: String,
 /// }
+/// ```
+///
+/// Tuple structs must have exactly one inner field (newtype pattern), only
+/// support container-level `validate`, and multi-field tuple enum variants
+/// cannot be used as `#[clic(subcommand)]`:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// struct Pair(u16, String);
+/// ```
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad")]
+/// struct BadNewtype(u16);
+/// ```
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// enum TupleCmd {
+///     Interval(u64, String),
+/// }
+///
+/// #[derive(Clic)]
+/// #[clic(name = "bad")]
+/// struct Bad {
+///     #[clic(subcommand)]
+///     cmd: TupleCmd,
+/// }
+///
+/// let _ = <Bad as Clic>::SPEC;
 /// ```
 ///
 /// Derive-only traits ([`Clic`], [`Flatten`], [`Subcommand`]) are sealed and
