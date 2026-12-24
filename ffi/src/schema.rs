@@ -643,14 +643,29 @@ fn parse_field(
         None
     };
 
+    let secret = opt_bool(table, "secret")?.unwrap_or(false) || ty.is_secret();
+    let contains_secret = secret || type_spec.contains_secret();
+
     let default_display = match opt_str(table, "default_display")? {
-        Some(d) => Some(arena.alloc_str(d)),
+        Some(d) => Some(if contains_secret {
+            DEFAULT_REDACTED
+        } else {
+            arena.alloc_str(d)
+        }),
         None if countable => Some("0"),
         None if matches!(ty, TypePlan::Struct(_)) => None,
-        None if has_default => default_value
-            .as_ref()
-            .and_then(format_json_default_display)
-            .map(|s| arena.alloc_str(&s)),
+        None if has_default => default_value.as_ref().and_then(|val| {
+            if contains_secret {
+                match val {
+                    JsonVal::Null => None,
+                    JsonVal::Array(a) if a.is_empty() => Some("[]"),
+                    JsonVal::Object(o) if o.is_empty() => Some("{}"),
+                    _ => Some(DEFAULT_REDACTED),
+                }
+            } else {
+                format_json_default_display(val).map(|s| arena.alloc_str(&s))
+            }
+        }),
         None => match &ty {
             TypePlan::Bool => Some("false"),
             TypePlan::Verbosity => Some("warn"),
@@ -666,7 +681,6 @@ fn parse_field(
     let env = parse_field_env(table.get("env"), arena)?;
     let source = parse_source_rule(table.get("source"))?;
     let prompt = parse_prompt_mode(table.get("prompt"), arena)?;
-    let secret = opt_bool(table, "secret")?.unwrap_or(false) || ty.is_secret();
     let allow_cli = opt_bool(table, "allow_cli")?.unwrap_or(false);
     let hidden = opt_bool(table, "hidden")?.unwrap_or(false);
     let no_negate = opt_bool(table, "no_negate")?.unwrap_or(false);

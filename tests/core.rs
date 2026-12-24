@@ -2958,3 +2958,102 @@ fn public_api_hygiene_origin_error_source_warnings_and_write_outcome() {
         assert!(stderr_str.contains("Usage: hygiene"), "{stderr_str}");
     }
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn secret_serde_redacts_deserialization_and_syntax_errors() {
+    use clic::tree::{Entry, Node, Origin};
+    use clic::value::{ReadCtx, Value};
+    use clic::{ErrorKind, Secret, Serde};
+    use serde::Deserialize;
+    use serde::de::{self, Deserializer, Visitor};
+
+    #[derive(Debug)]
+    struct CustomSerdeToken;
+
+    impl<'de> Deserialize<'de> for CustomSerdeToken {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl Visitor<'_> for V {
+                type Value = CustomSerdeToken;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a valid mode")
+                }
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    if v == "ok" {
+                        Ok(CustomSerdeToken)
+                    } else {
+                        Err(E::custom(format!("unknown mode `{v}`")))
+                    }
+                }
+            }
+            deserializer.deserialize_str(V)
+        }
+    }
+
+    let origin = Origin::env("APP_SECRET", PathBuf::from("/work"));
+
+    // 1. Typed scalar parse failures inside `Secret<Serde<T>>` never echo raw secret text.
+    let canary_int = "SECRET_CANARY_INT_999";
+    let mut ctx = ReadCtx::new();
+    let e = Entry::new(Node::typed(canary_int), origin.clone(), None);
+    assert!(Secret::<Serde<u16>>::read(&e, &mut ctx).is_none());
+    let err = ctx.finish().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Deserialize);
+    assert!(!err.to_string().contains(canary_int), "{err}");
+
+    for (canary, check_fn) in [
+        (
+            "SECRET_CANARY_BOOL",
+            (|e: &Entry, c: &mut ReadCtx| {
+                let _ = Secret::<Serde<bool>>::read(e, c);
+            }) as fn(&Entry, &mut ReadCtx),
+        ),
+        ("SECRET_CANARY_F32", |e, c| {
+            let _ = Secret::<Serde<f32>>::read(e, c);
+        }),
+        ("SECRET_CANARY_F64", |e, c| {
+            let _ = Secret::<Serde<f64>>::read(e, c);
+        }),
+        ("SECRET_CANARY_CHAR", |e, c| {
+            let _ = Secret::<Serde<char>>::read(e, c);
+        }),
+        // Serde-generated `de::Error::custom` must also be redacted inside `Secret<Serde<T>>`.
+        ("SECRET_CANARY_CUSTOM", |e, c| {
+            let _ = Secret::<Serde<CustomSerdeToken>>::read(e, c);
+        }),
+    ] {
+        let mut ctx = ReadCtx::new();
+        let entry = Entry::new(Node::typed(canary), origin.clone(), None);
+        check_fn(&entry, &mut ctx);
+        let err = ctx.finish().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Deserialize, "{canary}: {err}");
+        assert!(
+            !err.to_string().contains(canary),
+            "secret leaked for {canary}: {err}"
+        );
+    }
+
+    // 2. Malformed inline syntax inside `Secret<Serde<BTreeMap<String, u16>>>` never echoes raw secret tokens.
+    let syntax_canary = "SECRET_CANARY_SYNTAX";
+    let mut ctx = ReadCtx::new();
+    let bad_inline = Entry::new(
+        Node::Typed {
+            value: format!("{{ {syntax_canary} = ]"),
+            parse_error: Some(format!("unexpected token near `{syntax_canary}`")),
+        },
+        origin.clone(),
+        None,
+    );
+    assert!(Secret::<Serde<BTreeMap<String, u16>>>::read(&bad_inline, &mut ctx).is_none());
+    let syn_err = ctx.finish().unwrap_err();
+    assert_eq!(syn_err.kind(), ErrorKind::Syntax);
+    assert!(!syn_err.to_string().contains(syntax_canary), "{syn_err}");
+
+    // 3. Non-secret `Serde<CustomSerdeToken>` still preserves full serde diagnostics.
+    let mut ctx = ReadCtx::new();
+    let plain = Entry::new(Node::typed("bogus-mode"), origin, None);
+    assert!(Serde::<CustomSerdeToken>::read(&plain, &mut ctx).is_none());
+    let plain_err = ctx.finish().unwrap_err();
+    assert!(plain_err.to_string().contains("bogus-mode"), "{plain_err}");
+}
