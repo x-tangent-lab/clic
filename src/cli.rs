@@ -268,6 +268,8 @@ fn parse_args_inner(
     // Active command scope stack: root + entered subcommands.
     let mut active_subs: Vec<&SubcommandSpec> = Vec::new();
     let mut pos_index: usize = 0;
+    let mut last_pos_index: usize = 0;
+    let mut trailing_active = false;
     let mut end_of_flags = false;
     let mut idx = 0;
 
@@ -275,8 +277,55 @@ fn parse_args_inner(
         let raw_os = &args[idx];
         idx += 1;
 
+        if trailing_active {
+            push_positional(
+                spec,
+                &active_subs,
+                &mut pos_index,
+                &mut last_pos_index,
+                false,
+                true,
+                raw_os,
+                cwd,
+                out,
+            )?;
+            continue;
+        }
+
         if end_of_flags {
-            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
+            if !has_any_positional_for_post_dash(spec, &active_subs, pos_index, last_pos_index)
+                && let Some(def_sub) = active_default_subcommand(spec, &active_subs)
+                && scope_has_any_positional(
+                    def_sub.fields,
+                    active_no_cli(spec, &active_subs) || def_sub.no_cli,
+                )
+            {
+                enter_subcommand(
+                    def_sub,
+                    &mut active_subs,
+                    out,
+                    &mut pos_index,
+                    &mut last_pos_index,
+                    &mut trailing_active,
+                );
+            }
+            let use_last = has_last_positionals(
+                active_fields(spec, &active_subs),
+                active_no_cli(spec, &active_subs),
+            );
+            if push_positional(
+                spec,
+                &active_subs,
+                &mut pos_index,
+                &mut last_pos_index,
+                use_last,
+                false,
+                raw_os,
+                cwd,
+                out,
+            )? {
+                trailing_active = true;
+            }
             continue;
         }
 
@@ -310,7 +359,19 @@ fn parse_args_inner(
             let Some((long_body, flag_part, inline_val, long_flag_owned, raw_arg_display)) =
                 parsed_long
             else {
-                push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
+                if push_positional(
+                    spec,
+                    &active_subs,
+                    &mut pos_index,
+                    &mut last_pos_index,
+                    false,
+                    false,
+                    raw_os,
+                    cwd,
+                    out,
+                )? {
+                    trailing_active = true;
+                }
                 continue;
             };
             let long_flag = long_flag_owned.as_str();
@@ -545,6 +606,23 @@ fn parse_args_inner(
                             continue;
                         }
                     }
+
+                    // If the current scope has a required default subcommand and this flag
+                    // belongs to that default subcommand, activate it automatically.
+                    if let Some(def_sub) = active_default_subcommand(spec, &active_subs)
+                        && default_sub_accepts_long(spec, &active_subs, def_sub, flag_part)
+                    {
+                        enter_subcommand(
+                            def_sub,
+                            &mut active_subs,
+                            out,
+                            &mut pos_index,
+                            &mut last_pos_index,
+                            &mut trailing_active,
+                        );
+                        idx -= 1;
+                        continue;
+                    }
                 }
 
                 // 3. Dotted remaps, dotted bool/count/negation, and dotted nested overrides
@@ -622,7 +700,19 @@ fn parse_args_inner(
         {
             let short_prefix = leading_utf8_prefix(short_bytes);
             if short_prefix.is_empty() {
-                push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
+                if push_positional(
+                    spec,
+                    &active_subs,
+                    &mut pos_index,
+                    &mut last_pos_index,
+                    false,
+                    false,
+                    raw_os,
+                    cwd,
+                    out,
+                )? {
+                    trailing_active = true;
+                }
                 continue;
             }
 
@@ -642,7 +732,19 @@ fn parse_args_inner(
                         && find_short_field(spec, &active_subs, first_ch).is_none()))
                 && has_positional_slot(spec, &active_subs, pos_index)
             {
-                push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
+                if push_positional(
+                    spec,
+                    &active_subs,
+                    &mut pos_index,
+                    &mut last_pos_index,
+                    false,
+                    false,
+                    raw_os,
+                    cwd,
+                    out,
+                )? {
+                    trailing_active = true;
+                }
                 continue;
             }
 
@@ -727,7 +829,78 @@ fn parse_args_inner(
                     consumed_rest = true;
                     break;
                 }
-                let Some((prefix, field)) = find_short_field(spec, &active_subs, ch) else {
+                let short_lookup = find_short_field(spec, &active_subs, ch).or_else(|| {
+                    let def_sub = active_default_subcommand(spec, &active_subs)?;
+                    if !default_sub_accepts_short(spec, &active_subs, def_sub, ch) {
+                        return None;
+                    }
+                    enter_subcommand(
+                        def_sub,
+                        &mut active_subs,
+                        out,
+                        &mut pos_index,
+                        &mut last_pos_index,
+                        &mut trailing_active,
+                    );
+                    find_short_field(spec, &active_subs, ch)
+                });
+                if short_lookup.is_none()
+                    && let Some(def_sub) = active_default_subcommand(spec, &active_subs)
+                    && default_sub_accepts_short(spec, &active_subs, def_sub, ch)
+                {
+                    enter_subcommand(
+                        def_sub,
+                        &mut active_subs,
+                        out,
+                        &mut pos_index,
+                        &mut last_pos_index,
+                        &mut trailing_active,
+                    );
+                    if let Some(matched) = match_cli_remap_short(spec, &active_subs, ch) {
+                        let short_flag = format!("-{ch}");
+                        let countable = matched.leaf_field.is_some_and(|f| f.countable);
+                        if countable {
+                            push_deprecated_remap_warning(
+                                &mut out.warnings,
+                                &short_flag,
+                                &matched.canonical_prefix,
+                                matched.deprecated,
+                            );
+                            let origin = Origin::cli(&short_flag, cwd.to_path_buf());
+                            out.ops.push(CliOp::Count {
+                                path: matched.canonical_prefix,
+                                origin,
+                            });
+                            continue;
+                        }
+                        if matched.cursor.is_bool() {
+                            push_deprecated_remap_warning(
+                                &mut out.warnings,
+                                &short_flag,
+                                &matched.canonical_prefix,
+                                matched.deprecated,
+                            );
+                            let origin = Origin::cli(&short_flag, cwd.to_path_buf());
+                            out.ops.push(CliOp::Set {
+                                path: matched.canonical_prefix,
+                                entry: Entry::new(Node::Scalar(Scalar::Bool(true)), origin, None),
+                            });
+                            continue;
+                        }
+                        let inline = rest_inline(rest_bytes);
+                        let mut cur = CliCursor {
+                            spec,
+                            args,
+                            idx: &mut idx,
+                            cwd,
+                            out,
+                        };
+                        handle_remap_flag(&mut cur, matched, &short_flag, &short_flag, inline)?;
+                        consumed_rest = true;
+                        break;
+                    }
+                }
+                let Some((prefix, field)) = short_lookup else {
                     let short_flag = format!("-{ch}");
                     return Err(usage_err(&short_flag, format!("unknown option `-{ch}`")));
                 };
@@ -830,6 +1003,7 @@ fn parse_args_inner(
                         path: resolved.path,
                         type_spec: resolved.type_spec,
                         is_secret: resolved.is_secret,
+                        delimiter: resolved.leaf_field.and_then(|f| f.delimiter),
                         via_remap: true,
                     };
                     push_typed_cli_value(&mut cur, target, &safe_flag, &raw_disp, Some(val))?;
@@ -855,6 +1029,7 @@ fn parse_args_inner(
                         path: resolved.path,
                         type_spec: resolved.type_spec,
                         is_secret: resolved.is_secret,
+                        delimiter: resolved.leaf_field.and_then(|f| f.delimiter),
                         via_remap: false,
                     };
                     push_typed_cli_value(&mut cur, target, &safe_flag, &raw_disp, Some(val))?;
@@ -875,30 +1050,157 @@ fn parse_args_inner(
         }
 
         let Some(arg) = raw_os.to_str() else {
-            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
+            if has_positional_slot(spec, &active_subs, pos_index) {
+                if push_positional(
+                    spec,
+                    &active_subs,
+                    &mut pos_index,
+                    &mut last_pos_index,
+                    false,
+                    false,
+                    raw_os,
+                    cwd,
+                    out,
+                )? {
+                    trailing_active = true;
+                }
+                continue;
+            }
+            if let Some(def_sub) = active_default_subcommand(spec, &active_subs)
+                && positional_at(
+                    def_sub.fields,
+                    active_no_cli(spec, &active_subs) || def_sub.no_cli,
+                    0,
+                )
+                .is_some()
+            {
+                enter_subcommand(
+                    def_sub,
+                    &mut active_subs,
+                    out,
+                    &mut pos_index,
+                    &mut last_pos_index,
+                    &mut trailing_active,
+                );
+                if push_positional(
+                    spec,
+                    &active_subs,
+                    &mut pos_index,
+                    &mut last_pos_index,
+                    false,
+                    false,
+                    raw_os,
+                    cwd,
+                    out,
+                )? {
+                    trailing_active = true;
+                }
+                continue;
+            }
+            if let Some(ext_sub) = active_external_subcommand(spec, &active_subs) {
+                capture_external_subcommand(
+                    ext_sub,
+                    &mut active_subs,
+                    raw_os,
+                    &args[idx..],
+                    cwd,
+                    out,
+                );
+                return Ok(());
+            }
+            push_positional(
+                spec,
+                &active_subs,
+                &mut pos_index,
+                &mut last_pos_index,
+                false,
+                false,
+                raw_os,
+                cwd,
+                out,
+            )?;
             continue;
         };
 
-        // Plain word: subcommand or positional argument.
+        // Plain word: subcommand, positional argument, default subcommand positional, or external catch-all.
         let subcommands = active_subcommands(spec, &active_subs);
         if (pos_index == 0 || !has_positional_slot(spec, &active_subs, pos_index))
             && !subcommands.is_empty()
-            && let Some(sub) = subcommands.iter().find(|s| s.name == arg)
+            && let Some(sub) = subcommands.iter().find(|s| s.matches_cli(arg))
         {
-            out.subcommands.push(sub.config_key.to_owned());
-            out.subcommand_cli_names.push(sub.name.to_owned());
-            active_subs.push(sub);
-            pos_index = 0;
+            enter_subcommand(
+                sub,
+                &mut active_subs,
+                out,
+                &mut pos_index,
+                &mut last_pos_index,
+                &mut trailing_active,
+            );
             continue;
         }
 
         if has_positional_slot(spec, &active_subs, pos_index) {
-            push_positional(spec, &active_subs, &mut pos_index, raw_os, cwd, out)?;
+            if push_positional(
+                spec,
+                &active_subs,
+                &mut pos_index,
+                &mut last_pos_index,
+                false,
+                false,
+                raw_os,
+                cwd,
+                out,
+            )? {
+                trailing_active = true;
+            }
             continue;
         }
 
-        if !subcommands.is_empty() {
-            let names: Vec<&str> = subcommands.iter().map(|s| s.name).collect();
+        if let Some(def_sub) = active_default_subcommand(spec, &active_subs)
+            && positional_at(
+                def_sub.fields,
+                active_no_cli(spec, &active_subs) || def_sub.no_cli,
+                0,
+            )
+            .is_some()
+        {
+            enter_subcommand(
+                def_sub,
+                &mut active_subs,
+                out,
+                &mut pos_index,
+                &mut last_pos_index,
+                &mut trailing_active,
+            );
+            if push_positional(
+                spec,
+                &active_subs,
+                &mut pos_index,
+                &mut last_pos_index,
+                false,
+                false,
+                raw_os,
+                cwd,
+                out,
+            )? {
+                trailing_active = true;
+            }
+            continue;
+        }
+
+        if let Some(ext_sub) = active_external_subcommand(spec, &active_subs) {
+            capture_external_subcommand(ext_sub, &mut active_subs, raw_os, &args[idx..], cwd, out);
+            return Ok(());
+        }
+
+        if subcommands.iter().any(|s| !s.is_external) {
+            let mut names: Vec<&str> = Vec::new();
+            for sub in subcommands {
+                if !sub.is_external {
+                    names.push(sub.name);
+                    names.extend_from_slice(sub.aliases);
+                }
+            }
             let mut msg = format!("unknown subcommand `{arg}`");
             if let Some(hint) = suggest(arg, names.iter().copied()) {
                 msg.push_str(&format!("; did you mean `{hint}`?"));
@@ -907,6 +1209,18 @@ fn parse_args_inner(
         }
 
         return Err(usage_err(arg, format!("unexpected argument `{arg}`")));
+    }
+
+    // Activate any required default subcommand chain when omitted on the CLI.
+    while let Some(def_sub) = active_default_subcommand(spec, &active_subs) {
+        enter_subcommand(
+            def_sub,
+            &mut active_subs,
+            out,
+            &mut pos_index,
+            &mut last_pos_index,
+            &mut trailing_active,
+        );
     }
 
     Ok(())
@@ -1097,6 +1411,7 @@ struct CliValueTarget<'a> {
     path: Vec<String>,
     type_spec: Option<&'a TypeSpec>,
     is_secret: bool,
+    delimiter: Option<char>,
     via_remap: bool,
 }
 
@@ -1221,11 +1536,28 @@ fn emit_dotted_resolved(
             });
             return Ok(());
         }
+        if let Some(missing) = resolved.leaf_field.and_then(|f| f.default_missing_value) {
+            let target = CliValueTarget {
+                path: resolved.path,
+                type_spec: resolved.type_spec,
+                is_secret: resolved.is_secret,
+                delimiter: resolved.leaf_field.and_then(|f| f.delimiter),
+                via_remap,
+            };
+            return push_typed_cli_value(
+                cur,
+                target,
+                safe_flag,
+                safe_flag,
+                Some(InlineVal::Str(missing)),
+            );
+        }
     }
     let target = CliValueTarget {
         path: resolved.path,
         type_spec: resolved.type_spec,
         is_secret: resolved.is_secret,
+        delimiter: resolved.leaf_field.and_then(|f| f.delimiter),
         via_remap,
     };
     push_typed_cli_value(cur, target, safe_flag, raw_flag, inline_val)
@@ -1327,14 +1659,19 @@ fn handle_field_flag(
         });
         return Ok(());
     }
+    let (eff_inline, eff_raw_flag) = match (inline_val, field.default_missing_value) {
+        (None, Some(missing)) => (Some(InlineVal::Str(missing)), safe_flag),
+        (other, _) => (other, raw_flag),
+    };
 
     let target = CliValueTarget {
         path,
         type_spec: Some(&field.type_spec),
         is_secret: field.secret || field.type_spec.contains_secret(),
+        delimiter: field.delimiter,
         via_remap: false,
     };
-    push_typed_cli_value(cur, target, safe_flag, raw_flag, inline_val)
+    push_typed_cli_value(cur, target, safe_flag, eff_raw_flag, eff_inline)
 }
 
 fn handle_remap_flag(
@@ -1345,6 +1682,11 @@ fn handle_remap_flag(
     inline_val: Option<InlineVal<'_>>,
 ) -> Result<(), Error> {
     let deprecated = matched.deprecated;
+    let missing_val = matched
+        .extra_tail
+        .is_empty()
+        .then(|| matched.leaf_field.and_then(|f| f.default_missing_value))
+        .flatten();
     if matched.extra_tail.is_empty() {
         if let Some(field) = matched.leaf_field
             && matched.cursor.type_spec() == Some(&field.type_spec)
@@ -1399,13 +1741,18 @@ fn handle_remap_flag(
         ));
     };
     push_deprecated_remap_warning(&mut cur.out.warnings, safe_flag, &resolved.path, deprecated);
+    let (eff_inline, eff_raw_flag) = match (inline_val, missing_val) {
+        (None, Some(missing)) => (Some(InlineVal::Str(missing)), safe_flag),
+        (other, _) => (other, raw_flag),
+    };
     let target = CliValueTarget {
         path: resolved.path,
         type_spec: resolved.type_spec,
         is_secret: resolved.is_secret,
+        delimiter: resolved.leaf_field.and_then(|f| f.delimiter),
         via_remap: true,
     };
-    push_typed_cli_value(cur, target, safe_flag, raw_flag, inline_val)
+    push_typed_cli_value(cur, target, safe_flag, eff_raw_flag, eff_inline)
 }
 
 fn push_deprecated_remap_warning(
@@ -1477,12 +1824,74 @@ fn push_typed_cli_value(
             });
             return Ok(());
         }
+        if let Some(delim) = target.delimiter
+            && let Some(text) = text_opt
+        {
+            if text.is_empty() {
+                cur.out.ops.push(CliOp::Set {
+                    path: target.path,
+                    entry: Entry::new(Node::List(Vec::new()), origin, None),
+                });
+            } else {
+                for part in text.split(delim) {
+                    let node = parse_scalar_or_inline(part, Some(elem), &origin)?;
+                    cur.out.ops.push(CliOp::Push {
+                        path: target.path.clone(),
+                        entry: Entry::new(node, Rc::clone(&origin), None),
+                    });
+                }
+            }
+            return Ok(());
+        }
         let node = match text_opt {
             Some(text) => parse_scalar_or_inline(text, Some(elem), &origin)?,
             None => Node::Scalar(Scalar::OsString(raw_non_utf8.expect("non-UTF-8 value"))),
         };
         cur.out.ops.push(CliOp::Push {
             path: target.path,
+            entry: Entry::new(node, origin, None),
+        });
+        return Ok(());
+    }
+
+    if let Some(TypeSpec::Map(val_ty)) = target.type_spec.map(TypeSpec::unwrap_wrappers)
+        && !text_opt.is_some_and(|t| t.starts_with('{'))
+    {
+        let kv: Option<(&str, InlineVal<'_>)> = match (text_opt, raw_non_utf8.as_ref()) {
+            (Some(text), _) => text.split_once('=').map(|(k, v)| (k, InlineVal::Str(v))),
+            (None, Some(raw)) => split_raw_eq(raw.as_bytes()),
+            (None, None) => None,
+        };
+        let Some((key, val)) = kv else {
+            return Err(usage_err(
+                safe_flag,
+                format!("expected `KEY=VALUE` or inline table `{{ ... }}` for `{safe_flag}`"),
+            ));
+        };
+        if key.is_empty() {
+            return Err(usage_err(
+                safe_flag,
+                format!("map key must not be empty for `{safe_flag}`"),
+            ));
+        }
+        let mut entry_path = target.path;
+        entry_path.push(key.to_owned());
+        let node = match val {
+            InlineVal::Str(text) => parse_scalar_or_inline(text, Some(*val_ty), &origin)?,
+            InlineVal::Bytes(b) => Node::Scalar(Scalar::OsString(OsString::from_vec(b.to_vec()))),
+        };
+        if matches!(node, Node::Table(_)) {
+            validate_cli_inline_node(
+                cur.spec,
+                &entry_path,
+                Some(*val_ty),
+                &node,
+                safe_flag,
+                target.via_remap,
+            )?;
+        }
+        cur.out.ops.push(CliOp::Set {
+            path: entry_path,
             entry: Entry::new(node, origin, None),
         });
         return Ok(());
@@ -1583,22 +1992,35 @@ fn parse_scalar_or_inline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_positional(
     spec: &CommandSpec,
     active_subs: &[&SubcommandSpec],
     pos_index: &mut usize,
+    last_pos_index: &mut usize,
+    use_last: bool,
+    verbatim_trailing: bool,
     raw_os: &OsString,
     cwd: &Path,
     out: &mut CliParse,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let fields = active_fields(spec, active_subs);
     let no_cli = active_no_cli(spec, active_subs);
-    let Some(field) = positional_at(fields, no_cli, *pos_index) else {
+    let field = if use_last {
+        last_positional_at(fields, no_cli, *last_pos_index)
+    } else {
+        positional_at(fields, no_cli, *pos_index)
+    };
+    let Some(field) = field else {
         let shown = raw_os.to_string_lossy();
         return Err(usage_err(&shown, format!("unexpected argument `{shown}`")));
     };
     if !field.variadic {
-        *pos_index += 1;
+        if use_last {
+            *last_pos_index += 1;
+        } else {
+            *pos_index += 1;
+        }
     }
 
     let mut path: Vec<String> = active_subs
@@ -1618,7 +2040,40 @@ fn push_positional(
         TypeSpec::List(elem) => Some(*elem),
         other => Some(other),
     };
+    if (field.variadic || field.type_spec.is_list())
+        && !field.trailing
+        && !verbatim_trailing
+        && let Some(delim) = field.delimiter
+        && let Some(text) = raw_os.to_str()
+    {
+        if text.starts_with('[')
+            && let Ok(Node::List(items)) = parse_inline_value(text, &origin)
+        {
+            out.ops.push(CliOp::Set {
+                path,
+                entry: Entry::new(Node::List(items), origin, None),
+            });
+            return Ok(false);
+        }
+        if text.is_empty() {
+            out.ops.push(CliOp::Set {
+                path,
+                entry: Entry::new(Node::List(Vec::new()), origin, None),
+            });
+        } else {
+            for part in text.split(delim) {
+                let node = parse_scalar_or_inline(part, elem_ty, &origin)?;
+                out.ops.push(CliOp::Push {
+                    path: path.clone(),
+                    entry: Entry::new(node, Rc::clone(&origin), None),
+                });
+            }
+        }
+        return Ok(false);
+    }
+
     let node = match raw_os.to_str() {
+        Some(text) if field.trailing || verbatim_trailing => Node::typed(text),
         Some(text) => parse_scalar_or_inline(text, elem_ty, &origin)?,
         None => Node::Scalar(Scalar::OsString(raw_os.clone())),
     };
@@ -1633,7 +2088,121 @@ fn push_positional(
             entry: Entry::new(node, origin, None),
         });
     }
-    Ok(())
+    Ok(field.trailing)
+}
+
+fn enter_subcommand<'a>(
+    sub: &'a SubcommandSpec,
+    active_subs: &mut Vec<&'a SubcommandSpec>,
+    out: &mut CliParse,
+    pos_index: &mut usize,
+    last_pos_index: &mut usize,
+    trailing_active: &mut bool,
+) {
+    out.subcommands.push(sub.config_key.to_owned());
+    out.subcommand_cli_names.push(sub.name.to_owned());
+    active_subs.push(sub);
+    *pos_index = 0;
+    *last_pos_index = 0;
+    *trailing_active = false;
+}
+
+fn active_subcommand_required(spec: &CommandSpec, active_subs: &[&SubcommandSpec]) -> bool {
+    active_subs
+        .last()
+        .map_or(spec.subcommand_required, |sub| sub.subcommand_required)
+}
+
+fn active_default_subcommand<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+) -> Option<&'a SubcommandSpec> {
+    if !active_subcommand_required(spec, active_subs) {
+        return None;
+    }
+    active_subcommands(spec, active_subs)
+        .iter()
+        .find(|s| s.is_default)
+}
+
+fn active_external_subcommand<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+) -> Option<&'a SubcommandSpec> {
+    active_subcommands(spec, active_subs)
+        .iter()
+        .find(|s| s.is_external)
+}
+
+fn capture_external_subcommand<'a>(
+    ext_sub: &'a SubcommandSpec,
+    active_subs: &mut Vec<&'a SubcommandSpec>,
+    first_arg: &OsString,
+    rest_args: &[OsString],
+    cwd: &Path,
+    out: &mut CliParse,
+) {
+    out.subcommands.push(ext_sub.config_key.to_owned());
+    let mut path: Vec<String> = active_subs
+        .iter()
+        .map(|s| s.config_key.to_owned())
+        .collect();
+    path.push(ext_sub.config_key.to_owned());
+    path.push("args".to_owned());
+    active_subs.push(ext_sub);
+    for raw_os in std::iter::once(first_arg).chain(rest_args.iter()) {
+        let origin = Origin::cli(raw_os.to_string_lossy(), cwd.to_path_buf());
+        let node = match raw_os.to_str() {
+            Some(text) => Node::typed(text),
+            None => Node::Scalar(Scalar::OsString(raw_os.clone())),
+        };
+        out.ops.push(CliOp::Push {
+            path: path.clone(),
+            entry: Entry::new(node, origin, None),
+        });
+    }
+}
+
+fn default_sub_accepts_long(
+    spec: &CommandSpec,
+    active_subs: &[&SubcommandSpec],
+    def_sub: &SubcommandSpec,
+    flag_part: &str,
+) -> bool {
+    let mut probe = active_subs.to_vec();
+    probe.push(def_sub);
+    if match_cli_remap(spec, &probe, &[flag_part.to_owned()]).is_some()
+        || find_long_field(spec, &probe, flag_part).is_some()
+    {
+        return true;
+    }
+    if let Some(base) = flag_part.strip_prefix("no-") {
+        if let Some(matched) = match_cli_remap(spec, &probe, &[base.to_owned()])
+            && matched.extra_tail.is_empty()
+            && matched.cursor.is_bool()
+            && matched.leaf_field.is_none_or(|f| !f.no_negate)
+        {
+            return true;
+        }
+        if let Some((_, field)) = find_long_field(spec, &probe, base)
+            && field.allows_negation()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn default_sub_accepts_short(
+    spec: &CommandSpec,
+    active_subs: &[&SubcommandSpec],
+    def_sub: &SubcommandSpec,
+    ch: char,
+) -> bool {
+    let mut probe = active_subs.to_vec();
+    probe.push(def_sub);
+    match_cli_remap_short(spec, &probe, ch).is_some()
+        || find_short_field(spec, &probe, ch).is_some()
 }
 
 fn has_positional_slot(
@@ -1649,12 +2218,60 @@ fn has_positional_slot(
     .is_some()
 }
 
+fn has_last_positionals(fields: &[FieldSpec], scope_no_cli: bool) -> bool {
+    fields
+        .iter()
+        .any(|f| f.positional && f.last && f.exposes_on_cli_in(scope_no_cli))
+}
+
+fn scope_has_any_positional(fields: &[FieldSpec], scope_no_cli: bool) -> bool {
+    fields
+        .iter()
+        .any(|f| f.positional && f.exposes_on_cli_in(scope_no_cli))
+}
+
+fn has_any_positional_for_post_dash(
+    spec: &CommandSpec,
+    active_subs: &[&SubcommandSpec],
+    pos_index: usize,
+    last_pos_index: usize,
+) -> bool {
+    let fields = active_fields(spec, active_subs);
+    let no_cli = active_no_cli(spec, active_subs);
+    if has_last_positionals(fields, no_cli) {
+        last_positional_at(fields, no_cli, last_pos_index).is_some()
+    } else {
+        positional_at(fields, no_cli, pos_index).is_some()
+    }
+}
+
 fn positional_at(fields: &[FieldSpec], scope_no_cli: bool, pos_index: usize) -> Option<&FieldSpec> {
     let mut seen = 0;
     let mut last_variadic = None;
     for field in fields {
-        if field.positional && field.exposes_on_cli_in(scope_no_cli) {
+        if field.positional && !field.last && field.exposes_on_cli_in(scope_no_cli) {
             if seen == pos_index {
+                return Some(field);
+            }
+            if field.variadic {
+                last_variadic = Some(field);
+            }
+            seen += 1;
+        }
+    }
+    last_variadic
+}
+
+fn last_positional_at(
+    fields: &[FieldSpec],
+    scope_no_cli: bool,
+    last_pos_index: usize,
+) -> Option<&FieldSpec> {
+    let mut seen = 0;
+    let mut last_variadic = None;
+    for field in fields {
+        if field.positional && field.last && field.exposes_on_cli_in(scope_no_cli) {
+            if seen == last_pos_index {
                 return Some(field);
             }
             if field.variadic {

@@ -1910,3 +1910,126 @@ fn ffi_structured_prompter_custom_serialize_and_yaml_render() {
 
     unsafe { clic_free_schema(handle) };
 }
+
+#[test]
+fn ffi_subcommand_aliases_default_external_and_cli_grammar_extensions() {
+    let schema = CString::new(
+        r#"{
+            "name": "ffipr31",
+            "fields": [
+                { "name": "color_mode", "short": "C", "type": { "kind": "optional", "inner": { "kind": "string" } }, "default_missing_value": "always" },
+                { "name": "headers", "short": "H", "type": { "kind": "map", "inner": { "kind": "string" } }, "has_default": true, "default_value": {} },
+                { "name": "tags", "type": { "kind": "list", "inner": { "kind": "string" } }, "delimiter": ",", "has_default": true, "default_value": [] }
+            ],
+            "subcommands": [
+                {
+                    "name": "serve",
+                    "aliases": ["s", "srv"],
+                    "hidden_aliases": ["legacy-s"],
+                    "default": true,
+                    "fields": [
+                        { "name": "port", "short": "p", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": 8080 }
+                    ]
+                },
+                {
+                    "name": "run",
+                    "fields": [
+                        { "name": "files", "positional": true, "type": { "kind": "list", "inner": { "kind": "string" } }, "has_default": true, "default_value": [] },
+                        { "name": "extra", "positional": true, "last": true, "type": { "kind": "list", "inner": { "kind": "string" } }, "has_default": true, "default_value": [] }
+                    ]
+                },
+                {
+                    "name": "exec",
+                    "fields": [
+                        { "name": "cmd", "positional": true, "trailing": true, "type": { "kind": "list", "inner": { "kind": "string" } }, "has_default": true, "default_value": [] }
+                    ]
+                },
+                {
+                    "name": "external",
+                    "external": true
+                }
+            ],
+            "subcommand_required": true
+        }"#,
+    )
+    .unwrap();
+
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let cp = unsafe { clic_compile_schema(schema.as_ptr(), &mut handle) };
+    let cs = unsafe { CStr::from_ptr(cp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(cp) };
+    assert!(!handle.is_null(), "{cs}");
+
+    // 1. Default subcommand + delimited env + repeated map flags + default_missing_value.
+    let req1 = CString::new(
+        r#"{"args":["--color-mode","-H","A=1","-H","B=2"],"env":[["FFIPR31_SERVE__PORT","7777"],["FFIPR31_TAGS","x,y"]]}"#,
+    )
+    .unwrap();
+    let p1 = unsafe { clic_run_compiled(handle, req1.as_ptr(), std::ptr::null()) };
+    let s1 = unsafe { CStr::from_ptr(p1) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p1) };
+    let r1 = parse_json(&s1);
+    assert_eq!(str_field(&r1, "status"), "run", "{s1}");
+    assert!(s1.contains(r#""subcommands":["serve"]"#), "{s1}");
+    assert!(s1.contains(r#""color_mode":"always""#), "{s1}");
+    assert!(s1.contains(r#""port":7777"#), "{s1}");
+    assert!(s1.contains(r#""A":"1""#), "{s1}");
+    assert!(s1.contains(r#""B":"2""#), "{s1}");
+    assert!(s1.contains(r#""tags":["x","y"]"#), "{s1}");
+
+    // 2. Hidden alias + `last` positional + `trailing` positional + `external` catch-all.
+    let req_alias = CString::new(r#"{"args":["legacy-s","-p","9001"],"env":[]}"#).unwrap();
+    let p_a = unsafe { clic_run_compiled(handle, req_alias.as_ptr(), std::ptr::null()) };
+    let s_a = unsafe { CStr::from_ptr(p_a) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p_a) };
+    assert!(s_a.contains(r#""subcommands":["serve"]"#), "{s_a}");
+    assert!(s_a.contains(r#""port":9001"#), "{s_a}");
+
+    let req_last =
+        CString::new(r#"{"args":["run","a.rs","--","--nocapture","-v"],"env":[]}"#).unwrap();
+    let p_l = unsafe { clic_run_compiled(handle, req_last.as_ptr(), std::ptr::null()) };
+    let s_l = unsafe { CStr::from_ptr(p_l) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p_l) };
+    assert!(s_l.contains(r#""files":["a.rs"]"#), "{s_l}");
+    assert!(s_l.contains(r#""extra":["--nocapture","-v"]"#), "{s_l}");
+
+    let req_trail =
+        CString::new(r#"{"args":["exec","echo","--help","-H","foo"],"env":[]}"#).unwrap();
+    let p_t = unsafe { clic_run_compiled(handle, req_trail.as_ptr(), std::ptr::null()) };
+    let s_t = unsafe { CStr::from_ptr(p_t) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p_t) };
+    assert!(
+        s_t.contains(r#""cmd":["echo","--help","-H","foo"]"#),
+        "{s_t}"
+    );
+
+    let req_ext = CString::new(r#"{"args":["plugin-x","--help","-z"],"env":[]}"#).unwrap();
+    let p_e = unsafe { clic_run_compiled(handle, req_ext.as_ptr(), std::ptr::null()) };
+    let s_e = unsafe { CStr::from_ptr(p_e) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p_e) };
+    assert!(s_e.contains(r#""subcommands":["external"]"#), "{s_e}");
+    assert!(
+        s_e.contains(r#""args":["plugin-x","--help","-z"]"#),
+        "{s_e}"
+    );
+
+    // 3. Schema rejects duplicate subcommand alias at compile time.
+    let bad_schema = CString::new(
+        r#"{
+            "name": "bad31",
+            "subcommands": [
+                { "name": "serve", "aliases": ["run"] },
+                { "name": "run" }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let mut bad_handle: *mut ClicSchema = std::ptr::null_mut();
+    let bp = unsafe { clic_compile_schema(bad_schema.as_ptr(), &mut bad_handle) };
+    let bs = unsafe { CStr::from_ptr(bp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(bp) };
+    assert!(bad_handle.is_null(), "{bs}");
+    assert!(bs.contains("duplicate subcommand"), "{bs}");
+
+    unsafe { clic_free_schema(handle) };
+}

@@ -97,7 +97,7 @@ pub fn parse_env(
     let mut consumed_custom = BTreeSet::new();
 
     // 1. Explicit `EnvBinding::Custom(...)` bindings across root + active subcommands.
-    let mut custom_targets: Vec<(&str, Vec<String>, &TypeSpec)> = Vec::new();
+    let mut custom_targets: Vec<(&str, Vec<String>, &TypeSpec, Option<char>)> = Vec::new();
     collect_custom_bindings(spec.fields, &[], false, &mut custom_targets);
     let mut sub_prefix = Vec::new();
     for sub in &active_subs {
@@ -108,7 +108,7 @@ pub fn parse_env(
     let mut all_custom_names = BTreeSet::new();
     collect_all_custom_names(spec.fields, spec.subcommands, &mut all_custom_names);
 
-    for (var_name, path, ty) in &custom_targets {
+    for (var_name, path, ty, delimiter) in &custom_targets {
         let target_os = OsStr::new(var_name);
         let start = sorted.partition_point(|(k, _)| k.as_os_str() < target_os);
         for &(k, v) in &sorted[start..] {
@@ -116,7 +116,16 @@ pub fn parse_env(
                 break;
             }
             consumed_custom.insert((*var_name).to_owned());
-            insert_env_value(var_name, v, path, ty, cwd, &mut out.table, &mut issues);
+            insert_env_value(
+                var_name,
+                v,
+                path,
+                ty,
+                *delimiter,
+                cwd,
+                &mut out.table,
+                &mut issues,
+            );
         }
     }
 
@@ -172,8 +181,17 @@ pub fn parse_env(
             &segments,
             root_no_env,
         ) {
-            EnvMatch::Resolved(path, ty) => {
-                insert_env_value(name, v, &path, ty, cwd, &mut out.table, &mut issues);
+            EnvMatch::Resolved(path, ty, delimiter) => {
+                insert_env_value(
+                    name,
+                    v,
+                    &path,
+                    ty,
+                    delimiter,
+                    cwd,
+                    &mut out.table,
+                    &mut issues,
+                );
             }
             EnvMatch::InactiveSubcommand => {}
             EnvMatch::Unknown => {
@@ -211,17 +229,49 @@ fn finish(out: EnvParse, issues: Vec<Issue>) -> Result<EnvParse, Error> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_env_value(
     var_name: &str,
     raw_val: &OsString,
     path: &[String],
     target_ty: &TypeSpec,
+    delimiter: Option<char>,
     cwd: &Path,
     table: &mut Table,
     issues: &mut Vec<Issue>,
 ) {
     let origin = Origin::env(var_name, cwd.to_path_buf());
     let node = match raw_val.to_str() {
+        Some(text)
+            if matches!(target_ty.unwrap_wrappers(), TypeSpec::List(_))
+                && delimiter.is_some()
+                && !text.starts_with('[') =>
+        {
+            let delim = delimiter.expect("checked is_some");
+            let TypeSpec::List(elem) = target_ty.unwrap_wrappers() else {
+                unreachable!();
+            };
+            if text.is_empty() {
+                Node::List(Vec::new())
+            } else {
+                let mut entries = Vec::new();
+                for part in text.split(delim) {
+                    let item = if elem.expects_structured_inline() {
+                        match parse_inline_value(part, &origin) {
+                            Ok(n) => n,
+                            Err(err) => {
+                                issues.extend(err.issues().iter().cloned());
+                                return;
+                            }
+                        }
+                    } else {
+                        Node::typed(part)
+                    };
+                    entries.push(Entry::new(item, origin.clone(), None));
+                }
+                Node::List(entries)
+            }
+        }
         Some(text) if target_ty.expects_structured_inline() => {
             match parse_inline_value(text, &origin) {
                 Ok(node) => node,
@@ -240,7 +290,7 @@ fn insert_env_value(
 }
 
 enum EnvMatch<'a> {
-    Resolved(Vec<String>, &'a TypeSpec),
+    Resolved(Vec<String>, &'a TypeSpec, Option<char>),
     InactiveSubcommand,
     Unknown,
 }
@@ -266,8 +316,14 @@ fn resolve_env_segments<'a>(
     {
         let child_no_env = !field.binds_default_env_in(scope_no_env);
         let mut path = vec![field.name.to_owned()];
-        return match resolve_type_tail(&field.type_spec, tail, child_no_env, &mut path) {
-            Some(ty) => EnvMatch::Resolved(path, ty),
+        return match resolve_type_tail(
+            &field.type_spec,
+            field.delimiter,
+            tail,
+            child_no_env,
+            &mut path,
+        ) {
+            Some((ty, delim)) => EnvMatch::Resolved(path, ty, delim),
             None => EnvMatch::Unknown,
         };
     }
@@ -293,11 +349,11 @@ fn resolve_env_segments<'a>(
             tail,
             scope_no_env || sub.no_env,
         ) {
-            EnvMatch::Resolved(mut rest, ty) => {
+            EnvMatch::Resolved(mut rest, ty, delim) => {
                 let mut path = Vec::with_capacity(rest.len() + 1);
                 path.push(sub.config_key.to_owned());
                 path.append(&mut rest);
-                EnvMatch::Resolved(path, ty)
+                EnvMatch::Resolved(path, ty, delim)
             }
             other => other,
         };
@@ -308,12 +364,13 @@ fn resolve_env_segments<'a>(
 
 fn resolve_type_tail<'a>(
     ty: &'a TypeSpec,
+    current_delimiter: Option<char>,
     tail: &[&str],
     scope_no_env: bool,
     out: &mut Vec<String>,
-) -> Option<&'a TypeSpec> {
+) -> Option<(&'a TypeSpec, Option<char>)> {
     let Some((&head, rest)) = tail.split_first() else {
-        return (!scope_no_env).then_some(ty);
+        return (!scope_no_env).then_some((ty, current_delimiter));
     };
     if head.is_empty() {
         return None;
@@ -325,12 +382,12 @@ fn resolve_type_tail<'a>(
             })?;
             let child_no_env = !field.binds_default_env_in(scope_no_env);
             out.push(field.name.to_owned());
-            resolve_type_tail(&field.type_spec, rest, child_no_env, out)
+            resolve_type_tail(&field.type_spec, field.delimiter, rest, child_no_env, out)
         }
         TypeSpec::Map(inner) => {
             // Dynamic map keys are lowercased deterministically for TOML/JSON interop.
             out.push(head.to_ascii_lowercase());
-            resolve_type_tail(inner, rest, scope_no_env, out)
+            resolve_type_tail(inner, None, rest, scope_no_env, out)
         }
         TypeSpec::Enum(variants) => {
             let candidate = head.to_ascii_lowercase().replace('_', "-");
@@ -339,8 +396,8 @@ fn resolve_type_tail<'a>(
             })?;
             out.push(variant.name.to_owned());
             match variant.payload {
-                Some(payload) => resolve_type_tail(payload, rest, scope_no_env, out),
-                None => (rest.is_empty() && !scope_no_env).then_some(ty),
+                Some(payload) => resolve_type_tail(payload, None, rest, scope_no_env, out),
+                None => (rest.is_empty() && !scope_no_env).then_some((ty, None)),
             }
         }
         _ => None,
@@ -367,7 +424,7 @@ fn collect_custom_bindings<'a>(
     fields: &'a [FieldSpec],
     prefix: &[String],
     hard_no_env: bool,
-    out: &mut Vec<(&'a str, Vec<String>, &'a TypeSpec)>,
+    out: &mut Vec<(&'a str, Vec<String>, &'a TypeSpec, Option<char>)>,
 ) {
     for field in fields {
         let field_hard_no_env = hard_no_env || !field.source.allows(SourceKind::Env);
@@ -377,7 +434,7 @@ fn collect_custom_bindings<'a>(
         let mut path = prefix.to_vec();
         path.push(field.name.to_owned());
         if let EnvBinding::Custom(var) = field.env {
-            out.push((var, path.clone(), &field.type_spec));
+            out.push((var, path.clone(), &field.type_spec, field.delimiter));
         }
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
             collect_custom_bindings(nested, &path, false, out);

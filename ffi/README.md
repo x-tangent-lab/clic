@@ -107,10 +107,12 @@ Every callback receives NUL-terminated UTF-8 JSON and writes its UTF-8 JSON resp
   - Invoked for leaf types declared as `{ "kind": "custom", "name": "duration", "parser": "p0" }`.
   - `{ "id": "p0", "value": "30s" }` -> `{ "ok": <json> }` or `{ "err": "..." }` (fails closed if `parse_cb` is null; error text and raw value are redacted when inside a secret).
 
-### Deprecations & Hidden Remaps
+### Deprecations, Hidden Remaps & CLI Grammar Extensions
 
 - Any field, subcommand, enum variant, or remap may set `"deprecated": true` or `"deprecated": "use --new-flag instead"` to annotate `--help` / `--print-default-config` and emit structured `"warnings"` entries with `"kind": "deprecated"` and exact source provenance when used.
 - Any remap may set `"hidden": true` to omit it from `--help`, shell completions, and typo suggestions while continuing to accept it on the CLI.
+- Subcommands support `"aliases": [...]`, `"hidden_aliases": [...]`, `"default": true` (default active subcommand when omitted on CLI), and `"external": true` (catch-all capturing unrecognized subcommand tokens and remaining arguments verbatim into `"args"`).
+- Fields support `"trailing": true` (final variadic positional stopping flag parsing), `"last": true` (final positional populated strictly after `--`), `"default_missing_value": "..."` (optional flag value when passed bare without `=value`), and `"delimiter": ","` (splitting CLI items and env values for list fields). Map flags also accept repeated `KEY=VALUE` entries alongside inline tables and dotted flags.
 
 ## Build & Test
 

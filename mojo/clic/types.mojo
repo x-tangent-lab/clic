@@ -611,11 +611,16 @@ def _remaps_to_json(remaps: List[Remap]) -> String:
 
 
 struct SubcommandInfo(Copyable, Deinitable):
-    """Custom CLI name, help summary, default source disables, deprecation
-    notice, and remaps for a subcommand (or nested section) struct."""
+    """Custom CLI name, aliases, default/external toggles, help summary,
+    default source disables, deprecation notice, and remaps for a subcommand
+    (or nested section) struct."""
 
     var name: String
     var about: String
+    var aliases: List[String]
+    var hidden_aliases: List[String]
+    var default: Bool
+    var external: Bool
     var deprecated: String
     var is_deprecated: Bool
     var no_cli: Bool
@@ -628,6 +633,10 @@ struct SubcommandInfo(Copyable, Deinitable):
         *,
         name: String = "",
         about: String = "",
+        aliases: List[String] = List[String](),
+        hidden_aliases: List[String] = List[String](),
+        default: Bool = False,
+        external: Bool = False,
         deprecated: String = "",
         is_deprecated: Bool = False,
         no_cli: Bool = False,
@@ -637,6 +646,10 @@ struct SubcommandInfo(Copyable, Deinitable):
     ):
         self.name = name
         self.about = about
+        self.aliases = aliases.copy()
+        self.hidden_aliases = hidden_aliases.copy()
+        self.default = default
+        self.external = external
         self.deprecated = deprecated
         self.is_deprecated = is_deprecated
         self.no_cli = no_cli
@@ -2043,7 +2056,11 @@ struct Opt[
     long: String = "",
     doc: String = "",
     positional: Bool = False,
+    trailing: Bool = False,
+    last: Bool = False,
     count: Bool = False,
+    default_missing_value: Optional[String] = None,
+    delimiter: String = "",
     cli: Bool = False,
     config: Bool = False,
     env: String = "",
@@ -2146,8 +2163,19 @@ struct Opt[
             parts.append('"doc":' + json_quote(Self.doc))
         comptime if Self.positional:
             parts.append('"positional":true')
+        comptime if Self.trailing:
+            parts.append('"trailing":true')
+        comptime if Self.last:
+            parts.append('"last":true')
         comptime if Self.count:
             parts.append('"countable":true')
+        comptime if Self.default_missing_value:
+            parts.append(
+                '"default_missing_value":'
+                + json_quote(materialize[Self.default_missing_value]().value())
+            )
+        comptime if Self.delimiter.byte_length() > 0:
+            parts.append('"delimiter":' + json_quote(Self.delimiter))
         comptime if Self.no_env:
             parts.append('"env":{"mode":"disabled"}')
         elif Self.env.byte_length() > 0:
@@ -2620,6 +2648,14 @@ def _subcommand_entry_json[
         parts.append('"about":' + json_quote(about))
     comptime if conforms_to(S, ClicSubcommand):
         var info = S.clic_subcommand()
+        if len(info.aliases) > 0:
+            parts.append('"aliases":' + _strings_json(info.aliases))
+        if len(info.hidden_aliases) > 0:
+            parts.append('"hidden_aliases":' + _strings_json(info.hidden_aliases))
+        if info.default:
+            parts.append('"default":true')
+        if info.external:
+            parts.append('"external":true')
         if info.deprecated.byte_length() > 0:
             parts.append('"deprecated":' + json_quote(info.deprecated))
         elif info.is_deprecated:

@@ -345,6 +345,18 @@ def _build_scope(
                     sub_entry["no_env"] = True
                 if sub_schema.get("remaps"):
                     sub_entry["remaps"] = sub_schema["remaps"]
+                sub_aliases = getattr(sub_cls, "__clic_subcommand_aliases__", ())
+                if sub_aliases:
+                    sub_entry["aliases"] = list(sub_aliases)
+                sub_hidden_aliases = getattr(
+                    sub_cls, "__clic_subcommand_hidden_aliases__", ()
+                )
+                if sub_hidden_aliases:
+                    sub_entry["hidden_aliases"] = list(sub_hidden_aliases)
+                if getattr(sub_cls, "__clic_subcommand_default__", False):
+                    sub_entry["default"] = True
+                if getattr(sub_cls, "__clic_subcommand_external__", False):
+                    sub_entry["external"] = True
                 sub_deprecated = getattr(sub_cls, "__clic_deprecated__", False)
                 if sub_deprecated is not False:
                     sub_entry["deprecated"] = sub_deprecated
@@ -506,6 +518,14 @@ def _build_scope(
             "allow_cli": opt_meta.allow_cli,
             "hidden": opt_meta.hidden,
         }
+        if opt_meta.trailing:
+            f_schema["trailing"] = True
+        if opt_meta.last:
+            f_schema["last"] = True
+        if opt_meta.default_missing_value is not None:
+            f_schema["default_missing_value"] = opt_meta.default_missing_value
+        if opt_meta.delimiter is not None:
+            f_schema["delimiter"] = opt_meta.delimiter
         if opt_meta.no_negate:
             f_schema["no_negate"] = True
         if opt_meta.deprecated is not False:

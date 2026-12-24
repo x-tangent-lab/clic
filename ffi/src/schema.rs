@@ -578,21 +578,90 @@ fn parse_scope(
         let list = expect_list(subs_entry, "subcommands")?;
         for sub_entry in list {
             let stable = expect_object(sub_entry, "subcommand")?;
-            let sub_name = arena.alloc_str(req_str(stable, "name")?);
+            let is_external = opt_bool(stable, "external")?.unwrap_or(false);
+            let is_default = opt_bool(stable, "default")?.unwrap_or(false);
+            let raw_name = opt_str(stable, "name")?;
+            let sub_name = if is_external {
+                ""
+            } else {
+                arena.alloc_str(
+                    raw_name.ok_or_else(|| schema_err("missing required string `name`"))?,
+                )
+            };
             let config_key = arena.alloc_str(
                 opt_str(stable, "config_key")?
                     .map(str::to_owned)
-                    .unwrap_or_else(|| sub_name.replace('-', "_"))
+                    .or_else(|| raw_name.map(|n| n.replace('-', "_")))
+                    .ok_or_else(|| schema_err("subcommand missing `name` or `config_key`"))?
                     .as_str(),
             );
             let about = arena.alloc_str(opt_str(stable, "about")?.unwrap_or(""));
+            let aliases_vec = parse_str_list(stable.get("aliases"), arena)?;
+            let aliases = arena.alloc_slice(aliases_vec);
+            let hidden_aliases_vec = parse_str_list(stable.get("hidden_aliases"), arena)?;
+            let hidden_aliases = arena.alloc_slice(hidden_aliases_vec);
             let deprecated = parse_deprecated(stable.get("deprecated"), arena)?;
-            let scope = parse_scope(stable, false, arena)?;
+            let mut scope = parse_scope(stable, false, arena)?;
+            if is_external {
+                scope.no_config = true;
+                scope.no_env = true;
+                if scope.items.is_empty() {
+                    let args_spec = FieldSpec {
+                        name: "args",
+                        type_spec: TypeSpec::List(&TypeSpec::String),
+                        positional: true,
+                        variadic: true,
+                        env: EnvBinding::Disabled,
+                        source: SourceRule::CliOnly,
+                        prompt: PromptMode::Never,
+                        ..FieldSpec::PLACEHOLDER
+                    };
+                    let args_plan = FieldPlan {
+                        name: "args",
+                        ty: TypePlan::List(Box::new(TypePlan::String)),
+                        has_default: true,
+                        default_value: Some(JsonVal::Array(Vec::new())),
+                        countable: false,
+                        source: SourceRule::CliOnly,
+                        opt_in_config: false,
+                        default_no_config: true,
+                        has_config_descendant: false,
+                        secret: false,
+                        allow_cli: false,
+                        constraints: &[],
+                        conflicts_with: &[],
+                        requires: &[],
+                        validator_ids: Vec::new(),
+                    };
+                    scope.items.push(ScopeItem::Field(Box::new(args_plan)));
+                    scope.fields_spec = arena.alloc_slice(vec![args_spec]);
+                } else {
+                    let patched: Vec<FieldSpec> = scope
+                        .fields_spec
+                        .iter()
+                        .map(|f| FieldSpec {
+                            long: "",
+                            short: None,
+                            positional: true,
+                            variadic: f.type_spec.is_list(),
+                            env: EnvBinding::Disabled,
+                            source: SourceRule::CliOnly,
+                            prompt: PromptMode::Never,
+                            ..*f
+                        })
+                        .collect();
+                    scope.fields_spec = arena.alloc_slice(patched);
+                }
+            }
             sub_specs.push(SubcommandSpec {
                 name: sub_name,
+                aliases,
+                hidden_aliases,
                 config_key,
                 about,
                 deprecated,
+                is_default,
+                is_external,
                 no_cli: scope.no_cli,
                 no_config: scope.no_config,
                 no_env: scope.no_env,
@@ -752,6 +821,23 @@ fn parse_field(
         None
     };
 
+    let trailing = opt_bool(table, "trailing")?.unwrap_or(false);
+    let last = opt_bool(table, "last")?.unwrap_or(false);
+    let default_missing_value =
+        opt_str(table, "default_missing_value")?.map(|s| arena.alloc_str(s));
+    let delimiter = match opt_str(table, "delimiter")? {
+        Some(s) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => Some(ch),
+                _ => {
+                    return Err(schema_err("`delimiter` must be a single character string"));
+                }
+            }
+        }
+        None => None,
+    };
+
     let spec = FieldSpec {
         name,
         long,
@@ -764,7 +850,11 @@ fn parse_field(
         default_json,
         positional,
         variadic,
+        trailing,
+        last,
         countable,
+        default_missing_value,
+        delimiter,
         env,
         source,
         prompt,

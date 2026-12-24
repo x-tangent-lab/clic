@@ -1776,3 +1776,95 @@ def test_structured_prompter_yaml_render_and_custom_format_serialize(
     assert "# Default configuration template for pypr23" in yaml_def.stdout
     assert 'token: "<redacted>"' in yaml_def.stdout
     assert "py-hidden-def" not in yaml_def.stdout
+
+
+def test_subcommand_aliases_default_external_and_cli_grammar_extensions() -> None:
+    @clic.subcommand(aliases=["s", "srv"], hidden_aliases=["old-s"], default=True)
+    @dataclass
+    class Serve:
+        port: Annotated[int, clic.opt(short="p")] = 8080
+
+    @clic.subcommand()
+    @dataclass
+    class RunCmd:
+        files: Annotated[list[str], clic.opt(positional=True)] = field(
+            default_factory=list
+        )
+        extra: Annotated[list[str], clic.opt(positional=True, last=True)] = field(
+            default_factory=list
+        )
+
+    @clic.subcommand()
+    @dataclass
+    class ExecCmd:
+        argv: Annotated[list[str], clic.opt(positional=True, trailing=True)] = field(
+            default_factory=list
+        )
+
+    @clic.subcommand(external=True)
+    @dataclass
+    class External:
+        args: list[str] = field(default_factory=list)
+
+    @clic.command(name="pypr31")
+    @dataclass
+    class PyPr31:
+        cmd: Annotated[Serve | RunCmd | ExecCmd | External, clic.opt(subcommand=True)]
+        color_mode: Annotated[
+            str | None, clic.opt(short="C", default_missing_value="always")
+        ] = None
+        headers: Annotated[dict[str, str], clic.opt(short="H")] = field(
+            default_factory=dict
+        )
+        tags: Annotated[list[str], clic.opt(delimiter=",")] = field(
+            default_factory=list
+        )
+
+    # Default subcommand + env + repeated map flags + default_missing_value + delimiter.
+    r1 = PyPr31.parse_from(
+        ["--color-mode", "-H", "A=1", "-H", "B=2", "--tags", "x,y", "--tags", "z"],
+        env={"PYPR31_SERVE__PORT": "7171"},
+    )
+    assert isinstance(r1, Run)
+    assert r1.value.color_mode == "always"
+    assert r1.value.headers == {"A": "1", "B": "2"}
+    assert r1.value.tags == ["x", "y", "z"]
+    assert isinstance(r1.value.cmd, Serve) and r1.value.cmd.port == 7171
+
+    # Explicit value via `=` and hidden alias.
+    r2 = PyPr31.parse_from(["--color-mode=never", "old-s", "-p", "9002"])
+    assert isinstance(r2, Run)
+    assert r2.value.color_mode == "never"
+    assert isinstance(r2.value.cmd, Serve) and r2.value.cmd.port == 9002
+
+    # `last` positional strictly after `--`.
+    r_last = PyPr31.parse_from(["run-cmd", "a.py", "b.py", "--", "--verbose", "-k"])
+    assert isinstance(r_last, Run)
+    assert isinstance(r_last.value.cmd, RunCmd)
+    assert r_last.value.cmd.files == ["a.py", "b.py"]
+    assert r_last.value.cmd.extra == ["--verbose", "-k"]
+
+    # `trailing` positional captures everything verbatim.
+    r_trail = PyPr31.parse_from(["exec-cmd", "echo", "--help", "-H", "nope"])
+    assert isinstance(r_trail, Run)
+    assert isinstance(r_trail.value.cmd, ExecCmd)
+    assert r_trail.value.cmd.argv == ["echo", "--help", "-H", "nope"]
+
+    # `external` catch-all captures unknown subcommand + all remaining args verbatim.
+    r_ext = PyPr31.parse_from(["custom-tool", "--help", "--flag=1"])
+    assert isinstance(r_ext, Run)
+    assert isinstance(r_ext.value.cmd, External)
+    assert r_ext.value.cmd.args == ["custom-tool", "--help", "--flag=1"]
+
+    # Delimiter works from environment too.
+    r_env = PyPr31.parse_from(["srv"], env={"PYPR31_TAGS": "e1,e2"})
+    assert isinstance(r_env, Run)
+    assert r_env.value.tags == ["e1", "e2"]
+
+    # `--help` advertises visible aliases and default_missing_value, omits hidden_aliases & external.
+    h = PyPr31.parse_from(["--help"])
+    assert isinstance(h, Exit)
+    assert "[default; aliases: s, srv]" in h.stdout
+    assert "--color-mode[=<string>]" in h.stdout
+    assert "old-s" not in h.stdout
+    assert "external" not in h.stdout

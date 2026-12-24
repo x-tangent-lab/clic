@@ -57,6 +57,10 @@ def _normalize_validators(
 def subcommand(
     *,
     name: str | None = None,
+    aliases: Sequence[str] = (),
+    hidden_aliases: Sequence[str] = (),
+    default: bool = False,
+    external: bool = False,
     no_cli: bool = False,
     no_config: bool = False,
     no_env: bool = False,
@@ -65,13 +69,22 @@ def subcommand(
     validate: Callable[[Any], Any] | Sequence[Callable[[Any], Any]] | None = None,
 ) -> Callable[[C], C]:
     """Optional decorator configuring a subcommand (or nested section) dataclass's
-    CLI name, default source disables, remaps, deprecation notice, and container validators."""
+    CLI name, aliases, default/external flags, source disables, remaps,
+    deprecation notice, and container validators."""
 
     def decorator(cls: C) -> C:
         if not is_dataclass(cls):
             cls = dataclass(cls)
         if name is not None:
             setattr(cls, "__clic_subcommand_name__", name)
+        if aliases:
+            setattr(cls, "__clic_subcommand_aliases__", tuple(aliases))
+        if hidden_aliases:
+            setattr(cls, "__clic_subcommand_hidden_aliases__", tuple(hidden_aliases))
+        if default:
+            setattr(cls, "__clic_subcommand_default__", True)
+        if external:
+            setattr(cls, "__clic_subcommand_external__", True)
         if no_cli:
             setattr(cls, "__clic_no_cli__", True)
         if no_config:

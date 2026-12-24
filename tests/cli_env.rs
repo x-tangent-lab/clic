@@ -329,9 +329,13 @@ const SPEC: CommandSpec = CommandSpec {
     subcommands: &[
         SubcommandSpec {
             name: "serve",
+            aliases: &[],
+            hidden_aliases: &[],
             config_key: "serve",
             about: "Start server",
             deprecated: None,
+            is_default: false,
+            is_external: false,
             no_cli: false,
             no_config: false,
             no_env: false,
@@ -342,9 +346,13 @@ const SPEC: CommandSpec = CommandSpec {
         },
         SubcommandSpec {
             name: "check",
+            aliases: &[],
+            hidden_aliases: &[],
             config_key: "check",
             about: "Check config",
             deprecated: None,
+            is_default: false,
+            is_external: false,
             no_cli: false,
             no_config: false,
             no_env: false,
