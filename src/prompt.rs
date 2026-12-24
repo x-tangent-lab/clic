@@ -71,7 +71,8 @@ use std::path::Path;
 
 use crate::error::{Error, ErrorKind, Issue};
 use crate::schema::{
-    CommandSpec, Constraint, FieldSpec, PromptMode, SubcommandSpec, TypeSpec, VariantSpec,
+    CommandSpec, Constraint, FieldSpec, PromptMode, SourceRule, SubcommandSpec, TypeSpec,
+    VariantSpec,
 };
 use crate::tree::{Entry, Node, Origin, Scalar, SourceKind, Table, set_at};
 
@@ -1136,6 +1137,7 @@ pub(crate) struct PromptRun<'a> {
     pub cli_interactive: Option<bool>,
     pub env_vars: &'a [(OsString, OsString)],
     pub cwd: &'a Path,
+    pub printing_config: bool,
 }
 
 /// Shared state threaded through one interactive prompting run.
@@ -1145,8 +1147,13 @@ struct PromptSession<'a> {
     redacted: &'static str,
     forced: bool,
     global_active: bool,
+    printing_config: bool,
     path: Vec<String>,
     validate_field: &'a mut FieldValidator<'a>,
+}
+
+const fn skipped_for_print_config(field: &FieldSpec, printing_config: bool) -> bool {
+    printing_config && field.positional && matches!(field.source, SourceRule::CliOnly)
 }
 
 /// Runs interactive prompting for missing fields (and missing required
@@ -1181,7 +1188,14 @@ where
 
     // Fail before issuing any prompt when an active scope is already missing a
     // required field that cannot be prompted interactively.
-    if should_precheck_scope(spec, active_subcommands, tree, forced, global_active) {
+    if should_precheck_scope(
+        spec,
+        active_subcommands,
+        tree,
+        forced,
+        global_active,
+        run.printing_config,
+    ) {
         let mut issues = Vec::new();
         let mut path = Vec::new();
         collect_unpromptable_missing_fields(
@@ -1190,6 +1204,7 @@ where
             forced,
             global_active,
             false,
+            run.printing_config,
             &mut path,
             &mut issues,
         );
@@ -1201,6 +1216,7 @@ where
             tree,
             forced,
             global_active,
+            run.printing_config,
             &mut path,
             &mut issues,
         );
@@ -1215,6 +1231,7 @@ where
         redacted: spec.redacted,
         forced,
         global_active,
+        printing_config: run.printing_config,
         path: Vec::new(),
         validate_field,
     };
@@ -1276,10 +1293,14 @@ fn fields_have_pending_prompt(
     tree: &Table,
     forced: bool,
     global_active: bool,
+    printing_config: bool,
     path: &mut Vec<String>,
 ) -> bool {
     for field in fields {
-        if field.prompt == PromptMode::Never || !field.source.allows(SourceKind::Prompt) {
+        if field.prompt == PromptMode::Never
+            || !field.source.allows(SourceKind::Prompt)
+            || skipped_for_print_config(field, printing_config)
+        {
             continue;
         }
         path.push(field.name.to_owned());
@@ -1296,6 +1317,7 @@ fn fields_have_pending_prompt(
                     tree,
                     child_forced,
                     global_active || child_forced,
+                    printing_config,
                     path,
                 )
             {
@@ -1320,9 +1342,17 @@ fn should_precheck_scope(
     tree: &Table,
     forced: bool,
     global_active: bool,
+    printing_config: bool,
 ) -> bool {
     let mut path = Vec::new();
-    if fields_have_pending_prompt(spec.fields, tree, forced, global_active, &mut path) {
+    if fields_have_pending_prompt(
+        spec.fields,
+        tree,
+        forced,
+        global_active,
+        printing_config,
+        &mut path,
+    ) {
         return true;
     }
     subs_have_pending_prompt(
@@ -1333,6 +1363,7 @@ fn should_precheck_scope(
         tree,
         forced,
         global_active,
+        printing_config,
         &mut path,
     )
 }
@@ -1346,6 +1377,7 @@ fn subs_have_pending_prompt(
     tree: &Table,
     forced: bool,
     global_active: bool,
+    printing_config: bool,
     path: &mut Vec<String>,
 ) -> bool {
     if subcommands.is_empty() {
@@ -1358,31 +1390,43 @@ fn subs_have_pending_prompt(
         return false;
     };
     path.push(sub.config_key.to_owned());
-    let pending = fields_have_pending_prompt(sub.fields, tree, forced, global_active, path)
-        || subs_have_pending_prompt(
-            sub.subcommands,
-            sub.subcommand_required,
-            active_subcommands,
-            depth + 1,
-            tree,
-            forced,
-            global_active,
-            path,
-        );
+    let pending = fields_have_pending_prompt(
+        sub.fields,
+        tree,
+        forced,
+        global_active,
+        printing_config,
+        path,
+    ) || subs_have_pending_prompt(
+        sub.subcommands,
+        sub.subcommand_required,
+        active_subcommands,
+        depth + 1,
+        tree,
+        forced,
+        global_active,
+        printing_config,
+        path,
+    );
     path.pop();
     pending
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_unpromptable_missing_fields(
     fields: &[FieldSpec],
     tree: &Table,
     forced: bool,
     global_active: bool,
     blocked_by_parent: bool,
+    printing_config: bool,
     path: &mut Vec<String>,
     issues: &mut Vec<Issue>,
 ) {
     for field in fields {
+        if skipped_for_print_config(field, printing_config) {
+            continue;
+        }
         path.push(field.name.to_owned());
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
             let present = path_present(tree, path);
@@ -1404,6 +1448,7 @@ fn collect_unpromptable_missing_fields(
                     child_forced,
                     child_global,
                     child_blocked,
+                    printing_config,
                     path,
                     issues,
                 );
@@ -1439,6 +1484,7 @@ fn collect_unpromptable_active_subs(
     tree: &Table,
     forced: bool,
     global_active: bool,
+    printing_config: bool,
     path: &mut Vec<String>,
     issues: &mut Vec<Issue>,
 ) {
@@ -1463,6 +1509,7 @@ fn collect_unpromptable_active_subs(
         forced,
         global_active,
         false,
+        printing_config,
         path,
         issues,
     );
@@ -1474,6 +1521,7 @@ fn collect_unpromptable_active_subs(
         tree,
         forced,
         global_active,
+        printing_config,
         path,
         issues,
     );
@@ -1533,6 +1581,7 @@ where
                 tree,
                 session.forced,
                 session.global_active,
+                session.printing_config,
                 &mut session.path,
             )
         {
@@ -1543,6 +1592,7 @@ where
                 session.forced,
                 session.global_active,
                 false,
+                session.printing_config,
                 &mut session.path,
                 &mut issues,
             );
@@ -1579,16 +1629,24 @@ fn prompt_subcommand_choice<'a>(
     required: bool,
     prompter: &mut dyn Prompter,
 ) -> Result<Option<&'a SubcommandSpec>, Error> {
-    let named: Vec<&'a SubcommandSpec> = subcommands.iter().filter(|s| !s.is_external).collect();
-    if named.is_empty() {
+    let all_named: Vec<&'a SubcommandSpec> =
+        subcommands.iter().filter(|s| !s.is_external).collect();
+    let visible: Vec<&'a SubcommandSpec> =
+        all_named.iter().copied().filter(|s| !s.hidden).collect();
+    let menu = if visible.is_empty() {
+        &all_named
+    } else {
+        &visible
+    };
+    if menu.is_empty() {
         return Ok(None);
     }
-    let choices: Vec<String> = named
+    let choices: Vec<String> = menu
         .iter()
         .enumerate()
         .map(|(i, s)| format!("{}) {}", i + 1, s.name))
         .collect();
-    let choice_names: Vec<&str> = named.iter().map(|s| s.name).collect();
+    let choice_names: Vec<&str> = menu.iter().map(|s| s.name).collect();
     let suffix = if required { "" } else { " (blank for none)" };
     let prompt = format!("Command [{}]{suffix}: ", choices.join(", "));
     let request = PromptRequest {
@@ -1613,11 +1671,11 @@ fn prompt_subcommand_choice<'a>(
             continue;
         }
         if let Ok(num) = trimmed.parse::<usize>()
-            && (1..=named.len()).contains(&num)
+            && (1..=menu.len()).contains(&num)
         {
-            return Ok(Some(named[num - 1]));
+            return Ok(Some(menu[num - 1]));
         }
-        if let Some(sub) = named.iter().find(|s| {
+        if let Some(sub) = all_named.iter().find(|s| {
             s.name.eq_ignore_ascii_case(trimmed)
                 || s.config_key.eq_ignore_ascii_case(trimmed)
                 || s.aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed))
@@ -1629,7 +1687,7 @@ fn prompt_subcommand_choice<'a>(
         }
         prompter.report_error(&format!(
             "unknown command `{trimmed}`; enter a number 1..={} or a command name",
-            named.len()
+            menu.len()
         ));
     }
 }
@@ -1642,7 +1700,9 @@ fn prompt_fields(
     session: &mut PromptSession<'_>,
 ) -> Result<(), Error> {
     for field in fields {
-        if field.prompt == PromptMode::Never {
+        if field.prompt == PromptMode::Never
+            || skipped_for_print_config(field, session.printing_config)
+        {
             continue;
         }
         if !field.source.allows(SourceKind::Prompt) {

@@ -88,8 +88,9 @@ use crate::format::{ConfigFormat, FormatRegistry, discover_files_in};
 use crate::packs::Color;
 use crate::prompt::{NoPrompt, PromptRun, Prompter, prompt_missing_with_hook};
 use crate::render::{
-    colorize_help, render_completions, render_help, render_print_config_with_formats,
-    render_print_default_config_with_formats, render_usage_hint, render_version,
+    colorize_help, render_completions, render_help, render_help_formatted,
+    render_print_config_with_options, render_print_default_config_scoped, render_schema_scoped,
+    render_usage_hint, render_version,
 };
 use crate::schema::{CommandSpec, FieldSpec, SubcommandSpec, TypeSpec};
 use crate::tree::{
@@ -214,6 +215,7 @@ pub struct ParseOptions {
     prompter: Option<Box<dyn Prompter>>,
     config_layers: Vec<ConfigLayer>,
     stdin: Option<String>,
+    help_width: Option<usize>,
 }
 
 impl Default for ParseOptions {
@@ -225,6 +227,7 @@ impl Default for ParseOptions {
             prompter: None,
             config_layers: Vec::new(),
             stdin: None,
+            help_width: None,
         }
     }
 }
@@ -307,6 +310,13 @@ impl ParseOptions {
     /// avoiding blocking on process `stdin` in libraries and tests.
     pub fn with_stdin(mut self, text: impl Into<String>) -> Self {
         self.stdin = Some(text.into());
+        self
+    }
+
+    /// Overrides the terminal column width used to wrap `--help` / `-h` text
+    /// (honored when `COLUMNS` is not set in the environment).
+    pub fn with_help_width(mut self, width: usize) -> Self {
+        self.help_width = Some(width);
         self
     }
 
@@ -413,9 +423,12 @@ pub trait Clic: Value + crate::__private::Sealed {
     }
 
     /// Like [`Clic::try_parse`], applying custom [`ParseOptions`].
-    fn try_parse_with(options: ParseOptions) -> Result<Outcome<Self>, Error> {
+    fn try_parse_with(mut options: ParseOptions) -> Result<Outcome<Self>, Error> {
         let args: Vec<OsString> = env::args_os().skip(1).collect();
         let vars: Vec<(OsString, OsString)> = env::vars_os().collect();
+        if options.help_width.is_none() {
+            options.help_width = detect_stdout_width();
+        }
         #[cfg(feature = "interactive")]
         let options = if options.prompter.is_none() {
             options.with_prompter(crate::prompt::TerminalPrompter::new())
@@ -659,20 +672,34 @@ where
                     code: exit::OK,
                 });
             }
-            MetaAction::Help { subcommand_path } => {
+            MetaAction::Help {
+                subcommand_path,
+                detailed,
+            } => {
+                let width = parse_columns_env(&env_vec).or(options.help_width);
                 return Ok(Outcome::Exit {
-                    stdout: render_help(spec, subcommand_path),
+                    stdout: render_help_formatted(spec, subcommand_path, *detailed, width),
                     code: exit::OK,
                 });
             }
-            MetaAction::PrintDefaultConfig { format } => {
+            MetaAction::PrintDefaultConfig {
+                format,
+                subcommand_path,
+            } => {
                 return Ok(Outcome::Exit {
-                    stdout: render_print_default_config_with_formats(
+                    stdout: render_print_default_config_scoped(
                         spec,
+                        subcommand_path,
                         format.as_deref(),
                         Some(&options.formats),
                     )
                     .map_err(|err| attach_usage_hint(err, spec, &cli.subcommand_cli_names))?,
+                    code: exit::OK,
+                });
+            }
+            MetaAction::PrintSchema { subcommand_path } => {
+                return Ok(Outcome::Exit {
+                    stdout: render_schema_scoped(spec, subcommand_path),
                     code: exit::OK,
                 });
             }
@@ -815,6 +842,8 @@ where
     apply_cli_ops(&mut tree, cli.ops)?;
     validate_no_table_in_list(&tree)?;
 
+    let printing_config = matches!(cli.meta, Some(MetaAction::PrintConfig { .. }));
+
     // Prompt interactively for missing values when active and permitted.
     // If prompting selects a subcommand that was not passed on the CLI,
     // re-parse env bindings for that subcommand and layer them below CLI
@@ -828,6 +857,7 @@ where
             cli_interactive: cli.interactive,
             env_vars: &env_vec,
             cwd: &cwd,
+            printing_config,
         },
         |selected_subs, tree| {
             let sub_env = parse_env(spec, selected_subs, &env_vec, &cwd)?;
@@ -843,28 +873,32 @@ where
         .map_err(|err| attach_usage_hint(err, spec, &active_subcommands))?;
 
     // Materialize the typed value and collect all issues in one pass.
-    let mut ctx = ReadCtx::new().with_redacted_marker(spec.redacted);
+    let mut ctx = ReadCtx::new()
+        .with_redacted_marker(spec.redacted)
+        .with_printing_config(printing_config);
     let value = ctx.with_scope_no_config(spec.no_config, |c| {
         materialize(&tree, &active_subcommands, c)
     });
     ctx.finish()
         .map_err(|err| attach_subcommand_help(err, spec, &active_subcommands))?;
-    let value = value.expect("materialize returned None without recording an issue");
 
-    if let Some(MetaAction::PrintConfig { format }) = cli.meta {
+    if let Some(MetaAction::PrintConfig { format, diff }) = cli.meta {
         return Ok(Outcome::Exit {
-            stdout: render_print_config_with_formats(
+            stdout: render_print_config_with_options(
                 spec,
                 &active_subcommands,
                 &tree,
                 &loaded_files,
                 format.as_deref(),
                 Some(&options.formats),
+                diff,
             )
             .map_err(|err| attach_usage_hint(err, spec, &active_subcommands))?,
             code: exit::OK,
         });
     }
+
+    let value = value.expect("materialize returned None without recording an issue");
 
     let mut warnings = env_warnings;
     warnings.extend(cli_warnings);
@@ -1211,4 +1245,53 @@ fn attach_subcommand_help(err: Error, spec: &CommandSpec, subcommands: &[String]
     } else {
         err
     }
+}
+
+fn parse_columns_env(env_vars: &[(OsString, OsString)]) -> Option<usize> {
+    let raw = env_vars
+        .iter()
+        .rev()
+        .find(|(k, _)| k.to_str() == Some("COLUMNS"))?
+        .1
+        .to_str()?
+        .trim();
+    raw.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+fn detect_stdout_width() -> Option<usize> {
+    if !io::stdout().is_terminal() {
+        return None;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        #[repr(C)]
+        struct Winsize {
+            ws_row: u16,
+            ws_col: u16,
+            ws_xpixel: u16,
+            ws_ypixel: u16,
+        }
+        #[cfg(target_os = "linux")]
+        const TIOCGWINSZ: std::ffi::c_ulong = 0x5413;
+        #[cfg(target_os = "macos")]
+        const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
+        const STDOUT_FILENO: std::ffi::c_int = 1;
+
+        unsafe extern "C" {
+            fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+        }
+
+        let mut ws = Winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `ws` is a valid mutable `winsize` struct for `TIOCGWINSZ`.
+        let rc = unsafe { ioctl(STDOUT_FILENO, TIOCGWINSZ, &mut ws) };
+        if rc == 0 && ws.ws_col > 0 {
+            return Some(usize::from(ws.ws_col));
+        }
+    }
+    None
 }

@@ -141,12 +141,21 @@ pub struct MetaConfig {
     /// Long flag name for printing effective configuration
     /// (`Some("print-config")` by default).
     pub print_config: Option<&'static str>,
+    /// Long flag name for printing only non-default effective configuration
+    /// keys (`Some("print-config-diff")` by default).
+    pub print_config_diff: Option<&'static str>,
     /// Long flag name for printing generated default templates
     /// (`Some("print-default-config")` by default).
     pub print_default_config: Option<&'static str>,
+    /// Long flag name for printing the JSON Schema Draft 2020-12 document
+    /// (`Some("print-schema")` by default).
+    pub print_schema: Option<&'static str>,
     /// Long flag name for shell completion generation (`Some("completions")`
     /// when the `completions` feature is enabled).
     pub completions: Option<&'static str>,
+    /// Built-in `help [subcommand...]` verb name active in scopes with
+    /// subcommands (`Some("help")` by default; `None` disables it).
+    pub help_subcommand: Option<&'static str>,
 }
 
 impl MetaConfig {
@@ -172,12 +181,15 @@ impl MetaConfig {
             None
         },
         print_config: Some("print-config"),
+        print_config_diff: Some("print-config-diff"),
         print_default_config: Some("print-default-config"),
+        print_schema: Some("print-schema"),
         completions: if cfg!(feature = "completions") {
             Some("completions")
         } else {
             None
         },
+        help_subcommand: Some("help"),
     };
 
     /// Preset namespacing `clic`-specific built-in flags under `--clic-*` while
@@ -196,7 +208,9 @@ impl MetaConfig {
             None
         },
         print_config: Some("clic-print-config"),
+        print_config_diff: Some("clic-print-config-diff"),
         print_default_config: Some("clic-print-default-config"),
+        print_schema: Some("clic-print-schema"),
         completions: if cfg!(feature = "completions") {
             Some("clic-completions")
         } else {
@@ -250,8 +264,18 @@ impl MetaConfig {
         {
             return true;
         }
+        if let Some(pcd) = self.print_config_diff
+            && str_eq(flag, pcd)
+        {
+            return true;
+        }
         if let Some(pdc) = self.print_default_config
             && str_eq(flag, pdc)
+        {
+            return true;
+        }
+        if let Some(ps) = self.print_schema
+            && str_eq(flag, ps)
         {
             return true;
         }
@@ -302,8 +326,14 @@ impl MetaConfig {
         if let Some(pc) = self.print_config {
             flags.push(pc);
         }
+        if let Some(pcd) = self.print_config_diff {
+            flags.push(pcd);
+        }
         if let Some(pdc) = self.print_default_config {
             flags.push(pdc);
+        }
+        if let Some(ps) = self.print_schema {
+            flags.push(ps);
         }
         if let Some(comp) = self.completions {
             flags.push(comp);
@@ -395,6 +425,10 @@ pub struct CommandSpec {
     pub name: &'static str,
     pub version: Option<&'static str>,
     pub about: &'static str,
+    /// Optional text displayed before the command header in `--help`.
+    pub before_help: &'static str,
+    /// Optional text displayed after built-in options in `--help`.
+    pub after_help: &'static str,
     pub env_prefix: EnvPrefix,
     pub strict_env: bool,
     pub discover: Discover,
@@ -726,6 +760,7 @@ pub const fn finalize_spec(mut spec: CommandSpec) -> CommandSpec {
         spec.meta.config = None;
         spec.meta.no_config = None;
         spec.meta.print_default_config = None;
+        spec.meta.print_schema = None;
     }
     spec
 }
@@ -744,6 +779,13 @@ pub struct SubcommandSpec {
     /// Snake_case section name used in config files and env vars (such as `"db_migrate"`).
     pub config_key: &'static str,
     pub about: &'static str,
+    /// Optional text displayed before the subcommand header in `--help`.
+    pub before_help: &'static str,
+    /// Optional text displayed after built-in options in `--help`.
+    pub after_help: &'static str,
+    /// When `true`, the subcommand is accepted on the CLI but omitted from
+    /// `--help`, shell completions, and typo suggestions.
+    pub hidden: bool,
     pub deprecated: Option<&'static str>,
     /// Whether omitting the subcommand on CLI selects this variant by default.
     pub is_default: bool,
@@ -1104,6 +1146,24 @@ pub type FieldValidator = fn(&crate::tree::Entry) -> Result<(), String>;
 /// Evaluated default-value producer stored on [`FieldSpec::default_value`].
 pub type DefaultValueFn = fn() -> Option<crate::tree::Node>;
 
+/// Semantic shell completion hint attached to a CLI option or positional.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ValueHint {
+    /// Infer completion behavior from the field's [`TypeSpec`] (`Path`/`Written`
+    /// -> file paths; enums -> variant names).
+    #[default]
+    None,
+    /// Filesystem path (file or directory).
+    Path,
+    /// Directory path only.
+    Dir,
+    /// Executable command name on `PATH`.
+    Command,
+    /// Network hostname.
+    Hostname,
+}
+
 /// Complete specification of one field on a struct or subcommand.
 #[derive(Debug, Clone, Copy)]
 pub struct FieldSpec {
@@ -1114,6 +1174,12 @@ pub struct FieldSpec {
     /// Optional single-character CLI short flag.
     pub short: Option<char>,
     pub doc: &'static str,
+    /// Optional custom option group heading in `--help`.
+    pub help_heading: Option<&'static str>,
+    /// Optional placeholder name overriding `<type>` / `<NAME>` in `--help`.
+    pub value_name: Option<&'static str>,
+    /// Semantic shell completion hint for this field.
+    pub value_hint: ValueHint,
     pub type_spec: TypeSpec,
     pub required: bool,
     pub default_display: Option<&'static str>,
@@ -1181,6 +1247,9 @@ impl PartialEq for FieldSpec {
             && self.long == other.long
             && self.short == other.short
             && self.doc == other.doc
+            && self.help_heading == other.help_heading
+            && self.value_name == other.value_name
+            && self.value_hint == other.value_hint
             && self.type_spec == other.type_spec
             && self.required == other.required
             && self.default_display == other.default_display
@@ -1220,6 +1289,9 @@ impl FieldSpec {
         long: "",
         short: None,
         doc: "",
+        help_heading: None,
+        value_name: None,
+        value_hint: ValueHint::None,
         type_spec: TypeSpec::String,
         required: false,
         default_display: None,
@@ -1645,6 +1717,23 @@ const fn field_grammar_error(field: &FieldSpec) -> Option<&'static str> {
             "clic: `#[clic(delimiter = ...)]` cannot be combined with `#[clic(trailing)]`",
         );
     }
+    if let Some(heading) = field.help_heading
+        && heading.is_empty()
+    {
+        return Some("clic: `#[clic(help_heading = ...)]` must not be empty");
+    }
+    if let Some(val_name) = field.value_name
+        && val_name.is_empty()
+    {
+        return Some("clic: `#[clic(value_name = ...)]` must not be empty");
+    }
+    if !matches!(field.value_hint, ValueHint::None)
+        && (field.countable || field.type_spec.is_bool())
+    {
+        return Some(
+            "clic: `#[clic(value_hint = ...)]` is only valid on value-taking options and positionals (not booleans or counts)",
+        );
+    }
     if let Some(msg) = env_binding_error(field.env) {
         return Some(msg);
     }
@@ -1936,7 +2025,12 @@ pub const fn assert_valid_spec(spec: &CommandSpec) {
 }
 
 const fn const_check_builtin_uniqueness(meta: &MetaConfig, has_version: bool, has_discover: bool) {
-    let slots: [Option<&str>; 10] = [
+    if let Some(verb) = meta.help_subcommand
+        && !valid_subcommand_alias(verb)
+    {
+        panic!("clic: `help_subcommand` must be non-empty without leading `-`, `=`, or whitespace");
+    }
+    let slots: [Option<&str>; 12] = [
         Some(meta.help),
         if has_version {
             Some(meta.version)
@@ -1949,7 +2043,9 @@ const fn const_check_builtin_uniqueness(meta: &MetaConfig, has_version: bool, ha
         meta.interactive,
         meta.no_interactive,
         meta.print_config,
+        meta.print_config_diff,
         meta.print_default_config,
+        meta.print_schema,
         meta.completions,
     ];
     let mut i = 0;
@@ -2557,6 +2653,15 @@ const fn const_check_subcommands(parent: &ConstCheckCtx<'_>, next_chain: &ScopeC
     let mut i = 0;
     while i < subcommands.len() {
         let sub = &subcommands[i];
+        if !sub.is_external
+            && let Some(help_verb) = parent.meta.help_subcommand
+            && subcommand_has_trigger(sub, help_verb)
+        {
+            panic!(
+                "clic: subcommand name or alias collides with built-in `help` subcommand; \
+                 rename the subcommand or disable it with #[clic(meta(help_subcommand = false))]"
+            );
+        }
         if sub.is_default && sub.is_external {
             panic!("clic: a subcommand cannot be both `default` and `external`");
         }
@@ -2687,7 +2792,7 @@ pub(crate) const fn has_builtin_negated(
     has_discover: bool,
     base: &str,
 ) -> bool {
-    let slots: [Option<&str>; 10] = [
+    let slots: [Option<&str>; 12] = [
         Some(meta.help),
         if has_version {
             Some(meta.version)
@@ -2700,7 +2805,9 @@ pub(crate) const fn has_builtin_negated(
         meta.interactive,
         meta.no_interactive,
         meta.print_config,
+        meta.print_config_diff,
         meta.print_default_config,
+        meta.print_schema,
         meta.completions,
     ];
     let mut i = 0;
@@ -2780,6 +2887,17 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
             ErrorKind::Usage,
             format!(
                 "`{}`: `no_config` cannot be combined with `discover(...)` unless at least one field opts into `config`",
+                spec.name
+            ),
+        ));
+    }
+    if let Some(verb) = spec.meta.help_subcommand
+        && !valid_subcommand_alias(verb)
+    {
+        issues.push(Issue::new(
+            ErrorKind::Usage,
+            format!(
+                "`{}`: invalid `help_subcommand` `{verb}` (must be non-empty without leading `-`, `=`, or whitespace)",
                 spec.name
             ),
         ));
@@ -3084,6 +3202,19 @@ impl RuntimeSchemaValidator<'_> {
         let mut default_seen = false;
         let mut external_seen = false;
         for sub in parent.subcommands {
+            if !sub.is_external
+                && let Some(help_verb) = self.meta.help_subcommand
+                && subcommand_has_trigger(sub, help_verb)
+            {
+                self.issues.push(Issue::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "`{parent_scope}`: subcommand `{}` collides with built-in `{help_verb}` subcommand; \
+                         rename it or set `meta(help_subcommand = false)`",
+                        sub.name
+                    ),
+                ));
+            }
             if sub.is_default && sub.is_external {
                 self.issues.push(Issue::new(
                     ErrorKind::Usage,

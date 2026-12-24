@@ -6,7 +6,7 @@
 
 - **One schema (`#[derive(Clic)]`):** root options, nested structs, `BTreeMap` named collections, value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, and doc comments live in one typed Rust structure (with zero `serde` dependency by default).
 - **Format-agnostic merge with provenance:** every source writes into one origin-tracked tree (`file:line`, `env VAR`, `cli ...`, `prompt`, `default`). Type checks, defaults, and cross-field constraints run once on the merged result and collect all errors together.
-- **Built-in standard CLI features:** `--help`, `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` (with provenance, omitting config-restricted fields, and redacting secrets with a configurable `redacted` marker rejected if loaded back), `--print-default-config [toml|json]`, `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, global/scope/field source controls (`no_cli`, `no_config`, `no_env` with per-field opt-ins), compile-time-checked CLI argument remapping (`#[clic(remap(...))]`), configurable `#[clic(meta(...))]` prefixing/renaming/opt-out, optional `#[clic(overrides = "bare" | "both")]` key=value syntax, and standardized `clic::exit` codes.
+- **Built-in standard CLI features:** `-h` / `--help` (plus `help [subcommand]`), `--version`, `--config` / `-c`, `--no-config`, `--unset`, `--interactive` / `--no-interactive`, `--print-config [toml|json]` and `--print-config-diff [toml|json]` (with provenance, omitting config-restricted fields, and redacting secrets with a configurable `redacted` marker rejected if loaded back), `--print-default-config [toml|json]`, `--print-schema` (JSON Schema Draft 2020-12), `--completions <bash|zsh|fish>`, `clic::Secret<T>`, option packs (`Verbosity`, `Color`, `Format`), compile-time flag collision checking, global/scope/field source controls (`no_cli`, `no_config`, `no_env` with per-field opt-ins), compile-time-checked CLI argument remapping (`#[clic(remap(...))]`), configurable `#[clic(meta(...))]` prefixing/renaming/opt-out, optional `#[clic(overrides = "bare" | "both")]` key=value syntax, programmatic offline renderers (`render_help`, `render_completions`, `render_default_config`, `render_schema`), and standardized `clic::exit` codes.
 
 For the layer precedence order and auto-discovered file locations, see [`src/run.rs`](src/run.rs); for the full naming and `#[clic(...)]` attribute reference, see the `#[derive(Clic)]` rustdoc in [`src/lib.rs`](src/lib.rs).
 
@@ -147,24 +147,27 @@ Usage: svc [OPTIONS] <COMMAND>
 Commands:
   serve       Run the server
   status      Check status (unit subcommand)
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
-  -v, --verbose                 Increase output verbosity (repeatable: -v info, -vv debug, -vvv trace) [default: 0; conflicts with: --quiet]
-  -q, --quiet                   Suppress normal output [default: false; env: SVC_QUIET; --no-quiet; conflicts with: --verbose]
-      --verbosity <enum>        Explicit log level (quiet, error, warn, info, debug, trace) [default: warn; env: SVC_VERBOSITY; possible values: quiet, error, warn, info, debug, trace]
-      --color <enum>            When to colorize output (auto, always, never) [default: auto; env: SVC_COLOR; possible values: auto, always, never]
-      token <secret>           [required; env: API_TOKEN; config/env/prompt only]
+  -v, --verbose           Increase output verbosity (repeatable: -v info, -vv debug, -vvv trace) [default: 0; conflicts with: --quiet]
+  -q, --quiet             Suppress normal output [default: false; env: SVC_QUIET; --no-quiet; conflicts with: --verbose]
+      --verbosity <enum>  Explicit log level (quiet, error, warn, info, debug, trace) [default: warn; env: SVC_VERBOSITY; possible values: quiet, error, warn, info, debug, trace]
+      --color <enum>      When to colorize output (auto, always, never) [default: auto; env: SVC_COLOR; possible values: auto, always, never]
+      token <secret>      [required; env: API_TOKEN; config/env/prompt only]
 
 Built-in options:
-  -h, --help                    Print help
-  -V, --version                 Print version
-  -c, --config <file>           Load an explicit configuration file (repeatable)
-      --unset <path>            Remove an inherited configuration key
-      --interactive             Prompt interactively for missing values on a terminal
-      --no-interactive          Disable interactive prompting
-      --print-config [toml|json]  Print effective configuration with provenance
+  -h, --help                              Print help
+  -V, --version                           Print version
+  -c, --config <file>                     Load an explicit configuration file (repeatable)
+      --unset <path>                      Remove an inherited configuration key
+      --interactive                       Prompt interactively for missing values on a terminal
+      --no-interactive                    Disable interactive prompting
+      --print-config [toml|json]          Print effective configuration with provenance
+      --print-config-diff [toml|json]     Print non-default effective configuration with provenance
       --print-default-config [toml|json]  Print generated default configuration template
-      --completions <bash|zsh|fish>  Emit shell completion script
+      --print-schema                      Print JSON Schema for configuration files
+      --completions <bash|zsh|fish>       Emit shell completion script
 ```
 
 ```text

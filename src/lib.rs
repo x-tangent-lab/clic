@@ -101,7 +101,11 @@ use std::path::PathBuf;
 ///   or the struct name in kebab-case).
 /// - `version` / `version = "..."` — Enables `-V` / `--version` (bare
 ///   `version` reads `CARGO_PKG_VERSION`).
-/// - `about = "..."` — One-line command summary (falls back to struct `///` doc).
+/// - `about = "..."` — Command description (falls back to struct `///` doc;
+///   compact `-h` shows the first line while `--help` preserves full multi-line
+///   paragraphs).
+/// - `before_help = "..."` / `after_help = "..."` — Optional text blocks
+///   displayed before the header and after built-in options in `--help`.
 /// - `env_prefix = "APP"` / `no_env` — Environment variable prefix (defaults to
 ///   uppercase snake_case of `name`), or disables automatic `<PREFIX>_*` env
 ///   binding by default while allowing per-field `#[clic(env)]` or
@@ -150,15 +154,17 @@ use std::path::PathBuf;
 /// - `meta(...)` — Configures built-in meta-flags in one place:
 ///   - `prefix` / `prefix = "my"` — Prefixes `clic`-specific built-ins
 ///     (`no_config`, `unset`, `interactive`, `no_interactive`, `print_config`,
-///     `print_default_config`, `completions`) with `--<prefix>-*` (bare `prefix`
-///     uses `"clic"`; universal `--help`, `--version`, `--config` stay unprefixed
-///     unless explicitly renamed).
+///     `print_config_diff`, `print_default_config`, `print_schema`,
+///     `completions`) with `--<prefix>-*` (bare `prefix` uses `"clic"`;
+///     universal `--help`, `--version`, `--config`, and the `help` subcommand
+///     stay unprefixed unless explicitly renamed).
 ///   - Individual renames: `help = "..."`, `version = "..."`, `config = "..."`,
 ///     `no_config = "..."`, `unset = "..."`, `interactive = "..."` (also sets
 ///     `no_interactive = "no-<name>"` unless set explicitly),
 ///     `no_interactive = "..."`, `print_config = "..."`,
-///     `print_default_config = "..."`, `completions = "..."`. Explicit renames
-///     override `prefix`.
+///     `print_config_diff = "..."`, `print_default_config = "..."`,
+///     `print_schema = "..."`, `completions = "..."`,
+///     `help_subcommand = "..."`. Explicit renames override `prefix`.
 ///   - Individual disables: `<flag> = false` (except `help` and `version`),
 ///     plus `short_help = false`, `short_version = false`,
 ///     `short_config = false`.
@@ -166,6 +172,12 @@ use std::path::PathBuf;
 /// # Field attributes (`#[clic(...)]` on struct or variant fields)
 ///
 /// - `short = 'p'` / `long = "name"` — Short flag (`-p`) and custom long flag.
+/// - `help_heading = "..."` — Groups this option (or nested struct's leaves)
+///   under a custom section heading in `--help`.
+/// - `value_name = "..."` — Overrides the `<placeholder>` label in `--help`
+///   for flags and positionals.
+/// - `value_hint = "path" | "dir" | "command" | "hostname"` — Semantic shell
+///   completion hint for value-taking options and positionals.
 /// - `positional` / `trailing` / `last` — Positional CLI argument (a trailing
 ///   `Vec<T>` collects remaining positionals; `trailing` stops flag parsing
 ///   after the first captured token; `last` collects only arguments after `--`).
@@ -220,6 +232,10 @@ use std::path::PathBuf;
 /// # Variant attributes (`#[clic(...)]` on enum variants)
 ///
 /// - `name = "..."` — Overrides the derived kebab-case CLI / variant name.
+/// - `before_help = "..."` / `after_help = "..."` — Optional text blocks shown
+///   in subcommand `--help`.
+/// - `hidden` — Omits a subcommand variant from `--help`, completions,
+///   templates, schema export, and typo suggestions while still accepting it.
 /// - `alias = "..."` / `hidden_alias = "..."` — Repeatable visible or hidden
 ///   subcommand CLI aliases (collision-checked at compile time).
 /// - `default` — Marks at most one subcommand variant as the default when
@@ -774,6 +790,42 @@ pub enum Outcome<T> {
         /// Process exit code (`0` on success).
         code: u8,
     },
+}
+
+/// Renders detailed `--help` output for command `T` at root scope.
+pub fn render_help<T: Clic>() -> String {
+    crate::render::render_help(&T::SPEC, &[])
+}
+
+/// Renders detailed `--help` output for command `T` at a nested subcommand path
+/// (such as `&["db", "migrate"]`).
+pub fn render_help_for<T: Clic>(subcommand_path: &[&str]) -> String {
+    let owned: Vec<String> = subcommand_path.iter().map(|s| (*s).to_owned()).collect();
+    crate::render::render_help(&T::SPEC, &owned)
+}
+
+/// Renders `--version` output for command `T`.
+pub fn render_version<T: Clic>() -> String {
+    crate::render::render_version(&T::SPEC)
+}
+
+/// Renders a shell completion script (`"bash"`, `"zsh"`, or `"fish"`) for
+/// command `T`.
+pub fn render_completions<T: Clic>(shell: &str) -> Result<String, Error> {
+    crate::render::render_completions(&T::SPEC, shell)
+}
+
+/// Renders a generated default configuration template for command `T` in the
+/// requested format (`None` / `Some("toml")`, `Some("json")`, or `Some("yaml")`
+/// when the `yaml` feature is enabled).
+pub fn render_default_config<T: Clic>(format: Option<&str>) -> Result<String, Error> {
+    crate::render::render_print_default_config(&T::SPEC, format)
+}
+
+/// Renders a JSON Schema Draft 2020-12 document describing configuration files
+/// for command `T`.
+pub fn render_schema<T: Clic>() -> String {
+    crate::render::render_schema(&T::SPEC)
 }
 
 /// Orders entries from a `BTreeMap` according to an optional list of names.

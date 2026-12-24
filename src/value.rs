@@ -73,6 +73,7 @@ pub struct ReadCtx {
     in_secret: bool,
     source_rules: Vec<SourceRule>,
     scope_no_config: bool,
+    printing_config: bool,
     redacted: &'static str,
 }
 
@@ -85,6 +86,7 @@ impl Default for ReadCtx {
             in_secret: false,
             source_rules: Vec::new(),
             scope_no_config: false,
+            printing_config: false,
             redacted: DEFAULT_REDACTED,
         }
     }
@@ -101,6 +103,22 @@ impl ReadCtx {
     pub fn with_redacted_marker(mut self, marker: &'static str) -> Self {
         self.redacted = marker;
         self
+    }
+
+    /// Marks this read pass as validating for `--print-config` /
+    /// `--print-config-diff`, allowing omitted required `cli_only` positional
+    /// arguments without error while keeping all other checks intact.
+    #[doc(hidden)]
+    pub fn with_printing_config(mut self, printing: bool) -> Self {
+        self.printing_config = printing;
+        self
+    }
+
+    /// Whether this read pass is validating for `--print-config` /
+    /// `--print-config-diff`.
+    #[doc(hidden)]
+    pub fn is_printing_config(&self) -> bool {
+        self.printing_config
     }
 
     /// Active redaction placeholder sentinel for this command.
