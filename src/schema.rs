@@ -716,12 +716,23 @@ pub const fn finalize_spec(mut spec: CommandSpec) -> CommandSpec {
 /// Specification of a subcommand in a command tree.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SubcommandSpec {
-    /// Kebab-case name used on the CLI (such as `"db-migrate"`).
+    /// Kebab-case name used on the CLI (such as `"db-migrate"`); empty for
+    /// catch-all external subcommands (`is_external == true`).
     pub name: &'static str,
+    /// Visible CLI aliases advertised in `--help` and shell completions.
+    pub aliases: &'static [&'static str],
+    /// Hidden CLI aliases accepted on the CLI but omitted from `--help`,
+    /// completions, and typo suggestions.
+    pub hidden_aliases: &'static [&'static str],
     /// Snake_case section name used in config files and env vars (such as `"db_migrate"`).
     pub config_key: &'static str,
     pub about: &'static str,
     pub deprecated: Option<&'static str>,
+    /// Whether omitting the subcommand on CLI selects this variant by default.
+    pub is_default: bool,
+    /// Whether unrecognized subcommand tokens and all remaining CLI arguments
+    /// are captured verbatim into this variant's `"args"` field.
+    pub is_external: bool,
     pub no_cli: bool,
     pub no_config: bool,
     pub no_env: bool,
@@ -729,6 +740,17 @@ pub struct SubcommandSpec {
     pub fields: &'static [FieldSpec],
     pub subcommands: &'static [SubcommandSpec],
     pub subcommand_required: bool,
+}
+
+impl SubcommandSpec {
+    /// Whether `token` matches this subcommand's canonical CLI name or any
+    /// visible/hidden alias.
+    pub fn matches_cli(&self, token: &str) -> bool {
+        if self.is_external {
+            return false;
+        }
+        self.name == token || self.aliases.contains(&token) || self.hidden_aliases.contains(&token)
+    }
 }
 
 /// How a field binds to environment variables.
@@ -1060,7 +1082,19 @@ pub struct FieldSpec {
     pub default_json: Option<&'static str>,
     pub positional: bool,
     pub variadic: bool,
+    /// Final variadic positional that stops flag parsing once the first token
+    /// is captured into it (`#[clic(positional, trailing)]`).
+    pub trailing: bool,
+    /// Final positional populated strictly from arguments after `--`
+    /// (`#[clic(positional, last)]`).
+    pub last: bool,
     pub countable: bool,
+    /// Fallback value string used when a value-taking option is passed without
+    /// `=value` (`#[clic(default_missing_value = "...")]`).
+    pub default_missing_value: Option<&'static str>,
+    /// Optional separator splitting CLI items and environment values on list,
+    /// set, and array fields (`#[clic(delimiter = ',')]`).
+    pub delimiter: Option<char>,
     pub env: EnvBinding,
     pub source: SourceRule,
     pub prompt: PromptMode,
@@ -1110,7 +1144,11 @@ impl PartialEq for FieldSpec {
             && self.default_display == other.default_display
             && self.positional == other.positional
             && self.variadic == other.variadic
+            && self.trailing == other.trailing
+            && self.last == other.last
             && self.countable == other.countable
+            && self.default_missing_value == other.default_missing_value
+            && self.delimiter == other.delimiter
             && self.env == other.env
             && self.source == other.source
             && self.prompt == other.prompt
@@ -1147,7 +1185,11 @@ impl FieldSpec {
         default_json: None,
         positional: false,
         variadic: false,
+        trailing: false,
+        last: false,
         countable: false,
+        default_missing_value: None,
+        delimiter: None,
         env: EnvBinding::Default,
         source: SourceRule::Any,
         prompt: PromptMode::Inherit,
@@ -1332,6 +1374,125 @@ pub const fn assert_no_nested_remaps(remaps: &[RemapSpec]) {
     }
 }
 
+/// Validates per-field grammar attributes (`no_negate`, `trailing`, `last`,
+/// `default_missing_value`, `delimiter`) in both `const` and runtime paths.
+const fn field_grammar_error(field: &FieldSpec) -> Option<&'static str> {
+    if field.no_negate && !field.type_spec.is_bool() {
+        return Some("clic: `#[clic(no_negate)]` is only valid on boolean fields");
+    }
+    if field.trailing && (!field.positional || !field.variadic) {
+        return Some("clic: `#[clic(trailing)]` requires a variadic positional field (`Vec<T>`)");
+    }
+    if field.last && !field.positional {
+        return Some("clic: `#[clic(last)]` is only valid on positional fields");
+    }
+    if field.trailing && field.last {
+        return Some("clic: `#[clic(trailing)]` and `#[clic(last)]` cannot be combined");
+    }
+    if field.default_missing_value.is_some()
+        && (field.positional || field.countable || field.type_spec.is_bool())
+    {
+        return Some(
+            "clic: `#[clic(default_missing_value = ...)]` is only valid on value-taking options (not booleans, counts, or positionals)",
+        );
+    }
+    if field.delimiter.is_some() && !field.type_spec.is_list() {
+        return Some(
+            "clic: `#[clic(delimiter = ...)]` is only valid on list, set, or array fields",
+        );
+    }
+    if field.delimiter.is_some() && field.trailing {
+        return Some(
+            "clic: `#[clic(delimiter = ...)]` cannot be combined with `#[clic(trailing)]`",
+        );
+    }
+    None
+}
+
+const fn positionals_error(fields: &[FieldSpec]) -> Option<&'static str> {
+    let mut normal_variadic_seen = false;
+    let mut trailing_seen = false;
+    let mut last_seen = false;
+    let mut last_variadic_seen = false;
+    let mut i = 0;
+    while i < fields.len() {
+        let field = &fields[i];
+        if field.positional {
+            if field.last {
+                if trailing_seen {
+                    return Some(
+                        "clic: `#[clic(last)]` positional cannot coexist with a `#[clic(trailing)]` positional",
+                    );
+                }
+                if last_variadic_seen {
+                    return Some("clic: a positional argument cannot follow a variadic positional");
+                }
+                last_seen = true;
+                if field.variadic {
+                    last_variadic_seen = true;
+                }
+            } else {
+                if last_seen {
+                    return Some(
+                        "clic: a normal positional argument cannot follow a `#[clic(last)]` positional",
+                    );
+                }
+                if normal_variadic_seen {
+                    return Some("clic: a positional argument cannot follow a variadic positional");
+                }
+                if field.variadic {
+                    normal_variadic_seen = true;
+                }
+                if field.trailing {
+                    trailing_seen = true;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn valid_subcommand_alias(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'-' {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'=' || b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn subcommand_has_trigger(sub: &SubcommandSpec, name: &str) -> bool {
+    if sub.is_external {
+        return false;
+    }
+    if str_eq(sub.name, name) {
+        return true;
+    }
+    let mut i = 0;
+    while i < sub.aliases.len() {
+        if str_eq(sub.aliases[i], name) {
+            return true;
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < sub.hidden_aliases.len() {
+        if str_eq(sub.hidden_aliases[j], name) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
 const fn const_check_type_constraints(ty: &TypeSpec) {
     match ty {
         TypeSpec::Optional(inner)
@@ -1348,8 +1509,8 @@ const fn const_check_type_constraints(ty: &TypeSpec) {
         TypeSpec::Struct(fields) => {
             let mut i = 0;
             while i < fields.len() {
-                if fields[i].no_negate && !fields[i].type_spec.is_bool() {
-                    panic!("clic: `#[clic(no_negate)]` is only valid on boolean fields");
+                if let Some(msg) = field_grammar_error(&fields[i]) {
+                    panic!("{}", msg);
                 }
                 assert_valid_field_constraints(&fields[i].type_spec, fields[i].constraints);
                 const_check_type_constraints(&fields[i].type_spec);
@@ -1369,23 +1530,12 @@ const fn const_check_type_constraints(ty: &TypeSpec) {
     }
 }
 
-/// Compile-time check that no positional field follows a variadic positional
-/// field within a single struct or enum variant scope.
+/// Compile-time check that positional arguments follow valid ordering and
+/// `trailing` / `last` rules within a single struct or enum variant scope.
 #[doc(hidden)]
 pub const fn assert_valid_positionals(fields: &[FieldSpec]) {
-    let mut variadic_seen = false;
-    let mut i = 0;
-    while i < fields.len() {
-        let field = &fields[i];
-        if field.positional {
-            if variadic_seen {
-                panic!("clic: a positional argument cannot follow a variadic positional");
-            }
-            if field.variadic {
-                variadic_seen = true;
-            }
-        }
-        i += 1;
+    if let Some(msg) = positionals_error(fields) {
+        panic!("{}", msg);
     }
 }
 
@@ -1551,8 +1701,8 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
     while i < fields.len() {
         let field = &fields[i];
 
-        if field.no_negate && !field.type_spec.is_bool() {
-            panic!("clic: `#[clic(no_negate)]` is only valid on boolean fields");
+        if let Some(msg) = field_grammar_error(field) {
+            panic!("{}", msg);
         }
         assert_valid_field_constraints(&field.type_spec, field.constraints);
         const_check_type_constraints(&field.type_spec);
@@ -1989,15 +2139,102 @@ const fn const_check_subcommand_envs(
 
 const fn const_check_subcommands(parent: &ConstCheckCtx<'_>, next_chain: &ScopeChain<'_>) {
     let subcommands = parent.subcommands;
+    let mut default_seen = false;
+    let mut external_seen = false;
     let mut i = 0;
     while i < subcommands.len() {
         let sub = &subcommands[i];
+        if sub.is_default && sub.is_external {
+            panic!("clic: a subcommand cannot be both `default` and `external`");
+        }
+        if sub.is_default {
+            if default_seen {
+                panic!("clic: at most one subcommand in an enum may be marked `#[clic(default)]`");
+            }
+            default_seen = true;
+        }
+        if sub.is_external {
+            if external_seen {
+                panic!("clic: at most one subcommand in an enum may be marked `#[clic(external)]`");
+            }
+            if !sub.aliases.is_empty()
+                || !sub.hidden_aliases.is_empty()
+                || !sub.subcommands.is_empty()
+                || !sub.remaps.is_empty()
+            {
+                panic!(
+                    "clic: `#[clic(external)]` subcommands cannot declare aliases, remaps, or nested subcommands"
+                );
+            }
+            external_seen = true;
+        }
+        let mut a = 0;
+        while a < sub.aliases.len() {
+            if !valid_subcommand_alias(sub.aliases[a]) {
+                panic!(
+                    "clic: subcommand alias must be non-empty without leading `-`, `=`, or whitespace"
+                );
+            }
+            if str_eq(sub.aliases[a], sub.name) {
+                panic!("clic: subcommand alias duplicates its own name");
+            }
+            let mut b = 0;
+            while b < a {
+                if str_eq(sub.aliases[b], sub.aliases[a]) {
+                    panic!("clic: duplicate subcommand alias");
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        let mut h = 0;
+        while h < sub.hidden_aliases.len() {
+            if !valid_subcommand_alias(sub.hidden_aliases[h]) {
+                panic!(
+                    "clic: subcommand hidden_alias must be non-empty without leading `-`, `=`, or whitespace"
+                );
+            }
+            if str_eq(sub.hidden_aliases[h], sub.name) {
+                panic!("clic: subcommand hidden_alias duplicates its own name");
+            }
+            let mut b = 0;
+            while b < sub.aliases.len() {
+                if str_eq(sub.aliases[b], sub.hidden_aliases[h]) {
+                    panic!("clic: subcommand hidden_alias duplicates a visible alias");
+                }
+                b += 1;
+            }
+            let mut b = 0;
+            while b < h {
+                if str_eq(sub.hidden_aliases[b], sub.hidden_aliases[h]) {
+                    panic!("clic: duplicate subcommand hidden_alias");
+                }
+                b += 1;
+            }
+            h += 1;
+        }
         let mut j = 0;
         while j < i {
-            if str_eq(subcommands[j].name, sub.name)
-                || str_eq(subcommands[j].config_key, sub.config_key)
-            {
-                panic!("clic: duplicate subcommand name");
+            let prev = &subcommands[j];
+            if str_eq(prev.config_key, sub.config_key) {
+                panic!("clic: duplicate subcommand config key");
+            }
+            if !sub.is_external && subcommand_has_trigger(prev, sub.name) {
+                panic!("clic: duplicate subcommand name or alias");
+            }
+            let mut a = 0;
+            while a < sub.aliases.len() {
+                if subcommand_has_trigger(prev, sub.aliases[a]) {
+                    panic!("clic: duplicate subcommand name or alias");
+                }
+                a += 1;
+            }
+            let mut h = 0;
+            while h < sub.hidden_aliases.len() {
+                if subcommand_has_trigger(prev, sub.hidden_aliases[h]) {
+                    panic!("clic: duplicate subcommand name or alias");
+                }
+                h += 1;
             }
             j += 1;
         }
@@ -2224,15 +2461,15 @@ impl RuntimeSchemaValidator<'_> {
             .map(|f| f.long)
             .collect();
 
-        let mut variadic_seen = false;
+        if let Some(msg) = positionals_error(fields) {
+            self.issues
+                .push(Issue::new(ErrorKind::Usage, format!("`{scope}`: {msg}")));
+        }
         for field in fields {
-            if field.no_negate && !field.type_spec.is_bool() {
+            if let Some(msg) = field_grammar_error(field) {
                 self.issues.push(Issue::new(
                     ErrorKind::Usage,
-                    format!(
-                        "`{scope}`: field `{}`: `no_negate` is only valid on boolean fields",
-                        field.name
-                    ),
+                    format!("`{scope}`: field `{}`: {msg}", field.name),
                 ));
             }
             if let Some(msg) = field_constraint_error(&field.type_spec, field.constraints) {
@@ -2308,20 +2545,6 @@ impl RuntimeSchemaValidator<'_> {
                         ));
                     }
                     Some(_) => {}
-                }
-            }
-            if field.positional {
-                if variadic_seen {
-                    self.issues.push(Issue::new(
-                        ErrorKind::Usage,
-                        format!(
-                            "`{scope}`: positional `{}` cannot follow a variadic positional",
-                            field.name
-                        ),
-                    ));
-                }
-                if field.variadic {
-                    variadic_seen = true;
                 }
             }
             let field_canon = ctx.scope_canon.push(field.name);
@@ -2413,13 +2636,10 @@ impl RuntimeSchemaValidator<'_> {
             }
             TypeSpec::Struct(fields) => {
                 for field in *fields {
-                    if field.no_negate && !field.type_spec.is_bool() {
+                    if let Some(msg) = field_grammar_error(field) {
                         self.issues.push(Issue::new(
                             ErrorKind::Usage,
-                            format!(
-                                "`{scope}`: field `{}`: `no_negate` is only valid on boolean fields",
-                                field.name
-                            ),
+                            format!("`{scope}`: field `{}`: {msg}", field.name),
                         ));
                     }
                     if let Some(msg) = field_constraint_error(&field.type_spec, field.constraints) {
@@ -2449,16 +2669,88 @@ impl RuntimeSchemaValidator<'_> {
         next_chain: &ScopeChain<'_>,
         parent_flags: &ScopeFlags,
     ) {
-        let mut names = BTreeSet::new();
+        let mut triggers = BTreeSet::new();
         let mut keys = BTreeSet::new();
+        let mut default_seen = false;
+        let mut external_seen = false;
         for sub in parent.subcommands {
-            if !names.insert(sub.name) || !keys.insert(sub.config_key) {
+            if sub.is_default && sub.is_external {
                 self.issues.push(Issue::new(
                     ErrorKind::Usage,
-                    format!("`{parent_scope}`: duplicate subcommand `{}`", sub.name),
+                    format!(
+                        "`{parent_scope}`: subcommand `{}` cannot be both `default` and `external`",
+                        sub.config_key
+                    ),
                 ));
             }
-            let scope = format!("{parent_scope} {}", sub.name);
+            if sub.is_default {
+                if default_seen {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!("`{parent_scope}`: at most one subcommand may be marked `default`"),
+                    ));
+                }
+                default_seen = true;
+            }
+            if sub.is_external {
+                if external_seen {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{parent_scope}`: at most one subcommand may be marked `external`"
+                        ),
+                    ));
+                }
+                if !sub.aliases.is_empty()
+                    || !sub.hidden_aliases.is_empty()
+                    || !sub.subcommands.is_empty()
+                    || !sub.remaps.is_empty()
+                {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{parent_scope}`: `external` subcommand `{}` cannot declare aliases, remaps, or nested subcommands",
+                            sub.config_key
+                        ),
+                    ));
+                }
+                external_seen = true;
+            }
+            if !keys.insert(sub.config_key) {
+                self.issues.push(Issue::new(
+                    ErrorKind::Usage,
+                    format!(
+                        "`{parent_scope}`: duplicate subcommand config key `{}`",
+                        sub.config_key
+                    ),
+                ));
+            }
+            if !sub.is_external && !triggers.insert(sub.name) {
+                self.issues.push(Issue::new(
+                    ErrorKind::Usage,
+                    format!("`{parent_scope}`: duplicate subcommand name `{}`", sub.name),
+                ));
+            }
+            for &alias in sub.aliases.iter().chain(sub.hidden_aliases.iter()) {
+                if !valid_subcommand_alias(alias) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!(
+                            "`{parent_scope}`: invalid subcommand alias `{alias}` (must be non-empty without leading `-`, `=`, or whitespace)"
+                        ),
+                    ));
+                } else if !triggers.insert(alias) {
+                    self.issues.push(Issue::new(
+                        ErrorKind::Usage,
+                        format!("`{parent_scope}`: duplicate subcommand name or alias `{alias}`"),
+                    ));
+                }
+            }
+            let scope = if sub.is_external {
+                format!("{parent_scope} <{}>", sub.config_key)
+            } else {
+                format!("{parent_scope} {}", sub.name)
+            };
             let sub_no_cli = parent.no_cli || sub.no_cli;
             let sub_canon = parent.scope_canon.push(sub.config_key);
             let sub_ctx = ConstCheckCtx {

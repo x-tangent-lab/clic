@@ -164,8 +164,14 @@ use std::path::PathBuf;
 /// # Field attributes (`#[clic(...)]` on struct or variant fields)
 ///
 /// - `short = 'p'` / `long = "name"` — Short flag (`-p`) and custom long flag.
-/// - `positional` — Positional CLI argument (a trailing `Vec<T>` collects
-///   remaining positionals).
+/// - `positional` / `trailing` / `last` — Positional CLI argument (a trailing
+///   `Vec<T>` collects remaining positionals; `trailing` stops flag parsing
+///   after the first captured token; `last` collects only arguments after `--`).
+/// - `default_missing_value = "..."` — Optional value for a value-taking flag
+///   when passed bare (`--flag` / `-f`); explicit values require `--flag=val`
+///   or attached `-fval`.
+/// - `delimiter = ','` — Splits CLI items and environment variable values on
+///   the given delimiter char for list, set, and array fields.
 /// - `subcommand` — Marks a subcommand enum field (`Cmd` or `Option<Cmd>`).
 /// - `flatten` — Lifts another `#[derive(Clic)]` struct or standard option pack
 ///   ([`Verbosity`], [`Color`], [`Format`]) into the parent scope.
@@ -208,6 +214,13 @@ use std::path::PathBuf;
 /// # Variant attributes (`#[clic(...)]` on enum variants)
 ///
 /// - `name = "..."` — Overrides the derived kebab-case CLI / variant name.
+/// - `alias = "..."` / `hidden_alias = "..."` — Repeatable visible or hidden
+///   subcommand CLI aliases (collision-checked at compile time).
+/// - `default` — Marks at most one subcommand variant as the default when
+///   omitted on the CLI.
+/// - `external` — Marks at most one single-field list variant
+///   (`External(Vec<OsString>)` or `External(Vec<String>)`) to capture
+///   unrecognized subcommand tokens and all remaining CLI arguments verbatim.
 /// - `deprecated` / `deprecated = "..."` — Marks a value-enum variant or
 ///   subcommand as deprecated, annotating `--help` and emitting a structured
 ///   [`WarningKind::Deprecated`] warning when selected.

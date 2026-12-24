@@ -1579,12 +1579,16 @@ fn prompt_subcommand_choice<'a>(
     required: bool,
     prompter: &mut dyn Prompter,
 ) -> Result<Option<&'a SubcommandSpec>, Error> {
-    let choices: Vec<String> = subcommands
+    let named: Vec<&'a SubcommandSpec> = subcommands.iter().filter(|s| !s.is_external).collect();
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let choices: Vec<String> = named
         .iter()
         .enumerate()
         .map(|(i, s)| format!("{}) {}", i + 1, s.name))
         .collect();
-    let choice_names: Vec<&str> = subcommands.iter().map(|s| s.name).collect();
+    let choice_names: Vec<&str> = named.iter().map(|s| s.name).collect();
     let suffix = if required { "" } else { " (blank for none)" };
     let prompt = format!("Command [{}]{suffix}: ", choices.join(", "));
     let request = PromptRequest {
@@ -1609,18 +1613,23 @@ fn prompt_subcommand_choice<'a>(
             continue;
         }
         if let Ok(num) = trimmed.parse::<usize>()
-            && (1..=subcommands.len()).contains(&num)
+            && (1..=named.len()).contains(&num)
         {
-            return Ok(Some(&subcommands[num - 1]));
+            return Ok(Some(named[num - 1]));
         }
-        if let Some(sub) = subcommands.iter().find(|s| {
-            s.name.eq_ignore_ascii_case(trimmed) || s.config_key.eq_ignore_ascii_case(trimmed)
+        if let Some(sub) = named.iter().find(|s| {
+            s.name.eq_ignore_ascii_case(trimmed)
+                || s.config_key.eq_ignore_ascii_case(trimmed)
+                || s.aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed))
+                || s.hidden_aliases
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(trimmed))
         }) {
             return Ok(Some(sub));
         }
         prompter.report_error(&format!(
             "unknown command `{trimmed}`; enter a number 1..={} or a command name",
-            subcommands.len()
+            named.len()
         ));
     }
 }

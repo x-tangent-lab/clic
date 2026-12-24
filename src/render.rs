@@ -246,7 +246,11 @@ impl ResolvedHelpScope {
             out.push_str(" [KEY=VALUE]...");
         }
         for field in self.fields {
-            if field.positional && !field.hidden && field.exposes_on_cli_in(self.active_no_cli) {
+            if !field.last
+                && field.positional
+                && !field.hidden
+                && field.exposes_on_cli_in(self.active_no_cli)
+            {
                 let upper = field.name.to_ascii_uppercase();
                 if field.variadic {
                     if field.required {
@@ -261,8 +265,40 @@ impl ResolvedHelpScope {
                 }
             }
         }
-        if !self.subcommands.is_empty() {
-            if self.subcommand_required {
+        let last_positionals: Vec<&FieldSpec> = self
+            .fields
+            .iter()
+            .filter(|f| {
+                f.positional && f.last && !f.hidden && f.exposes_on_cli_in(self.active_no_cli)
+            })
+            .collect();
+        if !last_positionals.is_empty() {
+            let any_req = last_positionals.iter().any(|f| f.required);
+            let mut parts = String::from("--");
+            for field in &last_positionals {
+                let upper = field.name.to_ascii_uppercase();
+                if field.variadic {
+                    if field.required {
+                        let _ = write!(parts, " <{upper}>...");
+                    } else {
+                        let _ = write!(parts, " [{upper}]...");
+                    }
+                } else if field.required {
+                    let _ = write!(parts, " <{upper}>");
+                } else {
+                    let _ = write!(parts, " [{upper}]");
+                }
+            }
+            if any_req {
+                let _ = write!(out, " {parts}");
+            } else {
+                let _ = write!(out, " [{parts}]");
+            }
+        }
+        let named_subs = self.subcommands.iter().any(|s| !s.is_external);
+        let has_default_sub = self.subcommands.iter().any(|s| s.is_default);
+        if named_subs {
+            if self.subcommand_required && !has_default_sub {
                 out.push_str(" <COMMAND>");
             } else {
                 out.push_str(" [COMMAND]");
@@ -363,24 +399,37 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
     }
 
     // Subcommands
-    if !subcommands.is_empty() {
+    let visible_subs: Vec<&SubcommandSpec> =
+        subcommands.iter().filter(|s| !s.is_external).collect();
+    if !visible_subs.is_empty() {
         out.push_str("\nCommands:\n");
-        let width = subcommands
+        let width = visible_subs
             .iter()
             .map(|s| s.name.len())
             .max()
             .unwrap_or(0)
             .max(10);
-        for sub in subcommands {
+        for sub in visible_subs {
             let first_line = sub.about.lines().next().unwrap_or("");
-            let dep_suffix = sub
-                .deprecated
-                .map(|note| format!(" [{}]", format_deprecated_tag(note)))
-                .unwrap_or_default();
-            if first_line.is_empty() {
-                let _ = writeln!(out, "  {}{dep_suffix}", sub.name);
+            let mut tags = Vec::new();
+            if sub.is_default {
+                tags.push("default".to_owned());
+            }
+            if !sub.aliases.is_empty() {
+                tags.push(format!("aliases: {}", sub.aliases.join(", ")));
+            }
+            if let Some(note) = sub.deprecated {
+                tags.push(format_deprecated_tag(note));
+            }
+            let suffix = if tags.is_empty() {
+                String::new()
             } else {
-                let _ = writeln!(out, "  {:<width$}  {first_line}{dep_suffix}", sub.name);
+                format!(" [{}]", tags.join("; "))
+            };
+            if first_line.is_empty() {
+                let _ = writeln!(out, "  {}{suffix}", sub.name);
+            } else {
+                let _ = writeln!(out, "  {:<width$}  {first_line}{suffix}", sub.name);
             }
         }
     }
@@ -612,9 +661,18 @@ fn collect_remap_help_options<'a>(
         let countable = exp.leaf_field.is_some_and(|f| f.countable)
             && exp.leaf_field.map(|f| &f.type_spec) == ty;
         let is_bool = exp.cursor.is_bool();
-        let label = format_remap_label(&alias_disp, exp.short, ty, countable, is_bool, overrides);
-        let single_alias = exp.single_literal();
         let leaf_field = exp.leaf_field.filter(|f| ty == Some(&f.type_spec));
+        let has_missing_val = leaf_field.is_some_and(|f| f.default_missing_value.is_some());
+        let label = format_remap_label(
+            &alias_disp,
+            exp.short,
+            ty,
+            countable,
+            is_bool,
+            has_missing_val,
+            overrides,
+        );
+        let single_alias = exp.single_literal();
         out.push(HelpOptionRow {
             label,
             long_prefix: if single_alias.is_some() {
@@ -674,6 +732,7 @@ fn collect_remap_struct_leaves<'a>(
             Some(&field.type_spec),
             field.countable,
             field.type_spec.is_bool(),
+            field.default_missing_value.is_some(),
             overrides,
         );
         out.push(HelpOptionRow {
@@ -698,6 +757,7 @@ fn format_remap_label(
     ty: Option<&TypeSpec>,
     countable: bool,
     is_bool: bool,
+    has_missing_val: bool,
     overrides: OverrideSyntax,
 ) -> String {
     if !overrides.accepts_flags() {
@@ -713,7 +773,11 @@ fn format_remap_label(
     let _ = write!(s, "--{alias}");
     if !countable && !is_bool {
         let placeholder = ty.map_or("value", field_value_placeholder);
-        let _ = write!(s, " <{placeholder}>");
+        if has_missing_val {
+            let _ = write!(s, "[=<{placeholder}>]");
+        } else {
+            let _ = write!(s, " <{placeholder}>");
+        }
     }
     s
 }
@@ -734,7 +798,11 @@ fn format_option_label(field: &FieldSpec, long_prefix: &str, overrides: Override
     let _ = write!(s, "--{long_prefix}{}", field.long);
     if !field.countable && !field.type_spec.is_bool() {
         let ty = field_value_placeholder(&field.type_spec);
-        let _ = write!(s, " <{ty}>");
+        if field.default_missing_value.is_some() {
+            let _ = write!(s, "[=<{ty}>]");
+        } else {
+            let _ = write!(s, " <{ty}>");
+        }
     }
     s
 }
@@ -2081,6 +2149,9 @@ fn default_yaml_scope_has_active(
         }
     }
     for sub in subcommands {
+        if sub.is_external {
+            continue;
+        }
         let sub_no_config = scope_no_config || sub.no_config;
         if sub_no_config && !sub_has_any_config_field(sub, sub_no_config) {
             continue;
@@ -2296,6 +2367,9 @@ fn emit_default_yaml_scope(
     }
 
     for sub in subcommands {
+        if sub.is_external {
+            continue;
+        }
         let sub_no_config = opts.scope_no_config || sub.no_config;
         let sub_no_env = opts.scope_no_env || sub.no_env;
         if sub_no_config && !sub_has_any_config_field(sub, sub_no_config) {
@@ -2627,6 +2701,9 @@ fn emit_default_toml_scope(
     }
 
     for sub in subcommands {
+        if sub.is_external {
+            continue;
+        }
         let mut next = path.to_vec();
         next.push(sub.config_key.to_owned());
         let sub_no_config = opts.scope_no_config || sub.no_config;
@@ -2739,6 +2816,9 @@ fn build_default_json_scope(
         }
     }
     for sub in subcommands {
+        if sub.is_external {
+            continue;
+        }
         let sub_no_config = scope_no_config || sub.no_config;
         if sub_no_config && !sub_has_any_config_field(sub, sub_no_config) {
             continue;
@@ -3302,7 +3382,13 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
     );
     let mut top_words = root_flags;
     for sub in spec.subcommands {
+        if sub.is_external {
+            continue;
+        }
         top_words.push(sub.name.to_owned());
+        for &alias in sub.aliases {
+            top_words.push(alias.to_owned());
+        }
     }
     let _ = writeln!(
         out,
@@ -3318,15 +3404,22 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
 #[cfg(feature = "completions")]
 fn emit_bash_subcommand_transitions(out: &mut String, prefix: &str, subs: &[SubcommandSpec]) {
     for sub in subs {
+        if sub.is_external {
+            continue;
+        }
         let next = if prefix.is_empty() {
             sub.name.to_owned()
         } else {
             format!("{prefix}:{}", sub.name)
         };
+        let mut pats = vec![format!("\"{prefix}:{}\"", sub.name)];
+        for &alias in sub.aliases {
+            pats.push(format!("\"{prefix}:{alias}\""));
+        }
         let _ = writeln!(
             out,
-            "            \"{prefix}:{}\") cmd_path=\"{next}\" ;;",
-            sub.name
+            "            {}) cmd_path=\"{next}\" ;;",
+            pats.join("|")
         );
         emit_bash_subcommand_transitions(out, &next, sub.subcommands);
     }
@@ -3342,6 +3435,9 @@ fn emit_bash_subcommand_value_cases(
     subs: &'static [SubcommandSpec],
 ) {
     for sub in subs {
+        if sub.is_external {
+            continue;
+        }
         let next = if prefix.is_empty() {
             sub.name.to_owned()
         } else {
@@ -3350,7 +3446,7 @@ fn emit_bash_subcommand_value_cases(
         let mut next_canon = canon_prefix.to_vec();
         next_canon.push(sub.config_key.to_owned());
         let sub_no_cli = parent_no_cli || sub.no_cli;
-        let scope_pat = if sub.subcommands.is_empty() {
+        let scope_pat = if sub.subcommands.iter().all(|s| s.is_external) {
             next.clone()
         } else {
             format!("{next}|{next}:*")
@@ -3387,6 +3483,9 @@ fn emit_bash_scope_cases(
     subs: &'static [SubcommandSpec],
 ) {
     for sub in subs {
+        if sub.is_external {
+            continue;
+        }
         let next = if prefix.is_empty() {
             sub.name.to_owned()
         } else {
@@ -3407,7 +3506,13 @@ fn emit_bash_scope_cases(
         combined.extend(inherited_flags.iter().cloned());
         let mut words = combined.clone();
         for child in sub.subcommands {
+            if child.is_external {
+                continue;
+            }
             words.push(child.name.to_owned());
+            for &alias in child.aliases {
+                words.push(alias.to_owned());
+            }
         }
         let _ = writeln!(
             out,
@@ -3583,14 +3688,20 @@ fn emit_zsh_subcommand_dispatch(
     indent: &str,
     opts_expr: &str,
 ) {
-    if subcommands.is_empty() {
+    if subcommands.iter().all(|s| s.is_external) {
         let _ = writeln!(out, "{indent}_arguments -s {opts_expr}");
         return;
     }
     let _ = writeln!(out, "{indent}commands=(");
     for sub in subcommands {
+        if sub.is_external {
+            continue;
+        }
         let desc = sanitize_shell_desc(sub.about);
         let _ = writeln!(out, "{indent}    '{}:{desc}'", sub.name);
+        for &alias in sub.aliases {
+            let _ = writeln!(out, "{indent}    '{alias}:{desc}'");
+        }
     }
     let _ = writeln!(out, "{indent})");
     let _ = writeln!(
@@ -3602,8 +3713,17 @@ fn emit_zsh_subcommand_dispatch(
     let _ = writeln!(out, "{indent}    args)");
     let _ = writeln!(out, "{indent}        case \"$words[1]\" in");
     for sub in subcommands {
+        if sub.is_external {
+            continue;
+        }
         let child_fn = format!("{fn_prefix}_{}", sanitize_shell_ident(sub.name));
-        let _ = writeln!(out, "{indent}            {}) {child_fn} ;;", sub.name);
+        let mut names = vec![sub.name];
+        names.extend_from_slice(sub.aliases);
+        let _ = writeln!(
+            out,
+            "{indent}            {}) {child_fn} ;;",
+            names.join("|")
+        );
     }
     let _ = writeln!(out, "{indent}        esac");
     let _ = writeln!(out, "{indent}        ;;");
@@ -3621,6 +3741,9 @@ fn emit_zsh_subcommand_helpers(
     subcommands: &'static [SubcommandSpec],
 ) {
     for sub in subcommands {
+        if sub.is_external {
+            continue;
+        }
         let child_fn = format!("{fn_prefix}_{}", sanitize_shell_ident(sub.name));
         let mut next_canon = canon_prefix.to_vec();
         next_canon.push(sub.config_key.to_owned());
@@ -3794,11 +3917,18 @@ fn emit_fish_subcommands(
     parent_no_cli: bool,
     subcommands: &'static [SubcommandSpec],
 ) {
-    if subcommands.is_empty() {
+    if subcommands.iter().all(|s| s.is_external) {
         return;
     }
     let cmd = spec.name;
-    let siblings: Vec<&str> = subcommands.iter().map(|s| s.name).collect();
+    let mut siblings: Vec<&str> = Vec::new();
+    for s in subcommands {
+        if s.is_external {
+            continue;
+        }
+        siblings.push(s.name);
+        siblings.extend_from_slice(s.aliases);
+    }
     let mut parts: Vec<String> = ancestors
         .iter()
         .map(|a| format!("__fish_seen_subcommand_from {a}"))
@@ -3810,18 +3940,31 @@ fn emit_fish_subcommands(
     let sub_cond = parts.join("; and ");
 
     for sub in subcommands {
+        if sub.is_external {
+            continue;
+        }
         let desc = sanitize_fish_desc(sub.about);
         let _ = writeln!(
             out,
             "complete -c {cmd} -n '{sub_cond}' -f -a '{}' -d '{desc}'",
             sub.name
         );
-        let mut next_ancestors = ancestors.to_vec();
-        next_ancestors.push(sub.name);
+        for &alias in sub.aliases {
+            let _ = writeln!(
+                out,
+                "complete -c {cmd} -n '{sub_cond}' -f -a '{alias}' -d '{desc}'"
+            );
+        }
+        let mut names = vec![sub.name];
+        names.extend_from_slice(sub.aliases);
+        let sub_tokens = names.join(" ");
+        let mut next_ancestors: Vec<String> = ancestors.iter().map(|s| (*s).to_owned()).collect();
+        next_ancestors.push(sub_tokens);
+        let next_anc_refs: Vec<&str> = next_ancestors.iter().map(String::as_str).collect();
         let mut next_canon = canon_prefix.to_vec();
         next_canon.push(sub.config_key.to_owned());
         let sub_no_cli = parent_no_cli || sub.no_cli;
-        let field_cond: String = next_ancestors
+        let field_cond: String = next_anc_refs
             .iter()
             .map(|a| format!("__fish_seen_subcommand_from {a}"))
             .collect::<Vec<_>>()
@@ -3838,7 +3981,7 @@ fn emit_fish_subcommands(
         emit_fish_subcommands(
             out,
             spec,
-            &next_ancestors,
+            &next_anc_refs,
             &next_canon,
             sub_no_cli,
             sub.subcommands,
