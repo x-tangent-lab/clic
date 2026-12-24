@@ -4,7 +4,8 @@ Zero-dependency Python bindings for `clic` backed by `libclic_ffi`: declare CLI 
 
 ## Scope
 
-- **One schema (`@clic.command`):** root options, nested dataclasses, `dict[str, T]` named collections, fixed-length tuples, unit and payload value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, custom validators, and docstrings live in one dataclass.
+- **One schema (`@clic.command`):** root options, nested dataclasses, `dict[str, T]` named collections, `set[T]` / `frozenset[T]`, fixed-length and variadic `tuple[T, ...]`, string `Literal[...]`, PEP 695 `type` aliases, built-in stdlib leaf types (`UUID`, `Decimal`, `ipaddress.*`, `datetime.*` including duration strings for `timedelta`), unit and payload value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, custom validators, and docstrings live in one dataclass.
+- **Typed & packaged:** ships PEP 561 `py.typed`, `@dataclass_transform` metadata, optional `ClicCommand` typed base mixin, `ErrorKind` / `WarningKind` `StrEnum`s, standalone `sdist` builds, and editable installs (`pip install -e`).
 - **Full Rust parity:** shares `clic`'s exact layering engine, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), compile-checked CLI argument remapping (`Remap`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
 
 For the layer precedence order and discovered config file locations, see [`src/run.rs`](../src/run.rs).
@@ -120,9 +121,10 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
   - Keyword options: `name`, `version`, `about`, `env_prefix`, `no_env`, `no_cli`, `no_config`, `remaps` (sequence of `Remap(...)`), `strict_env`, `discover` (`Discover(...)` or tuple of `"system"`, `"user"`, `"walk_up"`, `"local"`), `config_name`, `interactive`, `redacted` (non-empty secret placeholder marker, default `"<redacted>"`), `overrides` (`"flag"` | `"bare"` | `"both"`), `meta` (`Meta(...)`).
 - **`@clic.subcommand(name=..., no_cli=False, no_config=False, no_env=False, remaps=())`**: Configures a subcommand (or nested section) dataclass's kebab-case CLI name, default source disables, and CLI argument remaps.
 - **`@clic.variant(name=..., newtype=False)`**: Configures a value-enum variant's CLI name or marks a 1-field dataclass as a newtype payload variant.
+- **`ClicCommand`**: Optional typed base mixin for `@clic.command` dataclasses so static type checkers (mypy, pyright) see `.parse()`, `.parse_details()`, `.parse_from()`, and `.validate()` directly on the class.
 - **`Cli.parse(*, options=None)` / `clic.parse(Cli, ...)`**: Process entrypoint reading `sys.argv[1:]`, `os.environ`, and config files; handles meta-actions (`--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`), prints warnings/errors to `stderr`, and exits with standardized `clic.exit` codes.
 - **`Cli.parse_details(*, options=None)` / `clic.parse_details(Cli, ...)`**: Same as `parse`, returning `Parsed[Cli]` (`value`, `files`, `warnings`).
-- **`Cli.parse_from(args, env=(), *, options=None, cwd=None, system_config_dir=None, formats=None, prompter=None, mock_prompts=None)`**: Pure, non-exiting parse returning `Run(parsed)` or `Exit(stdout, code)`.
+- **`Cli.parse_from(...)` / `clic.parse_from(Cli, ...)`**: Pure, non-exiting parse returning `Run(parsed)` or `Exit(stdout, code)`.
 - **`cli.validate()` / `clic.validate(cli)`**: Runs all declarative bounds, enum checks, cross-field relations, and custom `validate` callbacks on a directly instantiated command.
 
 ### Field options (`Annotated[T, clic.opt(...)]`)
@@ -132,10 +134,10 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 - **Validation & relations:** `min`, `max`, `non_empty`, `validate` (`fn(value)` raising or returning an error string; runs live during interactive prompting, parsing, and `.validate()`), `conflicts_with`, `requires`.
 
 ### Core types, packs, and hooks
-- **Wrappers:** `Secret[T]` (`.expose()`, redacted `str`/`repr`/`--print-config`), `Path` (relative to the config file or cwd where written), `Written` (`.text`, `.folder`, `.resolve()`).
+- **Wrappers & paths:** `Secret[T]` (`.expose()`, redacted `str`/`repr`/`--print-config`), `clic.Path` (resolved relative to the config file or cwd where written) vs `pathlib.Path` (literal path string preserved without config-dir joining), `Written` (`.text`, `.folder`, `.resolve()`).
 - **Option packs:** `Verbosity` + ordered `LogLevel` (`QUIET`..`TRACE`), `Color` (`.use_color(is_terminal, env)`), `Format` (`TEXT`, `JSON`).
-- **Config & hooks:** `Discover`, `Remap(source, target, short=None, exclusive=False)`, `Meta(prefix=..., help=..., version=..., config=..., no_config=..., unset=..., interactive=..., no_interactive=..., print_config=..., print_default_config=..., completions=..., short_help=..., short_version=..., short_config=...)`, `ParseOptions`, `ConfigFormat` protocol, `Prompter` protocol, `ordered(mapping, order)`.
-- **Errors & exit codes:** `ClicError` (`.kind`, `.exit_code`, `.message`, `.issues`, `.help`), `Issue`, `Warning` (`.kind`, `.message`, `.origin`, `.path`, `.line`), `clic.exit` (`OK`, `ERROR`, `USAGE`, `FAILED`, `exited(code)`, `signaled(sig)`).
+- **Config & hooks:** `Discover`, `Remap(source, target, short=None, exclusive=False)`, `Meta(...)`, `ParseOptions` (including `.with_help_width(n)`), `ConfigFormat` protocol, `Prompter` protocol, `ordered(mapping, order)`.
+- **Errors & exit codes:** `ErrorKind` / `WarningKind` (`StrEnum`), `ClicError` (`.kind`, `.exit_code`, `.message`, `.issues`, `.help`), `Issue`, `Warning` (`.kind`, `.message`, `.origin`, `.path`, `.line`), `clic.exit` (`OK`, `ERROR`, `USAGE`, `FAILED`, `exited(code)`, `signaled(sig)`).
 
 ## Build & test
 

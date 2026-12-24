@@ -3,12 +3,47 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 import os
 import pathlib
-from typing import Any, Callable, Generic, Mapping, Protocol, Sequence, TypeVar
+from typing import Any, Callable, Generic, Iterable, Mapping, Protocol, Sequence, TypeVar
 
 T = TypeVar("T")
+
+
+class ErrorKind(StrEnum):
+    """Category of a `clic` diagnostic matching Rust `clic::ErrorKind`."""
+
+    USAGE = "usage"
+    IO = "io"
+    SYNTAX = "syntax"
+    DESERIALIZE = "deserialize"
+    VALIDATION = "validation"
+    ORDER = "order"
+    CANCELLED = "cancelled"
+    OPERATION = "operation"
+
+
+class WarningKind(StrEnum):
+    """Category of a non-fatal `clic` warning matching Rust `clic::WarningKind`."""
+
+    UNKNOWN_ENV = "unknown_env"
+    DEPRECATED = "deprecated"
+    OTHER = "other"
+
+
+def coerce_error_kind(raw: str) -> ErrorKind | str:
+    try:
+        return ErrorKind(raw)
+    except ValueError:
+        return raw
+
+
+def coerce_warning_kind(raw: str) -> WarningKind | str:
+    try:
+        return WarningKind(raw)
+    except ValueError:
+        return raw
 
 
 class ConfigFormat(Protocol):
@@ -156,6 +191,7 @@ class ParseOptions:
     default_format: str | None = None
     config_layers: tuple[ConfigLayer, ...] = ()
     stdin: str | None = None
+    help_width: int | None = None
     prompter: Prompter | None = None
     mock_prompts: tuple[str | None, ...] | None = None
 
@@ -169,6 +205,7 @@ class ParseOptions:
             default_format=changes.get("default_format", self.default_format),
             config_layers=changes.get("config_layers", self.config_layers),
             stdin=changes.get("stdin", self.stdin),
+            help_width=changes.get("help_width", self.help_width),
             prompter=changes.get("prompter", self.prompter),
             mock_prompts=changes.get("mock_prompts", self.mock_prompts),
         )
@@ -232,6 +269,11 @@ class ParseOptions:
 
     def with_stdin(self, text: str) -> ParseOptions:
         return self._replace(stdin=text)
+
+    def with_help_width(self, width: int) -> ParseOptions:
+        if isinstance(width, bool) or not isinstance(width, int) or width < 0:
+            raise ValueError("`help_width` must be a non-negative integer")
+        return self._replace(help_width=width)
 
     def with_prompter(self, prompter: Prompter) -> ParseOptions:
         return self._replace(prompter=prompter, mock_prompts=None)
@@ -311,9 +353,9 @@ class Path(os.PathLike[str]):
     def __eq__(self, other: object) -> bool:
         if isinstance(other, Path):
             return self._path == other._path
-        if isinstance(other, (pathlib.Path, str)):
-            return self._path == pathlib.Path(other)
-        return False
+        if isinstance(other, pathlib.Path):
+            return self._path == other
+        return NotImplemented
 
     def __hash__(self) -> int:
         return hash(self._path)
@@ -678,11 +720,14 @@ def opt(
 class Issue:
     """One diagnostic collected during parsing or validation."""
 
-    kind: str
+    kind: ErrorKind | str
     message: str
     origin: str | None = None
     path: tuple[str, ...] = ()
     line: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", coerce_error_kind(self.kind))
 
     def __str__(self) -> str:
         parts: list[str] = []
@@ -702,14 +747,14 @@ class ClicError(Exception):
 
     def __init__(
         self,
-        kind: str,
+        kind: ErrorKind | str,
         exit_code: int,
         message: str,
         issues: Sequence[Issue] = (),
         help: str | None = None,
     ) -> None:
         super().__init__(message)
-        self.kind = kind
+        self.kind: ErrorKind | str = coerce_error_kind(kind)
         self.exit_code = exit_code
         self.message = message
         self.issues = tuple(issues)
@@ -720,12 +765,15 @@ class ClicError(Exception):
 class Warning:
     """One non-fatal diagnostic emitted during parsing."""
 
-    kind: str
+    kind: WarningKind | str
     message: str
     origin: str | None = None
     path: tuple[str, ...] = ()
     line: str | None = None
     formatted: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", coerce_warning_kind(self.kind))
 
     def __str__(self) -> str:
         if self.formatted is not None:
@@ -777,6 +825,42 @@ class Exit:
 
 
 Outcome = Run[T] | Exit
+
+
+class ClicCommand:
+    """Optional typed base mixin for `@clic.command` dataclasses so static type
+    checkers (mypy, pyright) see `.parse()`, `.parse_details()`, `.parse_from()`,
+    and `.validate()` directly on the command class."""
+
+    @classmethod
+    def parse(cls: type[T], *, options: ParseOptions | None = None) -> T:
+        raise TypeError(f"{cls.__name__} must be decorated with @clic.command")
+
+    @classmethod
+    def parse_details(
+        cls: type[T], *, options: ParseOptions | None = None
+    ) -> Parsed[T]:
+        raise TypeError(f"{cls.__name__} must be decorated with @clic.command")
+
+    @classmethod
+    def parse_from(
+        cls: type[T],
+        args: Sequence[str],
+        env: Mapping[str, str] | Iterable[tuple[str, str]] = (),
+        *,
+        options: ParseOptions | None = None,
+        cwd: str | os.PathLike[str] | None = None,
+        system_config_dir: str | os.PathLike[str] | None = None,
+        formats: Sequence[ConfigFormat] | None = None,
+        prompter: Prompter | None = None,
+        mock_prompts: Sequence[str | None] | None = None,
+    ) -> Outcome[T]:
+        raise TypeError(f"{cls.__name__} must be decorated with @clic.command")
+
+    def validate(self) -> None:
+        raise TypeError(
+            f"{type(self).__name__} must be decorated with @clic.command"
+        )
 
 
 def ordered(named: Mapping[str, T], order: Sequence[str] | None) -> list[T]:

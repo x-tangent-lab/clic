@@ -2205,3 +2205,394 @@ def test_secret_file_and_interactive_prompting_completeness(
     assert isinstance(h, Exit)
     assert "--token-file <file>" in h.stdout
     assert "PYPR42_TOKEN_FILE" in h.stdout
+
+
+def test_typing_surface_error_kind_path_contract_and_help_width(
+    tmp_path: pathlib.Path,
+) -> None:
+    import datetime
+
+    # 1. PEP 561 marker ships inside the package directory.
+    pkg_dir = pathlib.Path(clic.__file__).resolve().parent
+    assert (pkg_dir / "py.typed").is_file()
+
+    # 2. `clic.Path` equality and hashing follow Python's `a == b => hash(a) == hash(b)`.
+    cp = Path("a/b")
+    pp = pathlib.Path("a/b")
+    assert cp == pp
+    assert pp == cp
+    assert hash(cp) == hash(pp)
+    assert len({cp, pp}) == 1
+    assert {cp: "ok"}[pp] == "ok"
+    assert cp != "a/b"
+    assert "a/b" != cp
+
+    # 3. `ClicCommand` mixin, `ErrorKind`/`WarningKind` StrEnums, `pathlib.Path` (literal) vs
+    #    `clic.Path` (config-relative), and `ParseOptions.with_help_width`.
+    @clic.command(name="pypr43a")
+    @dataclass
+    class App(clic.ClicCommand):
+        resolved: Annotated[
+            Path,
+            clic.opt(
+                doc="Resolved config-relative path with a long help line to check terminal wrapping"
+            ),
+        ]
+        literal: Annotated[
+            pathlib.Path,
+            clic.opt(
+                doc="Literal non-resolved filesystem path preserved exactly as provided by the caller"
+            ),
+        ]
+        legacy: Annotated[str, clic.opt(deprecated="use --resolved")] = "old"
+        when: datetime.date = datetime.date(2026, 1, 2)
+
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    cfg = nested / "app.toml"
+    cfg.write_text(
+        'resolved = "data/in.txt"\nliteral = "data/in.txt"\nlegacy = "v"\n',
+        encoding="utf-8",
+    )
+
+    res = clic.parse_from(App, ["--config", str(cfg)])
+    assert isinstance(res, Run)
+    assert isinstance(res.value.resolved, Path)
+    assert isinstance(res.value.literal, pathlib.Path)
+    assert not isinstance(res.value.literal, Path)
+    assert res.value.resolved == nested / "data" / "in.txt"
+    assert res.value.literal == pathlib.Path("data/in.txt")
+    assert len(res.warnings) == 1
+    assert res.warnings[0].kind is clic.WarningKind.DEPRECATED
+    assert res.warnings[0].kind == "deprecated"
+
+    with pytest.raises(ClicError) as usage_exc:
+        clic.parse_from(App, ["--unknown-flag"])
+    assert usage_exc.value.kind is clic.ErrorKind.USAGE
+    assert usage_exc.value.kind == "usage"
+    assert usage_exc.value.issues[0].kind is clic.ErrorKind.USAGE
+
+    narrow = App.parse_from(["--help"], options=ParseOptions().with_help_width(45))
+    wide = App.parse_from(["--help"], options=ParseOptions().with_help_width(140))
+    assert isinstance(narrow, Exit) and isinstance(wide, Exit)
+    assert "--literal <path>" in narrow.stdout
+    assert len(narrow.stdout.splitlines()) > len(wide.stdout.splitlines())
+
+    with pytest.raises(ValueError):
+        ParseOptions().with_help_width(-1)
+    with pytest.raises(ValueError):
+        ParseOptions().with_help_width(True)  # type: ignore[arg-type]
+
+
+def test_literal_sets_variadic_tuples_aliases_and_stdlib_types() -> None:
+    import datetime
+    from decimal import Decimal
+    import ipaddress
+    from typing import Literal
+    import uuid
+
+    custom_uuid_calls: list[str] = []
+
+    def parse_prefixed_uuid(raw: str) -> uuid.UUID:
+        custom_uuid_calls.append(raw)
+        return uuid.UUID(raw.removeprefix("id:"))
+
+    @clic.command(name="pypr43b")
+    @dataclass
+    class StdApp(clic.ClicCommand):
+        mode: Literal["fast", "safe"] = "fast"
+        opt_lit: Literal["a", "b"] | None = None
+        tags: Annotated[set[str], clic.opt(delimiter=",", unique=True)] = field(
+            default_factory=lambda: {"alpha", "beta"}
+        )
+        pins: Annotated[frozenset[int], clic.opt(delimiter=",")] = field(
+            default_factory=lambda: frozenset({1, 2})
+        )
+        ports: Annotated[tuple[int, ...], clic.opt(delimiter=",")] = (80, 443)
+        req_id: uuid.UUID = uuid.UUID("12345678-1234-5678-1234-567812345678")
+        custom_id: Annotated[uuid.UUID, clic.opt(parse=parse_prefixed_uuid)] = (
+            uuid.UUID("00000000-0000-0000-0000-000000000001")
+        )
+        price: Decimal = Decimal("12.50")
+        v4: ipaddress.IPv4Address = ipaddress.IPv4Address("127.0.0.1")
+        v6: ipaddress.IPv6Address = ipaddress.IPv6Address("::1")
+        net4: ipaddress.IPv4Network = ipaddress.IPv4Network("10.0.0.0/8")
+        net6: ipaddress.IPv6Network = ipaddress.IPv6Network("fd00::/8")
+        if4: ipaddress.IPv4Interface = ipaddress.IPv4Interface("10.0.0.1/24")
+        if6: ipaddress.IPv6Interface = ipaddress.IPv6Interface("fd00::1/64")
+        day: datetime.date = datetime.date(2026, 5, 1)
+        at: datetime.time = datetime.time(9, 30, 0)
+        stamp: datetime.datetime = datetime.datetime(2026, 5, 1, 9, 30, 0)
+        timeout: datetime.timedelta = datetime.timedelta(seconds=30)
+        windows: dict[str, datetime.timedelta] = field(
+            default_factory=lambda: {"read": datetime.timedelta(seconds=5)}
+        )
+        secret_id: Secret[uuid.UUID] | None = None
+
+    # Help shows Literal possible values and clean stdlib default formatting.
+    help_out = StdApp.parse_from(["--help"])
+    assert isinstance(help_out, Exit)
+    assert "fast" in help_out.stdout and "safe" in help_out.stdout
+    assert "30s" in help_out.stdout
+    assert "{read=5s}" in help_out.stdout
+
+    # Defaults materialize cleanly with exact Python stdlib types.
+    def_res = StdApp.parse_from([])
+    assert isinstance(def_res, Run)
+    cfg = def_res.value
+    assert cfg.mode == "fast"
+    assert cfg.tags == {"alpha", "beta"}
+    assert cfg.pins == frozenset({1, 2})
+    assert cfg.ports == (80, 443)
+    assert cfg.timeout == datetime.timedelta(seconds=30)
+    cfg.validate()
+
+    # Full CLI parsing for Literal, sets, variadic tuples, compound durations, and stdlib leaves.
+    parsed = StdApp.parse_from(
+        [
+            "--mode",
+            "safe",
+            "--opt-lit",
+            "b",
+            "--tags",
+            "x,y",
+            "--pins",
+            "10,20,10",
+            "--ports",
+            "8080,8443,9000",
+            "--req-id",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "--custom-id",
+            "id:11111111-2222-3333-4444-555555555555",
+            "--price",
+            "99.95",
+            "--v4",
+            "192.168.1.10",
+            "--v6",
+            "2001:db8::1",
+            "--net4",
+            "192.168.0.0/16",
+            "--net6",
+            "2001:db8::/32",
+            "--if4",
+            "192.168.1.10/24",
+            "--if6",
+            "2001:db8::1/64",
+            "--day",
+            "2026-12-31",
+            "--at",
+            "23:59:59",
+            "--stamp",
+            "2026-12-31T23:59:59",
+            "--timeout",
+            "1h30m500ms",
+            "--windows.write",
+            "2d",
+            "--windows.idle",
+            "15",
+        ],
+        env={"PYPR43B_SECRET_ID": "ffffffff-0000-1111-2222-333333333333"},
+    )
+    assert isinstance(parsed, Run)
+    v = parsed.value
+    assert v.mode == "safe"
+    assert v.opt_lit == "b"
+    assert v.tags == {"x", "y"}
+    assert v.pins == frozenset({10, 20})
+    assert v.ports == (8080, 8443, 9000)
+    assert v.req_id == uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    assert v.custom_id == uuid.UUID("11111111-2222-3333-4444-555555555555")
+    assert custom_uuid_calls == ["id:11111111-2222-3333-4444-555555555555"]
+    assert v.price == Decimal("99.95")
+    assert v.v4 == ipaddress.IPv4Address("192.168.1.10")
+    assert v.v6 == ipaddress.IPv6Address("2001:db8::1")
+    assert v.net4 == ipaddress.IPv4Network("192.168.0.0/16")
+    assert v.net6 == ipaddress.IPv6Network("2001:db8::/32")
+    assert v.if4 == ipaddress.IPv4Interface("192.168.1.10/24")
+    assert v.if6 == ipaddress.IPv6Interface("2001:db8::1/64")
+    assert v.day == datetime.date(2026, 12, 31)
+    assert v.at == datetime.time(23, 59, 59)
+    assert v.stamp == datetime.datetime(2026, 12, 31, 23, 59, 59)
+    assert v.timeout == datetime.timedelta(hours=1, minutes=30, milliseconds=500)
+    assert v.windows["write"] == datetime.timedelta(days=2)
+    assert v.windows["idle"] == datetime.timedelta(seconds=15)
+    assert v.secret_id is not None
+    assert v.secret_id.expose() == uuid.UUID("ffffffff-0000-1111-2222-333333333333")
+    v.validate()
+
+    # Invalid Literal, duplicate unique set, bad duration, overflow duration, and validate checks.
+    with pytest.raises(ClicError) as lit_err:
+        StdApp.parse_from(["--mode", "turbo"])
+    assert lit_err.value.kind is clic.ErrorKind.DESERIALIZE
+
+    with pytest.raises(ClicError) as dup_err:
+        StdApp.parse_from(["--tags", "a,a"])
+    assert dup_err.value.kind is clic.ErrorKind.VALIDATION
+
+    for bad_dur in ("", "abc", "nan", "9999999999999999d"):
+        with pytest.raises(ClicError) as dur_err:
+            StdApp.parse_from(["--timeout", bad_dur])
+        assert dur_err.value.kind is clic.ErrorKind.DESERIALIZE
+
+    bad_lit_inst = StdApp(mode="bogus")  # type: ignore[arg-type]
+    with pytest.raises(ClicError) as val_lit_err:
+        bad_lit_inst.validate()
+    assert val_lit_err.value.kind is clic.ErrorKind.DESERIALIZE
+
+    bad_date_inst = StdApp(day=datetime.datetime(2026, 1, 1, 0, 0))
+    with pytest.raises(TypeError):
+        bad_date_inst.validate()
+
+    # PEP 695 `type Alias = ...` support on Python 3.12+ (exec'd so 3.11 parses this file).
+    if sys.version_info >= (3, 12):
+        ns: dict[str, Any] = {
+            "clic": clic,
+            "dataclass": dataclass,
+            "Annotated": Annotated,
+            "field": field,
+        }
+        exec(
+            """
+type Port = Annotated[int, clic.opt(bits="u16", min=1, max=65535)]
+type Key = str
+
+@clic.command(name="pep695")
+@dataclass
+class AliasApp:
+    port: Annotated[Port, clic.opt(doc="Listening port")] = 8080
+    extra: list[Port] = field(default_factory=list)
+    named: dict[Key, Port] = field(default_factory=dict)
+""",
+            ns,
+        )
+        AliasApp = ns["AliasApp"]
+        ok = AliasApp.parse_from(["--port", "9090", "--extra", "80", "--named.a", "443"])
+        assert isinstance(ok, Run)
+        assert ok.value.port == 9090
+        assert ok.value.extra == [80]
+        assert ok.value.named == {"a": 443}
+        with pytest.raises(ClicError) as p_err:
+            AliasApp.parse_from(["--port", "0"])
+        assert p_err.value.kind is clic.ErrorKind.VALIDATION
+
+
+def test_forward_refs_init_false_newtype_constraints_and_strict_validate() -> None:
+    # 1. Forward references under `from __future__ import annotations`, inheritance,
+    #    `field(init=False)` + `__post_init__`, and `@clic.variant(newtype=True)` constraints.
+    @dataclass
+    class BaseNet:
+        host: str = "localhost"
+
+    @clic.variant(newtype=True)
+    @dataclass
+    class PortTarget:
+        port: Annotated[
+            int,
+            clic.opt(
+                bits="u16",
+                min=1,
+                max=65535,
+                validate=lambda p: None if p != 13 else "port 13 is unlucky",
+            ),
+        ]
+        summary: str = field(init=False)
+
+        def __post_init__(self) -> None:
+            self.summary = f"tcp:{self.port}"
+
+    @clic.variant()
+    @dataclass
+    class Disabled:
+        pass
+
+    @clic.subcommand(name="serve")
+    @dataclass
+    class ServeSub(BaseNet):
+        port: Annotated[int, clic.opt(bits="u16", min=1)] = 8080
+        endpoint: str = field(init=False)
+
+        def __post_init__(self) -> None:
+            self.endpoint = f"{self.host}:{self.port}"
+
+    @dataclass
+    class UnknownSub:
+        x: int = 1
+
+    @clic.command(name="pypr43c")
+    @dataclass
+    class FullApp(clic.ClicCommand):
+        target: PortTarget | Disabled = field(default_factory=Disabled)
+        ratio: Annotated[float, clic.opt(bits="f32", min=0.0)] = 1.0
+        cmd: Annotated[ServeSub, clic.opt(subcommand=True)] = field(
+            default_factory=lambda: ServeSub()
+        )
+        computed: str = field(init=False)
+
+        def __post_init__(self) -> None:
+            ep = getattr(self.cmd, "endpoint", "none")
+            self.computed = f"{ep}|{self.ratio}"
+
+    # Help must NOT expose `init=False` fields.
+    help_res = FullApp.parse_from(["--help"])
+    assert isinstance(help_res, Exit)
+    assert "--computed" not in help_res.stdout
+
+    # Valid parse computes `init=False` attributes and runs newtype constraints/validators.
+    ok = FullApp.parse_from(
+        ["--target.port-target", "8443", "serve", "--host", "api", "--port", "9000"]
+    )
+    assert isinstance(ok, Run)
+    assert isinstance(ok.value.target, PortTarget)
+    assert ok.value.target.summary == "tcp:8443"
+    assert ok.value.cmd.endpoint == "api:9000"
+    assert ok.value.computed == "api:9000|1.0"
+    ok.value.validate()
+
+    # Newtype inner constraint (`min=1`) and `opt(validate=...)` fire during parse AND validate().
+    with pytest.raises(ClicError) as nt_min:
+        FullApp.parse_from(["--target.port-target", "0", "serve"])
+    assert nt_min.value.kind is clic.ErrorKind.VALIDATION
+
+    with pytest.raises(ClicError) as nt_val:
+        FullApp.parse_from(["--target.port-target", "13", "serve"])
+    assert "unlucky" in str(nt_val.value)
+
+    with pytest.raises(ClicError) as nt_direct_min:
+        FullApp(target=PortTarget(port=0), cmd=ServeSub()).validate()
+    assert nt_direct_min.value.kind is clic.ErrorKind.VALIDATION
+
+    with pytest.raises(ClicError) as nt_direct_val:
+        FullApp(target=PortTarget(port=13), cmd=ServeSub()).validate()
+    assert "unlucky" in str(nt_direct_val.value)
+
+    # Strict `validate()`: int bits overflow, f32 overflow, NaN with min, missing/unknown subcommand.
+    with pytest.raises(ClicError) as u16_over:
+        FullApp(cmd=ServeSub(port=70000)).validate()
+    assert "u16" in str(u16_over.value)
+
+    with pytest.raises(ClicError) as f32_over:
+        FullApp(ratio=1e40, cmd=ServeSub()).validate()
+    assert "f32" in str(f32_over.value)
+
+    with pytest.raises(ClicError) as nan_err:
+        FullApp(ratio=float("nan"), cmd=ServeSub()).validate()
+    assert nan_err.value.kind is clic.ErrorKind.VALIDATION
+
+    with pytest.raises(ClicError) as missing_sub:
+        FullApp(cmd=None).validate()  # type: ignore[arg-type]
+    assert "missing required subcommand" in str(missing_sub.value)
+
+    with pytest.raises(ClicError) as bogus_sub:
+        FullApp(cmd=UnknownSub()).validate()  # type: ignore[arg-type]
+    assert bogus_sub.value.kind is clic.ErrorKind.VALIDATION
+    assert "UnknownSub" in str(bogus_sub.value)
+
+    @clic.command(name="pypr43reqsub")
+    @dataclass
+    class ReqSubApp:
+        cmd: Annotated[ServeSub, clic.opt(subcommand=True)]
+
+    with pytest.raises(ClicError) as req_missing_sub:
+        ReqSubApp(cmd=None).validate()  # type: ignore[arg-type]
+    assert req_missing_sub.value.kind is clic.ErrorKind.VALIDATION
+    assert "missing required subcommand" in str(req_missing_sub.value)

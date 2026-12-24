@@ -12,11 +12,13 @@ from .runtime import (
     variant,
 )
 from .types import (
+    ClicCommand,
     ClicError,
     Color,
     ConfigFormat,
     ConfigLayer,
     Discover,
+    ErrorKind,
     Exit,
     Format,
     Issue,
@@ -34,6 +36,7 @@ from .types import (
     Secret,
     Verbosity,
     Warning,
+    WarningKind,
     Written,
     exit,
     opt,
@@ -41,11 +44,13 @@ from .types import (
 )
 
 __all__ = [
+    "ClicCommand",
     "ClicError",
     "Color",
     "ConfigFormat",
     "ConfigLayer",
     "Discover",
+    "ErrorKind",
     "Exit",
     "Format",
     "Issue",
@@ -63,6 +68,7 @@ __all__ = [
     "Secret",
     "Verbosity",
     "Warning",
+    "WarningKind",
     "Written",
     "command",
     "exit",

@@ -292,6 +292,7 @@ pub struct VariantPlan {
     pub name: &'static str,
     pub payload: Option<TypePlan>,
     pub has_config_descendant: bool,
+    pub constraints: &'static [Constraint],
     pub validators: Vec<&'static str>,
 }
 
@@ -303,6 +304,7 @@ pub enum TypePlan {
     Char,
     String,
     Path,
+    PathBuf,
     Written,
     Verbosity,
     Color,
@@ -968,7 +970,13 @@ fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeS
         }
         "char" => Ok((TypePlan::Char, TypeSpec::Char)),
         "string" => Ok((TypePlan::String, TypeSpec::String)),
-        "path" => Ok((TypePlan::Path, TypeSpec::Path)),
+        "path" => {
+            if opt_bool(table, "resolve")?.unwrap_or(true) {
+                Ok((TypePlan::Path, TypeSpec::Path))
+            } else {
+                Ok((TypePlan::PathBuf, TypeSpec::Path))
+            }
+        }
         "written" => Ok((TypePlan::Written, TypeSpec::Written)),
         "verbosity" => Ok((TypePlan::Verbosity, TypeSpec::Enum(LogLevel::VARIANTS))),
         "color" => Ok((TypePlan::Color, TypeSpec::Enum(Color::VARIANTS))),
@@ -1061,6 +1069,7 @@ fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeS
                 let vdoc = arena.alloc_str(opt_str(vtable, "doc")?.unwrap_or(""));
                 let vdeprecated = parse_deprecated(vtable.get("deprecated"), arena)?;
                 let vvalidators = parse_validators(vtable, arena)?;
+                let vconstraints = arena.alloc_slice(parse_constraints(vtable.get("constraints"))?);
                 let (payload_plan, payload_spec) = match vtable.get("payload") {
                     None
                     | Some(Entry {
@@ -1072,11 +1081,51 @@ fn parse_type(entry: &Entry, arena: &mut SchemaArena) -> Result<(TypePlan, TypeS
                         (Some(pp), Some(arena.alloc_box(ps)))
                     }
                 };
+                if !vconstraints.is_empty() {
+                    let Some(ps) = payload_spec else {
+                        return Err(schema_err(format!(
+                            "unit enum variant `{vname}` cannot declare `constraints`"
+                        )));
+                    };
+                    let probe_field = FieldSpec {
+                        name: vname,
+                        long: "variant-payload",
+                        type_spec: *ps,
+                        constraints: vconstraints,
+                        ..FieldSpec::PLACEHOLDER
+                    };
+                    let mut probe_arena = SchemaArena::new();
+                    let probe_fields = probe_arena.alloc_slice(vec![probe_field]);
+                    let probe = CommandSpec {
+                        name: "variant",
+                        version: None,
+                        about: "",
+                        before_help: "",
+                        after_help: "",
+                        env_prefix: EnvPrefix::Disabled,
+                        strict_env: false,
+                        discover: Discover::NONE,
+                        config_names: &[],
+                        interactive: false,
+                        overrides: OverrideSyntax::Flag,
+                        meta: MetaConfig::DEFAULT,
+                        redacted: DEFAULT_REDACTED,
+                        no_cli: true,
+                        no_config: false,
+                        no_env: true,
+                        remaps: &[],
+                        fields: probe_fields,
+                        subcommands: &[],
+                        subcommand_required: false,
+                    };
+                    validate_command_spec(&probe)?;
+                }
                 let has_config_descendant = payload_spec.is_some_and(type_has_config_opt_in);
                 plans.push(VariantPlan {
                     name: vname,
                     payload: payload_plan,
                     has_config_descendant,
+                    constraints: vconstraints,
                     validators: vvalidators,
                 });
                 specs.push(VariantSpec {
@@ -1897,6 +1946,16 @@ fn req_u128(table: &Table, key: &str) -> Result<u128, Error> {
     }
 }
 
+pub fn opt_usize(table: &Table, key: &str) -> Result<Option<usize>, Error> {
+    let Some(entry) = table.get(key) else {
+        return Ok(None);
+    };
+    if matches!(entry.node, Node::Scalar(Scalar::Null)) {
+        return Ok(None);
+    }
+    req_usize(table, key).map(Some)
+}
+
 fn req_usize(table: &Table, key: &str) -> Result<usize, Error> {
     let val = req_u128(table, key)?;
     usize::try_from(val).map_err(|_| schema_err(format!("length bound `{key}` out of usize range")))
@@ -1931,8 +1990,8 @@ fn validate_pack_default(field_name: &str, kind: PackKind, val: &JsonVal) -> Res
     }
 }
 
-fn validate_int_default(field_name: &str, kind: IntKind, val: &JsonVal) -> Result<(), Error> {
-    let fits = match val {
+pub fn int_fits_kind(kind: IntKind, val: &JsonVal) -> bool {
+    match val {
         JsonVal::Int(v) => match kind {
             IntKind::I8 => i8::try_from(*v).is_ok(),
             IntKind::I16 => i16::try_from(*v).is_ok(),
@@ -1962,8 +2021,11 @@ fn validate_int_default(field_name: &str, kind: IntKind, val: &JsonVal) -> Resul
             IntKind::Usize => usize::try_from(*v).is_ok(),
         },
         _ => false,
-    };
-    if fits {
+    }
+}
+
+fn validate_int_default(field_name: &str, kind: IntKind, val: &JsonVal) -> Result<(), Error> {
+    if int_fits_kind(kind, val) {
         Ok(())
     } else {
         Err(schema_err(format!(
@@ -2004,7 +2066,7 @@ fn validate_json_default(field_name: &str, ty: &TypePlan, val: &JsonVal) -> Resu
                 "invalid default value for `{field_name}`: expected single-character string"
             ))),
         },
-        TypePlan::String | TypePlan::Path => match val {
+        TypePlan::String | TypePlan::Path | TypePlan::PathBuf => match val {
             JsonVal::String(_) => Ok(()),
             _ => Err(schema_err(format!(
                 "invalid default value for `{field_name}`: expected string"
