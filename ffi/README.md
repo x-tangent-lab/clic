@@ -4,14 +4,14 @@ C-ABI bridge exposing `clic`'s unified CLI, environment variable, multi-format c
 
 ## Scope
 
-- Exports a panic-safe C ABI ([`include/clic_ffi.h`](include/clic_ffi.h)) checked at load time via `clic_abi_version()` (currently `2`).
+- Exports a panic-safe C ABI ([`include/clic_ffi.h`](include/clic_ffi.h)) checked at load time via `clic_abi_version()` (currently `3`).
 - Compiles and validates JSON command schemas once into reusable opaque `ClicSchema` handles (`clic_compile_schema` / `clic_free_schema`) or runs one-shot requests (`clic_run` / `clic_validate`).
-- Supports synchronous host callbacks via versioned `ClicHooks` (`struct_size == sizeof(ClicHooks)`) for custom config formats, custom prompters, and live custom field validators.
+- Supports synchronous host callbacks via versioned `ClicHooks` (`struct_size == sizeof(ClicHooks)`) for custom config formats, custom prompters, live custom field validators, and custom leaf parsers.
 - All strings returned by `clic_*` entrypoints are heap-allocated NUL-terminated UTF-8 JSON and must be freed with `clic_free`.
 
 ## C ABI Entrypoints
 
-- `uint32_t clic_abi_version(void)` — returns `CLIC_ABI_VERSION` (`2`).
+- `uint32_t clic_abi_version(void)` — returns `CLIC_ABI_VERSION` (`3`).
 - `char *clic_compile_schema(const char *schema_json, ClicSchema **out_handle)` — compiles and validates `schema_json`; writes the opaque handle to `*out_handle` on success (or `NULL` on error) and returns `{"status":"ok"}` or a structured error object.
 - `void clic_free_schema(ClicSchema *handle)` — releases a compiled schema handle (no-op on `NULL`).
 - `char *clic_run_compiled(const ClicSchema *handle, const char *request_json, const ClicHooks *hooks)` — executes the full CLI/env/config/prompt pipeline against a compiled schema.
@@ -101,6 +101,9 @@ Every callback receives NUL-terminated UTF-8 JSON and writes its UTF-8 JSON resp
   - `{ "id": "fmt0", "name": "app.kv", "text": "..." }` -> `{ "ok": { ... } }` or `{ "err": "..." }`
 - **`validate_cb`:**
   - `{ "id": "v0", "value": ... }` -> `{ "ok": true }` or `{ "err": "..." }` (fails closed if a schema declares a `"validator"` without `validate_cb`).
+- **`parse_cb`:**
+  - Invoked for leaf types declared as `{ "kind": "custom", "name": "duration", "parser": "p0" }`.
+  - `{ "id": "p0", "value": "30s" }` -> `{ "ok": <json> }` or `{ "err": "..." }` (fails closed if `parse_cb` is null; error text and raw value are redacted when inside a secret).
 
 ## Build & Test
 

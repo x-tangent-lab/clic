@@ -981,9 +981,9 @@ fn ffi_schema_cache_eviction_rejected_schemas_and_fail_closed_validator() {
 
 #[test]
 fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
-    // 1. ABI v2 version check & `ClicHooks.struct_size` guard.
-    assert_eq!(ABI_VERSION, 2);
-    assert_eq!(clic_abi_version(), 2);
+    // 1. ABI v3 version check & `ClicHooks.struct_size` guard.
+    assert_eq!(ABI_VERSION, 3);
+    assert_eq!(clic_abi_version(), 3);
 
     let bad_hooks = ClicHooks {
         struct_size: std::mem::size_of::<ClicHooks>() + 8,
@@ -1350,4 +1350,136 @@ fn ffi_abi_v2_compiled_schema_floats_defaults_no_config_and_prompting() {
 
     unsafe { clic_free_schema(prompt_handle) };
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_abi_v3_custom_leaf_parser_hook() {
+    unsafe extern "C" fn parse_dur_cb(
+        _user_data: *mut c_void,
+        req_ptr: *const c_char,
+        write_res: ClicWriteResult,
+        rust_ctx: *mut c_void,
+    ) {
+        let req_str = unsafe { CStr::from_ptr(req_ptr) }.to_str().unwrap();
+        let req = parse_json(req_str);
+        let id = str_field(&req, "id");
+        let raw = str_field(&req, "value");
+        let resp = match id {
+            "p_dur" => {
+                if let Some(secs) = raw.strip_suffix('s').and_then(|s| s.parse::<u64>().ok()) {
+                    format!(r#"{{"ok":{secs}}}"#)
+                } else {
+                    format!(r#"{{"err":"invalid duration `{raw}`"}}"#)
+                }
+            }
+            "p_pat" => format!(r#"{{"ok":{raw:?}}}"#),
+            _ => r#"{"err":"unknown parser"}"#.to_owned(),
+        };
+        unsafe { write_res(rust_ctx, resp.as_ptr().cast::<c_char>(), resp.len()) };
+    }
+
+    let schema = r#"{
+        "name": "customleaf",
+        "interactive": true,
+        "fields": [
+            { "name": "timeout", "type": { "kind": "custom", "name": "duration", "parser": "p_dur" } },
+            { "name": "windows", "type": { "kind": "list", "inner": { "kind": "custom", "name": "duration", "parser": "p_dur" } }, "has_default": true, "default_value": [] },
+            { "name": "secret_dur", "type": { "kind": "optional", "inner": { "kind": "secret", "inner": { "kind": "custom", "name": "duration", "parser": "p_dur" } } } },
+            { "name": "pattern", "type": { "kind": "custom", "name": "regex", "parser": "p_pat" }, "has_default": true, "default_value": ".*" }
+        ]
+    }"#;
+
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let schema_c = CString::new(schema).unwrap();
+    let cptr = unsafe { clic_compile_schema(schema_c.as_ptr(), &mut handle) };
+    let cstr = unsafe { CStr::from_ptr(cptr) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(cptr) };
+    assert_eq!(str_field(&parse_json(&cstr), "status"), "ok", "{cstr}");
+
+    // 1. Missing `ClicHooks` or null `parse_cb` fails closed.
+    let req_ok = CString::new(r#"{"args":["--timeout","30s"],"env":[]}"#).unwrap();
+    let p_no_hooks = unsafe { clic_run_compiled(handle, req_ok.as_ptr(), std::ptr::null()) };
+    let s_no_hooks = unsafe { CStr::from_ptr(p_no_hooks) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(p_no_hooks) };
+    let r_no_hooks = parse_json(&s_no_hooks);
+    assert_eq!(str_field(&r_no_hooks, "status"), "error", "{s_no_hooks}");
+    assert_eq!(str_field(&r_no_hooks, "kind"), "deserialize");
+    assert!(
+        str_field(&r_no_hooks, "message").contains("ClicHooks"),
+        "{s_no_hooks}"
+    );
+
+    let empty_hooks = ClicHooks::new();
+    let p_null_cb = unsafe { clic_run_compiled(handle, req_ok.as_ptr(), &empty_hooks) };
+    let s_null_cb = unsafe { CStr::from_ptr(p_null_cb) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(p_null_cb) };
+    let r_null_cb = parse_json(&s_null_cb);
+    assert_eq!(str_field(&r_null_cb, "status"), "error", "{s_null_cb}");
+    assert!(
+        str_field(&r_null_cb, "message").contains("parse_cb"),
+        "{s_null_cb}"
+    );
+
+    // 2. Valid parse_cb converts custom leaves (including bracketed regex and lists).
+    let hooks = ClicHooks {
+        parse_cb: Some(parse_dur_cb),
+        ..ClicHooks::new()
+    };
+    let req_full = CString::new(
+        r#"{"args":["--timeout","30s","--windows","5s","--windows","15s","--pattern=[a-z]+"],"env":[["CUSTOMLEAF_SECRET_DUR","60s"]]}"#,
+    )
+    .unwrap();
+    let p_full = unsafe { clic_run_compiled(handle, req_full.as_ptr(), &hooks) };
+    let s_full = unsafe { CStr::from_ptr(p_full) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(p_full) };
+    let r_full = parse_json(&s_full);
+    assert_eq!(str_field(&r_full, "status"), "run", "{s_full}");
+    let Node::Table(vals) = &r_full["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(vals["timeout"].node, Node::Scalar(Scalar::Int(30)));
+    assert_eq!(vals["secret_dur"].node, Node::Scalar(Scalar::Int(60)));
+    assert_eq!(str_field(vals, "pattern"), "[a-z]+");
+
+    // 3. Invalid secret custom value redacts BOTH raw input and callback error text.
+    let req_sec_bad = CString::new(
+        r#"{"args":["--timeout","10s"],"env":[["CUSTOMLEAF_SECRET_DUR","CANARY_FFI_SECRET"]]}"#,
+    )
+    .unwrap();
+    let p_sec = unsafe { clic_run_compiled(handle, req_sec_bad.as_ptr(), &hooks) };
+    let s_sec = unsafe { CStr::from_ptr(p_sec) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(p_sec) };
+    let r_sec = parse_json(&s_sec);
+    assert_eq!(str_field(&r_sec, "status"), "error", "{s_sec}");
+    assert_eq!(str_field(&r_sec, "kind"), "deserialize");
+    assert!(
+        !s_sec.contains("CANARY_FFI_SECRET"),
+        "secret leaked: {s_sec}"
+    );
+
+    // 4. Interactive re-prompting invokes `parse_cb` and re-prompts on failure.
+    let req_prompt = CString::new(r#"{"args":[],"env":[],"mock_prompts":["nope","45s"]}"#).unwrap();
+    let p_pr = unsafe { clic_run_compiled(handle, req_prompt.as_ptr(), &hooks) };
+    let s_pr = unsafe { CStr::from_ptr(p_pr) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p_pr) };
+    let r_pr = parse_json(&s_pr);
+    assert_eq!(str_field(&r_pr, "status"), "run", "{s_pr}");
+    let Node::Table(pvals) = &r_pr["values"].node else {
+        panic!("expected values");
+    };
+    assert_eq!(pvals["timeout"].node, Node::Scalar(Scalar::Int(45)));
+
+    unsafe { clic_free_schema(handle) };
 }

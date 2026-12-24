@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 /* Expected value returned by clic_abi_version(). */
-#define CLIC_ABI_VERSION 2u
+#define CLIC_ABI_VERSION 3u
 
 /* Opaque handle to a compiled and validated command schema. */
 typedef struct ClicSchema ClicSchema;
@@ -31,7 +31,7 @@ typedef void (*ClicWriteResult)(
 
 /*
  * Generic synchronous callback invoked for custom prompters, custom config
- * formats, and custom field validators.
+ * formats, custom field validators, and custom leaf parsers.
  *
  * The callback reads a NUL-terminated UTF-8 JSON request from req_json and
  * passes its UTF-8 JSON response to write_result(rust_ctx, ptr, len) before
@@ -55,6 +55,7 @@ typedef struct ClicHooks {
     ClicCallback prompt_cb;
     ClicCallback format_cb;
     ClicCallback validate_cb;
+    ClicCallback parse_cb;
 } ClicHooks;
 
 /* Returns CLIC_ABI_VERSION so bindings can verify compatibility at load time. */
