@@ -691,6 +691,7 @@ struct Discover(Copyable, Deinitable):
     var user: Bool
     var walk_up: Bool
     var local: Bool
+    var stop_at: List[String]
 
     def __init__(
         out self,
@@ -699,14 +700,16 @@ struct Discover(Copyable, Deinitable):
         user: Bool = False,
         walk_up: Bool = False,
         local: Bool = False,
+        var stop_at: List[String] = List[String](),
     ):
         self.system = system
         self.user = user
         self.walk_up = walk_up
         self.local = local
+        self.stop_at = stop_at^
 
     def to_json(self) -> String:
-        return (
+        var out = (
             '{"system":'
             + ("true" if self.system else "false")
             + ',"user":'
@@ -715,8 +718,14 @@ struct Discover(Copyable, Deinitable):
             + ("true" if self.walk_up else "false")
             + ',"local":'
             + ("true" if self.local else "false")
-            + "}"
         )
+        if len(self.stop_at) > 0:
+            var items = List[String]()
+            for i in range(len(self.stop_at)):
+                items.append(json_quote(self.stop_at[i]))
+            out += ',"stop_at":[' + _join(items, ",") + "]"
+        out += "}"
+        return out
 
 
 struct MetaFlag(Copyable, Deinitable):
@@ -855,6 +864,7 @@ struct Command(Copyable, Deinitable):
     var strict_env: Bool
     var discover: Discover
     var config_name: String
+    var config_names: List[String]
     var interactive: Bool
     var overrides: String
     var meta: Meta
@@ -874,6 +884,7 @@ struct Command(Copyable, Deinitable):
         strict_env: Bool = False,
         discover: Discover = Discover(),
         config_name: String = "",
+        var config_names: List[String] = List[String](),
         interactive: Bool = False,
         overrides: String = "flag",
         meta: Meta = Meta(),
@@ -890,6 +901,7 @@ struct Command(Copyable, Deinitable):
         self.strict_env = strict_env
         self.discover = discover.copy()
         self.config_name = config_name
+        self.config_names = config_names^
         self.interactive = interactive
         self.overrides = overrides
         self.meta = meta.copy()
@@ -1069,6 +1081,100 @@ struct PrompterSpec(Copyable, Deinitable):
         fn_ptr(self.user_data, message)
 
 
+struct ConfigLayer(Copyable, Deinitable):
+    """Programmatic configuration layer attached to [`ParseOptions`]."""
+
+    var kind: String
+    var before_discovered: Bool
+    var format: String
+    var text: String
+    var name: String
+    var path: String
+    var base_dir: String
+
+    def __init__(
+        out self,
+        *,
+        kind: String,
+        before_discovered: Bool = False,
+        format: String = "",
+        text: String = "",
+        name: String = "",
+        path: String = "",
+        base_dir: String = "",
+    ):
+        self.kind = kind
+        self.before_discovered = before_discovered
+        self.format = format
+        self.text = text
+        self.name = name
+        self.path = path
+        self.base_dir = base_dir
+
+    @staticmethod
+    def file(
+        path: String,
+        *,
+        format: String = "",
+        before_discovered: Bool = False,
+    ) -> Self:
+        return Self(
+            kind="file",
+            path=path,
+            format=format,
+            before_discovered=before_discovered,
+        )
+
+    @staticmethod
+    def optional_file(
+        path: String,
+        *,
+        format: String = "",
+        before_discovered: Bool = False,
+    ) -> Self:
+        return Self(
+            kind="optional_file",
+            path=path,
+            format=format,
+            before_discovered=before_discovered,
+        )
+
+    @staticmethod
+    def str(
+        format: String,
+        text: String,
+        *,
+        name: String = "<memory>",
+        base_dir: String = "",
+        before_discovered: Bool = False,
+    ) -> Self:
+        return Self(
+            kind="str",
+            format=format,
+            text=text,
+            name=name,
+            base_dir=base_dir,
+            before_discovered=before_discovered,
+        )
+
+    def to_json(self) -> String:
+        var parts = List[String]()
+        parts.append('"kind":' + json_quote(self.kind))
+        if self.before_discovered:
+            parts.append('"before_discovered":true')
+        if self.format.byte_length() > 0:
+            parts.append('"format":' + json_quote(self.format))
+        if self.kind == "str":
+            parts.append('"text":' + json_quote(self.text))
+            if self.name.byte_length() > 0:
+                parts.append('"name":' + json_quote(self.name))
+            if self.base_dir.byte_length() > 0:
+                parts.append('"base_dir":' + json_quote(self.base_dir))
+        else:
+            parts.append('"path":' + json_quote(self.path))
+        return "{" + _join(parts, ",") + "}"
+
+
 struct ParseOptions(Copyable, Deinitable):
     """Options controlling parsing via `parse`, `parse_details`, and `parse_from`.
     """
@@ -1076,6 +1182,9 @@ struct ParseOptions(Copyable, Deinitable):
     var cwd: String
     var system_config_dir: String
     var formats: List[FormatSpec]
+    var default_format: String
+    var config_layers: List[ConfigLayer]
+    var stdin: Optional[String]
     var prompter: Optional[PrompterSpec]
     var mock_prompts: Optional[List[String]]
 
@@ -1085,12 +1194,18 @@ struct ParseOptions(Copyable, Deinitable):
         cwd: String = "",
         system_config_dir: String = "",
         var formats: List[FormatSpec] = List[FormatSpec](),
+        default_format: String = "",
+        var config_layers: List[ConfigLayer] = List[ConfigLayer](),
+        var stdin: Optional[String] = None,
         var prompter: Optional[PrompterSpec] = None,
         var mock_prompts: Optional[List[String]] = None,
     ):
         self.cwd = cwd
         self.system_config_dir = system_config_dir
         self.formats = formats^
+        self.default_format = default_format
+        self.config_layers = config_layers^
+        self.stdin = stdin^
         self.prompter = prompter^
         self.mock_prompts = mock_prompts^
 
@@ -1107,6 +1222,61 @@ struct ParseOptions(Copyable, Deinitable):
     def with_format(self, var fmt: FormatSpec) -> Self:
         var out = self.copy()
         out.formats.append(fmt^)
+        return out^
+
+    def with_default_format(self, ext: String) -> Self:
+        var out = self.copy()
+        out.default_format = ext
+        return out^
+
+    def with_config_layer(self, var layer: ConfigLayer) -> Self:
+        var out = self.copy()
+        out.config_layers.append(layer^)
+        return out^
+
+    def with_config_str(
+        self,
+        format: String,
+        text: String,
+        *,
+        name: String = "<memory>",
+        base_dir: String = "",
+    ) -> Self:
+        return self.with_config_layer(
+            ConfigLayer.str(format, text, name=name, base_dir=base_dir)
+        )
+
+    def with_base_config_str(
+        self,
+        format: String,
+        text: String,
+        *,
+        name: String = "<memory>",
+        base_dir: String = "",
+    ) -> Self:
+        return self.with_config_layer(
+            ConfigLayer.str(
+                format,
+                text,
+                name=name,
+                base_dir=base_dir,
+                before_discovered=True,
+            )
+        )
+
+    def with_config_file(self, path: String, *, format: String = "") -> Self:
+        return self.with_config_layer(ConfigLayer.file(path, format=format))
+
+    def with_optional_config_file(
+        self, path: String, *, format: String = ""
+    ) -> Self:
+        return self.with_config_layer(
+            ConfigLayer.optional_file(path, format=format)
+        )
+
+    def with_stdin(self, text: String) -> Self:
+        var out = self.copy()
+        out.stdin = Optional[String](text)
         return out^
 
     def with_prompter(self, var prompter: PrompterSpec) -> Self:
@@ -2179,9 +2349,16 @@ struct Opt[
         comptime if Self.no_env:
             parts.append('"env":{"mode":"disabled"}')
         elif Self.env.byte_length() > 0:
-            parts.append(
-                '"env":{"mode":"custom","value":' + json_quote(Self.env) + "}"
-            )
+            if "," in String(Self.env):
+                parts.append(
+                    '"env":{"mode":"custom","value":'
+                    + _split_csv_json(Self.env)
+                    + "}"
+                )
+            else:
+                parts.append(
+                    '"env":{"mode":"custom","value":' + json_quote(Self.env) + "}"
+                )
         comptime if Self.cli:
             parts.append('"opt_in_cli":true')
         comptime if Self.config:

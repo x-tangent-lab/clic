@@ -426,8 +426,8 @@ fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
     let about = arena.alloc_str(opt_str(table, "about")?.unwrap_or(""));
     let env_prefix = parse_env_prefix(table.get("env_prefix"), &mut arena)?;
     let strict_env = opt_bool(table, "strict_env")?.unwrap_or(false);
-    let discover = parse_discover(table.get("discover"))?;
-    let config_name = opt_str(table, "config_name")?.map(|s| arena.alloc_str(s));
+    let discover = parse_discover(table.get("discover"), &mut arena)?;
+    let config_names = parse_config_names(table, &mut arena)?;
     let interactive = opt_bool(table, "interactive")?.unwrap_or(false);
     let overrides = parse_overrides(opt_str(table, "overrides")?)?;
     let meta = parse_meta(table.get("meta"), interactive, &mut arena)?;
@@ -443,7 +443,7 @@ fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
         env_prefix,
         strict_env,
         discover,
-        config_name,
+        config_names,
         interactive,
         overrides,
         meta,
@@ -1095,7 +1095,7 @@ fn parse_env_prefix(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<En
     }
 }
 
-fn parse_discover(entry: Option<&Entry>) -> Result<Discover, Error> {
+fn parse_discover(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<Discover, Error> {
     let Some(entry) = entry else {
         return Ok(Discover::NONE);
     };
@@ -1103,12 +1103,58 @@ fn parse_discover(entry: Option<&Entry>) -> Result<Discover, Error> {
         return Ok(Discover::NONE);
     }
     let table = expect_object(entry, "discover")?;
+    let stop_at_vec = parse_str_list(table.get("stop_at"), arena)?;
+    let stop_at = arena.alloc_slice(stop_at_vec);
     Ok(Discover {
         system: opt_bool(table, "system")?.unwrap_or(false),
         user: opt_bool(table, "user")?.unwrap_or(false),
         walk_up: opt_bool(table, "walk_up")?.unwrap_or(false),
         local: opt_bool(table, "local")?.unwrap_or(false),
+        stop_at,
     })
+}
+
+fn parse_config_names(
+    table: &Table,
+    arena: &mut SchemaArena,
+) -> Result<&'static [&'static str], Error> {
+    let has_single = table
+        .get("config_name")
+        .is_some_and(|e| !matches!(e.node, Node::Scalar(Scalar::Null)));
+    let has_multi = table
+        .get("config_names")
+        .is_some_and(|e| !matches!(e.node, Node::Scalar(Scalar::Null)));
+    if has_single && has_multi {
+        return Err(schema_err(
+            "cannot specify both `config_name` and `config_names`",
+        ));
+    }
+    if let Some(entry) = table.get("config_names")
+        && !matches!(entry.node, Node::Scalar(Scalar::Null))
+    {
+        let names = parse_str_list(Some(entry), arena)?;
+        return Ok(arena.alloc_slice(names));
+    }
+    if let Some(entry) = table.get("config_name")
+        && !matches!(entry.node, Node::Scalar(Scalar::Null))
+    {
+        match &entry.node {
+            Node::Scalar(Scalar::String(s)) => {
+                let s = arena.alloc_str(s);
+                return Ok(arena.alloc_slice(vec![s]));
+            }
+            Node::List(_) => {
+                let names = parse_str_list(Some(entry), arena)?;
+                return Ok(arena.alloc_slice(names));
+            }
+            _ => {
+                return Err(schema_err(
+                    "`config_name` must be a string or array of strings",
+                ));
+            }
+        }
+    }
+    Ok(&[])
 }
 
 fn parse_overrides(raw: Option<&str>) -> Result<OverrideSyntax, Error> {
@@ -1341,11 +1387,31 @@ fn parse_field_env(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<Env
         "default" => Ok(EnvBinding::Default),
         "disabled" => Ok(EnvBinding::Disabled),
         "custom" => {
-            let val = req_str(table, "value")?;
-            if val.is_empty() {
-                return Err(schema_err("`env` custom name must not be empty"));
+            let val_entry = table
+                .get("value")
+                .ok_or_else(|| schema_err("`env` custom mode requires `value`"))?;
+            match &val_entry.node {
+                Node::Scalar(Scalar::String(val)) => {
+                    if val.is_empty() {
+                        return Err(schema_err("`env` custom name must not be empty"));
+                    }
+                    Ok(EnvBinding::Custom(arena.alloc_str(val)))
+                }
+                Node::List(_) => {
+                    let names = parse_str_list(Some(val_entry), arena)?;
+                    if names.is_empty() {
+                        return Err(schema_err("`env` custom list must not be empty"));
+                    }
+                    if names.len() == 1 {
+                        Ok(EnvBinding::Custom(names[0]))
+                    } else {
+                        Ok(EnvBinding::CustomList(arena.alloc_slice(names)))
+                    }
+                }
+                _ => Err(schema_err(
+                    "`env` custom `value` must be a string or array of strings",
+                )),
             }
-            Ok(EnvBinding::Custom(arena.alloc_str(val)))
         }
         other => Err(schema_err(format!("unknown `env` mode `{other}`"))),
     }

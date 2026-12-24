@@ -144,7 +144,7 @@ def command(
     remaps: Sequence[Remap] = (),
     strict_env: bool = False,
     discover: Discover | tuple[str, ...] | list[str] | None = None,
-    config_name: str | None = None,
+    config_name: str | Sequence[str] | None = None,
     interactive: bool = False,
     overrides: str = "flag",
     meta: Meta | None = None,
@@ -331,7 +331,7 @@ def _merge_options(
     mock_prompts: Sequence[str | None] | None,
 ) -> ParseOptions:
     opts = base if base is not None else ParseOptions()
-    return ParseOptions(
+    return opts._replace(
         cwd=cwd if cwd is not None else opts.cwd,
         system_config_dir=(
             system_config_dir
@@ -536,6 +536,12 @@ def _run_pure(
         req["cwd"] = os.fspath(options.cwd)
     if options.system_config_dir is not None:
         req["system_config_dir"] = os.fspath(options.system_config_dir)
+    if options.default_format is not None:
+        req["default_format"] = options.default_format
+    if options.stdin is not None:
+        req["stdin"] = options.stdin
+    if options.config_layers:
+        req["config_layers"] = [layer.to_request() for layer in options.config_layers]
     if fmt_descs:
         req["custom_formats"] = fmt_descs
     if options.prompter is not None:
