@@ -48,6 +48,10 @@ pub struct VariantDef {
     pub cli_name: String,
     pub config_key: String,
     pub doc: String,
+    pub aliases: Vec<String>,
+    pub hidden_aliases: Vec<String>,
+    pub is_default: bool,
+    pub is_external: bool,
     pub deprecated: Option<String>,
     pub validators: Vec<Vec<TokenTree>>,
     pub no_cli: bool,
@@ -254,10 +258,14 @@ pub struct FieldAttrs {
     pub short: Option<(char, Span)>,
     pub long: Option<(String, Span)>,
     pub positional: bool,
+    pub trailing: bool,
+    pub last: bool,
     pub subcommand: bool,
     pub flatten: bool,
     pub count: bool,
     pub default: DefaultAttr,
+    pub default_missing_value: Option<String>,
+    pub delimiter: Option<char>,
     pub env: FieldEnvAttr,
     pub only_source: Option<OnlySourceAttr>,
     pub cli_policy: LayerPolicy,
@@ -283,10 +291,14 @@ impl Default for FieldAttrs {
             short: None,
             long: None,
             positional: false,
+            trailing: false,
+            last: false,
             subcommand: false,
             flatten: false,
             count: false,
             default: DefaultAttr::None,
+            default_missing_value: None,
+            delimiter: None,
             env: FieldEnvAttr::Default,
             only_source: None,
             cli_policy: LayerPolicy::Inherit,
@@ -799,6 +811,29 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
                 "#[derive(Clic)] does not support explicit enum discriminants",
             ));
         }
+        if variant_attrs.is_external {
+            if !matches!(kind, VariantKind::Newtype(_)) {
+                return Err(DeriveError::new(
+                    ident.span(),
+                    "`#[clic(external)]` requires a single-field tuple variant wrapping a list (such as `External(Vec<OsString>)`)",
+                ));
+            }
+            if variant_attrs.is_default {
+                return Err(DeriveError::new(
+                    ident.span(),
+                    "`#[clic(external)]` cannot be combined with `#[clic(default)]`",
+                ));
+            }
+            if !variant_attrs.aliases.is_empty()
+                || !variant_attrs.hidden_aliases.is_empty()
+                || !variant_attrs.remaps.is_empty()
+            {
+                return Err(DeriveError::new(
+                    ident.span(),
+                    "`#[clic(external)]` cannot be combined with `alias`, `hidden_alias`, or `remap`",
+                ));
+            }
+        }
         cur.eat_punct(',');
         variants.push(VariantDef {
             ident: ident_str,
@@ -806,6 +841,10 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
             cli_name,
             config_key,
             doc,
+            aliases: variant_attrs.aliases,
+            hidden_aliases: variant_attrs.hidden_aliases,
+            is_default: variant_attrs.is_default,
+            is_external: variant_attrs.is_external,
             deprecated: variant_attrs.deprecated,
             validators: variant_attrs.validators,
             no_cli: variant_attrs.no_cli,
@@ -827,6 +866,10 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
 #[derive(Default)]
 struct VariantAttrs {
     explicit_name: Option<String>,
+    aliases: Vec<String>,
+    hidden_aliases: Vec<String>,
+    is_default: bool,
+    is_external: bool,
     deprecated: Option<String>,
     validators: Vec<Vec<TokenTree>>,
     no_cli: bool,
@@ -852,6 +895,18 @@ fn parse_variant_attrs(group: Group, attrs: &mut VariantAttrs) -> Result<(), Der
                 }
                 attrs.explicit_name = Some(val);
             }
+            "alias" => {
+                let val = expect_eq_string(&mut cur, key.span(), "alias")?;
+                validate_flag_name(&val, key.span(), "alias")?;
+                attrs.aliases.push(val);
+            }
+            "hidden_alias" => {
+                let val = expect_eq_string(&mut cur, key.span(), "hidden_alias")?;
+                validate_flag_name(&val, key.span(), "hidden_alias")?;
+                attrs.hidden_aliases.push(val);
+            }
+            "default" => attrs.is_default = true,
+            "external" => attrs.is_external = true,
             "deprecated" => {
                 attrs.deprecated = Some(parse_deprecated_opt(&mut cur, key.span())?);
             }
@@ -1220,9 +1275,19 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 attrs.long = Some((val, key.span()));
             }
             "positional" => attrs.positional = true,
+            "trailing" => attrs.trailing = true,
+            "last" => attrs.last = true,
             "subcommand" => attrs.subcommand = true,
             "flatten" => attrs.flatten = true,
             "count" => attrs.count = true,
+            "default_missing_value" => {
+                let val = expect_eq_string(&mut cur, key.span(), "default_missing_value")?;
+                attrs.default_missing_value = Some(val);
+            }
+            "delimiter" => {
+                let ch = expect_eq_char(&mut cur, key.span(), "delimiter")?;
+                attrs.delimiter = Some(ch);
+            }
             "default" => {
                 if cur.eat_punct('=') {
                     let expr = collect_expr_tokens(&mut cur);

@@ -1037,6 +1037,20 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
     writeln!(out, "    ];").unwrap();
 
     // `SubcommandSpec` slice for subcommand usage.
+    for (i, v) in item.variants.iter().enumerate() {
+        if v.is_external
+            && let VariantKind::Newtype(ty) = &v.kind
+        {
+            out.with_span(v.span, |out| {
+                let ty_s = out.splice(ty);
+                writeln!(
+                    out,
+                    "    const __V{i}_EXT_FIELDS: &'static [::clic::__private::schema::FieldSpec] = &[\n        ::clic::__private::schema::FieldSpec {{\n            name: \"args\",\n            type_spec: <{ty_s} as ::clic::Value>::TYPE_SPEC,\n            positional: true,\n            variadic: true,\n            env: ::clic::__private::schema::EnvBinding::Disabled,\n            source: ::clic::__private::schema::SourceRule::CliOnly,\n            prompt: ::clic::__private::schema::PromptMode::Never,\n            ..::clic::__private::schema::FieldSpec::PLACEHOLDER\n        }},\n    ];"
+                )
+                .unwrap();
+            });
+        }
+    }
     writeln!(
         out,
         "    const __SUBCOMMANDS: &'static [::clic::__private::schema::SubcommandSpec] = &["
@@ -1044,9 +1058,28 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
     .unwrap();
     for (i, v) in item.variants.iter().enumerate() {
         out.with_span(v.span, |out| {
-            let (fields_expr, subs_expr, req_expr, no_cli_expr, no_config_expr, no_env_expr) =
+            let (
+                name_str,
+                fields_expr,
+                subs_expr,
+                req_expr,
+                no_cli_expr,
+                no_config_expr,
+                no_env_expr,
+            ) = if v.is_external {
+                (
+                    "",
+                    format!("__V{i}_EXT_FIELDS"),
+                    "&[]".to_owned(),
+                    "false".to_owned(),
+                    "false".to_owned(),
+                    "true".to_owned(),
+                    "true".to_owned(),
+                )
+            } else {
                 match &v.kind {
                     VariantKind::Unit | VariantKind::Tuple(_) => (
+                        v.cli_name.as_str(),
                         "&[]".to_owned(),
                         "&[]".to_owned(),
                         "false".to_owned(),
@@ -1057,6 +1090,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
                     VariantKind::Newtype(ty) => {
                         let ty_s = out.splice(ty);
                         (
+                            v.cli_name.as_str(),
                             format!("<{ty_s} as ::clic::Value>::SCOPE_FIELDS"),
                             format!("<{ty_s} as ::clic::Value>::SCOPE_SUBCOMMANDS"),
                             format!("<{ty_s} as ::clic::Value>::SCOPE_SUBCOMMAND_REQUIRED"),
@@ -1069,6 +1103,7 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
                         )
                     }
                     VariantKind::Struct(_) => (
+                        v.cli_name.as_str(),
                         format!("__V{i}_FIELDS"),
                         format!("__V{i}_SUBS"),
                         format!("__V{i}_SUB_REQ"),
@@ -1076,14 +1111,19 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
                         v.no_config.to_string(),
                         v.no_env.to_string(),
                     ),
-                };
+                }
+            };
             let dep_expr = opt_str(v.deprecated.as_deref());
+            let aliases_expr = str_slice_expr(&v.aliases);
+            let hidden_aliases_expr = str_slice_expr(&v.hidden_aliases);
             writeln!(
                 out,
-                "        ::clic::__private::schema::SubcommandSpec {{\n            name: {},\n            config_key: {},\n            about: {},\n            deprecated: {dep_expr},\n            no_cli: {no_cli_expr},\n            no_config: {no_config_expr},\n            no_env: {no_env_expr},\n            remaps: __V{i}_REMAPS,\n            fields: {fields_expr},\n            subcommands: {subs_expr},\n            subcommand_required: {req_expr},\n        }},",
-                rust_str(&v.cli_name),
+                "        ::clic::__private::schema::SubcommandSpec {{\n            name: {},\n            aliases: {aliases_expr},\n            hidden_aliases: {hidden_aliases_expr},\n            config_key: {},\n            about: {},\n            deprecated: {dep_expr},\n            is_default: {},\n            is_external: {},\n            no_cli: {no_cli_expr},\n            no_config: {no_config_expr},\n            no_env: {no_env_expr},\n            remaps: __V{i}_REMAPS,\n            fields: {fields_expr},\n            subcommands: {subs_expr},\n            subcommand_required: {req_expr},\n        }},",
+                rust_str(name_str),
                 rust_str(&v.config_key),
-                rust_str(&v.doc)
+                rust_str(&v.doc),
+                v.is_default,
+                v.is_external,
             )
             .unwrap();
         });
@@ -1091,14 +1131,22 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
     writeln!(out, "    ];").unwrap();
 
     // Compile-time check that every newtype variant wraps a `#[derive(Clic)]` struct
-    // and no multi-field tuple variants exist when this enum is used as a `Subcommand`.
+    // (or a list for `#[clic(external)]`) and no multi-field tuple variants exist when
+    // this enum is used as a `Subcommand`.
     let mut scope_checks = vec!["true".to_owned()];
     for (i, v) in item.variants.iter().enumerate() {
         match &v.kind {
             VariantKind::Unit => {}
             VariantKind::Newtype(ty) => {
                 let ty_s = out.splice(ty);
-                let check = out.span_wrap(v.span, &format!("<{ty_s} as ::clic::Value>::IS_SCOPE"));
+                let check = if v.is_external {
+                    out.span_wrap(
+                        v.span,
+                        &format!("<{ty_s} as ::clic::Value>::TYPE_SPEC.is_list()"),
+                    )
+                } else {
+                    out.span_wrap(v.span, &format!("<{ty_s} as ::clic::Value>::IS_SCOPE"))
+                };
                 scope_checks.push(check);
             }
             VariantKind::Tuple(_) => {
@@ -1608,7 +1656,11 @@ fn emit_subcommand_variant_arm(out: &mut CodeBuf, idx: usize, v: &VariantDef) {
             out.with_span(v.span, |out| {
                 let ty_s = out.splice(ty);
                 writeln!(out, "                {key_lit} => {{").unwrap();
-                let read_call = if v.no_config {
+                let read_call = if v.is_external {
+                    format!(
+                        "match __table.get(\"args\") {{\n                        ::core::option::Option::Some(__e) => <{ty_s} as ::clic::Value>::read(__e, __ctx),\n                        ::core::option::Option::None => <{ty_s} as ::clic::Value>::implicit_default(),\n                    }}"
+                    )
+                } else if v.no_config {
                     format!(
                         "__ctx.with_scope_no_config(true, |__ctx| <{ty_s} as ::clic::Value>::read_scope(__table, __tail, __sub_entry, __ctx))"
                     )
@@ -2068,10 +2120,23 @@ fn emit_field_spec(
             emit_field_default_value_expr(out, &ty_s, field);
         }
         writeln!(out, ",").unwrap();
+        let delim_expr = match field.attrs.delimiter {
+            Some(ch) => format!("::core::option::Option::Some({ch:?})"),
+            None => "::core::option::Option::None".to_owned(),
+        };
+        let missing_val_expr = opt_str(field.attrs.default_missing_value.as_deref());
         writeln!(out, "{indent}    default_json: ::core::option::Option::None,").unwrap();
         writeln!(out, "{indent}    positional: {},", field.attrs.positional).unwrap();
         writeln!(out, "{indent}    variadic: {variadic_expr},").unwrap();
+        writeln!(out, "{indent}    trailing: {},", field.attrs.trailing).unwrap();
+        writeln!(out, "{indent}    last: {},", field.attrs.last).unwrap();
         writeln!(out, "{indent}    countable: {},", field.attrs.count).unwrap();
+        writeln!(
+            out,
+            "{indent}    default_missing_value: {missing_val_expr},"
+        )
+        .unwrap();
+        writeln!(out, "{indent}    delimiter: {delim_expr},").unwrap();
         writeln!(out, "{indent}    env: {env_expr},").unwrap();
         writeln!(out, "{indent}    source: {source_expr},").unwrap();
         writeln!(out, "{indent}    prompt: {prompt_expr},").unwrap();
