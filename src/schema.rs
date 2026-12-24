@@ -1206,7 +1206,12 @@ pub struct FieldSpec {
     pub env: EnvBinding,
     pub source: SourceRule,
     pub prompt: PromptMode,
+    /// Requires double-entry confirmation when prompting interactively.
+    pub prompt_confirm: bool,
     pub secret: bool,
+    /// Opts into `<VAR>_FILE` environment variable(s) and `--<flag>-file` CLI
+    /// file-backed secret loading for this [`crate::Secret`] field.
+    pub secret_file: bool,
     pub allow_cli: bool,
     pub hidden: bool,
     /// Optional deprecation notice (`Some("")` for a bare deprecation without
@@ -1263,7 +1268,9 @@ impl PartialEq for FieldSpec {
             && self.env == other.env
             && self.source == other.source
             && self.prompt == other.prompt
+            && self.prompt_confirm == other.prompt_confirm
             && self.secret == other.secret
+            && self.secret_file == other.secret_file
             && self.allow_cli == other.allow_cli
             && self.hidden == other.hidden
             && self.deprecated == other.deprecated
@@ -1307,7 +1314,9 @@ impl FieldSpec {
         env: EnvBinding::Default,
         source: SourceRule::Any,
         prompt: PromptMode::Inherit,
+        prompt_confirm: false,
         secret: false,
+        secret_file: false,
         allow_cli: false,
         hidden: false,
         deprecated: None,
@@ -1734,6 +1743,34 @@ const fn field_grammar_error(field: &FieldSpec) -> Option<&'static str> {
             "clic: `#[clic(value_hint = ...)]` is only valid on value-taking options and positionals (not booleans or counts)",
         );
     }
+    if field.secret_file {
+        if !(field.secret || field.type_spec.is_secret()) {
+            return Some("clic: `#[clic(secret_file)]` is only valid on `Secret<T>` fields");
+        }
+        if field.positional {
+            return Some("clic: `#[clic(secret_file)]` is not valid on positional arguments");
+        }
+        if field.countable || field.type_spec.is_bool() {
+            return Some(
+                "clic: `#[clic(secret_file)]` is not valid on boolean or countable fields",
+            );
+        }
+    }
+    if field.prompt_confirm {
+        if matches!(field.prompt, PromptMode::Never) {
+            return Some(
+                "clic: `#[clic(prompt(confirm))]` cannot be combined with `#[clic(no_prompt)]`",
+            );
+        }
+        if matches!(
+            field.type_spec.unwrap_wrappers(),
+            TypeSpec::Struct(_) | TypeSpec::Map(_) | TypeSpec::Tuple(_)
+        ) {
+            return Some(
+                "clic: `#[clic(prompt(confirm))]` is only valid on scalar, bool, list, or enum fields",
+            );
+        }
+    }
     if let Some(msg) = env_binding_error(field.env) {
         return Some(msg);
     }
@@ -2087,7 +2124,49 @@ const fn scope_chain_contains_long(
         let mut i = 0;
         while i < fields.len() {
             let f = &fields[i];
-            if !f.positional && f.exposes_on_cli_in(*no_cli) && str_eq(f.long, long) {
+            if !f.positional && f.exposes_on_cli_in(*no_cli) {
+                let matches_self =
+                    str_eq(f.long, long) || (f.secret_file && str_eq_file_suffix(long, f.long));
+                if matches_self {
+                    let next_canon = anc_canon.push(f.name);
+                    if !is_canon_excluded(parent, remaps, *depth, next_canon.slice()) {
+                        return true;
+                    }
+                }
+            }
+            i += 1;
+        }
+        cur = parent;
+    }
+    false
+}
+
+const fn scope_chain_contains_file_suffix(
+    chain: &ScopeChain<'_>,
+    scope_canon: CanonPath,
+    base: &str,
+) -> bool {
+    let mut cur = chain;
+    while let ScopeChain::Cons {
+        fields,
+        remaps,
+        no_cli,
+        depth,
+        parent,
+        ..
+    } = cur
+    {
+        let mut anc_canon = scope_canon;
+        if *depth < anc_canon.len {
+            anc_canon.len = *depth;
+        }
+        let mut i = 0;
+        while i < fields.len() {
+            let f = &fields[i];
+            if !f.positional
+                && f.exposes_on_cli_in(*no_cli)
+                && (str_eq_file_suffix(f.long, base) || (f.secret_file && str_eq(f.long, base)))
+            {
                 let next_canon = anc_canon.push(f.name);
                 if !is_canon_excluded(parent, remaps, *depth, next_canon.slice()) {
                     return true;
@@ -2225,8 +2304,29 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
                              or use #[clic(overrides = \"bare\")]"
                         );
                     }
+                    if field.secret_file
+                        && has_builtin_file_suffix(
+                            ctx.meta,
+                            ctx.has_version,
+                            ctx.has_discover,
+                            field.long,
+                        )
+                    {
+                        panic!(
+                            "clic: `secret_file` flag `--<flag>-file` collides with a built-in flag; \
+                             configure #[clic(meta(...))], rename with #[clic(long = \"...\")], \
+                             or mark #[clic(no_cli)]"
+                        );
+                    }
                 }
-                if scope_chain_contains_long(ctx.parents, ctx.scope_canon, field.long) {
+                if scope_chain_contains_long(ctx.parents, ctx.scope_canon, field.long)
+                    || (field.secret_file
+                        && scope_chain_contains_file_suffix(
+                            ctx.parents,
+                            ctx.scope_canon,
+                            field.long,
+                        ))
+                {
                     panic!("clic: subcommand option shadows a global option");
                 }
                 let mut j = 0;
@@ -2252,6 +2352,20 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
                             {
                                 panic!(
                                     "clic: boolean flag's `--no-<flag>` negation collides with another CLI flag"
+                                );
+                            }
+                            if field.secret_file && str_eq_file_suffix(other.long, field.long) {
+                                panic!(
+                                    "clic: `secret_file` flag `--<flag>-file` collides with another CLI flag"
+                                );
+                            }
+                            if accepts_flags
+                                && field.secret_file
+                                && other.allows_negation()
+                                && str_eq_no_prefix_file_suffix(other.long, field.long)
+                            {
+                                panic!(
+                                    "clic: `secret_file` flag `--<flag>-file` collides with a boolean option's `--no-<flag>` negation"
                                 );
                             }
                         }
@@ -2590,6 +2704,13 @@ const fn const_collect_scope_envs(
                         if !seen.insert(EnvBuf::EMPTY.push_raw(vars[v])) {
                             panic!("clic: duplicate environment variable binding in command scope");
                         }
+                        if field.secret_file
+                            && !seen.insert(EnvBuf::EMPTY.push_raw(vars[v]).push_raw("_FILE"))
+                        {
+                            panic!(
+                                "clic: `secret_file` environment variable `<VAR>_FILE` collides with another environment variable in command scope"
+                            );
+                        }
                         v += 1;
                     }
                     if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
@@ -2603,6 +2724,11 @@ const fn const_collect_scope_envs(
                         let full = pfx.push_ascii_upper(field.name);
                         if !seen.insert(full) {
                             panic!("clic: duplicate environment variable binding in command scope");
+                        }
+                        if field.secret_file && !seen.insert(full.push_raw("_FILE")) {
+                            panic!(
+                                "clic: `secret_file` environment variable `<VAR>_FILE` collides with another environment variable in command scope"
+                            );
                         }
                     }
                     if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
@@ -2820,6 +2946,93 @@ pub(crate) const fn has_builtin_negated(
         i += 1;
     }
     false
+}
+
+pub(crate) const fn has_builtin_file_suffix(
+    meta: &MetaConfig,
+    has_version: bool,
+    has_discover: bool,
+    base: &str,
+) -> bool {
+    let slots: [Option<&str>; 12] = [
+        Some(meta.help),
+        if has_version {
+            Some(meta.version)
+        } else {
+            None
+        },
+        meta.config,
+        if has_discover { meta.no_config } else { None },
+        meta.unset,
+        meta.interactive,
+        meta.no_interactive,
+        meta.print_config,
+        meta.print_config_diff,
+        meta.print_default_config,
+        meta.print_schema,
+        meta.completions,
+    ];
+    let mut i = 0;
+    while i < slots.len() {
+        if let Some(flag) = slots[i]
+            && str_eq_file_suffix(flag, base)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) const fn str_eq_file_suffix(flag: &str, base: &str) -> bool {
+    let f = flag.as_bytes();
+    let b = base.as_bytes();
+    if f.len() != b.len() + 5 {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if f[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    f[b.len()] == b'-'
+        && f[b.len() + 1] == b'f'
+        && f[b.len() + 2] == b'i'
+        && f[b.len() + 3] == b'l'
+        && f[b.len() + 4] == b'e'
+}
+
+/// Checks whether `no-<bool_long>` equals `<base>-file`.
+const fn str_eq_no_prefix_file_suffix(bool_long: &str, base: &str) -> bool {
+    let b = bool_long.as_bytes();
+    let s = base.as_bytes();
+    if 3 + b.len() != s.len() + 5 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 3 + b.len() {
+        let lhs = if i == 0 {
+            b'n'
+        } else if i == 1 {
+            b'o'
+        } else if i == 2 {
+            b'-'
+        } else {
+            b[i - 3]
+        };
+        let rhs = if i < s.len() {
+            s[i]
+        } else {
+            b"-file"[i - s.len()]
+        };
+        if lhs != rhs {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 pub(crate) const fn str_eq_no_prefix(flag: &str, base: &str) -> bool {
@@ -3126,6 +3339,62 @@ impl RuntimeSchemaValidator<'_> {
                         ));
                     }
                 }
+                if field.secret_file {
+                    let file_flag = format!("{}-file", field.long);
+                    if accepts_flags && self.builtin_longs.contains(file_flag.as_str()) {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: `secret_file` flag `--{file_flag}` on `{}` collides with built-in `--{file_flag}`",
+                                field.name
+                            ),
+                        ));
+                    } else if parent_flags.longs.contains(file_flag.as_str()) {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: `secret_file` flag `--{file_flag}` shadows a global option"
+                            ),
+                        ));
+                    } else if all_cli_longs.contains(file_flag.as_str()) {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: `secret_file` flag `--{file_flag}` on `{}` collides with option `--{file_flag}`",
+                                field.name
+                            ),
+                        ));
+                    } else if !seen_flags.longs.insert(file_flag.clone()) {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!("`{scope}`: duplicate option `--{file_flag}`"),
+                        ));
+                    }
+                    if accepts_flags
+                        && fields.iter().any(|other| {
+                            let other_canon = ctx.scope_canon.push(other.name);
+                            other.name != field.name
+                                && !other.positional
+                                && other.exposes_on_cli_in(ctx.no_cli)
+                                && !is_canon_excluded(
+                                    ctx.parents,
+                                    ctx.remaps,
+                                    ctx.depth,
+                                    other_canon.slice(),
+                                )
+                                && other.allows_negation()
+                                && format!("no-{}", other.long) == file_flag
+                        })
+                    {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: `secret_file` flag `--{file_flag}` on `{}` collides with a boolean `--no-<flag>` negation",
+                                field.name
+                            ),
+                        ));
+                    }
+                }
             }
             if accepts_flags && let Some(short) = field.short {
                 if self.builtin_shorts.contains(&short) {
@@ -3376,6 +3645,18 @@ fn collect_runtime_scope_envs(
                             ),
                         ));
                     }
+                    if field.secret_file {
+                        let file_var = format!("{var}_FILE");
+                        if !seen.insert(file_var.clone()) {
+                            issues.push(Issue::new(
+                                ErrorKind::Usage,
+                                format!(
+                                    "`{scope}`: `secret_file` environment variable `{file_var}` on field `{}` collides with another environment variable",
+                                    field.name
+                                ),
+                            ));
+                        }
+                    }
                 }
                 if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
                     collect_runtime_scope_envs(scope, nested, None, true, seen, issues);
@@ -3394,6 +3675,18 @@ fn collect_runtime_scope_envs(
                                 field.name
                             ),
                         ));
+                    }
+                    if field.secret_file {
+                        let file_var = format!("{var}_FILE");
+                        if !seen.insert(file_var.clone()) {
+                            issues.push(Issue::new(
+                                ErrorKind::Usage,
+                                format!(
+                                    "`{scope}`: `secret_file` environment variable `{file_var}` on field `{}` collides with another environment variable",
+                                    field.name
+                                ),
+                            ));
+                        }
                     }
                 }
                 if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {

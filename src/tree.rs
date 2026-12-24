@@ -38,6 +38,10 @@ pub struct Origin {
     name: String,
     folder: Option<PathBuf>,
     text: Option<String>,
+    /// Whether this entry was loaded from a file-backed secret (`*_FILE` /
+    /// `--*-file`), allowing CLI path specification without exposing plaintext
+    /// secret bytes on the command line.
+    from_secret_file: bool,
     /// Precomputed byte offsets of each 1-based line start in `text`.
     line_starts: Vec<usize>,
     /// 1-based line numbers containing at least one secret value whose raw
@@ -59,6 +63,7 @@ impl Origin {
             name: name.into(),
             folder: Some(folder),
             text: Some(text),
+            from_secret_file: false,
             line_starts,
             secret_lines: RefCell::new(BTreeSet::new()),
         })
@@ -71,6 +76,20 @@ impl Origin {
             name: format!("env {}", var.as_ref()),
             folder: Some(cwd),
             text: None,
+            from_secret_file: false,
+            line_starts: Vec::new(),
+            secret_lines: RefCell::new(BTreeSet::new()),
+        })
+    }
+
+    /// Origin representing an environment variable pointing to a secret file (`*_FILE`).
+    pub(crate) fn env_secret_file(var: impl AsRef<str>, cwd: PathBuf) -> Rc<Self> {
+        Rc::new(Self {
+            kind: SourceKind::Env,
+            name: format!("env {}", var.as_ref()),
+            folder: Some(cwd),
+            text: None,
+            from_secret_file: true,
             line_starts: Vec::new(),
             secret_lines: RefCell::new(BTreeSet::new()),
         })
@@ -83,6 +102,20 @@ impl Origin {
             name: format!("`{}`", arg.as_ref()),
             folder: Some(cwd),
             text: None,
+            from_secret_file: false,
+            line_starts: Vec::new(),
+            secret_lines: RefCell::new(BTreeSet::new()),
+        })
+    }
+
+    /// Origin representing a CLI secret-file flag (`--<flag>-file <path>`).
+    pub(crate) fn cli_secret_file(arg: impl AsRef<str>, cwd: PathBuf) -> Rc<Self> {
+        Rc::new(Self {
+            kind: SourceKind::Cli,
+            name: format!("`{}`", arg.as_ref()),
+            folder: Some(cwd),
+            text: None,
+            from_secret_file: true,
             line_starts: Vec::new(),
             secret_lines: RefCell::new(BTreeSet::new()),
         })
@@ -95,6 +128,7 @@ impl Origin {
             name: "prompt".to_owned(),
             folder: Some(cwd),
             text: None,
+            from_secret_file: false,
             line_starts: Vec::new(),
             secret_lines: RefCell::new(BTreeSet::new()),
         })
@@ -109,6 +143,7 @@ impl Origin {
             name: "default".to_owned(),
             folder: None,
             text: None,
+            from_secret_file: false,
             line_starts: Vec::new(),
             secret_lines: RefCell::new(BTreeSet::new()),
         })
@@ -122,9 +157,14 @@ impl Origin {
             name: String::new(),
             folder: None,
             text: None,
+            from_secret_file: false,
             line_starts: Vec::new(),
             secret_lines: RefCell::new(BTreeSet::new()),
         })
+    }
+
+    pub(crate) fn is_secret_file(&self) -> bool {
+        self.from_secret_file
     }
 
     pub(crate) fn mark_secret_line(&self, line: usize) {
@@ -194,7 +234,7 @@ impl Origin {
             },
             SourceKind::Env => format!("from {clean_name}"),
             SourceKind::Cli => {
-                if is_secret {
+                if is_secret && !self.from_secret_file {
                     "from cli".to_owned()
                 } else {
                     let raw = clean_name
@@ -254,13 +294,14 @@ impl Entry {
     }
 
     fn provenance_parts(&self, is_secret: bool) -> (Option<String>, Option<String>) {
-        let mut origin = if is_secret && self.from.kind == SourceKind::Cli {
-            Some("cli".to_owned())
-        } else if !self.from.name.is_empty() {
-            Some(self.from.name.clone())
-        } else {
-            None
-        };
+        let mut origin =
+            if is_secret && self.from.kind == SourceKind::Cli && !self.from.from_secret_file {
+                Some("cli".to_owned())
+            } else if !self.from.name.is_empty() {
+                Some(self.from.name.clone())
+            } else {
+                None
+            };
         let line_num = self.at.and_then(|at| self.from.line_number(at));
         let suppress_snippet =
             is_secret || line_num.is_some_and(|num| self.from.is_secret_line(num));
