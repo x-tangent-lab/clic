@@ -1540,11 +1540,34 @@ fn parse_constraints(entry: Option<&Entry>) -> Result<Vec<Constraint>, Error> {
     for item in list {
         let ctable = expect_object(item, "constraint")?;
         match req_str(ctable, "kind")? {
-            "min_int" => out.push(Constraint::MinI128(req_i128(ctable, "value")?)),
-            "max_int" => out.push(Constraint::MaxI128(req_i128(ctable, "value")?)),
+            "min_int" => match req_int_or_uint(ctable, "value")? {
+                IntOrUint::Signed(v) => out.push(Constraint::MinI128(v)),
+                IntOrUint::Unsigned(v) => out.push(Constraint::MinU128(v)),
+            },
+            "max_int" => match req_int_or_uint(ctable, "value")? {
+                IntOrUint::Signed(v) => out.push(Constraint::MaxI128(v)),
+                IntOrUint::Unsigned(v) => out.push(Constraint::MaxU128(v)),
+            },
+            "min_uint" => out.push(Constraint::MinU128(req_u128(ctable, "value")?)),
+            "max_uint" => out.push(Constraint::MaxU128(req_u128(ctable, "value")?)),
+            "gt_int" => match req_int_or_uint(ctable, "value")? {
+                IntOrUint::Signed(v) => out.push(Constraint::GtI128(v)),
+                IntOrUint::Unsigned(v) => out.push(Constraint::GtU128(v)),
+            },
+            "lt_int" => match req_int_or_uint(ctable, "value")? {
+                IntOrUint::Signed(v) => out.push(Constraint::LtI128(v)),
+                IntOrUint::Unsigned(v) => out.push(Constraint::LtU128(v)),
+            },
+            "gt_uint" => out.push(Constraint::GtU128(req_u128(ctable, "value")?)),
+            "lt_uint" => out.push(Constraint::LtU128(req_u128(ctable, "value")?)),
             "min_float" => out.push(Constraint::MinF64(req_f64(ctable, "value")?)),
             "max_float" => out.push(Constraint::MaxF64(req_f64(ctable, "value")?)),
+            "gt_float" => out.push(Constraint::GtF64(req_f64(ctable, "value")?)),
+            "lt_float" => out.push(Constraint::LtF64(req_f64(ctable, "value")?)),
             "non_empty" => out.push(Constraint::NonEmpty),
+            "min_len" => out.push(Constraint::MinLen(req_usize(ctable, "value")?)),
+            "max_len" => out.push(Constraint::MaxLen(req_usize(ctable, "value")?)),
+            "unique" => out.push(Constraint::Unique),
             other => return Err(schema_err(format!("unknown constraint kind `{other}`"))),
         }
     }
@@ -1771,20 +1794,46 @@ pub fn opt_bool(table: &Table, key: &str) -> Result<Option<bool>, Error> {
     }
 }
 
-fn req_i128(table: &Table, key: &str) -> Result<i128, Error> {
+enum IntOrUint {
+    Signed(i128),
+    Unsigned(u128),
+}
+
+fn req_int_or_uint(table: &Table, key: &str) -> Result<IntOrUint, Error> {
     let entry = table
         .get(key)
         .ok_or_else(|| schema_err(format!("missing integer key `{key}`")))?;
     match &entry.node {
-        Node::Scalar(Scalar::Int(v)) => Ok(*v),
-        Node::Scalar(Scalar::Uint(v)) => {
-            i128::try_from(*v).map_err(|_| schema_err(format!("integer `{key}` out of i128 range")))
-        }
+        Node::Scalar(Scalar::Int(v)) => Ok(IntOrUint::Signed(*v)),
+        Node::Scalar(Scalar::Uint(v)) => match i128::try_from(*v) {
+            Ok(signed) => Ok(IntOrUint::Signed(signed)),
+            Err(_) => Ok(IntOrUint::Unsigned(*v)),
+        },
         other => Err(schema_err(format!(
             "expected integer for `{key}`, found {}",
             other.type_name()
         ))),
     }
+}
+
+fn req_u128(table: &Table, key: &str) -> Result<u128, Error> {
+    let entry = table
+        .get(key)
+        .ok_or_else(|| schema_err(format!("missing unsigned integer key `{key}`")))?;
+    match &entry.node {
+        Node::Scalar(Scalar::Uint(v)) => Ok(*v),
+        Node::Scalar(Scalar::Int(v)) => u128::try_from(*v)
+            .map_err(|_| schema_err(format!("integer `{key}` must be non-negative"))),
+        other => Err(schema_err(format!(
+            "expected unsigned integer for `{key}`, found {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn req_usize(table: &Table, key: &str) -> Result<usize, Error> {
+    let val = req_u128(table, key)?;
+    usize::try_from(val).map_err(|_| schema_err(format!("length bound `{key}` out of usize range")))
 }
 
 fn req_f64(table: &Table, key: &str) -> Result<f64, Error> {

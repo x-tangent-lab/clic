@@ -3537,3 +3537,83 @@ fn structured_prompter_yaml_render_and_custom_format_serialize() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn colored_outcome_styles_help_errors_and_warnings_without_corrupting_machine_output() {
+    use clic::{write_outcome, write_outcome_colored};
+
+    #[derive(Debug, Clone, PartialEq, Clic)]
+    #[clic(name = "capp", version = "1.0.0")]
+    struct ColorApp {
+        #[clic(flatten)]
+        color: clic::Color,
+        #[clic(default = 8080, gt = 0)]
+        port: u16,
+    }
+
+    // 1. Plain `write_outcome` emits zero ANSI escape codes for help, warnings, and errors.
+    let help_res = ColorApp::parse_from(["--help"], Vec::<(&str, &str)>::new());
+    let mut plain_out = Vec::new();
+    let mut plain_err = Vec::new();
+    assert_eq!(
+        write_outcome(help_res.clone(), &mut plain_out, &mut plain_err),
+        Err(0)
+    );
+    let plain_help = String::from_utf8(plain_out).unwrap();
+    assert!(!plain_help.contains("\x1b["), "{plain_help}");
+
+    // 2. `write_outcome_colored(..., true, true)` colorizes `--help`, errors, and warnings.
+    let mut col_out = Vec::new();
+    let mut col_err = Vec::new();
+    assert_eq!(
+        write_outcome_colored(help_res, &mut col_out, &mut col_err, true, true),
+        Err(0)
+    );
+    let col_help = String::from_utf8(col_out).unwrap();
+    assert!(col_help.contains("\x1b[1;36mUsage:\x1b[0m"), "{col_help}");
+    assert!(col_help.contains("\x1b[1;36mOptions:\x1b[0m"), "{col_help}");
+    assert!(col_help.contains("\x1b[2m[default: 8080"), "{col_help}");
+
+    let warn_res = ColorApp::parse_from(Vec::<&str>::new(), [("CAPP_PROT", "90")]);
+    let mut w_out = Vec::new();
+    let mut w_err = Vec::new();
+    assert!(write_outcome_colored(warn_res, &mut w_out, &mut w_err, true, true).is_ok());
+    let w_stderr = String::from_utf8(w_err).unwrap();
+    assert!(w_stderr.contains("\x1b[1;33mwarning:\x1b[0m"), "{w_stderr}");
+
+    let err_res = ColorApp::parse_from(["--prot", "90"], Vec::<(&str, &str)>::new());
+    let mut e_out = Vec::new();
+    let mut e_err = Vec::new();
+    assert_eq!(
+        write_outcome_colored(err_res, &mut e_out, &mut e_err, true, true),
+        Err(clic::exit::USAGE)
+    );
+    let e_stderr = String::from_utf8(e_err).unwrap();
+    assert!(e_stderr.contains("\x1b[1;31merror:\x1b[0m"), "{e_stderr}");
+    assert!(e_stderr.contains("\x1b[1;36mUsage:\x1b[0m"), "{e_stderr}");
+
+    // 3. Machine outputs (`--version`, `--print-default-config`) are NEVER colorized even when
+    //    `color_stdout == true`.
+    let ver_res = ColorApp::parse_from(["--version"], Vec::<(&str, &str)>::new());
+    let mut v_out = Vec::new();
+    let mut v_err = Vec::new();
+    assert_eq!(
+        write_outcome_colored(ver_res, &mut v_out, &mut v_err, true, true),
+        Err(0)
+    );
+    let v_str = String::from_utf8(v_out).unwrap();
+    assert_eq!(v_str, "capp 1.0.0\n");
+
+    #[cfg(feature = "toml")]
+    {
+        let tpl_res = ColorApp::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new());
+        let mut t_out = Vec::new();
+        let mut t_err = Vec::new();
+        assert_eq!(
+            write_outcome_colored(tpl_res, &mut t_out, &mut t_err, true, true),
+            Err(0)
+        );
+        let t_str = String::from_utf8(t_out).unwrap();
+        assert!(!t_str.contains("\x1b["), "{t_str}");
+    }
+}

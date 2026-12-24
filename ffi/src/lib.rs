@@ -1069,17 +1069,7 @@ fn error_to_json(err: &Error) -> JsonVal {
 
 #[cfg(feature = "json")]
 fn error_kind_name(kind: ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::Usage => "usage",
-        ErrorKind::Io => "io",
-        ErrorKind::Syntax => "syntax",
-        ErrorKind::Operation => "operation",
-        ErrorKind::Deserialize => "deserialize",
-        ErrorKind::Validation => "validation",
-        ErrorKind::Order => "order",
-        ErrorKind::Cancelled => "cancelled",
-        _ => "error",
-    }
+    kind.as_str()
 }
 
 #[cfg(feature = "json")]

@@ -2250,10 +2250,17 @@ struct Opt[
     is_deprecated: Bool = False,
     no_negate: Bool = False,
     non_empty: Bool = False,
+    min_len: Optional[Int] = None,
+    max_len: Optional[Int] = None,
+    unique: Bool = False,
     min: Optional[Int] = None,
     max: Optional[Int] = None,
+    gt: Optional[Int] = None,
+    lt: Optional[Int] = None,
     min_float: Optional[Float64] = None,
     max_float: Optional[Float64] = None,
+    gt_float: Optional[Float64] = None,
+    lt_float: Optional[Float64] = None,
     choices: String = "",
     conflicts_with: String = "",
     requires: String = "",
@@ -2414,6 +2421,14 @@ struct Opt[
             constraints.append(
                 '{"kind":"max_int","value":' + String(Self.max.value()) + "}"
             )
+        comptime if Self.gt:
+            constraints.append(
+                '{"kind":"gt_int","value":' + String(Self.gt.value()) + "}"
+            )
+        comptime if Self.lt:
+            constraints.append(
+                '{"kind":"lt_int","value":' + String(Self.lt.value()) + "}"
+            )
         comptime if Self.min_float:
             constraints.append(
                 '{"kind":"min_float","value":'
@@ -2426,8 +2441,34 @@ struct Opt[
                 + String(Self.max_float.value())
                 + "}"
             )
+        comptime if Self.gt_float:
+            constraints.append(
+                '{"kind":"gt_float","value":'
+                + String(Self.gt_float.value())
+                + "}"
+            )
+        comptime if Self.lt_float:
+            constraints.append(
+                '{"kind":"lt_float","value":'
+                + String(Self.lt_float.value())
+                + "}"
+            )
         comptime if Self.non_empty:
             constraints.append('{"kind":"non_empty"}')
+        comptime if Self.min_len:
+            constraints.append(
+                '{"kind":"min_len","value":'
+                + String(Self.min_len.value())
+                + "}"
+            )
+        comptime if Self.max_len:
+            constraints.append(
+                '{"kind":"max_len","value":'
+                + String(Self.max_len.value())
+                + "}"
+            )
+        comptime if Self.unique:
+            constraints.append('{"kind":"unique"}')
         if len(constraints) > 0:
             parts.append('"constraints":[' + _join(constraints, ",") + "]")
 

@@ -385,6 +385,7 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
                 label,
                 long_prefix: String::new(),
                 field: Some(field),
+                scope_fields: Some(fields),
                 fallback_type: None,
                 env_prefix: scope_env_prefix.clone(),
                 scope_no_cli: active_no_cli,
@@ -469,6 +470,7 @@ struct HelpOptionRow<'a> {
     label: String,
     long_prefix: String,
     field: Option<&'a FieldSpec>,
+    scope_fields: Option<&'a [FieldSpec]>,
     fallback_type: Option<&'a TypeSpec>,
     env_prefix: Option<String>,
     scope_no_cli: bool,
@@ -605,6 +607,7 @@ fn collect_help_options<'a>(
             label,
             long_prefix: walk.long_prefix.to_owned(),
             field: Some(field),
+            scope_fields: Some(fields),
             fallback_type: None,
             env_prefix: walk.env_prefix.map(str::to_owned),
             scope_no_cli: walk.scope_no_cli,
@@ -681,6 +684,7 @@ fn collect_remap_help_options<'a>(
                 ".".to_owned()
             },
             field: leaf_field,
+            scope_fields: None,
             fallback_type: ty,
             env_prefix: None,
             scope_no_cli: false,
@@ -739,6 +743,7 @@ fn collect_remap_struct_leaves<'a>(
             label,
             long_prefix: format!("{alias_prefix}."),
             field: Some(field),
+            scope_fields: Some(fields),
             fallback_type: Some(&field.type_spec),
             env_prefix: None,
             scope_no_cli: false,
@@ -889,9 +894,54 @@ fn render_field_help_line(
         match *constraint {
             Constraint::MinI128(v) => meta_tags.push(format!("min: {v}")),
             Constraint::MaxI128(v) => meta_tags.push(format!("max: {v}")),
+            Constraint::MinU128(v) => meta_tags.push(format!("min: {v}")),
+            Constraint::MaxU128(v) => meta_tags.push(format!("max: {v}")),
+            Constraint::GtI128(v) => meta_tags.push(format!("> {v}")),
+            Constraint::LtI128(v) => meta_tags.push(format!("< {v}")),
+            Constraint::GtU128(v) => meta_tags.push(format!("> {v}")),
+            Constraint::LtU128(v) => meta_tags.push(format!("< {v}")),
             Constraint::MinF64(v) => meta_tags.push(format!("min: {v}")),
             Constraint::MaxF64(v) => meta_tags.push(format!("max: {v}")),
+            Constraint::GtF64(v) => meta_tags.push(format!("> {v}")),
+            Constraint::LtF64(v) => meta_tags.push(format!("< {v}")),
             Constraint::NonEmpty => meta_tags.push("non-empty".to_owned()),
+            Constraint::MinLen(v) => meta_tags.push(format!("min length: {v}")),
+            Constraint::MaxLen(v) => meta_tags.push(format!("max length: {v}")),
+            Constraint::Unique => meta_tags.push("unique".to_owned()),
+        }
+    }
+    if remaps_target.is_none() {
+        if !field.conflicts_with.is_empty() {
+            let formatted: Vec<String> = field
+                .conflicts_with
+                .iter()
+                .map(|target| {
+                    format_relation_target(
+                        row.scope_fields,
+                        target,
+                        long_prefix,
+                        scope_no_cli,
+                        overrides,
+                    )
+                })
+                .collect();
+            meta_tags.push(format!("conflicts with: {}", formatted.join(", ")));
+        }
+        if !field.requires.is_empty() {
+            let formatted: Vec<String> = field
+                .requires
+                .iter()
+                .map(|target| {
+                    format_relation_target(
+                        row.scope_fields,
+                        target,
+                        long_prefix,
+                        scope_no_cli,
+                        overrides,
+                    )
+                })
+                .collect();
+            meta_tags.push(format!("requires: {}", formatted.join(", ")));
         }
     }
 
@@ -905,6 +955,135 @@ fn render_field_help_line(
         let _ = write!(out, " [{}]", meta_tags.join("; "));
     }
     out.push('\n');
+}
+
+fn format_relation_target(
+    scope_fields: Option<&[FieldSpec]>,
+    target: &str,
+    long_prefix: &str,
+    scope_no_cli: bool,
+    overrides: OverrideSyntax,
+) -> String {
+    let Some(mut cur_fields) = scope_fields else {
+        return target.to_owned();
+    };
+    let mut cli_segments = Vec::new();
+    let mut cur_no_cli = scope_no_cli;
+    let mut leaf: Option<&FieldSpec> = None;
+    let segs: Vec<&str> = target.split('.').collect();
+    for (idx, seg) in segs.iter().enumerate() {
+        let Some(f) = cur_fields.iter().find(|f| f.name == *seg) else {
+            return target.to_owned();
+        };
+        if idx + 1 == segs.len() {
+            leaf = Some(f);
+            if f.positional || !f.exposes_on_cli_in(cur_no_cli) || f.long.is_empty() {
+                return target.to_owned();
+            }
+            cli_segments.push(f.long);
+        } else {
+            cur_no_cli = !f.exposes_on_cli_in(cur_no_cli);
+            cli_segments.push(f.long);
+            match f.type_spec.unwrap_wrappers() {
+                TypeSpec::Struct(nested) => cur_fields = nested,
+                _ => return target.to_owned(),
+            }
+        }
+    }
+    let Some(_) = leaf else {
+        return target.to_owned();
+    };
+    let joined = format!("{long_prefix}{}", cli_segments.join("."));
+    if overrides.accepts_flags() {
+        format!("--{joined}")
+    } else {
+        joined
+    }
+}
+
+/// Applies zero-dependency ANSI terminal colors to rendered `--help` text
+/// (bold cyan section headers, bold option/command labels, dimmed metadata tags).
+pub(crate) fn colorize_help(help: &str) -> String {
+    let mut out = String::with_capacity(help.len() + 128);
+    for line in help.split_inclusive('\n') {
+        let (content, newline) = match line.strip_suffix('\n') {
+            Some(c) => (c, "\n"),
+            None => (line, ""),
+        };
+        if let Some(rest) = content.strip_prefix("Usage: ") {
+            out.push_str("\x1b[1;36mUsage:\x1b[0m \x1b[1m");
+            out.push_str(rest);
+            out.push_str("\x1b[0m");
+            out.push_str(newline);
+            continue;
+        }
+        if matches!(
+            content,
+            "Arguments:"
+                | "Commands:"
+                | "Options:"
+                | "Options (key=value):"
+                | "Global options:"
+                | "Global options (key=value):"
+                | "Built-in options:"
+        ) {
+            out.push_str("\x1b[1;36m");
+            out.push_str(content);
+            out.push_str("\x1b[0m");
+            out.push_str(newline);
+            continue;
+        }
+        if content.starts_with("  ") {
+            let trimmed = content.trim_start_matches(' ');
+            let lead_len = content.len() - trimmed.len();
+            if let Some(split_pos) = find_double_space_after_token(trimmed) {
+                let (head, tail) = trimmed.split_at(split_pos);
+                out.push_str(&content[..lead_len]);
+                out.push_str("\x1b[1m");
+                out.push_str(head);
+                out.push_str("\x1b[0m");
+                push_dimmed_meta_tail(&mut out, tail);
+                out.push_str(newline);
+                continue;
+            }
+            if trimmed.starts_with('-') || trimmed.starts_with('<') || trimmed.starts_with('[') {
+                out.push_str(&content[..lead_len]);
+                out.push_str("\x1b[1m");
+                out.push_str(trimmed);
+                out.push_str("\x1b[0m");
+                out.push_str(newline);
+                continue;
+            }
+        }
+        out.push_str(content);
+        out.push_str(newline);
+    }
+    out
+}
+
+fn find_double_space_after_token(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b' ' && bytes[i + 1] == b' ' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn push_dimmed_meta_tail(out: &mut String, tail: &str) {
+    if tail.ends_with(']')
+        && let Some(idx) = tail.rfind(" [")
+    {
+        out.push_str(&tail[..idx]);
+        out.push_str(" \x1b[2m");
+        out.push_str(&tail[idx + 1..]);
+        out.push_str("\x1b[0m");
+    } else {
+        out.push_str(tail);
+    }
 }
 
 fn render_builtin_help(out: &mut String, spec: &CommandSpec) {

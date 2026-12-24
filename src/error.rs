@@ -64,6 +64,22 @@ pub enum ErrorKind {
     Cancelled,
 }
 
+impl ErrorKind {
+    /// Stable lowercase identifier for this error category.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usage => "usage",
+            Self::Io => "io",
+            Self::Syntax => "syntax",
+            Self::Operation => "operation",
+            Self::Deserialize => "deserialize",
+            Self::Validation => "validation",
+            Self::Order => "order",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// One diagnostic item inside a [`Error`], carrying exact provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
@@ -130,6 +146,55 @@ impl Issue {
     /// The formatted source line of a config file, if known.
     pub fn line(&self) -> Option<&str> {
         self.line.as_deref()
+    }
+
+    /// Serializes this issue to a compact RFC 8259 JSON object string.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+
+    /// Formats this issue with ANSI terminal colors (cyan origin, bold key
+    /// path, dimmed source-line snippet).
+    pub fn display_colored(&self) -> String {
+        let mut out = String::new();
+        if let Some(origin) = &self.origin {
+            out.push_str("\x1b[36m");
+            out.push_str(origin);
+            out.push_str("\x1b[0m: ");
+        }
+        if !self.path.is_empty() {
+            out.push_str("\x1b[1m`");
+            out.push_str(&format_path(self.path.iter().map(String::as_str)));
+            out.push_str("`\x1b[0m: ");
+        }
+        out.push_str(&self.message);
+        if let Some(line) = &self.line {
+            out.push_str("\n\x1b[2m");
+            out.push_str(line);
+            out.push_str("\x1b[0m");
+        }
+        out
+    }
+
+    fn write_json(&self, out: &mut String) {
+        out.push_str("{\"kind\":");
+        push_json_str(out, self.kind.as_str());
+        out.push_str(",\"origin\":");
+        push_opt_json_str(out, self.origin.as_deref());
+        out.push_str(",\"path\":[");
+        for (i, seg) in self.path.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(out, seg);
+        }
+        out.push_str("],\"line\":");
+        push_opt_json_str(out, self.line.as_deref());
+        out.push_str(",\"message\":");
+        push_json_str(out, &self.message);
+        out.push('}');
     }
 }
 
@@ -259,6 +324,43 @@ impl Error {
         } else {
             exit::ERROR
         }
+    }
+
+    /// Serializes this error (category, exit code, formatted message, all
+    /// collected issues, and optional usage help) to a compact RFC 8259 JSON
+    /// object string.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"kind\":");
+        push_json_str(&mut out, self.kind().as_str());
+        out.push_str(",\"exit_code\":");
+        out.push_str(&self.exit_code().to_string());
+        out.push_str(",\"message\":");
+        push_json_str(&mut out, &self.to_string());
+        out.push_str(",\"issues\":[");
+        for (i, issue) in self.issues.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            issue.write_json(&mut out);
+        }
+        out.push_str("],\"help\":");
+        push_opt_json_str(&mut out, self.help.as_deref());
+        out.push('}');
+        out
+    }
+
+    /// Formats this error with an ANSI bold-red `error:` prefix and colored
+    /// issue provenance/lines.
+    pub fn display_colored(&self) -> String {
+        let mut out = String::from("\x1b[1;31merror:\x1b[0m ");
+        for (index, issue) in self.issues.iter().enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            out.push_str(&issue.display_colored());
+        }
+        out
     }
 }
 
@@ -392,6 +494,137 @@ impl Warning {
     /// The warning message without prefix.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Serializes this warning to a compact RFC 8259 JSON object string.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"kind\":");
+        push_json_str(&mut out, self.kind.as_str());
+        out.push_str(",\"origin\":");
+        push_opt_json_str(&mut out, self.origin.as_deref());
+        out.push_str(",\"path\":[");
+        for (i, seg) in self.path.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, seg);
+        }
+        out.push_str("],\"line\":");
+        push_opt_json_str(&mut out, self.line.as_deref());
+        out.push_str(",\"message\":");
+        push_json_str(&mut out, &self.message);
+        out.push_str(",\"formatted\":");
+        push_json_str(&mut out, &self.to_string());
+        out.push('}');
+        out
+    }
+
+    /// Formats this warning with an ANSI bold-yellow `warning:` prefix and
+    /// colored provenance/lines.
+    pub fn display_colored(&self) -> String {
+        let mut out = String::from("\x1b[1;33mwarning:\x1b[0m ");
+        if let Some(origin) = &self.origin {
+            out.push_str("\x1b[36m");
+            out.push_str(origin);
+            out.push_str("\x1b[0m: ");
+        }
+        if !self.path.is_empty() {
+            out.push_str("\x1b[1m`");
+            out.push_str(&format_path(self.path.iter().map(String::as_str)));
+            out.push_str("`\x1b[0m: ");
+        }
+        out.push_str(&self.message);
+        if let Some(line) = &self.line {
+            out.push_str("\n\x1b[2m");
+            out.push_str(line);
+            out.push_str("\x1b[0m");
+        }
+        out
+    }
+}
+
+fn push_opt_json_str(out: &mut String, val: Option<&str>) {
+    match val {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(feature = "serde")]
+mod serde_impls {
+    use serde::ser::{Serialize, SerializeStruct, Serializer};
+
+    use super::{Error, ErrorKind, Issue, Warning, WarningKind};
+
+    impl Serialize for ErrorKind {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(self.as_str())
+        }
+    }
+
+    impl Serialize for WarningKind {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(self.as_str())
+        }
+    }
+
+    impl Serialize for Issue {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut s = serializer.serialize_struct("Issue", 5)?;
+            s.serialize_field("kind", &self.kind)?;
+            s.serialize_field("origin", &self.origin)?;
+            s.serialize_field("path", &self.path)?;
+            s.serialize_field("line", &self.line)?;
+            s.serialize_field("message", &self.message)?;
+            s.end()
+        }
+    }
+
+    impl Serialize for Error {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut s = serializer.serialize_struct("Error", 5)?;
+            s.serialize_field("kind", &self.kind())?;
+            s.serialize_field("exit_code", &self.exit_code())?;
+            s.serialize_field("message", &self.to_string())?;
+            s.serialize_field("issues", &self.issues)?;
+            s.serialize_field("help", &self.help)?;
+            s.end()
+        }
+    }
+
+    impl Serialize for Warning {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut s = serializer.serialize_struct("Warning", 6)?;
+            s.serialize_field("kind", &self.kind)?;
+            s.serialize_field("origin", &self.origin)?;
+            s.serialize_field("path", &self.path)?;
+            s.serialize_field("line", &self.line)?;
+            s.serialize_field("message", &self.message)?;
+            s.serialize_field("formatted", &self.to_string())?;
+            s.end()
+        }
     }
 }
 

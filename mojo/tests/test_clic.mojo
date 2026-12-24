@@ -2028,6 +2028,104 @@ def test_mojo_config_layers_stdin_discovery_and_env_fallbacks() raises:
         _cleanup(tmp)
 
 
+struct Pr33Tls(Copyable, Defaultable, Deinitable):
+    var cert: clic.Maybe[String]
+    var key: clic.Maybe[String]
+
+    def __init__(out self):
+        self.cert = clic.Maybe[String]()
+        self.key = clic.Maybe[String]()
+
+
+struct Pr33App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
+    var workers: clic.Opt[UInt16, gt=0, lt=64, default=UInt16(4)]
+    var ratio: clic.Opt[Float64, gt_float=0.0, lt_float=1.0, default=0.5]
+    var label: clic.Opt[String, min_len=2, max_len=4, default="ok"]
+    var tags: clic.Opt[
+        clic.Seq[String], min_len=1, max_len=3, unique=True, default_empty=True
+    ]
+    var port: clic.Opt[UInt16, requires="tls.key", default=UInt16(8080)]
+    var unix_socket: clic.Opt[
+        clic.Maybe[String], conflicts_with="port,tls.cert"
+    ]
+    var tls: Pr33Tls
+
+    def __init__(out self):
+        self.workers = clic.Opt[UInt16, gt=0, lt=64, default=UInt16(4)]()
+        self.ratio = clic.Opt[
+            Float64, gt_float=0.0, lt_float=1.0, default=0.5
+        ]()
+        self.label = clic.Opt[String, min_len=2, max_len=4, default="ok"]()
+        self.tags = clic.Opt[
+            clic.Seq[String],
+            min_len=1,
+            max_len=3,
+            unique=True,
+            default_empty=True,
+        ]()
+        self.port = clic.Opt[
+            UInt16, requires="tls.key", default=UInt16(8080)
+        ]()
+        self.unix_socket = clic.Opt[
+            clic.Maybe[String], conflicts_with="port,tls.cert"
+        ]()
+        self.tls = Pr33Tls()
+
+    @staticmethod
+    def clic_command() -> clic.Command:
+        return clic.Command(name="mojopr33")
+
+
+def test_mojo_constraints_len_gt_lt_unique_and_dotted_defaulted_relations() raises:
+    var ok_args: List[String] = [
+        "--unix-socket",
+        "/tmp/s",
+        "--tags",
+        "a",
+        "--tags",
+        "b",
+    ]
+    var r_ok = clic.parse_from[Pr33App](ok_args)
+    assert_true(r_ok.is_run())
+    assert_equal(r_ok.value.port.value, UInt16(8080))
+    assert_equal(len(r_ok.value.tags.value), 2)
+
+    var bad_args: List[String] = [
+        "--workers",
+        "0",
+        "--ratio",
+        "1.0",
+        "--label",
+        "a",
+        "--tags",
+        "x",
+        "--tags",
+        "x",
+        "--port",
+        "9090",
+        "--unix-socket",
+        "/tmp/s",
+        "--tls.cert",
+        "c.pem",
+    ]
+    var r_bad = clic.parse_from[Pr33App](bad_args)
+    assert_true(r_bad.is_err())
+    assert_true("greater than 0" in r_bad.err.message)
+    assert_true("less than 1" in r_bad.err.message)
+    assert_true("length 1 must be at least 2" in r_bad.err.message)
+    assert_true("duplicate item in list" in r_bad.err.message)
+    assert_true("requires `tls.key`" in r_bad.err.message)
+    assert_true("cannot be used together with `port`" in r_bad.err.message)
+    assert_true("cannot be used together with `tls.cert`" in r_bad.err.message)
+
+    var help_args: List[String] = ["--help"]
+    var r_help = clic.parse_from[Pr33App](help_args)
+    assert_true(r_help.is_exit())
+    assert_true("requires: --tls.key" in r_help.stdout)
+    assert_true("conflicts with: --port, --tls.cert" in r_help.stdout)
+    assert_true("unique" in r_help.stdout)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -2047,4 +2145,5 @@ def main() raises:
     test_mojo_structured_prompter_yaml_render_and_custom_format_serialize()
     test_mojo_subcommand_aliases_default_external_and_cli_grammar_extensions()
     test_mojo_config_layers_stdin_discovery_and_env_fallbacks()
-    print("all 18 full-parity mojo clic test suites passed")
+    test_mojo_constraints_len_gt_lt_unique_and_dotted_defaulted_relations()
+    print("all 19 full-parity mojo clic test suites passed")
