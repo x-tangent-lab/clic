@@ -339,6 +339,8 @@ class Remap:
     target: str
     short: str | None = None
     exclusive: bool = False
+    hidden: bool = False
+    deprecated: bool | str = False
 
     def to_schema(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -348,6 +350,10 @@ class Remap:
         }
         if self.short is not None:
             out["short"] = self.short
+        if self.hidden:
+            out["hidden"] = True
+        if self.deprecated is not False:
+            out["deprecated"] = self.deprecated
         return out
 
 
@@ -377,11 +383,12 @@ class Opt:
     min: int | float | None = None
     max: int | float | None = None
     non_empty: bool = False
-    validate: Callable[[Any], Any] | None = None
+    validate: Callable[[Any], Any] | tuple[Callable[[Any], Any], ...] | None = None
     parse: Callable[[str], Any] | None = None
     conflicts_with: tuple[str, ...] = ()
     requires: tuple[str, ...] = ()
     hidden: bool = False
+    deprecated: bool | str = False
     no_negate: bool = False
     bits: str | None = None
 
@@ -410,11 +417,12 @@ def opt(
     min: int | float | None = None,
     max: int | float | None = None,
     non_empty: bool = False,
-    validate: Callable[[Any], Any] | None = None,
+    validate: Callable[[Any], Any] | Sequence[Callable[[Any], Any]] | None = None,
     parse: Callable[[str], Any] | None = None,
     conflicts_with: str | Sequence[str] = (),
     requires: str | Sequence[str] = (),
     hidden: bool = False,
+    deprecated: bool | str = False,
     no_negate: bool = False,
     bits: str | None = None,
 ) -> Opt:
@@ -424,6 +432,12 @@ def opt(
         if isinstance(items, str):
             return (items,)
         return tuple(items)
+
+    norm_validate: Callable[[Any], Any] | tuple[Callable[[Any], Any], ...] | None
+    if validate is None or callable(validate):
+        norm_validate = validate
+    else:
+        norm_validate = tuple(validate)
 
     return Opt(
         short=short,
@@ -448,11 +462,12 @@ def opt(
         min=min,
         max=max,
         non_empty=non_empty,
-        validate=validate,
+        validate=norm_validate,
         parse=parse,
         conflicts_with=_norm(conflicts_with),
         requires=_norm(requires),
         hidden=hidden,
+        deprecated=deprecated,
         no_negate=no_negate,
         bits=bits,
     )

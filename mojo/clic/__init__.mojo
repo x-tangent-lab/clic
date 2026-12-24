@@ -26,6 +26,7 @@ from .types import (
     ClicCommand,
     ClicError,
     ClicSubcommand,
+    ClicValidate,
     ClicVariant,
     Color,
     Command,
@@ -62,10 +63,12 @@ from .types import (
     Written,
     _join,
     _remaps_to_json,
+    _strings_json,
     _ValidatorRegistry,
     collect_scope_fields_json,
     collect_scope_subcommand_required,
     collect_scope_subcommands_json,
+    collect_scope_validators,
     decode_struct,
     encode_struct_entries,
     exit_exited,
@@ -220,7 +223,7 @@ def _resolve_command[S: AnyType](override: Optional[Command]) -> Command:
 
 
 def _build_command_schema[
-    S: AnyType
+    S: Copyable & Deinitable & Defaultable
 ](cmd: Command, mut validators: _ValidatorRegistry) -> String:
     var cmd_name = cmd.name if cmd.name.byte_length() > 0 else to_kebab_case(
         String(reflect[S].name())
@@ -229,6 +232,8 @@ def _build_command_schema[
     collect_scope_fields_json[S](fields, validators)
     var subs_json = collect_scope_subcommands_json[S](validators)
     var sub_req = collect_scope_subcommand_required[S]()
+    var v_ids = List[String]()
+    collect_scope_validators[S](v_ids, validators)
 
     var parts = List[String]()
     parts.append('"name":' + json_quote(cmd_name))
@@ -263,6 +268,8 @@ def _build_command_schema[
     parts.append('"meta":' + cmd.meta.to_json())
     if cmd.redacted:
         parts.append('"redacted":' + json_quote(cmd.redacted.value()))
+    if len(v_ids) > 0:
+        parts.append('"validators":[' + _join(v_ids, ",") + "]")
     parts.append('"fields":[' + _join(fields, ",") + "]")
     parts.append('"subcommands":' + subs_json)
     parts.append('"subcommand_required":' + ("true" if sub_req else "false"))

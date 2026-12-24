@@ -43,6 +43,16 @@ from .types import (
 C = TypeVar("C", bound=type[Any])
 
 
+def _normalize_validators(
+    validate: Callable[[Any], Any] | Sequence[Callable[[Any], Any]] | None,
+) -> tuple[Callable[[Any], Any], ...]:
+    if validate is None:
+        return ()
+    if callable(validate):
+        return (validate,)
+    return tuple(validate)
+
+
 def subcommand(
     *,
     name: str | None = None,
@@ -50,9 +60,11 @@ def subcommand(
     no_config: bool = False,
     no_env: bool = False,
     remaps: Sequence[Remap] = (),
+    deprecated: bool | str = False,
+    validate: Callable[[Any], Any] | Sequence[Callable[[Any], Any]] | None = None,
 ) -> Callable[[C], C]:
     """Optional decorator configuring a subcommand (or nested section) dataclass's
-    CLI name, default source disables, and CLI argument remaps."""
+    CLI name, default source disables, remaps, deprecation notice, and container validators."""
 
     def decorator(cls: C) -> C:
         if not is_dataclass(cls):
@@ -67,14 +79,26 @@ def subcommand(
             setattr(cls, "__clic_no_env__", True)
         if remaps:
             setattr(cls, "__clic_remaps__", tuple(remaps))
+        if deprecated is not False:
+            setattr(cls, "__clic_deprecated__", deprecated)
+        fns = _normalize_validators(validate)
+        if fns:
+            existing = tuple(getattr(cls, "__clic_validators__", ()))
+            setattr(cls, "__clic_validators__", (*existing, *fns))
         return cls
 
     return decorator
 
 
-def variant(*, name: str | None = None, newtype: bool = False) -> Callable[[C], C]:
-    """Optional decorator configuring a value-enum variant dataclass's CLI name
-    or marking a single-field dataclass as a newtype payload variant."""
+def variant(
+    *,
+    name: str | None = None,
+    newtype: bool = False,
+    deprecated: bool | str = False,
+    validate: Callable[[Any], Any] | Sequence[Callable[[Any], Any]] | None = None,
+) -> Callable[[C], C]:
+    """Optional decorator configuring a value-enum variant dataclass's CLI name,
+    newtype mode, deprecation notice, and variant validators."""
 
     def decorator(cls: C) -> C:
         if not is_dataclass(cls):
@@ -83,6 +107,12 @@ def variant(*, name: str | None = None, newtype: bool = False) -> Callable[[C], 
             setattr(cls, "__clic_variant_name__", name)
         if newtype:
             setattr(cls, "__clic_variant_newtype__", True)
+        if deprecated is not False:
+            setattr(cls, "__clic_variant_deprecated__", deprecated)
+        fns = _normalize_validators(validate)
+        if fns:
+            existing = tuple(getattr(cls, "__clic_variant_validators__", ()))
+            setattr(cls, "__clic_variant_validators__", (*existing, *fns))
         return cls
 
     return decorator
@@ -105,6 +135,7 @@ def command(
     overrides: str = "flag",
     meta: Meta | None = None,
     redacted: str | None = None,
+    validate: Callable[[Any], Any] | Sequence[Callable[[Any], Any]] | None = None,
 ) -> Callable[[C], C]:
     """Marks a dataclass as a `clic` root command and attaches `.parse()`,
     `.parse_details()`, `.parse_from()`, and `.validate()`."""
@@ -135,6 +166,7 @@ def command(
             overrides=overrides,
             meta=meta,
             redacted=redacted,
+            validate=_normalize_validators(validate),
             localns=caller_locals,
         )
 
@@ -206,7 +238,7 @@ def command(
                 options if options is not None else ParseOptions(),
             ).value
 
-        def validate(self: Any) -> None:
+        def _validate(self: Any) -> None:
             _validate_instance(
                 compiled_schema, scope_plan, validators, default_pool, self
             )
@@ -214,7 +246,7 @@ def command(
         setattr(cls, "parse_from", parse_from)
         setattr(cls, "parse_details", parse_details)
         setattr(cls, "parse", parse)
-        setattr(cls, "validate", validate)
+        setattr(cls, "validate", _validate)
         return cls
 
     return decorator

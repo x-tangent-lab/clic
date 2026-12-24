@@ -446,6 +446,22 @@ trait ClicField:
     def _clic_subcommand_required() -> Bool:
         ...
 
+    @staticmethod
+    def _clic_infer_subcommands(
+        jdoc: JsonDoc, scope_idx: Int, mut out: List[String]
+    ):
+        ...
+
+    @staticmethod
+    def _clic_collect_scope_validators(
+        mut ids: List[String], mut validators: _ValidatorRegistry
+    ):
+        ...
+
+    @staticmethod
+    def _clic_collect_field_names(name: String, mut out: List[String]):
+        ...
+
     def _clic_decode_from_scope(
         mut self,
         jdoc: JsonDoc,
@@ -462,6 +478,48 @@ trait ClicField:
         mut active_subs: List[String],
     ):
         ...
+
+
+trait ClicValidate:
+    """Optional trait implemented by any Mojo command, nested struct, flattened
+    struct, subcommand, or value-enum variant struct to run container-level
+    validation during both `parse*` and `validate`/`check`."""
+
+    def validate(self) raises:
+        ...
+
+
+def _run_scope_validator[
+    S: Copyable & Deinitable & Defaultable,
+](doc: JsonDoc, idx: Int) raises:
+    comptime if conforms_to(S, ClicValidate):
+        var obj = S()
+        var active_subs = List[String]()
+        infer_scope_subcommands[S](doc, idx, active_subs)
+        decode_struct(obj, doc, idx, active_subs)
+        obj.validate()
+
+
+def _run_variant_validator[
+    V: Copyable & Deinitable & Defaultable,
+](doc: JsonDoc, idx: Int) raises:
+    comptime if conforms_to(V, ClicValidate):
+        var inst = V()
+        comptime if reflect[V].field_count() == 1:
+            if _variant_is_newtype[V]():
+                var val_idx = doc.get(idx, "value")
+                comptime F0 = reflect[V].field_types()[0]
+                comptime if conforms_to(F0, ClicField):
+                    decode_struct(inst, doc, val_idx, List[String]())
+                else:
+                    decode_value(
+                        reflect[V].field_ref[0](inst), doc, val_idx
+                    )
+            else:
+                decode_struct(inst, doc, doc.get(idx, "value"), List[String]())
+        elif reflect[V].field_count() > 0:
+            decode_struct(inst, doc, doc.get(idx, "value"), List[String]())
+        inst.validate()
 
 
 trait ClicCommand:
@@ -506,6 +564,9 @@ struct Remap(Copyable, Deinitable):
     var target: String
     var short: String
     var exclusive: Bool
+    var hidden: Bool
+    var deprecated: String
+    var is_deprecated: Bool
 
     def __init__(
         out self,
@@ -514,11 +575,17 @@ struct Remap(Copyable, Deinitable):
         *,
         short: String = "",
         exclusive: Bool = False,
+        hidden: Bool = False,
+        deprecated: String = "",
+        is_deprecated: Bool = False,
     ):
         self.source = source
         self.target = target
         self.short = short
         self.exclusive = exclusive
+        self.hidden = hidden
+        self.deprecated = deprecated
+        self.is_deprecated = is_deprecated
 
     def to_json(self) -> String:
         var parts = List[String]()
@@ -527,6 +594,12 @@ struct Remap(Copyable, Deinitable):
         if self.short.byte_length() > 0:
             parts.append('"short":' + json_quote(self.short))
         parts.append('"exclusive":' + ("true" if self.exclusive else "false"))
+        if self.hidden:
+            parts.append('"hidden":true')
+        if self.deprecated.byte_length() > 0:
+            parts.append('"deprecated":' + json_quote(self.deprecated))
+        elif self.is_deprecated:
+            parts.append('"deprecated":true')
         return "{" + _join(parts, ",") + "}"
 
 
@@ -538,11 +611,13 @@ def _remaps_to_json(remaps: List[Remap]) -> String:
 
 
 struct SubcommandInfo(Copyable, Deinitable):
-    """Custom CLI name, help summary, default source disables, and remaps for a
-    subcommand (or nested section) struct."""
+    """Custom CLI name, help summary, default source disables, deprecation
+    notice, and remaps for a subcommand (or nested section) struct."""
 
     var name: String
     var about: String
+    var deprecated: String
+    var is_deprecated: Bool
     var no_cli: Bool
     var no_config: Bool
     var no_env: Bool
@@ -553,6 +628,8 @@ struct SubcommandInfo(Copyable, Deinitable):
         *,
         name: String = "",
         about: String = "",
+        deprecated: String = "",
+        is_deprecated: Bool = False,
         no_cli: Bool = False,
         no_config: Bool = False,
         no_env: Bool = False,
@@ -560,6 +637,8 @@ struct SubcommandInfo(Copyable, Deinitable):
     ):
         self.name = name
         self.about = about
+        self.deprecated = deprecated
+        self.is_deprecated = is_deprecated
         self.no_cli = no_cli
         self.no_config = no_config
         self.no_env = no_env
@@ -567,12 +646,14 @@ struct SubcommandInfo(Copyable, Deinitable):
 
 
 struct VariantInfo(Copyable, Deinitable):
-    """Custom CLI name, help summary, and newtype toggle for a value-enum variant.
-    """
+    """Custom CLI name, help summary, deprecation notice, and newtype toggle
+    for a value-enum variant."""
 
     var name: String
     var about: String
     var newtype: Bool
+    var deprecated: String
+    var is_deprecated: Bool
 
     def __init__(
         out self,
@@ -580,10 +661,14 @@ struct VariantInfo(Copyable, Deinitable):
         name: String = "",
         about: String = "",
         newtype: Bool = False,
+        deprecated: String = "",
+        is_deprecated: Bool = False,
     ):
         self.name = name
         self.about = about
         self.newtype = newtype
+        self.deprecated = deprecated
+        self.is_deprecated = is_deprecated
 
 
 struct Discover(Copyable, Deinitable):
@@ -1189,6 +1274,22 @@ struct Verbosity(
     def _clic_subcommand_required() -> Bool:
         return False
 
+    @staticmethod
+    def _clic_infer_subcommands(
+        jdoc: JsonDoc, scope_idx: Int, mut out: List[String]
+    ):
+        pass
+
+    @staticmethod
+    def _clic_collect_scope_validators(
+        mut ids: List[String], mut validators: _ValidatorRegistry
+    ):
+        pass
+
+    @staticmethod
+    def _clic_collect_field_names(name: String, mut out: List[String]):
+        out.append(name)
+
     def _clic_decode_from_scope(
         mut self,
         jdoc: JsonDoc,
@@ -1307,6 +1408,22 @@ struct Color(
     def _clic_subcommand_required() -> Bool:
         return False
 
+    @staticmethod
+    def _clic_infer_subcommands(
+        jdoc: JsonDoc, scope_idx: Int, mut out: List[String]
+    ):
+        pass
+
+    @staticmethod
+    def _clic_collect_scope_validators(
+        mut ids: List[String], mut validators: _ValidatorRegistry
+    ):
+        pass
+
+    @staticmethod
+    def _clic_collect_field_names(name: String, mut out: List[String]):
+        out.append(name)
+
     def _clic_decode_from_scope(
         mut self,
         jdoc: JsonDoc,
@@ -1402,6 +1519,22 @@ struct Format(
     @staticmethod
     def _clic_subcommand_required() -> Bool:
         return False
+
+    @staticmethod
+    def _clic_infer_subcommands(
+        jdoc: JsonDoc, scope_idx: Int, mut out: List[String]
+    ):
+        pass
+
+    @staticmethod
+    def _clic_collect_scope_validators(
+        mut ids: List[String], mut validators: _ValidatorRegistry
+    ):
+        pass
+
+    @staticmethod
+    def _clic_collect_field_names(name: String, mut out: List[String]):
+        out.append(name)
 
     def _clic_decode_from_scope(
         mut self,
@@ -1648,13 +1781,21 @@ def _variant_schema_entry[
     parts.append('"name":' + json_quote(vname))
     if vdoc.byte_length() > 0:
         parts.append('"doc":' + json_quote(vdoc))
+    comptime if conforms_to(V, ClicVariant):
+        var info = V.clic_variant()
+        if info.deprecated.byte_length() > 0:
+            parts.append('"deprecated":' + json_quote(info.deprecated))
+        elif info.is_deprecated:
+            parts.append('"deprecated":true')
     comptime if count == 0:
         parts.append('"payload":null')
+        comptime if conforms_to(V, ClicValidate):
+            var vid = validators.register(_run_variant_validator[V])
+            parts.append('"validators":[' + json_quote(vid) + "]")
     else:
         if _variant_is_newtype[V]():
             comptime F0 = reflect[V].field_types()[0]
             comptime if conforms_to(F0, ClicField):
-                # Newtype wrapping `Opt[T, ...]`: unwrap its type schema via field schema or inner type.
                 var fjson = F0._clic_field_json(
                     String(reflect[V].field_names()[0]), validators
                 )
@@ -1663,14 +1804,20 @@ def _variant_schema_entry[
                 )
             else:
                 parts.append('"payload":' + type_schema_of[F0](validators))
+            comptime if conforms_to(V, ClicValidate):
+                var vid = validators.register(_run_variant_validator[V])
+                parts.append('"validators":[' + json_quote(vid) + "]")
         else:
             var fields = List[String]()
             collect_scope_fields_json[V](fields, validators)
-            parts.append(
-                '"payload":{"kind":"struct","fields":['
-                + _join(fields, ",")
-                + "]}"
-            )
+            var v_ids = List[String]()
+            collect_scope_validators[V](v_ids, validators)
+            var pparts = List[String]()
+            pparts.append('"kind":"struct"')
+            pparts.append('"fields":[' + _join(fields, ",") + "]")
+            if len(v_ids) > 0:
+                pparts.append('"validators":[' + _join(v_ids, ",") + "]")
+            parts.append('"payload":{' + _join(pparts, ",") + "}")
     return "{" + _join(parts, ",") + "}"
 
 
@@ -1834,6 +1981,8 @@ struct Opt[
     no_prompt: Bool = False,
     allow_cli: Bool = False,
     hidden: Bool = False,
+    deprecated: String = "",
+    is_deprecated: Bool = False,
     no_negate: Bool = False,
     non_empty: Bool = False,
     min: Optional[Int] = None,
@@ -1966,6 +2115,10 @@ struct Opt[
             parts.append('"allow_cli":true')
         comptime if Self.hidden:
             parts.append('"hidden":true')
+        comptime if Self.deprecated.byte_length() > 0:
+            parts.append('"deprecated":' + json_quote(Self.deprecated))
+        elif Self.is_deprecated:
+            parts.append('"deprecated":true')
         comptime if Self.no_negate:
             parts.append('"no_negate":true')
 
@@ -2047,6 +2200,22 @@ struct Opt[
     def _clic_subcommand_required() -> Bool:
         return False
 
+    @staticmethod
+    def _clic_infer_subcommands(
+        jdoc: JsonDoc, scope_idx: Int, mut out: List[String]
+    ):
+        pass
+
+    @staticmethod
+    def _clic_collect_scope_validators(
+        mut ids: List[String], mut validators: _ValidatorRegistry
+    ):
+        pass
+
+    @staticmethod
+    def _clic_collect_field_names(name: String, mut out: List[String]):
+        out.append(name)
+
     def _clic_decode_from_scope(
         mut self,
         jdoc: JsonDoc,
@@ -2121,6 +2290,22 @@ struct Flatten[S: Copyable & Deinitable & Defaultable](
     @staticmethod
     def _clic_subcommand_required() -> Bool:
         return False
+
+    @staticmethod
+    def _clic_infer_subcommands(
+        jdoc: JsonDoc, scope_idx: Int, mut out: List[String]
+    ):
+        pass
+
+    @staticmethod
+    def _clic_collect_scope_validators(
+        mut ids: List[String], mut validators: _ValidatorRegistry
+    ):
+        collect_scope_validators[Self.S](ids, validators, scoped=True)
+
+    @staticmethod
+    def _clic_collect_field_names(name: String, mut out: List[String]):
+        collect_scope_field_names[Self.S](out)
 
     def _clic_decode_from_scope(
         mut self,
@@ -2252,6 +2437,32 @@ struct Subcommand[
     def _clic_subcommand_required() -> Bool:
         return Self.required
 
+    @staticmethod
+    def _clic_infer_subcommands(
+        jdoc: JsonDoc, scope_idx: Int, mut out: List[String]
+    ):
+        comptime for i in range(len(Self.Variants)):
+            comptime V = Self.Variants[i]
+            var key = to_config_key(_subcommand_cli_name[V]())
+            if jdoc.has_key(scope_idx, key):
+                out.append(key)
+                try:
+                    var sub_idx = jdoc.get(scope_idx, key)
+                    infer_scope_subcommands[V](jdoc, sub_idx, out)
+                except:
+                    pass
+                return
+
+    @staticmethod
+    def _clic_collect_scope_validators(
+        mut ids: List[String], mut validators: _ValidatorRegistry
+    ):
+        pass
+
+    @staticmethod
+    def _clic_collect_field_names(name: String, mut out: List[String]):
+        pass
+
     def _clic_decode_from_scope(
         mut self,
         jdoc: JsonDoc,
@@ -2331,6 +2542,10 @@ def _subcommand_entry_json[
         parts.append('"about":' + json_quote(about))
     comptime if conforms_to(S, ClicSubcommand):
         var info = S.clic_subcommand()
+        if info.deprecated.byte_length() > 0:
+            parts.append('"deprecated":' + json_quote(info.deprecated))
+        elif info.is_deprecated:
+            parts.append('"deprecated":true')
         if info.no_cli:
             parts.append('"no_cli":true')
         if info.no_config:
@@ -2339,6 +2554,10 @@ def _subcommand_entry_json[
             parts.append('"no_env":true')
         if len(info.remaps) > 0:
             parts.append('"remaps":' + _remaps_to_json(info.remaps))
+    var v_ids = List[String]()
+    collect_scope_validators[S](v_ids, validators)
+    if len(v_ids) > 0:
+        parts.append('"validators":[' + _join(v_ids, ",") + "]")
     parts.append('"fields":[' + _join(fields, ",") + "]")
     parts.append('"subcommands":' + subs_json)
     parts.append('"subcommand_required":' + ("true" if sub_req else "false"))
@@ -2434,8 +2653,77 @@ def type_schema_of[T: AnyType](mut validators: _ValidatorRegistry) -> String:
                 sparts.append('"no_env":true')
             if len(info.remaps) > 0:
                 sparts.append('"remaps":' + _remaps_to_json(info.remaps))
+        var v_ids = List[String]()
+        comptime if (
+            conforms_to(T, Copyable)
+            and conforms_to(T, Deinitable)
+            and conforms_to(T, Defaultable)
+        ):
+            collect_scope_validators[T](v_ids, validators)
+        if len(v_ids) > 0:
+            sparts.append('"validators":[' + _join(v_ids, ",") + "]")
         sparts.append('"fields":[' + _join(fields, ",") + "]")
         return "{" + _join(sparts, ",") + "}"
+
+
+def _strings_json(items: List[String]) -> String:
+    var parts = List[String]()
+    for i in range(len(items)):
+        parts.append(json_quote(items[i]))
+    return "[" + _join(parts, ",") + "]"
+
+
+def infer_scope_subcommands[
+    S: AnyType
+](jdoc: JsonDoc, scope_idx: Int, mut out: List[String]):
+    comptime count = reflect[S].field_count()
+    comptime for i in range(count):
+        comptime F = reflect[S].field_types()[i]
+        comptime if conforms_to(F, ClicField):
+            if F._clic_is_subcommand():
+                F._clic_infer_subcommands(jdoc, scope_idx, out)
+
+
+def collect_scope_field_names[S: AnyType](mut out: List[String]):
+    comptime count = reflect[S].field_count()
+    comptime for i in range(count):
+        comptime F = reflect[S].field_types()[i]
+        comptime fname = String(reflect[S].field_names()[i])
+        comptime if conforms_to(F, ClicField):
+            if not F._clic_is_subcommand():
+                F._clic_collect_field_names(fname, out)
+        else:
+            out.append(fname)
+
+
+def collect_scope_validators[
+    S: Copyable & Deinitable & Defaultable
+](
+    mut ids: List[String],
+    mut validators: _ValidatorRegistry,
+    *,
+    scoped: Bool = False,
+):
+    comptime count = reflect[S].field_count()
+    comptime for i in range(count):
+        comptime F = reflect[S].field_types()[i]
+        comptime if conforms_to(F, ClicField):
+            if not F._clic_is_subcommand():
+                F._clic_collect_scope_validators(ids, validators)
+    comptime if conforms_to(S, ClicValidate):
+        var vid = validators.register(_run_scope_validator[S])
+        if scoped:
+            var fnames = List[String]()
+            collect_scope_field_names[S](fnames)
+            ids.append(
+                '{"id":'
+                + json_quote(vid)
+                + ',"fields":'
+                + _strings_json(fnames)
+                + "}"
+            )
+        else:
+            ids.append(json_quote(vid))
 
 
 def collect_scope_fields_json[

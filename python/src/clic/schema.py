@@ -159,6 +159,7 @@ def build_command_schema(
     overrides: str,
     meta: Meta | None,
     redacted: str | None = None,
+    validate: Sequence[Callable[[Any], Any]] = (),
     localns: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], ScopePlan, ValidatorMap, ParserMap, list[Any]]:
     if not is_dataclass(cls):
@@ -173,6 +174,7 @@ def build_command_schema(
         validators=validators,
         parsers=parsers,
         default_pool=default_pool,
+        extra_validators=validate,
     )
     cmd_name = name if name is not None else to_kebab_case(cls.__name__)
     cmd_about = about if about is not None else clean_class_doc(cls)
@@ -214,6 +216,8 @@ def build_command_schema(
         schema["meta"] = meta.to_schema()
     if redacted is not None:
         schema["redacted"] = redacted
+    if scope_schema.get("validators"):
+        schema["validators"] = scope_schema["validators"]
 
     return schema, scope_plan, validators, parsers, default_pool
 
@@ -261,12 +265,14 @@ def _build_scope(
     parsers: ParserMap,
     default_pool: list[Any],
     allow_auto_flatten_packs: bool = True,
+    extra_validators: Sequence[Callable[[Any], Any]] = (),
 ) -> tuple[dict[str, Any], ScopePlan]:
     hints = get_type_hints(cls, localns=localns, include_extras=True)
     schema_fields: list[dict[str, Any]] = []
     field_bindings: list[FieldBinding] = []
     flattened_bindings: list[FlattenedBinding] = []
     pack_bindings: list[PackBinding] = []
+    lifted_validator_ids: list[Any] = []
     subcommand_attr: str | None = None
     subcommand_optional = False
     subcommand_default: Any = None
@@ -339,6 +345,11 @@ def _build_scope(
                     sub_entry["no_env"] = True
                 if sub_schema.get("remaps"):
                     sub_entry["remaps"] = sub_schema["remaps"]
+                sub_deprecated = getattr(sub_cls, "__clic_deprecated__", False)
+                if sub_deprecated is not False:
+                    sub_entry["deprecated"] = sub_deprecated
+                if sub_schema.get("validators"):
+                    sub_entry["validators"] = sub_schema["validators"]
                 schema_subcommands.append(sub_entry)
                 subcommand_variants.append(
                     SubcommandVariant(
@@ -382,6 +393,8 @@ def _build_scope(
                 pack_schema["opt_in_config"] = True
             if opt_meta.env is True:
                 pack_schema["opt_in_env"] = True
+            if opt_meta.deprecated is not False:
+                pack_schema["deprecated"] = opt_meta.deprecated
             schema_fields.append(pack_schema)
             pack_bindings.append(PackBinding(f.name, pack_kind))
             continue
@@ -453,7 +466,17 @@ def _build_scope(
                         copied["opt_in_env"] = True
                     elif flat_no_env and not copied.get("opt_in_env"):
                         copied["default_no_env"] = True
+                    if opt_meta.deprecated is not False and "deprecated" not in copied:
+                        copied["deprecated"] = opt_meta.deprecated
                     schema_fields.append(copied)
+                flat_field_names = [sf["name"] for sf in sub_schema["fields"]]
+                for sub_v in sub_schema.get("validators", ()):
+                    if isinstance(sub_v, str):
+                        lifted_validator_ids.append(
+                            {"id": sub_v, "fields": flat_field_names}
+                        )
+                    else:
+                        lifted_validator_ids.append(sub_v)
                 flattened_bindings.append(FlattenedBinding(f.name, sub_plan))
                 continue
             raise TypeError(
@@ -485,6 +508,8 @@ def _build_scope(
         }
         if opt_meta.no_negate:
             f_schema["no_negate"] = True
+        if opt_meta.deprecated is not False:
+            f_schema["deprecated"] = opt_meta.deprecated
         if opt_meta.short is not None:
             f_schema["short"] = opt_meta.short
         if opt_meta.long is not None:
@@ -572,9 +597,20 @@ def _build_scope(
             f_schema["requires"] = list(opt_meta.requires)
 
         if opt_meta.validate is not None:
-            vid = f"v{len(validators)}"
-            validators[vid] = (type_plan, opt_meta.validate)
-            f_schema["validator"] = vid
+            fns = (
+                (opt_meta.validate,)
+                if callable(opt_meta.validate)
+                else tuple(opt_meta.validate)
+            )
+            f_vids: list[str] = []
+            for fn in fns:
+                vid = f"v{len(validators)}"
+                validators[vid] = (type_plan, fn)
+                f_vids.append(vid)
+            if len(f_vids) == 1:
+                f_schema["validator"] = f_vids[0]
+            elif f_vids:
+                f_schema["validators"] = f_vids
 
         schema_fields.append(f_schema)
         field_bindings.append(
@@ -610,6 +646,19 @@ def _build_scope(
         subcommand_default=subcommand_default,
         subcommand_default_factory=subcommand_default_factory,
     )
+    scope_validator_ids = list(lifted_validator_ids)
+    cls_validators = (
+        *tuple(getattr(cls, "__clic_validators__", ())),
+        *tuple(extra_validators),
+    )
+    if cls_validators:
+        scope_type_plan = TypePlan(kind="struct", py_type=cls, struct_plan=scope_plan)
+        for fn in cls_validators:
+            vid = f"v{len(validators)}"
+            validators[vid] = (scope_type_plan, fn)
+            scope_validator_ids.append(vid)
+    if scope_validator_ids:
+        scope_schema["validators"] = scope_validator_ids
     return scope_schema, scope_plan
 
 
@@ -740,15 +789,18 @@ def _build_union_value_enum(
 ) -> tuple[dict[str, Any], TypePlan]:
     schema_variants: list[dict[str, Any]] = []
     variant_plans: list[EnumVariantPlan] = []
+    pending_variant_validators: list[tuple[dict[str, Any], tuple[Callable[[Any], Any], ...]]] = []
     for vcls in variant_classes:
         explicit = getattr(vcls, "__clic_variant_name__", None)
         vname = explicit if explicit else to_kebab_case(vcls.__name__)
         vdoc = clean_class_doc(vcls)
+        vdep = getattr(vcls, "__clic_variant_deprecated__", False)
+        vvals = tuple(getattr(vcls, "__clic_variant_validators__", ()))
         vfields = fields(vcls)
         is_newtype_marked = bool(getattr(vcls, "__clic_variant_newtype__", False))
 
         if len(vfields) == 0:
-            schema_variants.append({"name": vname, "doc": vdoc, "payload": None})
+            v_entry: dict[str, Any] = {"name": vname, "doc": vdoc, "payload": None}
             variant_plans.append(EnumVariantPlan(name=vname, cls=vcls, kind="unit"))
         elif len(vfields) == 1 and (is_newtype_marked or vfields[0].name == "value"):
             f0 = vfields[0]
@@ -763,7 +815,7 @@ def _build_union_value_enum(
                 default_pool=default_pool,
                 leaf_parser=opt_meta.parse,
             )
-            schema_variants.append({"name": vname, "doc": vdoc, "payload": p_schema})
+            v_entry = {"name": vname, "doc": vdoc, "payload": p_schema}
             variant_plans.append(
                 EnumVariantPlan(
                     name=vname,
@@ -786,13 +838,10 @@ def _build_union_value_enum(
                 raise TypeError(
                     f"value enum variant `{vcls.__name__}` cannot declare a subcommand"
                 )
-            schema_variants.append(
-                {
-                    "name": vname,
-                    "doc": vdoc,
-                    "payload": {"kind": "struct", "fields": s_schema["fields"]},
-                }
-            )
+            payload_obj: dict[str, Any] = {"kind": "struct", "fields": s_schema["fields"]}
+            if s_schema.get("validators"):
+                payload_obj["validators"] = s_schema["validators"]
+            v_entry = {"name": vname, "doc": vdoc, "payload": payload_obj}
             variant_plans.append(
                 EnumVariantPlan(
                     name=vname,
@@ -801,14 +850,28 @@ def _build_union_value_enum(
                     struct_plan=s_plan,
                 )
             )
+        if vdep is not False:
+            v_entry["deprecated"] = vdep
+        if vvals:
+            pending_variant_validators.append((v_entry, vvals))
+        schema_variants.append(v_entry)
+
+    enum_plan = TypePlan(
+        kind="union_enum",
+        py_type=Union[tuple(variant_classes)],
+        union_variants=tuple(variant_plans),
+    )
+    for v_entry, fns in pending_variant_validators:
+        v_ids: list[str] = []
+        for fn in fns:
+            vid = f"v{len(validators)}"
+            validators[vid] = (enum_plan, fn)
+            v_ids.append(vid)
+        v_entry["validators"] = v_ids
 
     return (
         {"kind": "enum", "variants": schema_variants},
-        TypePlan(
-            kind="union_enum",
-            py_type=Union[tuple(variant_classes)],
-            union_variants=tuple(variant_plans),
-        ),
+        enum_plan,
     )
 
 
@@ -1040,6 +1103,8 @@ def _build_type(
             struct_obj["no_env"] = True
         if sub_schema.get("remaps"):
             struct_obj["remaps"] = sub_schema["remaps"]
+        if sub_schema.get("validators"):
+            struct_obj["validators"] = sub_schema["validators"]
         return (
             struct_obj,
             TypePlan(kind="struct", py_type=tp, struct_plan=sub_plan),
@@ -1210,14 +1275,28 @@ def materialize_value(
         )
     if plan.kind == "struct":
         assert plan.struct_plan is not None
+        active = _infer_active_subcommands(plan.struct_plan, raw)
         return materialize_scope(
             plan.struct_plan,
             raw,
-            [],
+            active,
             custom_pool=custom_pool,
             default_pool=default_pool,
         )
     return raw
+
+
+def _infer_active_subcommands(plan: ScopePlan, values: dict[str, Any]) -> list[str]:
+    if plan.subcommand_attr is None:
+        return []
+    for variant in plan.subcommands:
+        sub_val = values.get(variant.config_key)
+        if isinstance(sub_val, dict):
+            return [
+                variant.config_key,
+                *_infer_active_subcommands(variant.scope, sub_val),
+            ]
+    return []
 
 
 def serialize_scope(
