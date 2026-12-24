@@ -2197,16 +2197,35 @@ fn readme_shell_transcripts_match_actual_output() {
     let expected_help = blocks[0]
         .strip_prefix("$ svc --help\n")
         .expect("block 0 header");
-    let expected_help = if cfg!(feature = "yaml") {
-        expected_help.replace("[toml|json]", "[toml|json|yaml]")
+    if cfg!(feature = "yaml") {
+        // With `yaml` enabled, `[toml|json]` widens to `[toml|json|yaml]` and
+        // dynamic column alignment widens `Built-in options:` padding accordingly.
+        let norm_cols = |s: &str| -> Vec<String> {
+            s.lines()
+                .map(|line| {
+                    let trimmed = line.trim_start_matches(' ');
+                    let lead = &line[..line.len() - trimmed.len()];
+                    if let Some((head, tail)) = trimmed.split_once("  ") {
+                        format!("{lead}{head}  {}", tail.trim_start_matches(' '))
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect()
+        };
+        let expected_yaml = expected_help.replace("[toml|json]", "[toml|json|yaml]");
+        assert_eq!(
+            norm_cols(help.trim_end_matches('\n')),
+            norm_cols(&expected_yaml),
+            "block 0 (--help with yaml)"
+        );
     } else {
-        expected_help.to_owned()
-    };
-    assert_eq!(
-        help.trim_end_matches('\n'),
-        expected_help,
-        "block 0 (--help)"
-    );
+        assert_eq!(
+            help.trim_end_matches('\n'),
+            expected_help,
+            "block 0 (--help)"
+        );
+    }
 
     // Block 1: `$ svc --print-default-config`
     let Outcome::Exit {
@@ -3616,4 +3635,673 @@ fn colored_outcome_styles_help_errors_and_warnings_without_corrupting_machine_ou
         let t_str = String::from_utf8(t_out).unwrap();
         assert!(!t_str.contains("\x1b["), "{t_str}");
     }
+}
+
+#[test]
+fn help_compact_vs_detailed_headings_wrapping_hidden_subcommands_and_help_verb() {
+    #[derive(Debug, PartialEq, Clic)]
+    struct TlsCfg {
+        /// Path to TLS certificate
+        ///
+        /// Must be PEM-encoded X.509 certificate chain.
+        #[clic(value_name = "CERT_FILE", value_hint = "path")]
+        cert: Option<String>,
+        /// Enable TLS
+        enabled: bool,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Sub {
+        /// Start the service
+        ///
+        /// Binds the configured TCP socket and serves requests until SIGTERM.
+        #[clic(
+            alias = "s",
+            before_help = "Serve before banner.",
+            after_help = "Serve examples:\n  helpapp serve -p 9090"
+        )]
+        Serve {
+            /// Listening port
+            ///
+            /// Defaults to 8080 when omitted.
+            #[clic(short = 'p', default = 8080, value_name = "PORT")]
+            port: u16,
+            /// Runtime input file
+            #[clic(positional, cli_only, value_name = "INPUT_FILE", value_hint = "path")]
+            input: String,
+        },
+        /// Internal hidden diagnostic subcommand
+        #[clic(hidden)]
+        InternalDiag {
+            #[clic(default = 1)]
+            level: u8,
+        },
+    }
+
+    /// Top summary line.
+    ///
+    /// Extended multi-line command overview explaining configuration precedence.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(
+        name = "helpapp",
+        version = "2.0.0",
+        before_help = "Root before help.",
+        after_help = "Examples:\n  helpapp serve input.txt"
+    )]
+    struct HelpApp {
+        /// Bind host
+        ///
+        /// Accepts IPv4, IPv6, or DNS hostname.
+        #[clic(
+            default = "127.0.0.1",
+            help_heading = "Network Options",
+            value_name = "HOST",
+            value_hint = "hostname"
+        )]
+        host: String,
+        /// TLS settings
+        #[clic(help_heading = "TLS Options")]
+        tls: TlsCfg,
+        /// Output directory
+        #[clic(value_hint = "dir")]
+        out_dir: Option<String>,
+        /// Runner command
+        #[clic(value_hint = "command")]
+        runner: Option<String>,
+        #[clic(subcommand)]
+        cmd: Sub,
+    }
+
+    // 1. Compact `-h` keeps only first doc lines; detailed `--help` preserves multi-line paragraphs.
+    let Outcome::Exit {
+        stdout: compact,
+        code: c1,
+        ..
+    } = HelpApp::parse_from(["-h"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert_eq!(c1, exit::OK);
+    assert!(compact.contains("Root before help."), "{compact}");
+    assert!(compact.contains("Top summary line."), "{compact}");
+    assert!(
+        !compact.contains("Extended multi-line command overview"),
+        "{compact}"
+    );
+    assert!(
+        !compact.contains("Accepts IPv4, IPv6, or DNS hostname."),
+        "{compact}"
+    );
+    assert!(!compact.contains("Must be PEM-encoded X.509"), "{compact}");
+    assert!(
+        !compact.contains("Binds the configured TCP socket"),
+        "{compact}"
+    );
+    assert!(compact.contains("Network Options:"), "{compact}");
+    assert!(compact.contains("TLS Options:"), "{compact}");
+    assert!(compact.contains("--host <HOST>"), "{compact}");
+    assert!(compact.contains("--tls.cert <CERT_FILE>"), "{compact}");
+    assert!(
+        compact.contains("Examples:\n  helpapp serve input.txt"),
+        "{compact}"
+    );
+    // Hidden subcommand is omitted from `Commands:` while `help` verb is shown.
+    assert!(!compact.contains("internal-diag"), "{compact}");
+    assert!(compact.contains("  help "), "{compact}");
+
+    let Outcome::Exit {
+        stdout: detailed,
+        code: c2,
+        ..
+    } = HelpApp::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert_eq!(c2, exit::OK);
+    assert!(
+        detailed.contains("Extended multi-line command overview"),
+        "{detailed}"
+    );
+    assert!(
+        detailed.contains("Accepts IPv4, IPv6, or DNS hostname."),
+        "{detailed}"
+    );
+    assert!(detailed.contains("Must be PEM-encoded X.509"), "{detailed}");
+    assert!(
+        detailed.contains("Binds the configured TCP socket"),
+        "{detailed}"
+    );
+
+    // Custom headings receive ANSI bold cyan styling in `write_outcome_colored`.
+    let mut col_out = Vec::new();
+    let mut col_err = Vec::new();
+    assert_eq!(
+        clic::write_outcome_colored(
+            HelpApp::parse_from(["--help"], Vec::<(&str, &str)>::new()),
+            &mut col_out,
+            &mut col_err,
+            true,
+            false,
+        ),
+        Err(0)
+    );
+    let col_str = String::from_utf8(col_out).unwrap();
+    assert!(
+        col_str.contains("\x1b[1;36mNetwork Options:\x1b[0m"),
+        "{col_str}"
+    );
+    assert!(
+        col_str.contains("\x1b[1;36mTLS Options:\x1b[0m"),
+        "{col_str}"
+    );
+
+    // 2. `help [subcommand]` verb resolves root, subcommand, alias, hidden subcommand, and typo error.
+    let Outcome::Exit {
+        stdout: help_verb, ..
+    } = HelpApp::parse_from(["help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert_eq!(help_verb, detailed);
+
+    let Outcome::Exit {
+        stdout: sub_help, ..
+    } = HelpApp::parse_from(["help", "s"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(sub_help.contains("Serve before banner."), "{sub_help}");
+    assert!(
+        sub_help.contains("Usage: helpapp serve [OPTIONS] <INPUT_FILE>"),
+        "{sub_help}"
+    );
+    assert!(sub_help.contains("-p, --port <PORT>"), "{sub_help}");
+    assert!(
+        sub_help.contains("Defaults to 8080 when omitted."),
+        "{sub_help}"
+    );
+    assert!(sub_help.contains("Serve examples:"), "{sub_help}");
+
+    // Hidden subcommand still runs on CLI and is omitted from typo suggestions.
+    let Outcome::Run(hidden_run) = HelpApp::parse_from(
+        ["internal-diag", "--level", "3"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(hidden_run.value.cmd, Sub::InternalDiag { level: 3 });
+
+    let typo_err = HelpApp::parse_from(["internal-dia"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert!(
+        !typo_err.to_string().contains("internal-diag"),
+        "{typo_err}"
+    );
+
+    let bad_help_arg =
+        HelpApp::parse_from(["help", "sevre"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(bad_help_arg.kind(), ErrorKind::Usage);
+    assert!(
+        bad_help_arg.to_string().contains("did you mean `serve`"),
+        "{bad_help_arg}"
+    );
+
+    // 3. Terminal-width wrapping honors `COLUMNS` and `ParseOptions::with_help_width`.
+    let Outcome::Exit {
+        stdout: wrapped, ..
+    } = HelpApp::parse_from(["--help"], [("COLUMNS", "60")]).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(
+        wrapped.lines().count() > detailed.lines().count(),
+        "expected wrapping at 60 columns:\n{wrapped}"
+    );
+    assert!(wrapped.contains("Accepts IPv4"), "{wrapped}");
+
+    let Outcome::Exit {
+        stdout: wrapped_opt,
+        ..
+    } = HelpApp::parse_with(
+        ["--help"],
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_help_width(60),
+    )
+    .unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert_eq!(wrapped, wrapped_opt);
+
+    // 4. Programmatic offline Rust renderers match CLI meta-action outputs.
+    assert_eq!(clic::render_help::<HelpApp>(), detailed);
+    assert_eq!(clic::render_help_for::<HelpApp>(&["serve"]), sub_help);
+    assert_eq!(clic::render_version::<HelpApp>(), "helpapp 2.0.0\n");
+
+    // 5. Configurable `meta(help_subcommand = false)` allows a user `help` subcommand.
+    #[derive(Debug, PartialEq, Clic)]
+    enum CustomSubs {
+        Help,
+        Run,
+    }
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "customhelp", meta(help_subcommand = false))]
+    struct CustomHelpApp {
+        #[clic(subcommand)]
+        cmd: CustomSubs,
+    }
+    let Outcome::Run(parsed_custom) =
+        CustomHelpApp::parse_from(["help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run for user-owned `help` subcommand");
+    };
+    assert_eq!(parsed_custom.value.cmd, CustomSubs::Help);
+}
+
+#[test]
+fn print_config_tolerates_omitted_cli_only_positional_diff_mode_scoped_default_and_json_schema() {
+    #[derive(Debug, PartialEq, Clic)]
+    enum Mode {
+        Fast,
+        Safe,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Action {
+        /// Run inline command
+        Exec(String),
+        /// Idle state
+        Idle,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Cmd {
+        /// Run worker
+        Serve {
+            /// Listening port
+            #[clic(short = 'p', default = 8080, gt = 0, lt = 65535)]
+            port: u16,
+            /// Required runtime-only positional
+            #[clic(positional, cli_only)]
+            target: String,
+        },
+        /// Hidden admin command
+        #[clic(hidden)]
+        SecretAdmin {
+            #[clic(default = true)]
+            force: bool,
+        },
+    }
+
+    /// Introspection demo.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "intro", version = "1.0.0")]
+    struct IntroApp {
+        /// Hostname
+        #[clic(default = "localhost", min_len = 2, max_len = 64)]
+        host: String,
+        /// Unique tags
+        #[clic(default, unique, min_len = 0, max_len = 5)]
+        tags: Vec<String>,
+        /// Execution mode
+        #[clic(default = Mode::Fast)]
+        mode: Mode,
+        /// Action enum
+        action: Option<Action>,
+        /// Coordinate pair
+        #[clic(default = (1u16, "a".to_owned()))]
+        pair: (u16, String),
+        /// Extra labels
+        #[clic(default, min_len = 0, max_len = 10)]
+        labels: BTreeMap<String, String>,
+        /// Secret API key
+        #[clic(default = Secret::new("TOP_SECRET_DEF".to_owned()))]
+        api_key: Secret<String>,
+        /// Deprecated legacy knob
+        #[clic(deprecated = "use --host")]
+        old_host: Option<String>,
+        #[clic(subcommand)]
+        cmd: Cmd,
+    }
+
+    // 1. `--print-config` succeeds even when required `cli_only` positional `target` is omitted.
+    let Outcome::Exit {
+        stdout: eff_toml,
+        code,
+        ..
+    } = IntroApp::parse_from(
+        ["--print-config", "serve", "--port", "9090"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert_eq!(code, exit::OK);
+    assert!(
+        eff_toml.contains("host = \"localhost\"  # default"),
+        "{eff_toml}"
+    );
+    assert!(
+        eff_toml.contains("port = 9090  # from cli --port 9090"),
+        "{eff_toml}"
+    );
+    assert!(eff_toml.contains("api_key = \"<redacted>\""), "{eff_toml}");
+    assert!(!eff_toml.contains("TOP_SECRET_DEF"), "{eff_toml}");
+    assert!(!eff_toml.contains("target"), "{eff_toml}");
+
+    // Still rejects invalid config values during `--print-config` even when `target` is omitted.
+    let bad_pc = IntroApp::parse_from(
+        ["--print-config", "serve", "--port", "0"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(bad_pc.kind(), ErrorKind::Validation);
+
+    // 2. `--print-config-diff` omits defaults and keeps only non-default overrides.
+    let Outcome::Exit {
+        stdout: diff_none, ..
+    } = IntroApp::parse_from(["--print-config-diff", "serve"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(
+        diff_none.contains("all values match defaults"),
+        "{diff_none}"
+    );
+    assert!(!diff_none.contains("host ="), "{diff_none}");
+    assert!(!diff_none.contains("port ="), "{diff_none}");
+
+    let Outcome::Exit {
+        stdout: diff_some, ..
+    } = IntroApp::parse_from(
+        ["--print-config-diff", "serve", "--port", "9090"],
+        [("INTRO_API_KEY", "LIVE_SECRET")],
+    )
+    .unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(
+        diff_some.contains("port = 9090  # from cli --port 9090"),
+        "{diff_some}"
+    );
+    assert!(
+        diff_some.contains("api_key = \"<redacted>\"  # from env INTRO_API_KEY"),
+        "{diff_some}"
+    );
+    assert!(!diff_some.contains("LIVE_SECRET"), "{diff_some}");
+    assert!(!diff_some.contains("host ="), "{diff_some}");
+
+    let Outcome::Exit {
+        stdout: diff_json, ..
+    } = IntroApp::parse_from(
+        ["--print-config-diff=json", "serve", "--port", "9090"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(diff_json.contains("\"port\": 9090"), "{diff_json}");
+    assert!(!diff_json.contains("\"host\""), "{diff_json}");
+
+    // 3. Subcommand-scoped `--print-default-config` emits only the selected subcommand section,
+    //    and hides `#[clic(hidden)]` subcommands in root templates.
+    let root_def = clic::render_default_config::<IntroApp>(None).unwrap();
+    assert!(root_def.contains("[serve]"), "{root_def}");
+    assert!(!root_def.contains("[secret_admin]"), "{root_def}");
+    assert!(!root_def.contains("TOP_SECRET_DEF"), "{root_def}");
+
+    let Outcome::Exit {
+        stdout: sub_def, ..
+    } = IntroApp::parse_from(
+        ["serve", "--print-default-config"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(
+        sub_def.contains("# Default configuration template for intro serve"),
+        "{sub_def}"
+    );
+    assert!(sub_def.contains("[serve]"), "{sub_def}");
+    assert!(sub_def.contains("port = 8080"), "{sub_def}");
+    assert!(!sub_def.contains("host = \"localhost\""), "{sub_def}");
+    assert!(!sub_def.contains("target"), "{sub_def}");
+
+    let Outcome::Exit {
+        stdout: sub_def_json,
+        ..
+    } = IntroApp::parse_from(
+        ["serve", "--print-default-config=json"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(sub_def_json.contains("\"serve\""), "{sub_def_json}");
+    assert!(sub_def_json.contains("\"port\": 8080"), "{sub_def_json}");
+    assert!(!sub_def_json.contains("\"host\""), "{sub_def_json}");
+
+    #[cfg(feature = "toml")]
+    {
+        // Scoped template loads directly back into the command.
+        let Outcome::Run(rt) = IntroApp::parse_with(
+            ["serve", "file.txt"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_config_str("toml", &sub_def),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            rt.value.cmd,
+            Cmd::Serve {
+                port: 8080,
+                target: "file.txt".into()
+            }
+        );
+    }
+
+    // 4. `--print-schema` emits valid JSON Schema Draft 2020-12 and matches `clic::render_schema`.
+    let Outcome::Exit {
+        stdout: schema_str, ..
+    } = IntroApp::parse_from(["--print-schema"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert_eq!(schema_str, clic::render_schema::<IntroApp>());
+    assert!(
+        schema_str.contains("https://json-schema.org/draft/2020-12/schema"),
+        "{schema_str}"
+    );
+    assert!(schema_str.contains("\"writeOnly\": true"), "{schema_str}");
+    assert!(!schema_str.contains("TOP_SECRET_DEF"), "{schema_str}");
+    assert!(!schema_str.contains("\"secret_admin\""), "{schema_str}");
+    assert!(!schema_str.contains("\"target\""), "{schema_str}");
+    assert!(schema_str.contains("\"uniqueItems\": true"), "{schema_str}");
+    assert!(
+        schema_str.contains("\"exclusiveMinimum\": 0"),
+        "{schema_str}"
+    );
+    assert!(
+        schema_str.contains("\"exclusiveMaximum\": 65535"),
+        "{schema_str}"
+    );
+    assert!(schema_str.contains("\"minLength\": 2"), "{schema_str}");
+    assert!(schema_str.contains("\"maxLength\": 64"), "{schema_str}");
+    assert!(schema_str.contains("\"prefixItems\""), "{schema_str}");
+    assert!(schema_str.contains("\"oneOf\""), "{schema_str}");
+    assert!(schema_str.contains("\"deprecated\": true"), "{schema_str}");
+    assert!(
+        schema_str.contains("\"additionalProperties\": false"),
+        "{schema_str}"
+    );
+
+    #[cfg(feature = "json")]
+    {
+        use clic::format::ConfigFormat;
+        let origin = clic::tree::Origin::file(
+            "schema.json",
+            std::path::PathBuf::from("."),
+            schema_str.clone(),
+        );
+        let parsed_schema = clic::format::json::JsonFormat
+            .parse(&origin, &schema_str)
+            .expect("JSON Schema output must be valid RFC 8259 JSON");
+        assert!(parsed_schema.contains_key("$schema"));
+        assert!(parsed_schema.contains_key("properties"));
+    }
+
+    // Subcommand-scoped `--print-schema`.
+    let Outcome::Exit {
+        stdout: sub_schema, ..
+    } = IntroApp::parse_from(["serve", "--print-schema"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(
+        sub_schema.contains("\"title\": \"intro serve\""),
+        "{sub_schema}"
+    );
+    assert!(sub_schema.contains("\"serve\""), "{sub_schema}");
+    assert!(!sub_schema.contains("\"host\""), "{sub_schema}");
+}
+
+#[cfg(feature = "completions")]
+#[test]
+fn completions_fix_stray_bash_lines_nested_dotted_flags_positionals_hints_and_bare_zsh() {
+    #[derive(Debug, PartialEq, Clic)]
+    enum LogFmt {
+        Text,
+        Json,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct TlsOpts {
+        #[clic(value_hint = "path")]
+        cert: Option<String>,
+        enabled: bool,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum CompCmd {
+        /// Run command
+        Run {
+            #[clic(value_hint = "dir")]
+            work_dir: Option<String>,
+            #[clic(value_hint = "command")]
+            shell_cmd: Option<String>,
+            #[clic(value_hint = "hostname")]
+            peer: Option<String>,
+            #[clic(positional)]
+            input: Option<clic::Path>,
+        },
+        #[clic(hidden)]
+        SecretCmd,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "compapp", version = "1.0.0")]
+    struct CompApp {
+        #[clic(default = LogFmt::Text)]
+        fmt: LogFmt,
+        tls: TlsOpts,
+        #[clic(subcommand)]
+        cmd: CompCmd,
+    }
+
+    let bash = clic::render_completions::<CompApp>("bash").unwrap();
+    let zsh = clic::render_completions::<CompApp>("zsh").unwrap();
+    let fish = clic::render_completions::<CompApp>("fish").unwrap();
+
+    // 1. No stray Bash `COMPREPLY` lines in Zsh or Fish!
+    assert!(!zsh.contains("COMPREPLY"), "{zsh}");
+    assert!(!fish.contains("COMPREPLY"), "{fish}");
+
+    // 2. Nested struct dotted flags & negation present in all 3 shells.
+    for (shell_name, script) in [("bash", &bash), ("zsh", &zsh), ("fish", &fish)] {
+        assert!(
+            script.contains("--tls.cert") || script.contains("-l tls.cert"),
+            "{shell_name}:\n{script}"
+        );
+        assert!(
+            script.contains("--tls.enabled") || script.contains("-l tls.enabled"),
+            "{shell_name}:\n{script}"
+        );
+        assert!(
+            script.contains("--no-tls.enabled") || script.contains("-l no-tls.enabled"),
+            "{shell_name}:\n{script}"
+        );
+        // Hidden subcommand omitted; `help` verb and new built-ins present.
+        assert!(!script.contains("secret-cmd"), "{shell_name}:\n{script}");
+        assert!(script.contains("print-schema"), "{shell_name}:\n{script}");
+        assert!(
+            script.contains("print-config-diff"),
+            "{shell_name}:\n{script}"
+        );
+        assert!(script.contains("help"), "{shell_name}:\n{script}");
+    }
+
+    // 3. Bash `--flag=value`, `value_hint` actions, and positional file completion.
+    assert!(bash.contains("if [[ \"$cur\" == --*=* ]]; then"), "{bash}");
+    assert!(
+        bash.contains("compgen -P \"$opt=\" -W \"text json\""),
+        "{bash}"
+    );
+    assert!(bash.contains("compgen -d"), "{bash}");
+    assert!(bash.contains("compgen -c"), "{bash}");
+    assert!(bash.contains("compgen -A hostname"), "{bash}");
+    assert!(bash.contains("compgen -f -- \"$cur\""), "{bash}");
+
+    // 4. Zsh `value_hint` actions and positional `_files`.
+    assert!(zsh.contains("_files -/"), "{zsh}");
+    assert!(zsh.contains("_command_names -e"), "{zsh}");
+    assert!(zsh.contains("_hosts"), "{zsh}");
+    assert!(zsh.contains("'1:input:_files'"), "{zsh}");
+
+    // 5. Fish `value_hint` actions and positional `-F`.
+    assert!(fish.contains("__fish_complete_directories"), "{fish}");
+    assert!(fish.contains("__fish_complete_command"), "{fish}");
+    assert!(fish.contains("__fish_print_hostnames"), "{fish}");
+    assert!(
+        fish.contains("complete -c compapp -n '__fish_seen_subcommand_from run' -F"),
+        "{fish}"
+    );
+
+    // 6. Zsh bare mode emits `bare_opts` with `key=` entries.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "barecomp", overrides = "bare")]
+    struct BareComp {
+        #[clic(default = 8080)]
+        port: u16,
+        tls: TlsOpts,
+    }
+    let bare_zsh = clic::render_completions::<BareComp>("zsh").unwrap();
+    assert!(bare_zsh.contains("bare_opts=("), "{bare_zsh}");
+    assert!(bare_zsh.contains("'port=:"), "{bare_zsh}");
+    assert!(bare_zsh.contains("'tls.cert=:"), "{bare_zsh}");
+    assert!(!bare_zsh.contains("COMPREPLY"), "{bare_zsh}");
+
+    // 7. Generated Bash script passes `bash -n` syntax check.
+    let status = std::process::Command::new("bash")
+        .arg("-n")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(bash.as_bytes())?;
+            }
+            child.wait()
+        })
+        .expect("bash syntax check failed to run");
+    assert!(
+        status.success(),
+        "generated bash completion has syntax error:\n{bash}"
+    );
 }

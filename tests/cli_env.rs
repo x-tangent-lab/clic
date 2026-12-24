@@ -308,6 +308,8 @@ const SPEC: CommandSpec = CommandSpec {
     name: "mytool",
     version: Some("1.0.0"),
     about: "Test CLI",
+    before_help: "",
+    after_help: "",
     env_prefix: EnvPrefix::Auto,
     strict_env: false,
     discover: Discover::NONE,
@@ -333,6 +335,9 @@ const SPEC: CommandSpec = CommandSpec {
             hidden_aliases: &[],
             config_key: "serve",
             about: "Start server",
+            before_help: "",
+            after_help: "",
+            hidden: false,
             deprecated: None,
             is_default: false,
             is_external: false,
@@ -350,6 +355,9 @@ const SPEC: CommandSpec = CommandSpec {
             hidden_aliases: &[],
             config_key: "check",
             about: "Check config",
+            before_help: "",
+            after_help: "",
+            hidden: false,
             deprecated: None,
             is_default: false,
             is_external: false,
@@ -487,7 +495,8 @@ fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
     assert_eq!(
         help.meta,
         Some(MetaAction::Help {
-            subcommand_path: vec!["serve".into()]
+            subcommand_path: vec!["serve".into()],
+            detailed: true,
         })
     );
 
@@ -507,7 +516,8 @@ fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
     assert_eq!(
         spaced.meta,
         Some(MetaAction::PrintConfig {
-            format: Some("json".into())
+            format: Some("json".into()),
+            diff: false,
         })
     );
     assert_eq!(spaced.subcommands, ["serve"]);
@@ -532,7 +542,8 @@ fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
     assert_eq!(
         res.meta,
         Some(MetaAction::PrintConfig {
-            format: Some("json".into())
+            format: Some("json".into()),
+            diff: false,
         })
     );
 
@@ -942,7 +953,8 @@ fn cli_and_env_schema_guided_literals_negative_positionals_and_builtins() {
     assert_eq!(
         hv.meta,
         Some(MetaAction::Help {
-            subcommand_path: Vec::new()
+            subcommand_path: Vec::new(),
+            detailed: false,
         })
     );
 
@@ -1226,6 +1238,8 @@ fn cli_usage_errors_never_echo_inline_values() {
         name: "seccli",
         version: Some("1.0.0"),
         about: "",
+        before_help: "",
+        after_help: "",
         env_prefix: EnvPrefix::Auto,
         strict_env: false,
         discover: Discover::NONE,
@@ -1310,6 +1324,8 @@ fn cli_preserves_non_utf8_inline_values_and_paths() {
         name: "rawbytes",
         version: None,
         about: "",
+        before_help: "",
+        after_help: "",
         env_prefix: EnvPrefix::Auto,
         strict_env: false,
         discover: Discover::NONE,

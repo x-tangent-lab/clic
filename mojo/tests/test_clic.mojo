@@ -2126,6 +2126,137 @@ def test_mojo_constraints_len_gt_lt_unique_and_dotted_defaulted_relations() rais
     assert_true("unique" in r_help.stdout)
 
 
+struct Pr41Serve(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
+    var port: clic.Opt[
+        UInt16, short="p", value_name="PORT", default=UInt16(8080)
+    ]
+    var target: clic.Opt[
+        String,
+        positional=True,
+        cli_only=True,
+        value_name="FILE",
+        value_hint="path",
+    ]
+
+    def __init__(out self):
+        self.port = clic.Opt[
+            UInt16, short="p", value_name="PORT", default=UInt16(8080)
+        ]()
+        self.target = clic.Opt[
+            String,
+            positional=True,
+            cli_only=True,
+            value_name="FILE",
+            value_hint="path",
+        ]()
+
+    @staticmethod
+    def clic_subcommand() -> clic.SubcommandInfo:
+        return clic.SubcommandInfo(
+            name="serve",
+            about="Start server.\n\nRuns until stopped.",
+            before_help="Mojo serve before.",
+            after_help="Mojo serve after.",
+        )
+
+
+struct Pr41Hidden(clic.ClicSubcommand, Copyable, Defaultable, Deinitable):
+    var ok: Bool
+
+    def __init__(out self):
+        self.ok = False
+
+    @staticmethod
+    def clic_subcommand() -> clic.SubcommandInfo:
+        return clic.SubcommandInfo(name="internal", hidden=True)
+
+
+struct Pr41App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
+    var host: clic.Opt[
+        String,
+        doc="Bind host\n\nSecond host line.",
+        help_heading="Network",
+        value_name="HOST",
+        value_hint="hostname",
+        default="localhost",
+    ]
+    var cmd: clic.Subcommand[Pr41Serve, Pr41Hidden]
+
+    def __init__(out self):
+        self.host = clic.Opt[
+            String,
+            doc="Bind host\n\nSecond host line.",
+            help_heading="Network",
+            value_name="HOST",
+            value_hint="hostname",
+            default="localhost",
+        ]()
+        self.cmd = clic.Subcommand[Pr41Serve, Pr41Hidden]()
+
+    @staticmethod
+    def clic_command() -> clic.Command:
+        return clic.Command(
+            name="mojopr41",
+            version="1.0.0",
+            about="Root line.\n\nDetailed root paragraph.",
+            before_help="Mojo before.",
+            after_help="Mojo after.",
+        )
+
+
+def test_mojo_help_formatting_diff_config_scoped_default_and_schema() raises:
+    var short_args: List[String] = ["-h"]
+    var h_short = clic.parse_from[Pr41App](short_args)
+    assert_true(h_short.is_exit())
+    assert_true("Mojo before." in h_short.stdout)
+    assert_true("Network:" in h_short.stdout)
+    assert_true("--host <HOST>" in h_short.stdout)
+    assert_false("Detailed root paragraph." in h_short.stdout)
+    assert_false("internal" in h_short.stdout)
+
+    var verb_args: List[String] = ["help", "serve"]
+    var h_verb = clic.parse_from[Pr41App](verb_args)
+    assert_true(h_verb.is_exit())
+    assert_true("Mojo serve before." in h_verb.stdout)
+    assert_true("Runs until stopped." in h_verb.stdout)
+    assert_true("<FILE>" in h_verb.stdout)
+    assert_true("Mojo serve after." in h_verb.stdout)
+
+    var pc_args: List[String] = ["--print-config", "serve", "--port", "9090"]
+    var pc = clic.parse_from[Pr41App](pc_args)
+    assert_true(pc.is_exit())
+    assert_true("port = 9090" in pc.stdout)
+
+    var diff_args: List[String] = [
+        "--print-config-diff=json",
+        "serve",
+        "--port",
+        "9090",
+    ]
+    var diff = clic.parse_from[Pr41App](diff_args)
+    assert_true(diff.is_exit())
+    assert_true("9090" in diff.stdout)
+    assert_false("localhost" in diff.stdout)
+
+    var sub_def_args: List[String] = ["serve", "--print-default-config"]
+    var sub_def = clic.parse_from[Pr41App](sub_def_args)
+    assert_true(sub_def.is_exit())
+    assert_true("[serve]" in sub_def.stdout)
+    assert_false("localhost" in sub_def.stdout)
+
+    var sch_args: List[String] = ["--print-schema"]
+    var sch = clic.parse_from[Pr41App](sch_args)
+    assert_true(sch.is_exit())
+    assert_true("https://json-schema.org/draft/2020-12/schema" in sch.stdout)
+    assert_false("internal" in sch.stdout)
+
+    var zsh_args: List[String] = ["--completions", "zsh"]
+    var zsh = clic.parse_from[Pr41App](zsh_args)
+    assert_true(zsh.is_exit())
+    assert_false("COMPREPLY" in zsh.stdout)
+    assert_true("_hosts" in zsh.stdout)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -2146,4 +2277,5 @@ def main() raises:
     test_mojo_subcommand_aliases_default_external_and_cli_grammar_extensions()
     test_mojo_config_layers_stdin_discovery_and_env_fallbacks()
     test_mojo_constraints_len_gt_lt_unique_and_dotted_defaulted_relations()
-    print("all 19 full-parity mojo clic test suites passed")
+    test_mojo_help_formatting_diff_config_scoped_default_and_schema()
+    print("all 20 full-parity mojo clic test suites passed")
