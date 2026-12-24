@@ -513,7 +513,7 @@ pub enum Node {
 }
 
 impl Node {
-    /// Convenience constructor for a plain typed string with no syntax error.
+    /// Constructs a [`Node::Typed`] holding `value` with no parse error.
     pub fn typed(value: impl Into<String>) -> Self {
         Self::Typed {
             value: value.into(),

@@ -27,7 +27,7 @@ pub struct CompiledCommand {
 
 /// Owns all heap-allocated slices and strings referenced by a compiled
 /// [`CommandSpec`] and [`ScopePlan`] via raw pointers so moving the arena never
-/// invalidates shared references, and dropping frees every allocation cleanly.
+/// invalidates shared references and dropping frees every allocation.
 pub(crate) struct SchemaArena {
     drops: Vec<ArenaChunk>,
 }

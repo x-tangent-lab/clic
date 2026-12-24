@@ -281,8 +281,8 @@ impl Error {
     /// errors.
     ///
     /// Process entrypoints ([`crate::Clic::parse`], [`crate::Clic::parse_details`])
-    /// print this text to `stderr` after the error message, while [`fmt::Display`]
-    /// stays concise and unchanged.
+    /// print this text to `stderr` after the error message; [`fmt::Display`]
+    /// prints only the error message.
     pub fn help(&self) -> Option<&str> {
         self.help.as_deref()
     }

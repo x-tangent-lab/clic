@@ -589,7 +589,7 @@ def parse_from[
     system_config_dir: String = "",
     var mock_prompts: List[String],
 ) -> Outcome[S]:
-    """Convenience overload accepting a plain `List[String]` for `mock_prompts`."""
+    """Overload of `parse_from` accepting a `List[String]` for `mock_prompts`."""
     var wrapped = List[Optional[String]]()
     for i in range(len(mock_prompts)):
         wrapped.append(Optional[String](mock_prompts[i]))

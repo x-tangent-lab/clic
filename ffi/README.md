@@ -4,7 +4,7 @@ C-ABI bridge exposing `clic`'s unified CLI, environment variable, multi-format c
 
 ## Scope
 
-- Exports a panic-safe C ABI ([`include/clic_ffi.h`](include/clic_ffi.h)) checked at load time via `clic_abi_version()` (currently `3`).
+- Exports a panic-safe C ABI ([`include/clic_ffi.h`](include/clic_ffi.h)) checked at load time via `clic_abi_version()`.
 - Compiles and validates JSON command schemas once into reusable opaque `ClicSchema` handles (`clic_compile_schema` / `clic_free_schema`) or runs one-shot requests (`clic_run` / `clic_validate`).
 - Supports synchronous host callbacks via versioned `ClicHooks` (`struct_size == sizeof(ClicHooks)`) for custom config formats, custom prompters, live custom field validators, and custom leaf parsers.
 - All strings returned by `clic_*` entrypoints are heap-allocated NUL-terminated UTF-8 JSON and must be freed with `clic_free`.
@@ -92,7 +92,7 @@ C-ABI bridge exposing `clic`'s unified CLI, environment variable, multi-format c
 
 - **Non-finite floats:** RFC 8259 JSON has no `NaN`/`Infinity` literals; finite floats travel as JSON numbers while non-finite floats travel as `"NaN"`, `"Infinity"`, or `"-Infinity"` in both directions.
 - **Payload value enums:** Unit variants travel as `"variant-name"`; payload variants travel as `{ "variant": "name", "value": ... }`. Payload variants may also declare `"constraints": [...]` validated on both parse and `clic_validate*`.
-- **Literal vs resolved paths:** `{ "kind": "path" }` resolves relative to the config file or working directory (matching `clic::Path`); `{ "kind": "path", "resolve": false }` preserves the literal path string (matching `std::path::PathBuf`) while keeping `<path>` help placeholders and file completions.
+- **Literal vs resolved paths:** `{ "kind": "path" }` resolves relative to the config file or working directory; `{ "kind": "path", "resolve": false }` preserves the literal path string while keeping `<path>` help placeholders and file completions.
 - **`Written` fields:** Travel as `{ "text": "...", "folder": "/dir" | null }` (and accept plain strings on input).
 
 ### Synchronous Host Callback Protocol (`ClicHooks`)
@@ -114,7 +114,7 @@ Every callback receives NUL-terminated UTF-8 JSON and writes its UTF-8 JSON resp
   - Invoked for leaf types declared as `{ "kind": "custom", "name": "duration", "parser": "p0" }`.
   - `{ "id": "p0", "value": "30s" }` -> `{ "ok": <json> }` or `{ "err": "..." }` (fails closed if `parse_cb` is null; error text and raw value are redacted when inside a secret).
 
-### Deprecations, Hidden Remaps & CLI Grammar Extensions
+### Schema Capabilities & Field/Command Modifiers
 
 - Any field, subcommand, enum variant, or remap may set `"deprecated": true` or `"deprecated": "use --new-flag instead"` to annotate `--help` / `--print-default-config` and emit structured `"warnings"` entries with `"kind": "deprecated"` and exact source provenance when used.
 - Any remap may set `"hidden": true` to omit it from `--help`, shell completions, and typo suggestions while continuing to accept it on the CLI.

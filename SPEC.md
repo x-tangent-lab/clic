@@ -2,7 +2,7 @@
 
 Architectural invariants, scope boundaries, and cross-cutting contracts for `clic`.
 
-Detailed references live in their single canonical homes rather than being restated here:
+Detailed references:
 
 - User overview, feature flags, and runnable examples: [`README.md`](README.md)
 - `#[derive(Clic)]` naming and attribute reference: [`src/lib.rs`](src/lib.rs)
@@ -13,7 +13,7 @@ Detailed references live in their single canonical homes rather than being resta
 
 1. **One schema:** A single root `#[derive(Clic)]` struct (or FFI JSON schema compiled into the same `CommandSpec`) drives CLI parsing, config file keys, environment variable bindings, interactive prompts, defaults, validation, `--help`, config templates, and shell completions.
 2. **Format-agnostic tree, merge first, materialize once:** Every layer writes into one origin-tracked tree (`Table`, `List`, `Scalar`, `Typed`) carrying provenance (`file:line`, `env VAR`, `cli arg`, `prompt`, or `default`). Type conversion, defaults, declarative constraints, cross-field relations, and custom validators run once on the merged tree and collect all independent errors together.
-3. **Zero external bloat:** `clic` owns its CLI parser, env mapper, RFC 8259 JSON parser, line-oriented Unix terminal prompter, schema/remap collision engine, zero-dependency `clic-derive` proc-macro, and zero-dependency `clic-ffi` C-ABI bridge. Its only default third-party dependency is `toml`.
+3. **Minimal dependencies:** `clic` owns its CLI parser, env mapper, RFC 8259 JSON parser, line-oriented Unix terminal prompter, schema/remap collision engine, zero-dependency `clic-derive` proc-macro, and zero-dependency `clic-ffi` C-ABI bridge. Its only default third-party dependency is `toml`.
 
 ## 2. Out of Scope
 
@@ -54,7 +54,7 @@ Detailed references live in their single canonical homes rather than being resta
 
 ### Rendering & round-trip contract
 
-- `--print-config [toml|json]` omits config-restricted fields (`cli_only`, `env_only`, `no_config`, and fields in `no_config` scopes without `config` opt-in), resolves `-v`/`-q` verbosity flags into the effective `verbosity` level with CLI provenance, evaluates schema default expressions via `Value::to_node`, sanitizes all TOML-forbidden control characters in comments, formats extreme finite floats cleanly, and fails explicitly with `ErrorKind::Operation` on non-finite floats in JSON output.
+- `--print-config [toml|json]` omits config-restricted fields (`cli_only`, `env_only`, `no_config`, and fields in `no_config` scopes without `config` opt-in), resolves `-v`/`-q` verbosity flags into the effective `verbosity` level with CLI provenance, evaluates schema default expressions via `Value::to_node`, sanitizes all TOML-forbidden control characters in comments, formats extreme finite floats without scientific-notation loss, and fails explicitly with `ErrorKind::Operation` on non-finite floats in JSON output.
 
 ### Workspace & language bindings contract
 

@@ -14,7 +14,7 @@ The package imports as `import clic` and bundles `libclic_ffi` inside platform w
 
 - **One schema (`@clic.command`):** root options, nested dataclasses, `dict[str, T]` named collections, `set[T]` / `frozenset[T]`, fixed-length and variadic `tuple[T, ...]`, string `Literal[...]`, PEP 695 `type` aliases, built-in stdlib leaf types (`UUID`, `Decimal`, `ipaddress.*`, `datetime.*` including duration strings for `timedelta`), unit and payload value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, custom validators, and docstrings live in one dataclass.
 - **Typed & packaged:** ships PEP 561 `py.typed`, `@dataclass_transform` metadata, optional `ClicCommand` typed base mixin, `ErrorKind` / `WarningKind` `StrEnum`s, standalone `sdist` builds, and editable installs (`pip install -e`).
-- **Full Rust parity:** shares `clic`'s exact layering engine, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), compile-checked CLI argument remapping (`Remap`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
+- **Shared core engine:** uses `libclic_ffi` for layering, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), collision-checked CLI argument remapping (`Remap`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
 
 For the layer precedence order and discovered config file locations, see [`src/run.rs`](../src/run.rs).
 
@@ -92,8 +92,8 @@ import clic
 
 
 @dataclass
-class Local:
-    """Unit variant (0 fields)."""
+class Local:  # unit variant (0 fields)
+    pass
 
 
 @clic.variant(newtype=True)  # single-value newtype variant
@@ -144,7 +144,7 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 ### Core types, packs, and hooks
 - **Wrappers & paths:** `Secret[T]` (`.expose()`, redacted `str`/`repr`/`--print-config`), `clic.Path` (resolved relative to the config file or cwd where written) vs `pathlib.Path` (literal path string preserved without config-dir joining), `Written` (`.text`, `.folder`, `.resolve()`).
 - **Option packs:** `Verbosity` + ordered `LogLevel` (`QUIET`..`TRACE`), `Color` (`.use_color(is_terminal, env)`), `Format` (`TEXT`, `JSON`).
-- **Config & hooks:** `Discover`, `Remap(source, target, short=None, exclusive=False)`, `Meta(...)`, `ParseOptions` (including `.with_help_width(n)`), `ConfigFormat` protocol, `Prompter` protocol, `ordered(mapping, order)`.
+- **Config & hooks:** `Discover`, `Remap(source, target, short=None, exclusive=False)`, `Meta(...)`, `ParseOptions`, `ConfigFormat` protocol, `Prompter` protocol, `ordered(mapping, order)`.
 - **Errors & exit codes:** `ErrorKind` / `WarningKind` (`StrEnum`), `ClicError` (`.kind`, `.exit_code`, `.message`, `.issues`, `.help`), `Issue`, `Warning` (`.kind`, `.message`, `.origin`, `.path`, `.line`), `clic.exit` (`OK`, `ERROR`, `USAGE`, `FAILED`, `exited(code)`, `signaled(sig)`).
 
 ## Build & test

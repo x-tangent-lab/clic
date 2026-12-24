@@ -107,7 +107,7 @@ def _free_schema_handle(lib: ctypes.CDLL, handle: int) -> None:
 
 
 class CompiledSchema:
-    """Opaque compiled `clic-ffi` schema handle released automatically on GC."""
+    """Opaque compiled `clic-ffi` schema handle released on GC."""
 
     __slots__ = ("_handle", "_finalizer", "__weakref__")
 

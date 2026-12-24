@@ -417,7 +417,7 @@ pub trait Clic: Value + crate::__private::Sealed {
     /// printing or calling `process::exit`.
     ///
     /// Pair with [`write_outcome`] inside `fn main() -> std::process::ExitCode`
-    /// so Rust destructors run cleanly on `--help`, `--version`, and errors.
+    /// so Rust destructors run on `--help`, `--version`, and errors.
     fn try_parse() -> Result<Outcome<Self>, Error> {
         Self::try_parse_with(ParseOptions::default())
     }

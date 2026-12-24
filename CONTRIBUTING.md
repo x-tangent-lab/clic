@@ -1,7 +1,5 @@
 # Contributing to `clic`
 
-Scope: contribution policy and issue reporting guidelines for `clic`.
-
 ## Contribution Mode: Issues Only
 
 `clic` is **open source, not open contribution**.
