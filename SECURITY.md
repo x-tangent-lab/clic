@@ -1,7 +1,5 @@
 # Security Policy
 
-Scope: vulnerability reporting and disclosure timelines for `clic` (Rust core, derive macro, C-ABI bridge, Python bindings, and Mojo bindings).
-
 ## Supported Versions
 
 Security fixes are released on the latest `0.x` minor release (and the latest major release once `1.0.0` is tagged).

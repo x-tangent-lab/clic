@@ -6,7 +6,7 @@
 
 - [README.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/README.md): Scope, install snippets, architecture diagram, feature flags, and runnable Rust examples.
 - [SPEC.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/SPEC.md): Architectural invariants, tree/shape rules, compile-time and runtime schema validation contracts, secret redaction, and workspace layout.
-- [llms-full.txt](https://raw.githubusercontent.com/x-tangent-lab/clic/main/llms-full.txt): Single-file concatenated documentation bundle generated deterministically from the canonical Markdown files.
+- [llms-full.txt](https://raw.githubusercontent.com/x-tangent-lab/clic/main/llms-full.txt): Single-file concatenated documentation bundle.
 
 ## Language Bindings & C ABI
 

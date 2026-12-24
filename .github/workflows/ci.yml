@@ -20,9 +20,7 @@ env:
 jobs:
   check:
     name: Check
-    # Runs on a sandboxed self-hosted runner (no SSH keys or private repos)
-    # configured with Collaborators-only PRs and fork PR workflows disabled.
-    # See .github/runner.md for runner requirements and cache directories.
+    # Runs on a sandboxed self-hosted runner (see .github/runner.md).
     runs-on: self-hosted
     timeout-minutes: 25
     env:

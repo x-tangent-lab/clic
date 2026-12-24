@@ -98,13 +98,11 @@ fn json_parser_reports_lines_rejects_malformed_inputs_and_table_lists() {
     let dir = TempDir::new("json-err");
     let registry = FormatRegistry::defaults();
 
-    // Exact line reporting on syntax errors.
     let bad = dir.write("bad.json", "{\n  \"a\": 1,\n  \"b\": 01\n}\n");
     let err = registry.parse_file(&bad).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Syntax);
     assert!(err.to_string().contains("3 |   \"b\": 01"), "{err}");
 
-    // Reject non-object top level, trailing garbage, control chars, bad surrogates, and lists of tables.
     for (name, content, kind) in [
         ("array.json", "[1, 2, 3]", ErrorKind::Syntax),
         ("trailing.json", "{} true", ErrorKind::Syntax),
@@ -122,7 +120,6 @@ fn json_parser_reports_lines_rejects_malformed_inputs_and_table_lists() {
         assert_eq!(err.kind(), kind, "{name}: {err}");
     }
 
-    // Deep nesting hits recursion limit instead of overflowing the stack.
     let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
     let deep_path = dir.write("deep.json", &format!("{{\"a\": {deep}}}"));
     let err = registry.parse_file(&deep_path).unwrap_err();
@@ -165,7 +162,6 @@ fn yaml_parser_supports_anchors_null_unsets_and_line_errors() {
     let err = registry.parse_file(&list_tables).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Deserialize);
 
-    // Duplicate YAML keys (identical, mixed scalar/string types, and nested) are rejected.
     for (name, doc) in [
         ("dup_same.yaml", "port: 80\nport: 90\n"),
         ("dup_mixed_int.yaml", "\"1\": a\n1: b\n"),
@@ -227,7 +223,6 @@ fn custom_config_format_can_be_registered() {
 fn inline_value_parser_handles_toml_fallback_and_rejects_table_lists() {
     use clic::format::parse_inline_value;
     let cli = Origin::cli("--x", PathBuf::from("/work"));
-    // Valid inline table and list parse cleanly.
     assert!(matches!(
         parse_inline_value("{a = 1, b = 'two'}", &cli).unwrap(),
         Node::Table(_)
@@ -236,7 +231,6 @@ fn inline_value_parser_handles_toml_fallback_and_rejects_table_lists() {
         parse_inline_value("['a', 'b']", &cli).unwrap(),
         Node::List(_)
     ));
-    // Malformed inline TOML falls back to Typed carrying the parse error.
     match parse_inline_value("[::1]:80", &cli).unwrap() {
         Node::Typed { value, parse_error } => {
             assert_eq!(value, "[::1]:80");
@@ -244,7 +238,6 @@ fn inline_value_parser_handles_toml_fallback_and_rejects_table_lists() {
         }
         other => panic!("expected Typed fallback, got {other:?}"),
     }
-    // Inline list of tables is rejected immediately.
     let err = parse_inline_value("[{a = 1}]", &cli).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Deserialize);
 }
@@ -309,7 +302,6 @@ fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
     let found = discover_files_in(&spec, &registry, &sub, env_fn, &sys).unwrap();
     assert_eq!(found, vec![f_sys, f_user, f_anc, f_local]);
 
-    // Ambiguity: adding `myapp.toml` alongside `myapp.json` in cwd errors explicitly.
     dir.write("repo/packages/cli/myapp.toml", "layer = 'conflict'\n");
     let err = discover_files_in(&spec, &registry, &sub, env_fn, &sys).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Usage);
@@ -329,8 +321,6 @@ fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
             .is_empty()
     );
 
-    // XDG Base Directory Spec: relative `XDG_CONFIG_HOME` must be ignored in
-    // favor of `$HOME/.config`.
     let home = dir.0.join("home");
     let home_cfg = dir.write("home/.config/myapp/config.toml", "layer = 'home'\n");
     let user_only = CommandSpec {
@@ -364,7 +354,6 @@ fn json_and_yaml_unicode_escape_and_depth_edge_cases() {
     {
         use clic::format::json::JsonFormat;
 
-        // Multi-byte UTF-8 inside `\uXXXX` window must return Syntax error, never panic.
         let origin_utf8 = Origin::file(
             "utf8.json",
             PathBuf::from("/cfg"),
@@ -375,7 +364,6 @@ fn json_and_yaml_unicode_escape_and_depth_edge_cases() {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Syntax);
 
-        // Leading `+` inside `\uXXXX` must be rejected per RFC 8259.
         let origin_plus = Origin::file(
             "plus.json",
             PathBuf::from("/cfg"),
@@ -386,7 +374,6 @@ fn json_and_yaml_unicode_escape_and_depth_edge_cases() {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Syntax);
 
-        // Lone low surrogate rejected; valid surrogate pair decodes to emoji.
         let origin_lo = Origin::file(
             "lo.json",
             PathBuf::from("/cfg"),
@@ -413,7 +400,6 @@ fn json_and_yaml_unicode_escape_and_depth_edge_cases() {
             .unwrap();
         assert_eq!(tbl["face"].node, Node::Scalar(Scalar::String("😀".into())));
 
-        // JSON inline value fallback when compiled with `--no-default-features --features json`.
         #[cfg(not(feature = "toml"))]
         {
             use clic::format::parse_inline_value;
@@ -455,7 +441,6 @@ fn json_and_yaml_unicode_escape_and_depth_edge_cases() {
     {
         use clic::format::yaml::YamlFormat;
 
-        // Multi-byte UTF-8 before a YAML syntax error must not panic or misreport line numbers.
         let src = "greeting: \"héllo 🌍\"\nbad: [1, 2\n";
         let origin = Origin::file("utf8.yaml", PathBuf::from("/cfg"), src.into());
         let err = YamlFormat.parse(&origin, src).unwrap_err();
@@ -463,7 +448,6 @@ fn json_and_yaml_unicode_escape_and_depth_edge_cases() {
         let rendered = err.to_string();
         assert!(rendered.contains("utf8.yaml"), "{rendered}");
 
-        // Deeply nested YAML exceeds recursion guard cleanly instead of overflowing stack.
         let mut deep = String::new();
         for _ in 0..140 {
             deep.push_str("{a: ");
@@ -484,7 +468,6 @@ fn json_and_yaml_unicode_escape_and_depth_edge_cases() {
 fn json_parser_invariants_cover_escapes_numbers_depth_and_error_lines() {
     use clic::format::json::JsonFormat;
 
-    // 1. Escape sequences, surrogate pairs, boundary integers, scientific floats, and null.
     let src = r#"{
   "escapes": "\"\\\/\b\f\n\r\t\u00e9\uD83D\uDE80",
   "zero_neg": -0.0,
@@ -509,7 +492,6 @@ fn json_parser_invariants_cover_escapes_numbers_depth_and_error_lines() {
     assert_eq!(table["cleared"].node, Node::Scalar(Scalar::Null));
     assert!(ctx.finish().is_ok());
 
-    // 2. Malformed edge cases report `ErrorKind::Syntax` with accurate line numbers.
     let bad_cases = [
         (
             "unpaired high surrogate",
@@ -554,7 +536,6 @@ fn json_parser_invariants_cover_escapes_numbers_depth_and_error_lines() {
         );
     }
 
-    // 2b. Huge integer literals fall back to finite `f64`, while `f64` overflow still fails.
     let big_int = format!("{{\"n\": 1{}}}", "0".repeat(300));
     let big_origin = Origin::file("big.json", PathBuf::from("/cfg"), big_int.clone());
     let big_table = JsonFormat.parse(&big_origin, &big_int).unwrap();
@@ -567,7 +548,6 @@ fn json_parser_invariants_cover_escapes_numbers_depth_and_error_lines() {
     let huge_err = JsonFormat.parse(&huge_origin, &huge_int).unwrap_err();
     assert_eq!(huge_err.kind(), ErrorKind::Syntax);
 
-    // 3. Nesting depth boundary: moderate nesting succeeds, >128 fails cleanly.
     let make_nested = |depth: usize| -> String {
         let mut s = String::new();
         for _ in 0..depth {
@@ -596,7 +576,6 @@ fn config_format_serialize_roundtrips_and_enforces_format_invariants() {
 
     use clic::format::ConfigFormat;
 
-    // Read-only custom format defaults `serialize` to `None`.
     struct ReadOnlyFmt;
     impl ConfigFormat for ReadOnlyFmt {
         fn extensions(&self) -> &[&str] {
@@ -660,7 +639,6 @@ fn config_format_serialize_roundtrips_and_enforces_format_invariants() {
         );
         assert!(matches!(&reparsed["empty_map"].node, Node::Table(m) if m.is_empty()));
 
-        // TOML explicitly rejects `Scalar::Null`.
         let mut with_null = Table::new();
         with_null.insert("x".into(), entry(Node::Scalar(Scalar::Null)));
         let err = TomlFormat.serialize(&with_null).unwrap().unwrap_err();
@@ -680,7 +658,6 @@ fn config_format_serialize_roundtrips_and_enforces_format_invariants() {
         );
         assert!(matches!(&reparsed["empty_map"].node, Node::Table(m) if m.is_empty()));
 
-        // JSON explicitly rejects non-finite floats.
         let mut with_nan = Table::new();
         with_nan.insert("x".into(), entry(Node::Scalar(Scalar::Float(f64::NAN))));
         let err = JsonFormat.serialize(&with_nan).unwrap().unwrap_err();
@@ -766,9 +743,7 @@ fn discovery_xdg_dirs_multi_stem_stop_at_extensionless_and_yaml_inline() {
         let f_sys = dir.write("etc/myapp/config.toml", "layer = 'etc'\n");
         let f_xdg_lo = dir.write("xdg_lo/myapp/config.toml", "layer = 'xdg_lo'\n");
         let f_xdg_hi = dir.write("xdg_hi/myapp/config.json", "{\"layer\": \"xdg_hi\"}");
-        // Outer config above `.git` must NOT be discovered when `stop_at = [".git"]`.
         let _f_outer = dir.write("outer/.myapprc.toml", "layer = 'outer'\n");
-        // Repo-root config alongside `.git` MUST be discovered.
         let f_repo = dir.write("outer/repo/.myapprc.toml", "layer = 'repo'\n");
         let f_local = dir.write("outer/repo/crates/app/myapp.json", "{\"layer\": \"local\"}");
 
@@ -810,10 +785,8 @@ fn discovery_xdg_dirs_multi_stem_stop_at_extensionless_and_yaml_inline() {
             &sys,
         )
         .unwrap();
-        // Order: system_root -> XDG_CONFIG_DIRS (lowest to highest) -> repo root -> local.
         assert_eq!(found, vec![f_sys, f_xdg_lo, f_xdg_hi, f_repo, f_local]);
 
-        // Multi-stem ambiguity in the same directory errors explicitly.
         dir.write("outer/repo/crates/app/.myapprc.toml", "layer = 'dup'\n");
         let ambig = discover_files_in(&spec, &registry, &sub, |_| None, &sys).unwrap_err();
         assert_eq!(ambig.kind(), ErrorKind::Usage);
@@ -822,7 +795,6 @@ fn discovery_xdg_dirs_multi_stem_stop_at_extensionless_and_yaml_inline() {
             "{ambig}"
         );
 
-        // Extensionless file parses using registry default format; explicit unknown ext still fails.
         let rc_path = dir.write("outer/.myapprc", "{\"port\": 9191}\n");
         let mut json_def_reg = FormatRegistry::defaults();
         json_def_reg.set_default_format("json");
@@ -838,7 +810,6 @@ fn discovery_xdg_dirs_multi_stem_stop_at_extensionless_and_yaml_inline() {
         );
     }
 
-    // YAML-only inline parsing (`--no-default-features --features yaml`).
     #[cfg(all(feature = "yaml", not(feature = "toml"), not(feature = "json")))]
     {
         use clic::format::parse_inline_value;

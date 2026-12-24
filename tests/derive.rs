@@ -131,7 +131,6 @@ fn derive_full_pipeline_merges_discovered_explicit_env_and_cli_with_subcommands(
     let sub_dir = dir.join("overrides");
     fs::create_dir_all(&sub_dir).unwrap();
 
-    // Discovered local TOML config with shared sibling `[check]` section.
     #[cfg(feature = "toml")]
     fs::write(
         dir.join("app.toml"),
@@ -156,7 +155,6 @@ target = "ignored-while-serving.txt"
     )
     .unwrap();
 
-    // Explicit JSON override unsetting `forwards.old` via `null` and setting `mode`.
     #[cfg(feature = "json")]
     fs::write(
         sub_dir.join("prod.json"),
@@ -172,7 +170,6 @@ target = "ignored-while-serving.txt"
     )
     .unwrap();
 
-    // Version meta-action returns Exit(0) before requiring secrets or subcommands.
     let ver = AppCli::parse_with(
         ["-V"],
         Vec::<(&str, &str)>::new(),
@@ -185,7 +182,6 @@ target = "ignored-while-serving.txt"
     assert_eq!(stdout, "app 2.1.0\n");
     assert_eq!(code, 0);
 
-    // Full merge across local TOML + explicit JSON + env + CLI.
     #[cfg(all(feature = "toml", feature = "json"))]
     {
         let outcome = AppCli::parse_with(
@@ -207,9 +203,7 @@ target = "ignored-while-serving.txt"
             [
                 ("API_KEY", "super-secret"),
                 ("APP_SERVE__FORWARDS__API__TO", "127.0.0.1:9001"),
-                // Sibling subcommand var ignored without warning.
                 ("APP_CHECK__TARGET", "other.txt"),
-                // Typo env var emits a non-fatal warning with suggestion.
                 ("APP_SERVE__PROT", "9999"),
             ],
             ParseOptions::new().with_cwd(&dir),
@@ -239,10 +233,8 @@ target = "ignored-while-serving.txt"
         assert_eq!(serve.port, 7000);
         assert!(!serve.strict);
         assert_eq!(serve.allow, ["https://a.example", "https://b.example"]);
-        // Relative path from `overrides/prod.json` resolved against `overrides/`.
         assert_eq!(serve.store.as_os_str(), sub_dir.join("json-store"));
         assert_eq!(serve.mode, Mode::Tuned { threads: 8 });
-        // `old` was removed by JSON `null`; `web` updated by CLI; `api` added by env.
         assert!(!serve.forwards.contains_key("old"));
         assert_eq!(
             serve.forwards["web"],
@@ -259,7 +251,6 @@ target = "ignored-while-serving.txt"
             }
         );
 
-        // `--no-config` skips discovered `app.toml` so `timeout` falls back to default 30.
         let no_cfg = AppCli::parse_with(
             ["--no-config", "status"],
             [("API_KEY", "s")],
@@ -273,7 +264,6 @@ target = "ignored-while-serving.txt"
         assert_eq!(parsed.value.common.timeout, 30);
         assert_eq!(parsed.value.cmd, Command::Status);
 
-        // Nested subcommand `db migrate --dry-run`.
         let nested = AppCli::parse_with(
             [
                 "--no-config",
@@ -298,7 +288,6 @@ target = "ignored-while-serving.txt"
             })
         );
 
-        // Struct subcommand with single + variadic positionals.
         let check = AppCli::parse_with(
             ["--no-config", "check", "main.rs", "a.rs", "b.rs"],
             [("API_KEY", "s")],
@@ -316,7 +305,6 @@ target = "ignored-while-serving.txt"
             }
         );
 
-        // Typo section in config file errors with suggestion (not silently ignored).
         fs::write(dir.join("typo.toml"), "[serv]\nport = 80\n").unwrap();
         let typo_err = AppCli::parse_with(
             ["--no-config", "-c", "typo.toml", "status"],
@@ -331,7 +319,6 @@ target = "ignored-while-serving.txt"
         );
     }
 
-    // Secret refused via CLI by default.
     let secret_err = AppCli::parse_with(
         ["--no-config", "--token", "leaked", "status"],
         Vec::<(&str, &str)>::new(),
@@ -378,7 +365,6 @@ struct ValidatedCli {
 
 #[test]
 fn derive_constraints_validation_source_rules_and_multi_error_collection() {
-    // Valid run with optional subcommand omitted and `allow_cli` secret permitted.
     let ok = ValidatedCli::parse_from(
         [
             "--workers",
@@ -400,12 +386,7 @@ fn derive_constraints_validation_source_rules_and_multi_error_collection() {
     assert!(parsed.value.once);
     assert_eq!(parsed.value.sub, None);
 
-    // Multiple independent errors collected in one pass:
-    // - workers out of range AND not even
     // - label empty (`non_empty`)
-    // - cli_secret missing
-    // - once supplied via env (violates `cli_only`)
-    // - alpha conflicts_with beta
     let err = ValidatedCli::parse_from(
         [
             "--workers",
@@ -435,7 +416,6 @@ fn derive_constraints_validation_source_rules_and_multi_error_collection() {
         "{text}"
     );
 
-    // `strict_env` turns unknown prefixed env var into a hard error.
     let strict = ValidatedCli::parse_from(
         ["--workers", "4", "--label", "ok", "--cli-secret", "tok"],
         [("STRICTAPP_WORKRS", "4")],
@@ -452,7 +432,6 @@ fn derive_constraints_validation_source_rules_and_multi_error_collection() {
 
 #[derive(Debug, PartialEq, Clic)]
 struct NestedSession {
-    /// Nested field named `interactive` does NOT collide with root `--interactive`.
     interactive: bool,
 }
 
@@ -465,7 +444,6 @@ struct OuterWithNestedInteractive {
 #[derive(Debug, PartialEq, Clic)]
 #[clic(name = "prefixed", meta(prefix))]
 struct PrefixedInteractiveCli {
-    /// User's own `--interactive` flag enabled via `meta(prefix)` (`--clic-interactive`).
     interactive: bool,
 }
 
@@ -493,7 +471,6 @@ struct OptOutInteractiveCli {
 
 #[test]
 fn derive_meta_prefix_and_collision_resolutions() {
-    // 1. Nested struct field named `interactive` works under default root.
     let nested = OuterWithNestedInteractive::parse_from(
         ["--session.interactive=true"],
         Vec::<(&str, &str)>::new(),
@@ -504,7 +481,6 @@ fn derive_meta_prefix_and_collision_resolutions() {
     };
     assert!(parsed.value.session.interactive);
 
-    // 2. Default `#[clic(meta(prefix))]` frees `--interactive` and moves built-in flags under `--clic-*`.
     #[cfg(feature = "interactive")]
     let prefixed_args = ["--interactive", "--clic-no-interactive"];
     #[cfg(not(feature = "interactive"))]
@@ -516,7 +492,6 @@ fn derive_meta_prefix_and_collision_resolutions() {
     };
     assert!(parsed.value.interactive);
 
-    // 3. Custom `#[clic(meta(prefix = "my"))]` moves `--unset` to `--my-unset`.
     let custom = CustomPrefixCli::parse_from(
         [
             "--interactive",
@@ -534,7 +509,6 @@ fn derive_meta_prefix_and_collision_resolutions() {
     assert!(parsed.value.interactive);
     assert_eq!(parsed.value.label, "a");
 
-    // 4. `config_only` field named `interactive` works without `meta(prefix)`.
     #[cfg(feature = "toml")]
     {
         let dir = temp_dir("cfgonly");
@@ -555,7 +529,6 @@ fn derive_meta_prefix_and_collision_resolutions() {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // 5. `#[clic(meta(interactive = false))]` opts out of built-in and lets user claim `--interactive`.
     let optout =
         OptOutInteractiveCli::parse_from(["--interactive"], Vec::<(&str, &str)>::new()).unwrap();
     let Outcome::Run(parsed) = optout else {
@@ -572,14 +545,12 @@ struct EnumApp {
 
 #[test]
 fn derive_value_enums_cover_unit_newtype_struct_and_suggestions() {
-    // Unit variant from string.
     let fast = EnumApp::parse_from(["--mode", "fast"], Vec::<(&str, &str)>::new()).unwrap();
     let Outcome::Run(p) = fast else {
         panic!("expected Run");
     };
     assert_eq!(p.value.mode, Mode::Fast);
 
-    // Newtype primitive variant from inline TOML table.
     #[cfg(feature = "toml")]
     {
         let custom =
@@ -602,14 +573,11 @@ fn derive_value_enums_cover_unit_newtype_struct_and_suggestions() {
         assert_eq!(bad_unit.kind(), ErrorKind::Deserialize);
     }
 
-    // Unknown variant suggests nearest match.
     let bad = EnumApp::parse_from(["--mode", "fsat"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(bad.kind(), ErrorKind::Deserialize);
     assert!(bad.to_string().contains("did you mean `fast`"), "{bad}");
 }
 
-/// Nested struct with `#[clic(about = "...")]` and a field named `help` must
-/// not trigger false root built-in collision errors.
 #[derive(Debug, PartialEq, Clic)]
 #[clic(about = "Defaulted server settings")]
 struct AllDefaultedNet {
@@ -650,31 +618,21 @@ enum RootCmd {
     env_prefix = "EDGE_"
 )]
 struct EdgeCli {
-    /// Freed `-h` short flag via `meta(short_help = false)`.
     #[clic(short = 'h', default = "localhost")]
     host: String,
-    /// Freed `--unset` flag via `meta(unset = false)`.
     unset: bool,
-    /// Freed `EDGE_CONFIG` env var via `meta(config = false)`.
     #[clic(default = "none")]
     config: String,
-    /// `#[clic(count)]` implicitly defaults to 0 without explicit `default = 0`.
     #[clic(short = 'v', count)]
     verbose: u8,
-    /// Bitshift expression in `default` followed by another attribute.
     #[clic(default = 1 << 20, short = 'b')]
     buf_size: u64,
-    /// Raw Rust keyword identifier.
     #[clic(default = "plain")]
     r#type: String,
-    /// Omitted all-defaulted nested struct materializes its `#[clic(default = ...)]` fields.
     net: AllDefaultedNet,
-    /// `config_only` + `no_env` combination enforced recursively into nested maps.
     #[clic(config_only, no_env, default)]
     internal_map: BTreeMap<String, String>,
-    /// `Option<Vec<String>>` supports repeatable flags.
     tags: Option<Vec<String>>,
-    /// Flattened positional appears BEFORE own positional in declaration order.
     #[clic(flatten)]
     first_pos: FirstPos,
     #[clic(positional)]
@@ -685,9 +643,6 @@ struct EdgeCli {
 
 #[test]
 fn derive_edge_cases_cover_count_no_short_help_all_defaulted_nested_and_source_rules() {
-    // 1. Freed `-h`, `--unset`, `EDGE_CONFIG`, implicit count=0, `1 << 20`,
-    //    all-defaulted nested struct, raw ident, `Option<Vec<T>>`, flattened positional order,
-    //    and positional-before-subcommand + nested subcommand dotted override!
     let Outcome::Run(parsed) = EdgeCli::parse_from(
         [
             "-h",
@@ -734,7 +689,6 @@ fn derive_edge_cases_cover_count_no_short_help_all_defaulted_nested_and_source_r
         })
     );
 
-    // 2. `Secret<T>` rejected on CLI does NOT leak the secret value in stderr text.
     let secret_err = AppCli::parse_from(
         ["--token=TOP_SECRET_12345", "status"],
         Vec::<(&str, &str)>::new(),
@@ -743,8 +697,6 @@ fn derive_edge_cases_cover_count_no_short_help_all_defaulted_nested_and_source_r
     .to_string();
     assert!(!secret_err.contains("TOP_SECRET_12345"), "{secret_err}");
 
-    // 3. `#[clic(config_only)]` on a nested struct rejects CLI overrides of its children
-    //    even when a config file creates the parent table.
     #[cfg(feature = "toml")]
     {
         #[derive(Debug, PartialEq, Clic)]
@@ -795,7 +747,6 @@ fn derive_edge_cases_cover_count_no_short_help_all_defaulted_nested_and_source_r
     )
 )]
 struct RenamedMetaCli {
-    /// User fields claiming the original default built-in flag names.
     #[clic(default = "none")]
     help: String,
     #[clic(default = "none")]
@@ -811,7 +762,6 @@ struct RenamedMetaCli {
 
 #[test]
 fn derive_meta_renames_prefix_precedence_and_help_completions() {
-    // 1. Original names bind to user fields while renamed built-ins (`--clear`, `--my-no-config`, `--no-ask`) work.
     let Outcome::Run(parsed) = RenamedMetaCli::parse_from(
         [
             "--help",
@@ -842,7 +792,6 @@ fn derive_meta_renames_prefix_precedence_and_help_completions() {
     assert!(parsed.value.interactive);
     assert_eq!(parsed.value.label, "default-label");
 
-    // 2. Renamed `--ver`, `--usage`, `--dump`, `--init`, and `--gen` work and render new names.
     let Outcome::Exit { stdout: ver, .. } =
         RenamedMetaCli::parse_from(["--ver"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -920,8 +869,6 @@ fn derive_meta_renames_prefix_precedence_and_help_completions() {
         }
     }
 
-    // 3. `print_config = false` disables both print-config and print-default-config,
-    //    while explicit `print_default_config = "init"` keeps `--init`.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "pc", meta(print_config = false, print_default_config = "init"))]
     struct PrintSplit {
@@ -960,25 +907,19 @@ enum BareCmd {
 #[derive(Debug, PartialEq, Clic)]
 #[clic(name = "bareapp", version = "1.0.0", overrides = "bare")]
 struct BareApp {
-    /// Listening port
     #[clic(short = 'p', default = 8080)]
     port: u16,
-    /// User fields that would otherwise collide with built-in flags
     unset: Option<String>,
     help: bool,
     #[clic(no_env)]
     config: Option<String>,
     interactive: bool,
-    /// Repeatable tags
     #[clic(default)]
     tags: Vec<String>,
-    /// Named routes
     #[clic(default)]
     routes: BTreeMap<String, BareRoute>,
-    /// Secret allowed via CLI (must still redact in provenance)
     #[clic(allow_cli)]
     secret_key: Option<Secret<String>>,
-    /// Positional target
     #[clic(positional)]
     target: Option<String>,
     #[clic(subcommand)]
@@ -998,7 +939,6 @@ struct BothApp {
 
 #[test]
 fn derive_overrides_bare_and_both_syntaxes() {
-    // 1. Bare mode: user fields `unset`/`help`/`config`/`interactive` coexist with `--unset`/`--help`/`--config`.
     let Outcome::Run(parsed) = BareApp::parse_from(
         [
             "port=9000",
@@ -1044,7 +984,6 @@ fn derive_overrides_bare_and_both_syntaxes() {
     );
     assert_eq!(parsed.value.cmd, Some(BareCmd::Run { workers: 6 }));
 
-    // 2. Bare mode: `--` allows passing literal `key=value` as a positional; `--print-config` redacts secret.
     let Outcome::Run(after_dd) =
         BareApp::parse_from(["--", "port=literal-pos"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -1070,7 +1009,6 @@ fn derive_overrides_bare_and_both_syntaxes() {
     assert!(printed.contains("secret_key = \"<redacted>\""), "{printed}");
     assert!(!printed.contains("TOP_SECRET_BARE"), "{printed}");
 
-    // 3. Bare mode rejects `--port` (with helpful hint), `-p`, and unknown bare `prot=80` (with suggestion).
     let flag_err = BareApp::parse_from(["--port", "80"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(flag_err.kind(), ErrorKind::Usage);
     assert!(flag_err.to_string().contains("port=<value>"), "{flag_err}");
@@ -1083,7 +1021,6 @@ fn derive_overrides_bare_and_both_syntaxes() {
         "{typo_err}"
     );
 
-    // 4. Bare mode `--help` and completions render `key=<type>` / `key=` instead of `--user-flag`.
     let Outcome::Exit { stdout: help, .. } =
         BareApp::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -1119,8 +1056,6 @@ fn derive_overrides_bare_and_both_syntaxes() {
         assert!(!fish.contains("-l port"), "{fish}");
     }
 
-    // 5. `overrides = "both"` accepts both POSIX flags and bare `key=value`,
-    //    falling through unknown `foo=bar` to open positional slots.
     let Outcome::Run(both) = BothApp::parse_from(
         [
             "--port",
@@ -1138,7 +1073,6 @@ fn derive_overrides_bare_and_both_syntaxes() {
     assert!(both.value.routes["web"].tls);
     assert_eq!(both.value.extra, ["foo=bar", "baz=qux"]);
 
-    // In `both` mode with no positional slot, unknown `prot=80` suggests `port`.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "bothnopos", overrides = "both")]
     struct BothNoPos {
@@ -1216,7 +1150,6 @@ struct DirectCli {
 
 #[test]
 fn direct_rust_instantiation_validate_checks_constraints_validators_relations_and_nesting() {
-    // 1. Valid directly instantiated struct passes cleanly.
     let valid = DirectCli {
         pin: Secret::new(4242),
         alpha: Some("a".into()),
@@ -1252,9 +1185,6 @@ fn direct_rust_instantiation_validate_checks_constraints_validators_relations_an
     };
     assert!(valid.validate().is_ok());
 
-    // 2. Invalid directly instantiated struct collects ALL violations across root,
-    //    secrets (redacted!), cross-field relations (including flattened fields),
-    //    value enum variants, Vec, Tuple, BTreeMap, and Subcommand scopes.
     let invalid = DirectCli {
         pin: Secret::new(42), // fails min = 100, must NOT leak "42"
         alpha: Some("a".into()),
@@ -1317,7 +1247,6 @@ fn direct_rust_instantiation_validate_checks_constraints_validators_relations_an
         );
     }
 
-    // 3. Flattened `requires` check and newtype subcommand + value-enum validation.
     let req_fail = DirectCli {
         pin: Secret::new(100),
         alpha: None,
@@ -1358,14 +1287,9 @@ fn direct_rust_instantiation_validate_checks_constraints_validators_relations_an
     }
 }
 
-// ---------------------------------------------------------------------------
-// Source disabling (global/scope/nested/field, opt-ins, combinations)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, PartialEq, Clic)]
 #[clic(name = "nocfg", no_config)]
 struct NoConfigFreeFlagCli {
-    /// User field reusing `-c` / `--config` freed by `no_config`.
     #[clic(short = 'c', default = "ok")]
     config: String,
     #[clic(default = 8080)]
@@ -1420,8 +1344,6 @@ struct PartialCliNested {
 #[derive(Debug, PartialEq, Clic)]
 #[clic(no_cli, no_config, no_env)]
 struct LockedNested {
-    /// Named `help` to prove container source attrs on nested structs do not
-    /// trigger root built-in collision checks.
     #[clic(default = "nested-help")]
     help: String,
     #[clic(cli, default = "reopened")]
@@ -1456,8 +1378,6 @@ fn derive_source_controls_global_scope_opt_ins_and_combinations() {
     #[cfg(feature = "toml")]
     let dir = temp_dir("source_controls");
 
-    // 1. Global `no_config` with no opt-ins frees `-c`/`--config` for user fields
-    //    and omits `--config` and `--print-default-config` from `--help`.
     let Outcome::Run(parsed) = NoConfigFreeFlagCli::parse_from(
         ["-c", "custom", "--port", "9000"],
         Vec::<(&str, &str)>::new(),
@@ -1475,8 +1395,6 @@ fn derive_source_controls_global_scope_opt_ins_and_combinations() {
     assert!(!help.contains("--print-default-config"), "{help}");
     assert!(help.contains("-c, --config <string>"), "{help}");
 
-    // 2. Global `no_config` with per-field `#[clic(config)]` opt-ins keeps `-c` active,
-    //    accepts opted-in root/nested/subcommand keys, and rejects non-opted-in keys.
     #[cfg(feature = "toml")]
     {
         let ok_cfg = dir.join("ok.toml");
@@ -1520,7 +1438,6 @@ fn derive_source_controls_global_scope_opt_ins_and_combinations() {
         assert!(msg.contains("run.force"), "{msg}");
     }
 
-    // `--print-default-config` emits only config-eligible fields.
     let Outcome::Exit {
         stdout: def_toml, ..
     } = OptInConfigCli::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
@@ -1534,7 +1451,6 @@ fn derive_source_controls_global_scope_opt_ins_and_combinations() {
     assert!(!def_toml.contains("blocked"), "{def_toml}");
     assert!(!def_toml.contains("force"), "{def_toml}");
 
-    // Subcommand-level `no_env` suppresses non-opted-in env while allowing `#[clic(env)]`.
     let Outcome::Run(parsed) = OptInConfigCli::parse_from(
         ["quiet-env"],
         [
@@ -1554,7 +1470,6 @@ fn derive_source_controls_global_scope_opt_ins_and_combinations() {
     );
     assert_eq!(parsed.warnings.len(), 1);
 
-    // 3. Global `no_cli` + `no_env, env_prefix = "SVC"` + packs + nested structs + combined disables.
     #[cfg(feature = "toml")]
     {
         let cfg = dir.join("nocli.toml");
@@ -1590,8 +1505,6 @@ fn derive_source_controls_global_scope_opt_ins_and_combinations() {
         assert_eq!(parsed.value.locked_nested.reopened, "reopen-cli");
         assert_eq!(parsed.value.locked_nested.help, "nested-help");
 
-        // Combined `no_cli, no_config` rejects config file, and `no_cli, no_config, no_env, no_prompt`
-        // rejects config file too.
         let bad_combo = dir.join("combo.toml");
         fs::write(
             &bad_combo,
@@ -1610,7 +1523,6 @@ fn derive_source_controls_global_scope_opt_ins_and_combinations() {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // Non-opted-in pack `-v`, non-opted-in root field, and non-opted-in nested field are rejected on CLI.
     for bad_args in [
         vec!["-v"],
         vec!["--hidden-cli", "x"],
@@ -1673,8 +1585,6 @@ fn container_no_config_passes_through_structs_maps_and_enums_while_field_no_conf
 
     let dir = temp_dir("soft-no-config");
 
-    // 1. Container `no_config` passes through nested struct, BTreeMap, nested BTreeMap,
-    //    and struct-payload enum to accept opted-in leaves, merging cleanly with CLI.
     let ok_cfg = dir.join("ok.toml");
     fs::write(
         &ok_cfg,
@@ -1721,8 +1631,6 @@ host = "prod.internal"
     );
     assert_eq!(parsed.value.locked_routes["admin"].target, "127.0.0.1:9000");
 
-    // 2. `--print-config` (TOML + JSON) emits ONLY opted-in leaves, omits non-opted-in
-    //    siblings and hard-locked `locked_routes`, and reloads cleanly via `-c`.
     for (fmt, ext) in [("toml", "toml"), ("json", "json")] {
         let Outcome::Exit { stdout, .. } = SoftNoConfigApp::parse_from(
             [
@@ -1790,8 +1698,6 @@ host = "prod.internal"
         assert!(reloaded.value.locked_routes.is_empty());
     }
 
-    // 3. Every non-opted-in sibling, every non-opted-in enum variant, and the hard
-    //    field-level `no_config` map (even when merged with CLI!) are rejected.
     let bad_configs = [
         ("non-opted db.host", "[db]\nhost = \"nope\"\n", &[][..]),
         (
@@ -1841,11 +1747,6 @@ host = "prod.internal"
 
     let _ = fs::remove_dir_all(&dir);
 }
-
-// ---------------------------------------------------------------------------
-// CLI argument remapping (concrete, prefix, dynamic, reordered, existing
-// namespace, exclusive, inline-table enforcement, help & completions)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, PartialEq, Clic)]
 struct ForwardRule {
@@ -1937,9 +1838,6 @@ fn derive_remaps_concrete_dynamic_reordered_exclusive_and_render() {
     #[cfg(feature = "toml")]
     let dir = temp_dir("remaps");
 
-    // 1. Concrete leaf + short (`-t`), prefix (`--web.listen`), dynamic under static
-    //    prefix (`--f.api.listen`, quoted key `--f."a.b".to`), existing namespace
-    //    merge (`--other.to.admin`, `--other.host`), and boolean negation (`--no-tls`).
     let Outcome::Run(parsed) = RemapCli::parse_from(
         [
             "-t",
@@ -1973,7 +1871,6 @@ fn derive_remaps_concrete_dynamic_reordered_exclusive_and_render() {
     assert_eq!(parsed.value.other.host, "edge.local");
     assert!(!parsed.value.nested.tls);
 
-    // 1b. Root-level capture reordering (`forwards.{1}.{2}` => `{2}.{1}`).
     let Outcome::Run(reordered) = ReorderedRemapCli::parse_from(
         [
             "--listen.metrics",
@@ -1989,8 +1886,6 @@ fn derive_remaps_concrete_dynamic_reordered_exclusive_and_render() {
     assert_eq!(reordered.value.forwards["metrics"].listen, "127.0.0.1:9100");
     assert_eq!(reordered.value.forwards["metrics"].to, "10.0.0.4:9100");
 
-    // 2. Exclusive canonical paths are rejected on CLI with a hint to the remap,
-    //    including inline tables writing through an exclusively remapped key.
     let err = RemapCli::parse_from(
         ["--forwards.web.to", "1.2.3.4:80"],
         Vec::<(&str, &str)>::new(),
@@ -2014,8 +1909,6 @@ fn derive_remaps_concrete_dynamic_reordered_exclusive_and_render() {
     assert_eq!(err_tls.kind(), ErrorKind::Usage);
     assert!(err_tls.to_string().contains("--tls"), "{err_tls}");
 
-    // 3. Config files and env vars still use canonical paths, and `--unset` accepts
-    //    both remapped aliases and canonical paths.
     #[cfg(feature = "toml")]
     {
         let cfg = dir.join("proxy.toml");
@@ -2043,7 +1936,6 @@ fn derive_remaps_concrete_dynamic_reordered_exclusive_and_render() {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // 4. Container `no_cli` + remap exposes targeted subcommand leaf and subcommand-level remap.
     let Outcome::Run(parsed) = SubRemapRoot::parse_from(
         ["-p", "9090", "serve", "--to.web", "127.0.0.1:3000"],
         Vec::<(&str, &str)>::new(),
@@ -2055,7 +1947,6 @@ fn derive_remaps_concrete_dynamic_reordered_exclusive_and_render() {
     assert_eq!(port, 9090);
     assert_eq!(forwards["web"].to, "127.0.0.1:3000");
 
-    // 5. Bare overrides mode (`overrides = "bare"`) supports remaps and enforces exclusive.
     let Outcome::Run(parsed) = BareRemapCli::parse_from(
         ["other.to.web=10.0.0.5:80", "other.host=bare.local"],
         Vec::<(&str, &str)>::new(),
@@ -2070,7 +1961,6 @@ fn derive_remaps_concrete_dynamic_reordered_exclusive_and_render() {
     assert_eq!(err_bare.kind(), ErrorKind::Usage);
     assert!(err_bare.to_string().contains("other.to.web"), "{err_bare}");
 
-    // 6. `--help` and `--completions` advertise remaps and hide exclusively remapped canonicals.
     let Outcome::Exit { stdout: help, .. } =
         RemapCli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -2579,7 +2469,6 @@ fn main() {}
     let cargo = env!("CARGO");
     let target_dir = dir.join("target");
 
-    // Pre-build dependencies once so each fixture check only compiles its bin.
     let prebuild = Command::new(cargo)
         .env("CARGO_TERM_COLOR", "never")
         .args([
@@ -2708,8 +2597,6 @@ fn derive_cli_config_env_correctness_regressions() {
         cmd: Option<SubCmd>,
     }
 
-    // 1. Bare dotted booleans, dotted negation (both spellings), dotted remaps,
-    //    dotted countables, and `no_negate` coexistence.
     let Outcome::Run(parsed) = App::parse_from(
         [
             "--proxy",
@@ -2751,7 +2638,6 @@ fn derive_cli_config_env_correctness_regressions() {
         })
     );
 
-    // Dotted boolean remap works bare (`--net.tls`) and negated (`--no-net.tls`, `--net.no-tls`).
     let Outcome::Run(remapped_on) =
         App::parse_from(["--net.tls"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -2772,8 +2658,6 @@ fn derive_cli_config_env_correctness_regressions() {
         assert!(!remapped_off.value.tls.enabled, "{neg}");
     }
 
-    // `no_negate` refuses negation on both top-level and dotted bool fields, and omits
-    // `--no-<flag>` from `--help` (and dotted bool remap omits `<bool>`).
     for bad_neg in ["--no-no-cache", "--no-tls.no-verify", "--tls.no-no-verify"] {
         let err = App::parse_from([bad_neg], Vec::<(&str, &str)>::new()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Usage, "{bad_neg}: {err}");
@@ -2797,8 +2681,6 @@ fn derive_cli_config_env_correctness_regressions() {
         assert!(!comp.contains("--no-no-cache"), "{shell}:\n{comp}");
     }
 
-    // 2. Inactive subcommand CLI overrides (direct and via root remap) fail with Usage
-    //    and never leak secret inline values, while active subcommand & config sections work.
     let inactive_direct =
         App::parse_from(["--serve.port=9000", "status"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(inactive_direct.kind(), ErrorKind::Usage);
@@ -2827,7 +2709,6 @@ fn derive_cli_config_env_correctness_regressions() {
         "{inactive_secret}"
     );
 
-    // Active subcommand accepts `--serve.port=9000` before `serve`.
     let Outcome::Run(active_pre) =
         App::parse_from(["--serve.port=9000", "serve"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -2843,7 +2724,6 @@ fn derive_cli_config_env_correctness_regressions() {
         })
     );
 
-    // 3. `Box<Sub>` forwards `no_cli`, `no_config`, `no_env`, and `remap(...)`.
     let Outcome::Run(boxed_ok) =
         App::parse_from(["boxed", "--sp=9191"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -2859,7 +2739,6 @@ fn derive_cli_config_env_correctness_regressions() {
     let boxed_no_cli =
         App::parse_from(["boxed", "--internal=bad"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(boxed_no_cli.kind(), ErrorKind::Usage);
-    // `no_env` on `BoxedSub` means `CORRECT_BOXED__INTERNAL` is ignored/unknown rather than bound.
     let Outcome::Run(boxed_env) =
         App::parse_from(["boxed"], [("CORRECT_BOXED__INTERNAL", "env-val")]).unwrap()
     else {
@@ -2873,8 +2752,6 @@ fn derive_cli_config_env_correctness_regressions() {
         })))
     );
 
-    // 4. Non-bool `"false"` strings stay active for `conflicts_with` / `requires`,
-    //    while bool `false` remains inactive.
     let str_conflict = App::parse_from(
         ["--tag", "false", "--other", "x"],
         Vec::<(&str, &str)>::new(),
@@ -2900,9 +2777,6 @@ fn derive_cli_config_env_correctness_regressions() {
     assert!(!bool_inactive.value.flag);
     assert_eq!(bool_inactive.value.other.as_deref(), Some("x"));
 
-    // 5. CLI inline table merges onto config/prior CLI tables, config `[serve]` stays ignored
-    //    when `status` is active, `meta(config = "cfg-file")` uses `<PREFIX>_CFG_FILE`, and
-    //    `Verbosity` CLI `-v` overrides config `quiet = true`.
     #[cfg(all(feature = "toml", feature = "json"))]
     {
         let dir = temp_dir("pr12");
@@ -2929,7 +2803,6 @@ fn derive_cli_config_env_correctness_regressions() {
         assert!(!merged.value.routes["web"].tls);
         assert_eq!(merged.value.cmd, Some(SubCmd::Status));
 
-        // Prior CLI dotted override + subsequent CLI inline table merge instead of clobbering.
         let Outcome::Run(cli_merged) = App::parse_from(
             [
                 "--routes.web.target=10.0.0.2:80",
@@ -2943,7 +2816,6 @@ fn derive_cli_config_env_correctness_regressions() {
         assert_eq!(cli_merged.value.routes["web"].target, "10.0.0.2:80");
         assert!(cli_merged.value.routes["web"].tls);
 
-        // `BoxedSub` `no_config` rejects config-file entries for `[boxed]`.
         let bad_box_cfg = dir.join("boxed.toml");
         fs::write(&bad_box_cfg, "[boxed]\ninternal = \"from-file\"\n").unwrap();
         let boxed_cfg_err = App::parse_from(
@@ -2953,7 +2825,6 @@ fn derive_cli_config_env_correctness_regressions() {
         .unwrap_err();
         assert_eq!(boxed_cfg_err.kind(), ErrorKind::Operation);
 
-        // `meta(config = "cfg-file")` moves config env to `<PREFIX>_CFG_FILE`, freeing `<PREFIX>_CONFIG`.
         #[derive(Debug, PartialEq, Clic)]
         #[clic(name = "mycfg", meta(config = "cfg-file"))]
         struct RenamedCfgEnv {
@@ -2980,7 +2851,6 @@ fn derive_cli_config_env_correctness_regressions() {
         assert_eq!(ren.value.config.as_deref(), Some("user-env-val"));
         assert_eq!(ren.value.verbosity.level(), LogLevel::Info);
 
-        // Printing and reloading that config round-trips cleanly.
         let Outcome::Exit {
             stdout: printed, ..
         } = RenamedCfgEnv::parse_from(
@@ -3119,7 +2989,6 @@ fn derive_custom_leaf_parsers_and_std_types() {
         action: Option<Action>,
     }
 
-    // 1. CLI + env parsing across all custom-parsed containers, bracketed literal, unit-enum MapKey, and `Arc<Scope>`.
     let Outcome::Run(parsed) = App::parse_from(
         [
             "--timeout=2m",
@@ -3181,7 +3050,6 @@ fn derive_custom_leaf_parsers_and_std_types() {
     );
     assert!(v.validate().is_ok());
 
-    // 2. `--help` displays kebab-case type label (`<duration>`) for custom leaf parsers.
     let Outcome::Exit { stdout: help, .. } =
         App::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -3189,7 +3057,6 @@ fn derive_custom_leaf_parsers_and_std_types() {
     };
     assert!(help.contains("--timeout <duration>"), "{help}");
 
-    // 3. `Secret<CustomId>` parse error redacts BOTH raw input AND `FromStr::Err` message.
     let sec_err = App::parse_from(
         Vec::<&str>::new(),
         [("PR21_SECRET_ID", "CANARY_BAD_SECRET")],
@@ -3201,7 +3068,6 @@ fn derive_custom_leaf_parsers_and_std_types() {
         "{sec_err}"
     );
 
-    // 4. Unit-enum `MapKey` typo suggests nearest variant.
     let enum_key_err =
         App::parse_from(["--mode-weights.fas=1"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(enum_key_err.kind(), ErrorKind::Deserialize);
@@ -3210,8 +3076,6 @@ fn derive_custom_leaf_parsers_and_std_types() {
         "{enum_key_err}"
     );
 
-    // 5. `conflicts_with` and `validate = ...` work on custom-parsed `Option<Duration>` in both
-    //    `parse_from` and direct `.validate()`.
     let conflict_err = App::parse_from(
         ["--opt-timeout=10s", "--other=x"],
         Vec::<(&str, &str)>::new(),
@@ -3235,7 +3099,6 @@ fn derive_custom_leaf_parsers_and_std_types() {
         "{direct_err}"
     );
 
-    // 6. `Arc<ArcSubScope>` forwards `IS_SCOPE` and `SCOPE_NO_CONFIG` as a subcommand newtype.
     let Outcome::Run(arc_sub) =
         App::parse_from(["arc-sub", "--label=arc-ok"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -3248,7 +3111,6 @@ fn derive_custom_leaf_parsers_and_std_types() {
         })))
     );
 
-    // 7. Interactive prompting re-prompts immediately when `#[clic(parse = ...)]` fails.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "pr21prompt", interactive)]
     struct PromptCustom {
@@ -3313,8 +3175,6 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
         label: String,
     }
 
-    // Newtype wrapping a non-`CheckConstraints` derived struct compiles cleanly
-    // and forwards scope metadata for nested & subcommand usage.
     #[derive(Debug, PartialEq, Clic)]
     struct WrappedScope(InnerScope);
 
@@ -3463,7 +3323,6 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
         cmd: Option<Cmd>,
     }
 
-    // 1. Clean baseline with defaults emits ZERO warnings (omitted deprecated fields stay silent).
     let Outcome::Run(base) =
         App::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -3474,8 +3333,6 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
     assert_eq!(base.value.inner_scope.0.label, "inner-ok");
     assert!(base.warnings.is_empty(), "{:?}", base.warnings);
 
-    // 2. Newtypes (with outer `min`, inner `parse`, `SecretPin`, `Vec<Port>`, `BTreeMap<_, Port>`),
-    //    multi-field tuple variants (inline TOML & JSON), and wrapped subcommand newtype all work.
     let Outcome::Run(parsed) = App::parse_from(
         [
             "--port=8444",
@@ -3506,11 +3363,9 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
     );
     assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
 
-    // `SecretPin` still refuses CLI arguments by default.
     let sec_cli_err = App::parse_from(["--pin=1234"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(sec_cli_err.kind(), ErrorKind::Operation);
 
-    // 3. Newtype inner bounds, outer bounds, container validator, and tuple variant multi-error collection.
     let multi_err = App::parse_from(
         [
             "--port=801",
@@ -3533,7 +3388,6 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
     assert!(multi_msg.contains("`schedule.every.0`"), "{multi_msg}");
     assert!(multi_msg.contains("`schedule.every.1`"), "{multi_msg}");
 
-    // Outer `min = 1024` on `Port` delegates through `CheckConstraints` to `u16`.
     let outer_min_err = App::parse_from(["--port=800"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(outer_min_err.kind(), ErrorKind::Validation);
     assert!(
@@ -3541,7 +3395,6 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
         "{outer_min_err}"
     );
 
-    // Repeatable container validators on root collect ALL failing validators together.
     let two_root_err = App::parse_from(
         ["--port=65000", "--tls", "--range.hi=200"],
         Vec::<(&str, &str)>::new(),
@@ -3551,7 +3404,6 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
     assert!(two_msg.contains("cannot use tls"), "{two_msg}");
     assert!(two_msg.contains("range.hi <= 100"), "{two_msg}");
 
-    // Enum-level and variant-level validators run during parsing AND direct `.validate()`.
     let enum_err = App::parse_from(
         ["--schedule={ every = [0, \"bad\"] }"],
         Vec::<(&str, &str)>::new(),
@@ -3582,8 +3434,6 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
         "{sub_enum_err}"
     );
 
-    // Direct `.validate()` checks newtype inner/container validators, nested/flat/root validators,
-    // tuple variant validators, and subcommand variant/enum validators in one pass.
     let direct_bad = App {
         port: Port(65000),
         tls: true,
@@ -3617,8 +3467,6 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
     assert!(dmsg.contains("interval count must be positive"), "{dmsg}");
     assert!(dmsg.contains("start must be <= end"), "{dmsg}");
 
-    // 4. Deprecation warnings across config files (with line snippet + secret snippet redaction),
-    //    env vars, hidden & visible remaps (long, short, negated), enum variants, and subcommands.
     let dir = temp_dir("pr22_deprecations");
     let cfg = dir.join("app.toml");
     fs::write(
@@ -3715,7 +3563,6 @@ fn derive_newtypes_tuple_variants_container_validation_and_deprecations() {
     assert_eq!(w_sub.path(), ["old_serve"]);
     assert!(w_sub.message().contains("use `span` instead"));
 
-    // Deprecated short remap (`-L 4042`) also emits deprecation warning; hidden remap is NOT suggested on typo.
     let Outcome::Run(short_run) =
         App::parse_from(["-L", "4042"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -3745,8 +3592,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    // 1. Subcommand aliases, hidden_aliases, default subcommand, external catch-all,
-    //    default_missing_value, repeated map flags, and delimiter across CLI & env.
     #[derive(Debug, PartialEq, Clic)]
     enum Cmd {
         /// Run HTTP server
@@ -3789,7 +3634,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
         cmd: Cmd,
     }
 
-    // 1a. Omitting subcommand activates `#[clic(default)]` (`Serve`) and loads its env bindings!
     let Outcome::Run(def_run) = App::parse_from(
         Vec::<&str>::new(),
         [
@@ -3809,7 +3653,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
     );
     assert_eq!(def_run.value.tags, ["alpha", "beta", "gamma"]);
 
-    // 1b. Passing a flag belonging to the default subcommand without naming `serve` activates `Serve`.
     let Outcome::Run(def_flag) =
         App::parse_from(["--port", "9091"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -3834,7 +3677,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
         }
     );
 
-    // 1c. Visible and hidden subcommand aliases resolve cleanly.
     for alias in ["s", "srv", "legacy-run"] {
         let Outcome::Run(r) =
             App::parse_from([alias, "-p", "8111"], Vec::<(&str, &str)>::new()).unwrap()
@@ -3854,8 +3696,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
     };
     assert_eq!(st_run.value.cmd, Cmd::Status);
 
-    // 1d. `--help` and completions show visible aliases, `[default]`, `--color-mode[=<string>]`,
-    //     and omit `hidden_alias` and `external`.
     let Outcome::Exit { stdout: help, .. } =
         App::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -3889,8 +3729,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
         );
     }
 
-    // 1e. `default_missing_value`: bare `--color-mode` / `-C` / remapped `--colour` use `"always"`
-    //     without stealing the next token (`status` subcommand!). Explicit `=` / attached value overrides.
     let Outcome::Run(bare_opt) =
         App::parse_from(["--color-mode", "status"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -3929,8 +3767,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
     };
     assert_eq!(attached_opt.value.color_mode.as_deref(), Some("auto"));
 
-    // 1f. Repeated map flags `-H KEY=VALUE`, typed `MapKey` `-P 80=http`, secret map `-S`,
-    //     merging over env without clobbering siblings, and rejecting malformed entries.
     let Outcome::Run(map_run) = App::parse_from(
         [
             "-H",
@@ -3989,9 +3825,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
         assert_eq!(inline_tags.value.tags, ["a,b", "c"]);
     }
 
-    // 2. `#[clic(external)]` captures unknown subcommand + all remaining args verbatim,
-    //    including `--help`, `-v`, `--`, and non-UTF-8 Unix bytes, even when paired with
-    //    a `#[clic(default)]` subcommand in the same enum!
     #[derive(Debug, PartialEq, Clic)]
     enum ExtCmd {
         #[clic(default)]
@@ -4037,7 +3870,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
         ])
     );
 
-    // Omitting subcommand still enters `Known` via `#[clic(default)]`.
     let Outcome::Run(ext_def) =
         ExtApp::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -4045,7 +3877,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
     };
     assert_eq!(ext_def.value.cmd, ExtCmd::Known { port: 80 });
 
-    // 3. `#[clic(positional, trailing)]` captures everything after first positional verbatim.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "runner")]
     struct TrailingApp {
@@ -4083,7 +3914,6 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
         ]
     );
 
-    // 4. `#[clic(positional, last)]` collects strictly arguments after `--`.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "testrunner")]
     struct LastApp {
@@ -4144,9 +3974,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
         tags: Vec<String>,
     }
 
-    // 1. Ordered fallback env var list: first present wins, lower-priority names
-    //    do NOT emit unknown-env warnings even when prefixed with `PR32_`, and
-    //    `--help` lists all bound names.
     let Outcome::Run(env_first) = App::parse_from(
         Vec::<&str>::new(),
         [
@@ -4189,7 +4016,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
         "{help}"
     );
 
-    // 2. YAML-only env list parsing (`cargo test --no-default-features --features derive,yaml`).
     #[cfg(all(feature = "yaml", not(feature = "toml"), not(feature = "json")))]
     {
         let Outcome::Run(yaml_env) =
@@ -4200,9 +4026,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
         assert_eq!(yaml_env.value.tags, ["a,b", "c"]);
     }
 
-    // 3. Full precedence across base layer -> discovered ($XDG_CONFIG_DIRS, stop_at .git,
-    //    multi-stem) -> overlay layer -> optional file -> <PREFIX>_CONFIG format hint ->
-    //    stdin `-c -` / `json:-` -> extensionless file -> CLI.
     #[cfg(all(feature = "toml", feature = "json"))]
     {
         use clic::{ConfigLayer, ParseOptions};
@@ -4222,7 +4045,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
         fs::create_dir_all(xdg_hi.join("pr32")).unwrap();
         fs::create_dir_all(&base_assets).unwrap();
 
-        // Outer ancestor above `.git` must be ignored because of `stop_at = [".git"]`.
         fs::write(outer.join(".pr32rc.toml"), "host = 'outer-ignored'\n").unwrap();
         fs::write(sys.join("pr32/config.toml"), "layer = 'etc'\n").unwrap();
         fs::write(xdg_lo.join("pr32/config.toml"), "layer = 'xdg_lo'\n").unwrap();
@@ -4233,7 +4055,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
         )
         .unwrap();
 
-        // Base programmatic layer sits below discovered files; overlay sits above discovered.
         let opts = ParseOptions::new()
             .with_cwd(&sub)
             .with_system_config_dir(&sys)
@@ -4263,7 +4084,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
             Some(base_assets.join("sub/data").as_path())
         );
 
-        // Optional existing file with invalid syntax still fails loudly!
         let bad_opt = sub.join("broken.toml");
         fs::write(&bad_opt, "port = [unclosed").unwrap();
         let bad_err = App::parse_with(
@@ -4276,8 +4096,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
         .unwrap_err();
         assert_eq!(bad_err.kind(), ErrorKind::Syntax);
 
-        // Extensionless file + format hint (`json:./.customrc`) + stdin (`-c -` & `json:-`)
-        // + `<PREFIX>_CONFIG` with format hints (`json:<file>:toml:-`).
         let extless = sub.join(".customrc");
         fs::write(&extless, "{\"host\": \"extless-json\", \"port\": 7010}").unwrap();
 
@@ -4298,7 +4116,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
             Some(sub.join("from-stdin").as_path())
         );
 
-        // Bare `-c -` and bare extensionless file honor `with_default_format("json")`.
         let Outcome::Run(r_def) = App::parse_with(
             ["-c", extless.to_str().unwrap(), "-c", "-"],
             Vec::<(&str, &str)>::new(),
@@ -4313,7 +4130,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
         assert_eq!(r_def.value.host, "extless-json");
         assert_eq!(r_def.value.layer, "stdin-json");
 
-        // `<PREFIX>_CONFIG` supports `<fmt>:<path>` hints alongside `:`-separated entries.
         let env_cfg = format!("json:{}:toml:-", extless.display());
         let Outcome::Run(r_env_cfg) = App::parse_with(
             Vec::<&str>::new(),
@@ -4328,7 +4144,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
         assert_eq!(r_env_cfg.value.host, "extless-json");
         assert_eq!(r_env_cfg.value.layer, "env-stdin");
 
-        // Duplicate stdin `-c - -c -` fails cleanly with Usage error.
         let dup_stdin = App::parse_with(
             ["-c", "-", "-c", "-"],
             Vec::<(&str, &str)>::new(),
@@ -4343,7 +4158,6 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
             "{dup_stdin}"
         );
 
-        // Literal file whose name starts with `toml:` on disk is NOT misread as a format hint.
         let colon_file = sub.join("toml:literal.json");
         fs::write(&colon_file, "{\"host\": \"literal-colon\"}").unwrap();
         let Outcome::Run(r_colon) = App::parse_with(
@@ -4408,8 +4222,6 @@ fn derive_constraints_relations_and_json_ansi_diagnostics() {
         tls: Tls,
     }
 
-    // 1. Defaults pass cleanly: defaulted `port` does NOT trigger `requires = "tls.key"`
-    //    or conflict with `--unix-socket` when omitted!
     let Outcome::Run(ok) =
         App::parse_from(["--unix-socket", "/tmp/a.sock"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -4419,8 +4231,6 @@ fn derive_constraints_relations_and_json_ansi_diagnostics() {
     assert_eq!(ok.value.unix_socket.as_deref(), Some("/tmp/a.sock"));
     assert!(ok.value.validate().is_ok());
 
-    // 2. Explicitly providing defaulted `port` DOES enforce `requires = "tls.key"`
-    //    and `conflicts_with` against `--unix-socket`.
     let req_err = App::parse_from(["--port", "9090"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(req_err.kind(), ErrorKind::Validation);
     assert!(
@@ -4448,7 +4258,6 @@ fn derive_constraints_relations_and_json_ansi_diagnostics() {
         "{conf_err}"
     );
 
-    // Dotted `conflicts_with = "tls.cert"` triggers in BOTH `parse_from` and direct `.validate()`.
     let dot_err = App::parse_from(
         ["--unix-socket", "/tmp/a.sock", "--tls.cert", "c.pem"],
         Vec::<(&str, &str)>::new(),
@@ -4478,8 +4287,6 @@ fn derive_constraints_relations_and_json_ansi_diagnostics() {
         "{direct_dot_err}"
     );
 
-    // 3. Exclusive `gt`/`lt`, `u128` > `i128::MAX`, Unicode `min_len`/`max_len`,
-    //    secret length redaction, and `unique` (including `from_str` & secret lists).
     let Outcome::Run(unicode_ok) = App::parse_from(
         [
             "--label",
@@ -4535,14 +4342,12 @@ fn derive_constraints_relations_and_json_ansi_diagnostics() {
         "{msg}"
     );
     assert!(msg.contains("length 1 must be at least 2"), "{msg}");
-    // Secret length error must NOT leak exact secret length `2` or canary text.
     assert!(msg.contains("length must be at least 4"), "{msg}");
     assert!(!msg.contains("length 2 must be at least 4"), "{msg}");
     assert!(!msg.contains("SEC_DUP_CANARY"), "{msg}");
     assert!(msg.contains("duplicate item in list"), "{msg}");
     assert!(multi_err.issues().len() >= 8, "{msg}");
 
-    // 4. `--help` renders new constraints and cross-field relations.
     let Outcome::Exit { stdout: help, .. } =
         App::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
     else {

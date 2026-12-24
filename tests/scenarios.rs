@@ -1,9 +1,8 @@
 //! Robustness, OS/filesystem, shell-completion syntax, deterministic
 //! adversarial fuzzing, and external downstream consumer scenarios.
 //!
-//! Fast OS/completion checks run with the regular integration suite; heavy
-//! adversarial fuzzing and external crate build tests are `#[ignore]` so PR
-//! runs stay quick while full stress runs execute them via `-- --ignored`.
+//! Heavy fuzzing and external crate build tests are marked `#[ignore]` and run
+//! via `-- --ignored`.
 
 #![cfg(all(
     feature = "derive",
@@ -53,7 +52,6 @@ fn os_filesystem_permissions_symlinks_unicode_paths_and_non_utf8_env() {
 
     let base = temp_dir("os-fs");
 
-    // 1. Spaces and non-ASCII Unicode in cwd, config directory, and relative `clic::Path`.
     let uni_dir = base.join("café dir").join("sub 日本語");
     fs::create_dir_all(&uni_dir).unwrap();
     fs::write(
@@ -87,7 +85,6 @@ fn os_filesystem_permissions_symlinks_unicode_paths_and_non_utf8_env() {
         OsString::from_vec(raw_bytes)
     );
 
-    // 2. Symlinked config file resolves relative paths against the config path's directory.
     let target_dir = base.join("real-cfg");
     let link_dir = base.join("link-cfg");
     fs::create_dir_all(&target_dir).unwrap();
@@ -111,7 +108,7 @@ fn os_filesystem_permissions_symlinks_unicode_paths_and_non_utf8_env() {
             .ends_with("rel.dat")
     );
 
-    // 3. Unreadable config file returns `ErrorKind::Io` cleanly (skip if running as root).
+    // Skip unreadable-file check when running as root.
     let unreadable = base.join("locked.toml");
     fs::write(&unreadable, "name = \"secret\"\n").unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
@@ -126,7 +123,6 @@ fn os_filesystem_permissions_symlinks_unicode_paths_and_non_utf8_env() {
     }
     let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
 
-    // 4. Terminal color environment rules (`NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `TERM=dumb`).
     let single_env = |key: &'static str, val: &'static str| {
         move |k: &str| (k == key).then(|| OsString::from(val))
     };
@@ -375,7 +371,6 @@ fn adversarial_fuzz_cli_and_env_never_panics_or_leaks_secrets() {
         "café=日本語",
     ];
 
-    // 5,000 mutated CLI + env vectors (including deep dotted keys & non-UTF-8 env bytes).
     for case in 0..5_000usize {
         let mut argv: Vec<OsString> = Vec::new();
         // Periodically inject secret flags in valid and invalid positions (valid flag,
@@ -395,7 +390,6 @@ fn adversarial_fuzz_cli_and_env_never_panics_or_leaks_secrets() {
         for _ in 0..argc {
             match rng.range(20) {
                 0 => {
-                    // Deep dotted key path (up to 260 segments) testing depth guard.
                     let depth = 1 + rng.range(260);
                     let mut flag = String::from("--");
                     for d in 0..depth {
@@ -408,7 +402,6 @@ fn adversarial_fuzz_cli_and_env_never_panics_or_leaks_secrets() {
                     argv.push(OsString::from(flag));
                 }
                 1 => {
-                    // Non-UTF-8 raw argument bytes.
                     let raw = vec![b'-', b'-', b'x', 0xff, 0xfe, b'=', b'1'];
                     argv.push(OsString::from_vec(raw));
                 }
@@ -496,7 +489,6 @@ fn adversarial_fuzz_config_formats_never_panics_or_leaks_secrets() {
 
     let mut rng = Rng::new(0xF00D_2026_C11C_BEEF);
 
-    // 3,000 mutated TOML, JSON, and YAML config files (1,000 each) with inline secret canaries.
     let dir = temp_dir("fuzz-formats");
     let toml_seeds = [
         format!("secret = \"{CANARY}\"\n[run]\nport = 99999\n"),
@@ -525,7 +517,6 @@ fn adversarial_fuzz_config_formats_never_panics_or_leaks_secrets() {
         match idx % 5 {
             0 => seed.to_owned(),
             1 => {
-                // Random byte-safe UTF-8 prefix truncation.
                 let chars: Vec<char> = seed.chars().collect();
                 let cut = rng.range(chars.len().max(1));
                 chars[..cut].iter().collect()
@@ -552,11 +543,9 @@ fn adversarial_fuzz_config_formats_never_panics_or_leaks_secrets() {
                 }
             }
             3 => {
-                // Inject control characters and duplicate keys on the secret line.
                 format!("{seed}\n# ctrl \x07\x1b\x7f")
             }
             _ => {
-                // Mutate one ASCII char inside a copy of the seed (keeping CANARY intact if present).
                 let mut out = seed.to_owned();
                 out.push_str(rng.pick(&["}", "]", "\"", ":", ",", "=", "null", "\n"]));
                 out
@@ -707,7 +696,6 @@ fn main() {
     fs::create_dir_all(&work_dir).unwrap();
     fs::write(work_dir.join("ext-app.toml"), "[serve]\nport = 9001\n").unwrap();
 
-    // 1. Happy path with local discovered config, remap short flag, verbosity, and non-UTF-8 unrelated env.
     let run_ok = Command::new(&bin)
         .current_dir(&work_dir)
         .env_clear()
@@ -728,7 +716,6 @@ fn main() {
         "Debug:\"<redacted>\":9001:https://edge.local"
     );
 
-    // 2. `--version` exits 0 with exact version.
     let ver = Command::new(&bin)
         .current_dir(&work_dir)
         .arg("--version")
@@ -737,7 +724,6 @@ fn main() {
     assert_eq!(ver.status.code(), Some(i32::from(exit::OK)));
     assert_eq!(String::from_utf8_lossy(&ver.stdout), "ext-app 9.9.9\n");
 
-    // 3. Typo exits with USAGE (2) and prints short usage + `--help` hint (not full help).
     let typo = Command::new(&bin)
         .current_dir(&work_dir)
         .args(["serve", "--prot", "80"])
@@ -756,7 +742,6 @@ fn main() {
     );
     assert!(!typo_err.contains("Built-in options:"), "{typo_err}");
 
-    // 3b. Missing required subcommand exits with USAGE (2) and prints full help for that level.
     let missing_sub = Command::new(&bin)
         .current_dir(&work_dir)
         .env("EXT_TOKEN", "live-secret")
@@ -775,7 +760,6 @@ fn main() {
     assert!(missing_err.contains("Commands:"), "{missing_err}");
     assert!(missing_err.contains("Built-in options:"), "{missing_err}");
 
-    // 4. Out-of-range port exits with ERROR (1) and does NOT print CLI help.
     let bad_val = Command::new(&bin)
         .current_dir(&work_dir)
         .env("EXT_TOKEN", "live-secret")
@@ -790,7 +774,6 @@ fn main() {
         "{bad_val_err}"
     );
 
-    // 5. `--print-config` never leaks secret.
     let pc = Command::new(&bin)
         .current_dir(&work_dir)
         .env("EXT_TOKEN", "live-secret")

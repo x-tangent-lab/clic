@@ -412,7 +412,6 @@ fn cli_parser_handles_hybrid_flags_negation_dotted_overrides_unset_and_positiona
     assert_eq!(parsed.config_files, [PathBuf::from("base.toml")]);
     assert!(parsed.meta.is_none());
 
-    // Pre-seed tree with inherited `forwards.old` and `allow` to verify `--unset` and list replacement.
     let mut tree = Table::new();
     let cfg = Origin::file("base.toml", PathBuf::from("/cfg"), String::new());
     let mut old_fwd = Table::new();
@@ -490,7 +489,6 @@ fn cli_parser_handles_hybrid_flags_negation_dotted_overrides_unset_and_positiona
 fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
     let cwd = Path::new("/work");
 
-    // Help captures active subcommand path.
     let help = parse_args(&SPEC, &os_args(&["serve", "--help"]), cwd).unwrap();
     assert_eq!(
         help.meta,
@@ -500,7 +498,6 @@ fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
         })
     );
 
-    // Version and completions.
     let ver = parse_args(&SPEC, &os_args(&["-V"]), cwd).unwrap();
     assert_eq!(ver.meta, Some(MetaAction::Version));
     let comp = parse_args(&SPEC, &os_args(&["--completions", "zsh"]), cwd).unwrap();
@@ -511,7 +508,6 @@ fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
         })
     );
 
-    // Space-separated optional format after `--print-config`.
     let spaced = parse_args(&SPEC, &os_args(&["--print-config", "json", "serve"]), cwd).unwrap();
     assert_eq!(
         spaced.meta,
@@ -522,7 +518,6 @@ fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
     );
     assert_eq!(spaced.subcommands, ["serve"]);
 
-    // Namespaced `meta(prefix)` (`--clic-interactive`, `--clic-print-config=json`).
     let prefixed = CommandSpec {
         meta: MetaConfig {
             interactive: Some("clic-interactive"),
@@ -547,7 +542,6 @@ fn cli_parser_supports_meta_actions_meta_prefix_and_typo_suggestions() {
         })
     );
 
-    // Unknown option and unknown subcommand give nearest-match suggestions.
     let bad_opt = parse_args(&SPEC, &os_args(&["serve", "--prot", "80"]), cwd).unwrap_err();
     assert_eq!(bad_opt.kind(), ErrorKind::Usage);
     assert!(
@@ -579,20 +573,16 @@ fn env_mapper_resolves_nested_maps_ignores_siblings_warns_by_default_and_errors_
             OsString::from("MYTOOL_SERVE__FORWARDS__WEB__TO"),
             OsString::from("127.0.0.1:7000"),
         ),
-        // Sibling subcommand var: must NOT warn when running `serve`.
         (
             OsString::from("MYTOOL_CHECK__TARGET"),
             OsString::from("file.toml"),
         ),
-        // Unknown typo var: warns by default, errors in `strict_env`.
         (OsString::from("MYTOOL_SERVE__PROT"), OsString::from("9999")),
-        // Unrelated env var: completely ignored.
         (OsString::from("PATH"), OsString::from("/usr/bin")),
     ];
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        // Non-UTF-8 path through CLI and env preserves bytes losslessly.
         let raw_dir = OsString::from_vec(b"raw-\xff-dir".to_vec());
         let cli_raw =
             parse_args(&SPEC, &[OsString::from("--work-dir"), raw_dir.clone()], cwd).unwrap();
@@ -656,7 +646,6 @@ fn env_mapper_resolves_nested_maps_ignores_siblings_warns_by_default_and_errors_
     );
     assert!(ctx.finish().is_ok());
 
-    // Strict mode turns unknown MYTOOL_* vars into hard errors.
     let strict = CommandSpec {
         strict_env: true,
         ..SPEC
@@ -672,7 +661,6 @@ fn env_mapper_resolves_nested_maps_ignores_siblings_warns_by_default_and_errors_
 
 #[test]
 fn standard_option_packs_resolve_verbosity_color_and_format() {
-    // Verbosity: `-vv` -> Debug, `-q` -> Quiet, conflict between `-v` and `-q`.
     let cli = Origin::cli("-vv", PathBuf::from("/work"));
     let mut tbl = Table::new();
     tbl.insert(
@@ -684,7 +672,6 @@ fn standard_option_packs_resolve_verbosity_color_and_format() {
     assert_eq!(v.level(), LogLevel::Debug);
     assert!(ctx.finish().is_ok());
 
-    // `-v` + `-q` conflict produces a Validation error.
     let mut conflict = Table::new();
     conflict.insert(
         "verbose".into(),
@@ -699,7 +686,6 @@ fn standard_option_packs_resolve_verbosity_color_and_format() {
     let err = ctx.finish().unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Validation);
 
-    // Explicit `verbosity = "trace"` when neither `-v` nor `-q` is set.
     let mut explicit = Table::new();
     explicit.insert(
         "verbosity".into(),
@@ -714,7 +700,6 @@ fn standard_option_packs_resolve_verbosity_color_and_format() {
     );
     assert!(ctx.finish().is_ok());
 
-    // Color honors NO_COLOR and CLICOLOR_FORCE in Auto mode.
     assert!(Color::Always.use_color_with(false, |_| Some("1".into())));
     assert!(!Color::Never.use_color_with(true, |_| Some("1".into())));
     assert!(Color::Auto.use_color_with(true, |_| None));
@@ -723,7 +708,6 @@ fn standard_option_packs_resolve_verbosity_color_and_format() {
     assert!(Color::Auto.use_color_with(false, |k| (k == "CLICOLOR_FORCE").then(|| "1".into())));
     assert!(!Color::Auto.use_color_with(false, |k| (k == "CLICOLOR_FORCE").then(|| "0".into())));
 
-    // Format parses `text`/`json` and suggests on typos.
     let mut ctx = ReadCtx::new();
     assert_eq!(
         Format::read(
@@ -739,7 +723,6 @@ fn standard_option_packs_resolve_verbosity_color_and_format() {
     let err = ctx.finish().unwrap_err();
     assert!(err.to_string().contains("did you mean `json`"), "{err}");
 
-    // Ensure layer precedence (env -> CLI) integrates cleanly via `lay`.
     let mut env_tbl = Table::new();
     let env_origin = Origin::env("APP_COLOR", PathBuf::from("/work"));
     env_tbl.insert(
@@ -760,13 +743,9 @@ fn standard_option_packs_resolve_verbosity_color_and_format() {
     );
     assert!(ctx.finish().is_ok());
 
-    // `Color::Auto` also disables colors for `CLICOLOR=0` and `TERM=dumb`.
     assert!(!Color::Auto.use_color_with(true, |k| (k == "CLICOLOR").then(|| "0".into())));
     assert!(!Color::Auto.use_color_with(true, |k| (k == "TERM").then(|| "dumb".into())));
 
-    // `Verbosity`: CLI `--verbosity debug` overrides config `quiet = true`;
-    // `quiet = false` does NOT conflict with `-v`; `verbose` from config file fails `CliOnly`;
-    // table form rejects unknown keys.
     let file_origin = Origin::file("cfg.toml", PathBuf::from("/cfg"), "quiet = true\n".into());
     let mut layered = Table::new();
     layered.insert(
@@ -812,7 +791,6 @@ fn standard_option_packs_resolve_verbosity_color_and_format() {
     );
     assert!(ctx.finish().is_ok());
 
-    // CLI `-v` overrides config/env `quiet = true` across layers, while CLI `-v -q` still errors.
     for lower_origin in [
         file_origin.clone(),
         Origin::env("APP_QUIET", PathBuf::from("/work")),
@@ -887,8 +865,6 @@ fn standard_option_packs_resolve_verbosity_color_and_format() {
 fn cli_and_env_schema_guided_literals_negative_positionals_and_builtins() {
     let cwd = Path::new("/work");
 
-    // 1. Schema-guided CLI & env preserve raw bracket/quote literals on scalar fields,
-    //    allow `[::1]:8080` single list elements, and append after inline `--allow='["a"]'`.
     let parsed = parse_args(
         &SPEC,
         &os_args(&[
@@ -934,7 +910,6 @@ fn cli_and_env_schema_guided_literals_negative_positionals_and_builtins() {
     assert_eq!(String::read(&web["to"], &mut ctx), Some("{}".into()));
     assert!(ctx.finish().is_ok());
 
-    // 2. Built-in flags reject `=value` cleanly and `-hv` cluster prints help.
     let help_val = parse_args(&SPEC, &os_args(&["--help=1"]), cwd).unwrap_err();
     assert_eq!(help_val.kind(), ErrorKind::Usage);
     assert!(
@@ -958,15 +933,12 @@ fn cli_and_env_schema_guided_literals_negative_positionals_and_builtins() {
         })
     );
 
-    // Invalid dotted option root with no value reports unknown root rather than missing value.
     let bad_dotted = parse_args(&SPEC, &os_args(&["--bogus.key"]), cwd).unwrap_err();
     assert!(
         bad_dotted.to_string().contains("unknown option root"),
         "{bad_dotted}"
     );
 
-    // 3. Env preserves raw string literals (`'secret'`, `[]`) and normalizes trailing `_`
-    //    in `EnvPrefix::Custom("MYTOOL_")`.
     let spec_trailing = CommandSpec {
         env_prefix: EnvPrefix::Custom("MYTOOL_"),
         ..SPEC
@@ -1010,7 +982,6 @@ fn cli_parser_handles_dotted_values_escaped_keys_and_value_edge_cases() {
     let cwd = Path::new("/work");
 
     // 1. Plain long flags (`--flag=value`) containing dots, `=`, empty values,
-    //    negative numbers, and Unicode must parse as plain long flags (not dotted overrides).
     let parsed = parse_args(
         &SPEC,
         &os_args(&[
@@ -1021,15 +992,12 @@ fn cli_parser_handles_dotted_values_escaped_keys_and_value_edge_cases() {
             "--allow=",
             "--allow=-5.25",
             "--allow=café.é",
-            // Short flag form with `=`.
             "-p=8080",
-            // Dotted overrides with quoted keys containing dots, `=`, and escaped quotes.
             "--forwards.\"a.b=c\".listen=0.0.0.0:8080",
             "--forwards.\"a.b=c\".to",
             "10.0.0.1:8080",
             "--forwards.\"quote\\\"key\".listen=127.0.0.1:1",
             "--forwards.\"quote\\\"key\".to=127.0.0.1:2",
-            // Everything after `--` flows strictly to positionals even with `--flag=a.b`.
             "--",
             "--api-token=literal.pos",
             "-5",
@@ -1095,8 +1063,6 @@ fn cli_parser_handles_dotted_values_escaped_keys_and_value_edge_cases() {
     );
     assert!(ctx.finish().is_ok());
 
-    // 2. Bare overrides mode (`overrides = "bare"`) also preserves dots, `=`,
-    //    and escaped quotes inside map keys and values.
     let bare_spec = CommandSpec {
         overrides: OverrideSyntax::Bare,
         ..SPEC
@@ -1140,8 +1106,6 @@ fn cli_parser_handles_dotted_values_escaped_keys_and_value_edge_cases() {
     );
     assert!(ctx.finish().is_ok());
 
-    // 3. Extremely deep dotted CLI flags, env vars, and programmatic `set_at` paths
-    //    hit the nesting depth cap instead of overflowing the stack.
     let mut deep_flag = String::from("--serve.forwards");
     for _ in 0..65_000 {
         deep_flag.push_str(".a");
@@ -1353,7 +1317,6 @@ fn cli_preserves_non_utf8_inline_values_and_paths() {
         OsStr::from_bytes(&buf).to_os_string()
     };
 
-    // Long `--flag=<bytes>`, short attached `-w<bytes>` and `-w=<bytes>`, bare `work_dir=<bytes>`.
     for arg in [
         make_arg(b"--work-dir="),
         make_arg(b"-w"),
@@ -1371,13 +1334,11 @@ fn cli_preserves_non_utf8_inline_values_and_paths() {
         assert!(ctx.finish().is_ok());
     }
 
-    // `--config=<bytes>` and `-c<bytes>` preserve non-UTF-8 config file paths.
     for arg in [make_arg(b"--config="), make_arg(b"-c")] {
         let parsed = parse_args(&spec, &[arg], cwd).unwrap();
         assert_eq!(parsed.config_files, vec![expected_path.clone()]);
     }
 
-    // Non-UTF-8 bytes targeting a UTF-8 `String` field fail cleanly during deserialization.
     let parsed = parse_args(&spec, &[make_arg(b"--label=")], cwd).unwrap();
     let mut tree = Table::new();
     apply_cli_ops(&mut tree, parsed.ops).unwrap();

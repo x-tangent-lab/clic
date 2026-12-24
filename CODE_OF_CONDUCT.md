@@ -1,7 +1,5 @@
 # Code of Conduct
 
-Scope: behavioral expectations in `clic` issue discussions and community spaces.
-
 ## Our Standards
 
 We expect all participants in `clic` spaces (GitHub Issues and Security Advisories) to keep discussions technical, constructive, and respectful:

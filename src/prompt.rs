@@ -1848,8 +1848,6 @@ fn prompt_fields_into(
         let rel_path = session.path[tree_rel_start..].to_vec();
         let field_secret = parent_secret || field.secret || field.type_spec.contains_secret();
 
-        // Recurse into nested structs when applicable; skip absent `Option<Struct>`
-        // unless explicitly marked `PromptMode::Always` or partially populated.
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
             let child_forced = forced || matches!(field.prompt, PromptMode::Always(_));
             let should_descend = if field.type_spec.is_optional() {

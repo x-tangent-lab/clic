@@ -279,7 +279,6 @@ fn parse_args_inner(
     extra_formats: &[&str],
     out: &mut CliParse,
 ) -> Result<(), Error> {
-    // Active command scope stack: root + entered subcommands.
     let mut active_subs: Vec<&SubcommandSpec> = Vec::new();
     let mut pos_index: usize = 0;
     let mut last_pos_index: usize = 0;
@@ -349,7 +348,6 @@ fn parse_args_inner(
             continue;
         }
 
-        // Long flags (`--flag`, `--flag=val`, `--a.b=val`, including non-UTF-8 values after `=`).
         if let Some(after_dashes) = raw_bytes.strip_prefix(b"--") {
             let parsed_long: Option<(&str, &str, Option<InlineVal<'_>>, String, String)> =
                 if let Some(arg) = raw_os.to_str() {
@@ -391,7 +389,6 @@ fn parse_args_inner(
             let long_flag = long_flag_owned.as_str();
             let arg = raw_arg_display.as_str();
 
-            // 1. Built-in long flags.
             if flag_part == spec.meta.help {
                 if inline_val.is_some() {
                     return Err(usage_err(
@@ -573,7 +570,6 @@ fn parse_args_inner(
                 return Ok(());
             }
 
-            // 2. Declared long flags (including remaps and `--no-<bool>`) and dotted overrides.
             if spec.overrides.accepts_flags() {
                 if !flag_part.contains('.') {
                     if let Some(matched) =
@@ -684,8 +680,6 @@ fn parse_args_inner(
                         continue;
                     }
 
-                    // If the current scope has a required default subcommand and this flag
-                    // belongs to that default subcommand, activate it automatically.
                     if let Some(def_sub) = active_default_subcommand(spec, &active_subs)
                         && default_sub_accepts_long(spec, &active_subs, def_sub, flag_part)
                     {
@@ -702,8 +696,6 @@ fn parse_args_inner(
                     }
                 }
 
-                // 3. Dotted remaps, dotted bool/count/negation, and dotted nested overrides
-                //    (`--a.b.c`, `--no-a.b.c`, `--a.b.no-c`, `--a.b.c=val`, `--a.b.c val`).
                 let dotted_parsed: Option<(Vec<String>, String, Option<InlineVal<'_>>)> =
                     if flag_part.contains('.') {
                         if let Some(InlineVal::Bytes(_)) = inline_val {
@@ -763,7 +755,6 @@ fn parse_args_inner(
                 ));
             }
 
-            // Unknown long flag with nearest-match suggestion.
             let candidates = all_visible_long_flags(spec, &active_subs);
             let mut message = format!("unknown option `--{flag_part}`");
             if let Some(hint) = suggest(flag_part, candidates.iter().map(String::as_str)) {
@@ -772,7 +763,6 @@ fn parse_args_inner(
             return Err(usage_err(long_flag, message));
         }
 
-        // Short flags (`-p 8080`, `-p8080`, `-vq`, `-w<non-utf8>`, `-c<non-utf8>`).
         if let Some(short_bytes) = raw_bytes.strip_prefix(b"-")
             && !short_bytes.is_empty()
         {
@@ -1007,7 +997,6 @@ fn parse_args_inner(
                     continue;
                 }
 
-                // Value-taking short flag consumes remainder of this token or next argument.
                 let inline = rest_inline(rest_bytes);
                 let short_flag = format!("-{ch}");
                 let mut cur = CliCursor {
@@ -1031,8 +1020,6 @@ fn parse_args_inner(
             continue;
         }
 
-        // Bare `key=value` / `a.b.c=value` overrides (when `overrides` is `"bare"` or `"both"`,
-        // including lossless non-UTF-8 Unix bytes after `=`).
         if spec.overrides.accepts_bare() {
             let bare_parsed: Option<(Vec<String>, String, String, InlineVal<'_>)> =
                 if let Some(arg) = raw_os.to_str() {
@@ -1229,8 +1216,6 @@ fn parse_args_inner(
             continue;
         };
 
-        // Plain word: subcommand, built-in `help [subcommand...]`, positional argument,
-        // default subcommand positional, or external catch-all.
         let subcommands = active_subcommands(spec, &active_subs);
         if (pos_index == 0 || !has_positional_slot(spec, &active_subs, pos_index))
             && !subcommands.is_empty()
@@ -1362,7 +1347,6 @@ fn parse_args_inner(
         return Err(usage_err(arg, format!("unexpected argument `{arg}`")));
     }
 
-    // Activate any required default subcommand chain when omitted on the CLI.
     while let Some(def_sub) = active_default_subcommand(spec, &active_subs) {
         enter_subcommand(
             def_sub,
@@ -1606,8 +1590,6 @@ fn handle_dotted_long_flag(
         fallback = Some((resolved, false, None));
     }
 
-    // Dotted boolean negation: `--no-nested.tls` / `--no-routes.web.tls` or
-    // `--nested.no-tls` / `--routes.web.no-tls`.
     match resolve_dotted_negation(cur.spec, active_subs, segments) {
         Some(DottedNegation::Allowed {
             resolved,
@@ -1744,7 +1726,6 @@ fn resolve_dotted_negation<'a>(
     active_subs: &[&'a SubcommandSpec],
     segments: &[String],
 ) -> Option<DottedNegation<'a>> {
-    // 1. Leading `--no-<seg0>.<seg1>...`
     if let Some(stripped) = segments.first().and_then(|s| s.strip_prefix("no-"))
         && !stripped.is_empty()
     {
@@ -1754,7 +1735,6 @@ fn resolve_dotted_negation<'a>(
             return Some(neg);
         }
     }
-    // 2. Leaf `--<seg0>...no-<leaf>`
     if let Some(stripped) = segments.last().and_then(|s| s.strip_prefix("no-"))
         && !stripped.is_empty()
     {
@@ -2549,7 +2529,6 @@ fn find_long_field<'a>(
     active_subs: &[&'a SubcommandSpec],
     long: &str,
 ) -> Option<(Vec<String>, &'a FieldSpec)> {
-    // Search innermost subcommand outward to root.
     for depth in (0..active_subs.len()).rev() {
         let no_cli = scope_no_cli_at(spec, active_subs, depth);
         if let Some(field) = active_subs[depth]
@@ -2666,7 +2645,6 @@ fn resolve_schema_path<'a>(
     require_cli_exposed: bool,
 ) -> Option<ResolvedPath<'a>> {
     let first = &segments[0];
-    // 1. Active subcommands innermost -> outermost (both their fields and child subcommands).
     for depth in (0..active_subs.len()).rev() {
         let scope_no_cli = scope_no_cli_at(spec, active_subs, depth);
         if let Some(field) = find_field_by_cli_or_key(
@@ -2724,7 +2702,6 @@ fn resolve_schema_path<'a>(
             });
         }
     }
-    // 2. Root fields.
     if let Some(field) = find_field_by_cli_or_key(
         spec.fields,
         first,
@@ -2750,7 +2727,6 @@ fn resolve_schema_path<'a>(
             is_secret: secret,
         });
     }
-    // 3. Explicit root subcommand path (`--serve.port=8080` or `serve.port=8080`).
     if (!require_cli_exposed || segments.len() >= 2)
         && let Some(sub) = spec
             .subcommands

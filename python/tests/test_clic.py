@@ -30,17 +30,14 @@ from clic import (
     ordered,
 )
 
-
 class Mode(Enum):
     FAST = "fast"
     SAFE = "safe"
-
 
 @dataclass
 class Route:
     target: Annotated[str, clic.opt(non_empty=True)]
     tls: bool = False
-
 
 @dataclass
 class Serve:
@@ -52,11 +49,9 @@ class Serve:
     order: list[str] | None = None
     root: Path | None = None
 
-
 @dataclass
 class Status:
     """Check service status."""
-
 
 @clic.command(
     name="svc",
@@ -75,7 +70,6 @@ class ServiceCli:
     token: Annotated[Secret[str], clic.opt(env="API_TOKEN", doc="API access token")]
     unset: str | None = None
     cmd: Annotated[Serve | Status, clic.opt(subcommand=True)]
-
 
 def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions(
     tmp_path: pathlib.Path,
@@ -141,7 +135,6 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions(
     assert [r.target for r in routes] == ["127.0.0.1:9000", "127.0.0.1:80"]
     assert routes[1].tls is True
 
-    # Built-in meta-actions honor `meta(prefix=True, unset="clear")`.
     help_out = ServiceCli.parse_from(["--help"], {}, cwd=tmp_path)
     assert isinstance(help_out, Exit)
     assert help_out.code == clic_exit.OK
@@ -165,14 +158,12 @@ def test_full_pipeline_layers_packs_secrets_paths_and_meta_actions(
     assert isinstance(comp_out, Exit)
     assert "complete -F _svc_completions svc" in comp_out.stdout
 
-    # Secret passed on CLI is rejected without leaking the secret value.
     with pytest.raises(ClicError) as exc_info:
         ServiceCli.parse_from(
             ["--token=NEVER_LEAK_THIS", "status"], {}, cwd=tmp_path
         )
     assert exc_info.value.kind == "operation"
     assert "NEVER_LEAK_THIS" not in str(exc_info.value)
-
 
 def test_overrides_bare_and_both_syntaxes() -> None:
     @clic.command(name="kv", overrides="bare")
@@ -204,14 +195,12 @@ def test_overrides_bare_and_both_syntaxes() -> None:
     assert out.value.routes["api.v1"].target == "10.0.0.1:443"
     assert out.value.target == "https://example.com/?a=1"
 
-    # `--port` is rejected with a hint to use `port=<value>`.
     with pytest.raises(ClicError) as exc_info:
         BareTool.parse_from(["--port", "80"])
     assert exc_info.value.kind == "usage"
     assert exc_info.value.exit_code == clic_exit.USAGE
     assert "port=<value>" in str(exc_info.value)
 
-    # `overrides="both"` accepts both flags and bare assignments, falling unknown `k=v` to positionals.
     @clic.command(name="both", overrides="both")
     @dataclass
     class BothTool:
@@ -228,7 +217,6 @@ def test_overrides_bare_and_both_syntaxes() -> None:
     assert both_out.value.port == 3000
     assert both_out.value.routes["web"].target == "127.0.0.1:80"
     assert both_out.value.extra == ["foo=bar"]
-
 
 def test_flattened_structs_written_tuples_custom_hooks_and_direct_validate(
     tmp_path: pathlib.Path,
@@ -291,8 +279,6 @@ def test_flattened_structs_written_tuples_custom_hooks_and_direct_validate(
     cfg_dir.mkdir()
     (cfg_dir / "base.kv").write_text("root = data\n", encoding="utf-8")
 
-    # 1. Custom Prompter + custom ConfigFormat + live re-prompting on BOTH
-    #    declarative bounds (`99`) AND Python custom `validate` (`5` -> `4`)!
     prompter = RecordingPrompter(["99", "5", "4", "4242"])
     opts = (
         ParseOptions()
@@ -316,7 +302,6 @@ def test_flattened_structs_written_tuples_custom_hooks_and_direct_validate(
     assert "5 must be even" in prompter.errors[1]
     assert len(prompter.secret_prompts) == 1
 
-    # 2. Python custom `validate` runs during non-interactive `parse_from` with provenance.
     with pytest.raises(ClicError) as exc_info:
         Wizard.parse_from(
             ["--workers", "5"], {"WIZ_PIN": "4242"}, cwd=tmp_path
@@ -324,8 +309,6 @@ def test_flattened_structs_written_tuples_custom_hooks_and_direct_validate(
     assert exc_info.value.kind == "validation"
     assert "5 must be even" in str(exc_info.value)
 
-    # 3. Direct Python instantiation + `.validate()` checks both Rust declarative
-    #    constraints/relations and Python custom validators, redacting secrets.
     valid = Wizard(
         workers=4,
         pin=Secret(4242),
@@ -359,7 +342,6 @@ def test_flattened_structs_written_tuples_custom_hooks_and_direct_validate(
     ]:
         assert expected in rendered, f"missing `{expected}` in:\n{rendered}"
 
-
 def test_value_enums_with_unit_newtype_and_struct_payloads(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -386,17 +368,14 @@ def test_value_enums_with_unit_newtype_and_struct_payloads(
     class Deploy:
         target: Local | Remote | Ssh = field(default_factory=Local)
 
-    # Unit variant
     u_out = Deploy.parse_from(["--target", "local"])
     assert isinstance(u_out, Run)
     assert u_out.value.target == Local()
 
-    # Newtype variant via inline table
     r_out = Deploy.parse_from(["--target", '{ remote = "https://api.example.com" }'])
     assert isinstance(r_out, Run)
     assert r_out.value.target == Remote(url="https://api.example.com")
 
-    # Struct variant via TOML config file
     (tmp_path / "deploy.toml").write_text(
         '[target.ssh]\nhost = "prod.internal"\nport = 2222\n', encoding="utf-8"
     )
@@ -404,13 +383,11 @@ def test_value_enums_with_unit_newtype_and_struct_payloads(
     assert isinstance(s_out, Run)
     assert s_out.value.target == Ssh(host="prod.internal", port=2222)
 
-    # Direct validation recurses into struct variant payload constraints.
     Deploy(target=Ssh(host="ok", port=22)).validate()
     with pytest.raises(ClicError) as bad_val:
         Deploy(target=Ssh(host="", port=0)).validate()
     assert "value must not be empty" in str(bad_val.value)
     assert "at least 1" in str(bad_val.value)
-
 
 def test_ordered_helper_matches_rust_behavior() -> None:
     mapping = {"web": 1, "api": 2, "admin": 3}
@@ -424,7 +401,6 @@ def test_ordered_helper_matches_rust_behavior() -> None:
     with pytest.raises(ClicError) as dup:
         ordered(mapping, ["web", "web"])
     assert dup.value.kind == "order"
-
 
 def test_nested_subcommands_yaml_and_schema_collision_checks(
     tmp_path: pathlib.Path,
@@ -455,7 +431,6 @@ def test_nested_subcommands_yaml_and_schema_collision_checks(
     assert isinstance(out, Run)
     assert out.value.cmd.action == Migrate(dry_run=True, steps=3)
 
-    # Duplicate/colliding built-in flag is caught eagerly at `@clic.command` decoration time.
     with pytest.raises(ClicError) as err:
 
         @clic.command(name="bad")
@@ -465,7 +440,6 @@ def test_nested_subcommands_yaml_and_schema_collision_checks(
 
     assert err.value.kind == "usage"
     assert "collides with built-in `--config`" in str(err.value)
-
 
 def test_process_entrypoint_and_readme_example(tmp_path: pathlib.Path) -> None:
     script = (
@@ -525,7 +499,6 @@ def test_process_entrypoint_and_readme_example(tmp_path: pathlib.Path) -> None:
     assert bad_val.returncode == clic_exit.ERROR
     assert "Usage:" not in bad_val.stderr
 
-    # Run both examples directly from `python/README.md`.
     readme_path = pathlib.Path(__file__).resolve().parents[1] / "README.md"
     readme = readme_path.read_text(encoding="utf-8")
     marker = "```python\n"
@@ -573,9 +546,7 @@ def test_process_entrypoint_and_readme_example(tmp_path: pathlib.Path) -> None:
     assert ex2_run.returncode == clic_exit.OK, ex2_run.stderr
     assert ex2_run.stdout.strip() == "box"
 
-
 def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
-    # 1. Global `no_config` without opt-ins frees `-c`/`--config`.
     @clic.command(name="nocfg", no_config=True)
     @dataclass
     class NoCfg:
@@ -585,7 +556,6 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
     assert isinstance(out, Run)
     assert out.value.config == "mine"
 
-    # 2. Global `no_cli` + `no_config` + `no_env` with selective opt-ins and combined disables.
     @clic.command(name="locked", no_cli=True, no_config=True, no_env=True, env_prefix="LCK")
     @dataclass
     class Locked:
@@ -616,7 +586,6 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
         Locked.parse_from(["-c", str(bad_cfg)])
     assert bad_file.value.kind == "operation"
 
-    # 3. Remaps: concrete leaf + short + exclusive and `{1}.{2}` => `other.{2}.{1}`.
     @dataclass
     class Fwd:
         listen: str = "0.0.0.0:0"
@@ -651,7 +620,6 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
     assert excl.value.kind == "usage"
     assert "--to" in excl.value.message
 
-    # 4. Schema collision detection (`other.to` collides with `other.{2}.{1}`).
     @dataclass
     class BadOther:
         to: str = ""
@@ -670,8 +638,6 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
     assert col.value.kind == "usage"
     assert "other.to" in col.value.message
 
-    # 5. Dotted value on plain `--flag=val.with.dot`, escaped-quote map key,
-    #    and `--print-config` round-tripping a defaulted nested dataclass as a table.
     res_dot = Proxy.parse_from(
         ["--to=10.0.0.1:80", '--forwards."a\\"b.c".to=10.0.0.9:80']
     )
@@ -693,9 +659,6 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
         assert reloaded.value.forwards["web"].to == "10.0.0.1:80"
         assert reloaded.value.other.host == "localhost"
 
-    # 6. `--print-config` omits config-restricted fields (`verbose`, `no_config`),
-    #    uses configurable `redacted` marker, rejects loading the placeholder, and
-    #    allows overriding via env (including literal `"<redacted>"`).
     @clic.command(name="secpy", redacted="__MASK__")
     @dataclass(kw_only=True)
     class SecApp:
@@ -741,7 +704,6 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
     assert bad_red_err.value.kind == "usage"
     assert "redacted" in bad_red_err.value.message
 
-
 def test_kebab_case_matches_shared_corpus() -> None:
     from clic.schema import to_kebab_case
 
@@ -756,7 +718,6 @@ def test_kebab_case_matches_shared_corpus() -> None:
         assert to_kebab_case(actual) == actual
         count += 1
     assert count >= 10
-
 
 def test_process_parse_survives_non_utf8_env_var() -> None:
     script = (
@@ -782,7 +743,6 @@ def test_process_parse_survives_non_utf8_env_var() -> None:
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "ok-utf8"
 
-
 def test_ffi_loader_ignores_cwd_and_ancestor_targets(tmp_path: pathlib.Path) -> None:
     import shutil
 
@@ -791,7 +751,6 @@ def test_ffi_loader_ignores_cwd_and_ancestor_targets(tmp_path: pathlib.Path) -> 
     real_lib = _find_library()
     lib_name = _lib_filenames()[0]
 
-    # Plant dummy native libraries in an ancestor `target/` and in CWD.
     pkg_parent = tmp_path / "workspace" / "sub" / "pkg"
     shutil.copytree(pathlib.Path(__file__).resolve().parents[1] / "src" / "clic", pkg_parent / "clic")
     for dummy_dir in (
@@ -825,7 +784,6 @@ def test_ffi_loader_ignores_cwd_and_ancestor_targets(tmp_path: pathlib.Path) -> 
     assert proc_fail.returncode != 0
     assert "FileNotFoundError" in proc_fail.stderr
 
-    # Bundling `libclic_ffi` directly beside `clic/ffi.py` loads without `CLIC_FFI_LIB`.
     shutil.copy2(real_lib, pkg_parent / "clic" / lib_name)
     proc_ok = subprocess.run(
         [sys.executable, "-c", probe],
@@ -838,9 +796,7 @@ def test_ffi_loader_ignores_cwd_and_ancestor_targets(tmp_path: pathlib.Path) -> 
     assert proc_ok.returncode == 0, proc_ok.stderr
     assert proc_ok.stdout.strip() == "5"
 
-
 def test_python_parity_exit_codes_defaults_flatten_and_base_exception() -> None:
-    # 1. `exit.exited` and `exit.signaled` match Rust clamping semantics.
     assert clic_exit.exited(0) == 0
     assert clic_exit.exited(42) == 42
     assert clic_exit.exited(255) == 255
@@ -852,7 +808,6 @@ def test_python_parity_exit_codes_defaults_flatten_and_base_exception() -> None:
     assert clic_exit.signaled(0) == 255
     assert clic_exit.signaled(-9) == 255
 
-    # 2. Defaults on packs, flattened structs, and subcommands are preserved.
     @dataclass
     class Net:
         host: str = "127.0.0.1"
@@ -887,14 +842,12 @@ def test_python_parity_exit_codes_defaults_flatten_and_base_exception() -> None:
     assert out.value.net == Net(host="0.0.0.0", port=9000)
     assert out.value.cmd == Ping(count=5)
 
-    # CLI overrides still beat custom defaults.
     overridden = DefaultedApp.parse_from(["-q", "--port", "7000", "pong"])
     assert isinstance(overridden, Run)
     assert overridden.value.verbosity == Verbosity(LogLevel.QUIET)
     assert overridden.value.net == Net(host="0.0.0.0", port=7000)
     assert overridden.value.cmd == Pong()
 
-    # 3. Wrong-typed defaults raise `TypeError` instead of coercing.
     bad_defs: list[tuple[type[Any], Any]] = [
         (int, "8080"),
         (int, True),
@@ -912,8 +865,6 @@ def test_python_parity_exit_codes_defaults_flatten_and_base_exception() -> None:
             )
             clic.command(name="baddef")(cls)
 
-    # 4. Flattening a `@clic.subcommand(no_cli=True)` dataclass preserves `no_cli`
-    #    while allowing explicit `cli=True` opt-in on individual fields.
     @clic.subcommand(no_cli=True)
     @dataclass
     class Restricted:
@@ -935,7 +886,6 @@ def test_python_parity_exit_codes_defaults_flatten_and_base_exception() -> None:
         FlatNoCli.parse_from(["--hidden-from-cli", "nope"])
     assert flat_err.value.kind == "usage"
 
-    # 5. A validator raising `BaseException` propagates instead of silently passing.
     class AbortValidation(BaseException):
         pass
 
@@ -953,9 +903,7 @@ def test_python_parity_exit_codes_defaults_flatten_and_base_exception() -> None:
     with pytest.raises(AbortValidation, match="stop now"):
         BoomApp(n=2).validate()
 
-
 def test_python_helper_methods_and_parse_options(tmp_path: pathlib.Path) -> None:
-    # `Secret.into_inner`, `Path.as_path`, `Written.resolve`
     sec = Secret("tok")
     assert sec.into_inner() == "tok"
     p = Path(tmp_path / "sub")
@@ -963,7 +911,6 @@ def test_python_helper_methods_and_parse_options(tmp_path: pathlib.Path) -> None
     w = Written(text="rel.txt", folder=tmp_path)
     assert w.resolve() == tmp_path / "rel.txt"
 
-    # `ParseOptions.with_system_config_dir` + `ParseOptions.with_mock_prompts`
     sys_dir = tmp_path / "etc"
     (sys_dir / "helperapp").mkdir(parents=True)
     (sys_dir / "helperapp" / "config.toml").write_text('host = "sys.local"\n', encoding="utf-8")
@@ -984,14 +931,12 @@ def test_python_helper_methods_and_parse_options(tmp_path: pathlib.Path) -> None
     assert isinstance(out, Run)
     assert out.value == HelperCli(user="alice", host="sys.local")
 
-    # `Issue.__str__` formats field, message, and hint cleanly.
     with pytest.raises(ClicError) as err:
         HelperCli.parse_from(["--hsot", "x"], {})
     assert err.value.issues
     formatted = str(err.value.issues[0])
     assert "unknown" in formatted
     assert "--host" in formatted
-
 
 def test_container_no_config_opt_in_across_maps_structs_and_enums(
     tmp_path: pathlib.Path,
@@ -1038,7 +983,6 @@ def test_container_no_config_opt_in_across_maps_structs_and_enums(
     assert out.value.endpoint == SshTarget(host="prod", port=2222)
     assert out.value.locked["admin"] == OptRoute(target="127.0.0.1:9000", tls=False)
 
-    # `--print-config` omits non-opted-in siblings and hard-locked maps, and reloads cleanly.
     printed = SoftPy.parse_from(
         [
             "-c",
@@ -1065,7 +1009,6 @@ def test_container_no_config_opt_in_across_maps_structs_and_enums(
     assert reloaded.value.endpoint == SshTarget(host="prod", port=22)
     assert reloaded.value.locked == {}
 
-    # Non-opted-in siblings, non-opted-in variants, and field-level `no_config` maps are rejected.
     for bad_text in (
         '[routes.web]\ntarget = "10.0.0.1:80"\ntls = true\n',
         '[endpoint.ssh-target]\nhost = "prod"\nport = 2222\n',
@@ -1078,7 +1021,6 @@ def test_container_no_config_opt_in_across_maps_structs_and_enums(
         with pytest.raises(ClicError) as bad_err:
             SoftPy.parse_from(["-c", str(bad_cfg)])
         assert bad_err.value.kind == "operation", bad_text
-
 
 def test_usage_error_help_nested_subcommands_and_process_stderr() -> None:
     @dataclass
@@ -1108,20 +1050,17 @@ def test_usage_error_help_nested_subcommands_and_process_stderr() -> None:
     items_help = PyTool.parse_from(["items", "--help"])
     assert isinstance(items_help, Exit)
 
-    # Missing required nested subcommand attaches full help for that level; `str(err)` stays unchanged.
     with pytest.raises(ClicError) as missing:
         PyTool.parse_from(["items"])
     assert missing.value.exit_code == clic_exit.USAGE
     assert missing.value.help == items_help.stdout
     assert "Usage:" not in str(missing.value)
 
-    # Unknown nested subcommand attaches full help for that level.
     with pytest.raises(ClicError) as unknown:
         PyTool.parse_from(["items", "bogus"])
     assert unknown.value.exit_code == clic_exit.USAGE
     assert unknown.value.help == items_help.stdout
 
-    # Flag typo inside nested subcommand attaches short usage + `--help` hint.
     with pytest.raises(ClicError) as typo:
         PyTool.parse_from(["items", "remove", "--cuont", "2"])
     assert typo.value.exit_code == clic_exit.USAGE
@@ -1130,13 +1069,11 @@ def test_usage_error_help_nested_subcommands_and_process_stderr() -> None:
         "For more information, try 'pytool items remove --help'.\n"
     )
 
-    # Non-CLI validation error has no help attached.
     with pytest.raises(ClicError) as bad_val:
         PyTool.parse_from(["items", "remove", "--count", "0"])
     assert bad_val.value.kind == "validation"
     assert bad_val.value.help is None
 
-    # Process entrypoint prints error followed by blank line and nested help on stderr.
     script = (
         "from dataclasses import dataclass\n"
         "from typing import Annotated\n"
@@ -1159,7 +1096,6 @@ def test_usage_error_help_nested_subcommands_and_process_stderr() -> None:
     assert proc.stderr.startswith("error: `items`: missing required subcommand")
     assert "\n\npytool items\n" in proc.stderr
     assert "Commands:" in proc.stderr
-
 
 def test_no_negate_dotted_bools_inline_merge_and_inactive_subcommand() -> None:
     @dataclass
@@ -1204,7 +1140,6 @@ def test_no_negate_dotted_bools_inline_merge_and_inactive_subcommand() -> None:
     assert res.value.nested == Nested(host="db", tls=True)
     assert isinstance(res.value.cmd, Status)
 
-    # Bare dotted boolean & negation.
     bare = App.parse_from(["--nested.tls"])
     assert isinstance(bare, Run)
     assert bare.value.nested.tls is True
@@ -1212,22 +1147,18 @@ def test_no_negate_dotted_bools_inline_merge_and_inactive_subcommand() -> None:
     assert isinstance(neg, Run)
     assert neg.value.nested.tls is False
 
-    # `no_negate` blocks `--no-no-cache`.
     with pytest.raises(ClicError) as bad_neg:
         App.parse_from(["--no-no-cache"])
     assert bad_neg.value.kind == "usage"
 
-    # Inactive subcommand CLI override rejected.
     with pytest.raises(ClicError) as bad_sub:
         App.parse_from(["--serve.port=9000", "status"])
     assert bad_sub.value.kind == "usage"
 
-    # Non-bool `"false"` string counts as active for `conflicts_with`.
     with pytest.raises(ClicError) as bad_rel:
         App.parse_from(["--tag", "false", "--other", "x"])
     assert bad_rel.value.kind == "validation"
 
-    # `no_negate` on a non-bool field is rejected eagerly at decoration time.
     with pytest.raises(ClicError) as bad_schema:
 
         @clic.command(name="badnoneg")
@@ -1237,7 +1168,6 @@ def test_no_negate_dotted_bools_inline_merge_and_inactive_subcommand() -> None:
 
     assert bad_schema.value.kind == "usage"
 
-    # Remaps on a nested struct are rejected eagerly at decoration time.
     @clic.subcommand(remaps=(clic.Remap("port", "p"),))
     @dataclass
     class BadNestedRemap:
@@ -1251,7 +1181,6 @@ def test_no_negate_dotted_bools_inline_merge_and_inactive_subcommand() -> None:
             inner: BadNestedRemap = field(default_factory=BadNestedRemap)
 
     assert bad_nested.value.kind == "usage"
-
 
 def test_compound_secret_defaults_and_fail_closed_prompt_secret() -> None:
     @clic.command(name="pysec13", redacted="__MASK__", interactive=True)
@@ -1301,7 +1230,6 @@ def test_compound_secret_defaults_and_fail_closed_prompt_secret() -> None:
     assert "secret prompting is not supported" in sec_err.value.message
     assert prompter.called_line is False
 
-
 def test_compiled_schema_floats_defaults_no_config_and_prompting(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1341,7 +1269,6 @@ def test_compiled_schema_floats_defaults_no_config_and_prompting(
         port: Annotated[int, clic.opt(bits="u16")] = 8080
         modes: list[Mode] = field(default_factory=lambda: [Mode.FAST])
 
-    # 1. Non-finite floats round-trip cleanly instead of becoming `None`.
     res_inf = PyPr14.parse_from(["--ratio=inf"])
     assert isinstance(res_inf, Run)
     assert math.isinf(res_inf.value.ratio) and res_inf.value.ratio > 0
@@ -1355,27 +1282,23 @@ def test_compiled_schema_floats_defaults_no_config_and_prompting(
     assert math.isnan(res_nan.value.ratio)
     assert res_nan.value.opt_ratio is None
 
-    # Direct `validate()` rejects `NaN` when `min=0.0` is set, and accepts `inf`.
     PyPr14(ratio=float("nan"), opt_ratio=float("inf")).validate()
     with pytest.raises(ClicError) as nan_err:
         PyPr14(opt_ratio=float("nan")).validate()
     assert nan_err.value.kind == "validation"
 
-    # 2. Flattened `no_config=True` rejects config-file entries during materialization.
     cfg = tmp_path / "bad.toml"
     cfg.write_text('secret_flag = "from-file"\n', encoding="utf-8")
     with pytest.raises(ClicError) as nocfg_err:
         PyPr14.parse_from(["-c", str(cfg)])
     assert nocfg_err.value.kind == "operation"
 
-    # 3. Compound defaults render in `--print-default-config` and `--print-config`.
     for fmt in ("toml", "json"):
         tpl = PyPr14.parse_from(["--print-default-config", fmt])
         assert isinstance(tpl, Exit)
         assert "alpha" in tpl.stdout and "beta" in tpl.stdout
         assert "prod" in tpl.stdout and "22" in tpl.stdout
 
-    # 4. Interactive prompting validates `u16` width/unsigned and `list[Mode]` without custom validators.
     @clic.command(name="pyprompt14", interactive=True)
     @dataclass
     class PromptApp:
@@ -1389,7 +1312,6 @@ def test_compiled_schema_floats_defaults_no_config_and_prompting(
     assert isinstance(prompted, Run)
     assert prompted.value.port == 443
     assert prompted.value.modes == [Mode.FAST, Mode.SAFE]
-
 
 def test_custom_leaf_parser_hook() -> None:
     from datetime import timedelta
@@ -1423,7 +1345,6 @@ def test_custom_leaf_parser_hook() -> None:
         )
         secret_dur: Annotated[Secret[timedelta] | None, clic.opt(parse=parse_dur)] = None
 
-    # 1. Default fallback preserves non-JSON-serializable Python objects and isolates mutable defaults.
     d1 = CustomApp.parse_from([])
     assert isinstance(d1, Run)
     assert d1.value.timeout == timedelta(seconds=30)
@@ -1433,7 +1354,6 @@ def test_custom_leaf_parser_hook() -> None:
     assert isinstance(d2, Run)
     assert d2.value.windows == [timedelta(seconds=5)]
 
-    # 2. Single-call parsing across scalar, list, dict, and secret positions.
     calls.clear()
     res = CustomApp.parse_from(
         ["--timeout=2m", "--windows=10s", "--windows=20s", "--per-host.api=5s"],
@@ -1447,7 +1367,6 @@ def test_custom_leaf_parser_hook() -> None:
     assert res.value.secret_dur.expose() == timedelta(seconds=45)
     assert calls == ["2m", "10s", "20s", "5s", "45s"]
 
-    # 3. Validation works both during parsing and via direct `.validate()`.
     with pytest.raises(ClicError) as too_long:
         CustomApp.parse_from(["--timeout=120m"])
     assert too_long.value.kind == "validation"
@@ -1459,20 +1378,17 @@ def test_custom_leaf_parser_hook() -> None:
     assert direct_err.value.kind == "validation"
     assert "exceed 1h" in direct_err.value.message
 
-    # 4. Secret parse failure redacts raw value and parser exception message.
     with pytest.raises(ClicError) as sec_err:
         CustomApp.parse_from([], {"PYPR21_SECRET_DUR": "PY_SECRET_CANARY"})
     assert sec_err.value.kind == "deserialize"
     assert "PY_SECRET_CANARY" not in sec_err.value.message
 
-    # 5. `--help` and `--print-default-config` display type label and default without leaking internals.
     help_out = CustomApp.parse_from(["--help"])
     assert isinstance(help_out, Exit)
     assert "--timeout <timedelta>" in help_out.stdout
     assert "0:00:30" in help_out.stdout
     assert "__clic_def__" not in help_out.stdout
 
-    # 6. Interactive prompting re-prompts on custom parse failure.
     @clic.command(name="pypr21prompt", interactive=True)
     @dataclass
     class PromptCustomPy:
@@ -1482,14 +1398,12 @@ def test_custom_leaf_parser_hook() -> None:
     assert isinstance(prompted, Run)
     assert prompted.value.timeout == timedelta(seconds=15)
 
-    # 7. Invalid attribute combinations fail eagerly at decoration time.
     with pytest.raises(ValueError):
 
         @clic.command(name="badparse")
         @dataclass
         class BadParseCount:
             n: Annotated[int, clic.opt(count=True, parse=int)] = 0
-
 
 def test_container_validators_deprecations_and_hidden_remaps(
     tmp_path: pathlib.Path,
@@ -1562,19 +1476,16 @@ def test_container_validators_deprecations_and_hidden_remaps(
         sched: Every | LegacySched = field(default_factory=lambda: Every(value=10))
         cmd: Annotated[OldServe | None, clic.opt(subcommand=True)] = None
 
-    # 1. Clean baseline emits zero warnings.
     base = PyPr22.parse_from([])
     assert isinstance(base, Run)
     assert base.warnings == ()
 
-    # 2. `--help` omits hidden remap and shows deprecation annotations.
     help_out = PyPr22.parse_from(["--help"])
     assert isinstance(help_out, Exit)
     assert "legacy-port" not in help_out.stdout
     assert "deprecated: use --port" in help_out.stdout
     assert "deprecated: use serve" in help_out.stdout
 
-    # 3. Deprecations across config (including secret snippet redaction), hidden remap, variant, subcommand.
     cfg = tmp_path / "app.toml"
     cfg.write_text(
         'old_host = "h"\nold_secret = "PY_DEP_SECRET_CANARY"\nsched = "legacy-sched"\n',
@@ -1592,7 +1503,6 @@ def test_container_validators_deprecations_and_hidden_remaps(
     secret_w = next(w for w in dep.warnings if w.path == ("old_secret",))
     assert secret_w.line is None
 
-    # 4. Container validators run during parsing (root with active subcommand, nested, flat, subcommand, variant).
     with pytest.raises(ClicError) as bad_parse:
         PyPr22.parse_from(
             ["--range.lo=20", "--range.hi=5", "--min-w=9", "--max-w=2", "--sched={ every = 0 }"]
@@ -1612,7 +1522,6 @@ def test_container_validators_deprecations_and_hidden_remaps(
     assert bad_sub.value.kind == "validation"
     assert "unlucky worker count" in bad_sub.value.message
 
-    # 5. Direct `.validate()` invokes all container validators cleanly.
     PyPr22(port=8080, cmd=OldServe(workers=2)).validate()
     with pytest.raises(ClicError) as bad_direct:
         PyPr22(
@@ -1628,7 +1537,6 @@ def test_container_validators_deprecations_and_hidden_remaps(
     assert "min_w must be <= max_w" in bad_direct.value.message
     assert "interval must be > 0" in bad_direct.value.message
     assert "unlucky worker count" in bad_direct.value.message
-
 
 def test_structured_prompter_yaml_render_and_custom_format_serialize(
     tmp_path: pathlib.Path,
@@ -1653,7 +1561,6 @@ def test_structured_prompter_yaml_render_and_custom_format_serialize(
         tls: bool = True
         mode: Annotated[Mode, clic.opt(prompt=True)] = Mode.FAST
 
-    # 1. Structured `Prompter.prompt(request)` receives typed `PromptRequest`.
     seen: list[clic.PromptRequest] = []
 
     class StructuredPrompter:
@@ -1692,7 +1599,6 @@ def test_structured_prompter_yaml_render_and_custom_format_serialize(
     assert seen[2].kind == "choice"
     assert seen[2].choices == ("serve",)
 
-    # 2. Custom `ConfigFormat.serialize(data)` works with `--print-config kv` & `--print-default-config=kv`.
     class KvFormat:
         def extensions(self) -> list[str]:
             return ["kv"]
@@ -1743,7 +1649,6 @@ def test_structured_prompter_yaml_render_and_custom_format_serialize(
         )
     assert "does not support serialization" in ro_err.value.message
 
-    # 3. YAML `--print-config` & `--print-default-config` round-trip cleanly.
     yaml_eff = PyPr23.parse_from(
         ["--name", "yes", "--mode", "safe", "--print-config", "yaml", "serve", "--port", "9090"],
         env={"PYPR23_TOKEN": "PY_YAML_CANARY"},
@@ -1776,7 +1681,6 @@ def test_structured_prompter_yaml_render_and_custom_format_serialize(
     assert "# Default configuration template for pypr23" in yaml_def.stdout
     assert 'token: "<redacted>"' in yaml_def.stdout
     assert "py-hidden-def" not in yaml_def.stdout
-
 
 def test_subcommand_aliases_default_external_and_cli_grammar_extensions() -> None:
     @clic.subcommand(aliases=["s", "srv"], hidden_aliases=["old-s"], default=True)
@@ -1820,7 +1724,6 @@ def test_subcommand_aliases_default_external_and_cli_grammar_extensions() -> Non
             default_factory=list
         )
 
-    # Default subcommand + env + repeated map flags + default_missing_value + delimiter.
     r1 = PyPr31.parse_from(
         ["--color-mode", "-H", "A=1", "-H", "B=2", "--tags", "x,y", "--tags", "z"],
         env={"PYPR31_SERVE__PORT": "7171"},
@@ -1831,44 +1734,37 @@ def test_subcommand_aliases_default_external_and_cli_grammar_extensions() -> Non
     assert r1.value.tags == ["x", "y", "z"]
     assert isinstance(r1.value.cmd, Serve) and r1.value.cmd.port == 7171
 
-    # Explicit value via `=` and hidden alias.
     r2 = PyPr31.parse_from(["--color-mode=never", "old-s", "-p", "9002"])
     assert isinstance(r2, Run)
     assert r2.value.color_mode == "never"
     assert isinstance(r2.value.cmd, Serve) and r2.value.cmd.port == 9002
 
-    # `last` positional strictly after `--`.
     r_last = PyPr31.parse_from(["run-cmd", "a.py", "b.py", "--", "--verbose", "-k"])
     assert isinstance(r_last, Run)
     assert isinstance(r_last.value.cmd, RunCmd)
     assert r_last.value.cmd.files == ["a.py", "b.py"]
     assert r_last.value.cmd.extra == ["--verbose", "-k"]
 
-    # `trailing` positional captures everything verbatim.
     r_trail = PyPr31.parse_from(["exec-cmd", "echo", "--help", "-H", "nope"])
     assert isinstance(r_trail, Run)
     assert isinstance(r_trail.value.cmd, ExecCmd)
     assert r_trail.value.cmd.argv == ["echo", "--help", "-H", "nope"]
 
-    # `external` catch-all captures unknown subcommand + all remaining args verbatim.
     r_ext = PyPr31.parse_from(["custom-tool", "--help", "--flag=1"])
     assert isinstance(r_ext, Run)
     assert isinstance(r_ext.value.cmd, External)
     assert r_ext.value.cmd.args == ["custom-tool", "--help", "--flag=1"]
 
-    # Delimiter works from environment too.
     r_env = PyPr31.parse_from(["srv"], env={"PYPR31_TAGS": "e1,e2"})
     assert isinstance(r_env, Run)
     assert r_env.value.tags == ["e1", "e2"]
 
-    # `--help` advertises visible aliases and default_missing_value, omits hidden_aliases & external.
     h = PyPr31.parse_from(["--help"])
     assert isinstance(h, Exit)
     assert "[default; aliases: s, srv]" in h.stdout
     assert "--color-mode[=<string>]" in h.stdout
     assert "old-s" not in h.stdout
     assert "external" not in h.stdout
-
 
 def test_config_layers_stdin_discovery_and_env_fallbacks(
     tmp_path: pathlib.Path,
@@ -1918,7 +1814,6 @@ def test_config_layers_stdin_discovery_and_env_fallbacks(
     assert res.value.token == "from-fallback"
     assert res.warnings == ()
 
-    # First env var wins over lower-priority fallback vars.
     res2 = PyPr32.parse_from(
         [],
         env={"PY_NEW_TOK": "primary", "PY_OLD_TOK": "fallback"},
@@ -1927,7 +1822,6 @@ def test_config_layers_stdin_discovery_and_env_fallbacks(
     assert isinstance(res2, Run)
     assert res2.value.token == "primary"
 
-    # Format hint prefix `toml:-` overrides default_format="json".
     res3 = PyPr32.parse_from(
         ["-c", "toml:-"],
         options=clic.ParseOptions()
@@ -1937,7 +1831,6 @@ def test_config_layers_stdin_discovery_and_env_fallbacks(
     )
     assert isinstance(res3, Run)
     assert res3.value.port == 9191
-
 
 def test_constraints_len_gt_lt_unique_and_dotted_defaulted_relations() -> None:
     @dataclass
@@ -2003,7 +1896,6 @@ def test_constraints_len_gt_lt_unique_and_dotted_defaulted_relations() -> None:
     assert "cannot be used together with `port`" in msg
     assert "cannot be used together with `tls.cert`" in msg
 
-    # Direct `.validate()` checks dotted conflicts & unique, skipping defaulted `port`.
     with pytest.raises(ClicError) as val_exc:
         PyPr33(tags=["dup", "dup"], unix_socket="/tmp/s", tls=Tls(cert="c.pem")).validate()
     assert "duplicate item in list" in val_exc.value.message
@@ -2015,7 +1907,6 @@ def test_constraints_len_gt_lt_unique_and_dotted_defaulted_relations() -> None:
     assert "requires: --tls.key" in h.stdout
     assert "conflicts with: --port, --tls.cert" in h.stdout
     assert "unique" in h.stdout
-
 
 def test_help_formatting_diff_config_scoped_default_schema_and_completions() -> None:
     import json
@@ -2079,7 +1970,6 @@ def test_help_formatting_diff_config_scoped_default_schema_and_completions() -> 
     assert "<TARGET>" in h_verb.stdout
     assert "Serve footer." in h_verb.stdout
 
-    # `--print-config` & `--print-config-diff` tolerate omitted required `cli_only` positional.
     pc = PyPr41App.parse_from(["--print-config", "serve-req", "--port", "9090"])
     assert isinstance(pc, Exit)
     assert "port = 9090" in pc.stdout
@@ -2090,7 +1980,6 @@ def test_help_formatting_diff_config_scoped_default_schema_and_completions() -> 
     parsed_diff = json.loads(diff.stdout)
     assert parsed_diff == {"serve_req": {"port": 9090}}
 
-    # Subcommand-scoped `--print-default-config` and `--print-schema`.
     sub_def = PyPr41App.parse_from(["serve-req", "--print-default-config=json"])
     assert isinstance(sub_def, Exit)
     assert json.loads(sub_def.stdout) == {"serve_req": {"port": 8080}}
@@ -2104,13 +1993,11 @@ def test_help_formatting_diff_config_scoped_default_schema_and_completions() -> 
     assert "internal" not in doc["properties"]
     assert "PY_SCHEMA_SECRET" not in sch.stdout
 
-    # Completions omit stray Bash lines in Zsh/Fish and honor `value_hint`.
     zsh = PyPr41App.parse_from(["--completions", "zsh"])
     assert isinstance(zsh, Exit)
     assert "COMPREPLY" not in zsh.stdout
     assert "_hosts" in zsh.stdout
     assert "internal" not in zsh.stdout
-
 
 def test_secret_file_and_interactive_prompting_completeness(
     tmp_path: pathlib.Path,
@@ -2138,7 +2025,6 @@ def test_secret_file_and_interactive_prompting_completeness(
     tok_file = tmp_path / "tok.txt"
     tok_file.write_text("file-tok-value\r\n", encoding="utf-8")
 
-    # 1. `--token-file` works without `allow_cli`; `PYPR42_TOKEN_FILE` works; conflict fails.
     cli_res = PyPr42App.parse_from(
         ["--token-file", str(tok_file), "--auth", "auth-none", "--endpoint", '["h", 80]'],
     )
@@ -2161,7 +2047,6 @@ def test_secret_file_and_interactive_prompting_completeness(
     assert conflict_exc.value.kind == "usage"
 
     # 2. Interactive prompting: confirm mismatch + retry, payload enum struct variant,
-    #    tuple prompting, and defaulted `prompt=True` Enter keeping default.
     prompted = PyPr42App.parse_from(
         [],
         options=ParseOptions().with_mock_prompts(
@@ -2188,7 +2073,6 @@ def test_secret_file_and_interactive_prompting_completeness(
     assert prompted.value.endpoint == ("svc.local", 9000)
     assert prompted.value.port == 8080
 
-    # 3. `"<redacted>"` round-trip re-prompting.
     cfg_text = 'token = "<redacted>"\nauth = "auth-none"\nendpoint = ["h", 443]\nport = 8081\n'
     reprompted = PyPr42App.parse_from(
         [],
@@ -2200,23 +2084,19 @@ def test_secret_file_and_interactive_prompting_completeness(
     assert reprompted.value.token.expose() == "reloaded-tok"
     assert reprompted.value.port == 8081
 
-    # Help advertises `--token-file` and `PYPR42_TOKEN_FILE`.
     h = PyPr42App.parse_from(["--help"])
     assert isinstance(h, Exit)
     assert "--token-file <file>" in h.stdout
     assert "PYPR42_TOKEN_FILE" in h.stdout
-
 
 def test_typing_surface_error_kind_path_contract_and_help_width(
     tmp_path: pathlib.Path,
 ) -> None:
     import datetime
 
-    # 1. PEP 561 marker ships inside the package directory.
     pkg_dir = pathlib.Path(clic.__file__).resolve().parent
     assert (pkg_dir / "py.typed").is_file()
 
-    # 2. `clic.Path` equality and hashing follow Python's `a == b => hash(a) == hash(b)`.
     cp = Path("a/b")
     pp = pathlib.Path("a/b")
     assert cp == pp
@@ -2227,8 +2107,6 @@ def test_typing_surface_error_kind_path_contract_and_help_width(
     assert cp != "a/b"
     assert "a/b" != cp
 
-    # 3. `ClicCommand` mixin, `ErrorKind`/`WarningKind` StrEnums, `pathlib.Path` (literal) vs
-    #    `clic.Path` (config-relative), and `ParseOptions.with_help_width`.
     @clic.command(name="pypr43a")
     @dataclass
     class App(clic.ClicCommand):
@@ -2283,7 +2161,6 @@ def test_typing_surface_error_kind_path_contract_and_help_width(
     with pytest.raises(ValueError):
         ParseOptions().with_help_width(True)  # type: ignore[arg-type]
 
-
 def test_literal_sets_variadic_tuples_aliases_and_stdlib_types() -> None:
     import datetime
     from decimal import Decimal
@@ -2329,14 +2206,12 @@ def test_literal_sets_variadic_tuples_aliases_and_stdlib_types() -> None:
         )
         secret_id: Secret[uuid.UUID] | None = None
 
-    # Help shows Literal possible values and clean stdlib default formatting.
     help_out = StdApp.parse_from(["--help"])
     assert isinstance(help_out, Exit)
     assert "fast" in help_out.stdout and "safe" in help_out.stdout
     assert "30s" in help_out.stdout
     assert "{read=5s}" in help_out.stdout
 
-    # Defaults materialize cleanly with exact Python stdlib types.
     def_res = StdApp.parse_from([])
     assert isinstance(def_res, Run)
     cfg = def_res.value
@@ -2347,7 +2222,6 @@ def test_literal_sets_variadic_tuples_aliases_and_stdlib_types() -> None:
     assert cfg.timeout == datetime.timedelta(seconds=30)
     cfg.validate()
 
-    # Full CLI parsing for Literal, sets, variadic tuples, compound durations, and stdlib leaves.
     parsed = StdApp.parse_from(
         [
             "--mode",
@@ -2420,7 +2294,6 @@ def test_literal_sets_variadic_tuples_aliases_and_stdlib_types() -> None:
     assert v.secret_id.expose() == uuid.UUID("ffffffff-0000-1111-2222-333333333333")
     v.validate()
 
-    # Invalid Literal, duplicate unique set, bad duration, overflow duration, and validate checks.
     with pytest.raises(ClicError) as lit_err:
         StdApp.parse_from(["--mode", "turbo"])
     assert lit_err.value.kind is clic.ErrorKind.DESERIALIZE
@@ -2475,10 +2348,7 @@ class AliasApp:
             AliasApp.parse_from(["--port", "0"])
         assert p_err.value.kind is clic.ErrorKind.VALIDATION
 
-
 def test_forward_refs_init_false_newtype_constraints_and_strict_validate() -> None:
-    # 1. Forward references under `from __future__ import annotations`, inheritance,
-    #    `field(init=False)` + `__post_init__`, and `@clic.variant(newtype=True)` constraints.
     @dataclass
     class BaseNet:
         host: str = "localhost"
@@ -2532,12 +2402,10 @@ def test_forward_refs_init_false_newtype_constraints_and_strict_validate() -> No
             ep = getattr(self.cmd, "endpoint", "none")
             self.computed = f"{ep}|{self.ratio}"
 
-    # Help must NOT expose `init=False` fields.
     help_res = FullApp.parse_from(["--help"])
     assert isinstance(help_res, Exit)
     assert "--computed" not in help_res.stdout
 
-    # Valid parse computes `init=False` attributes and runs newtype constraints/validators.
     ok = FullApp.parse_from(
         ["--target.port-target", "8443", "serve", "--host", "api", "--port", "9000"]
     )
@@ -2548,7 +2416,6 @@ def test_forward_refs_init_false_newtype_constraints_and_strict_validate() -> No
     assert ok.value.computed == "api:9000|1.0"
     ok.value.validate()
 
-    # Newtype inner constraint (`min=1`) and `opt(validate=...)` fire during parse AND validate().
     with pytest.raises(ClicError) as nt_min:
         FullApp.parse_from(["--target.port-target", "0", "serve"])
     assert nt_min.value.kind is clic.ErrorKind.VALIDATION
@@ -2565,7 +2432,6 @@ def test_forward_refs_init_false_newtype_constraints_and_strict_validate() -> No
         FullApp(target=PortTarget(port=13), cmd=ServeSub()).validate()
     assert "unlucky" in str(nt_direct_val.value)
 
-    # Strict `validate()`: int bits overflow, f32 overflow, NaN with min, missing/unknown subcommand.
     with pytest.raises(ClicError) as u16_over:
         FullApp(cmd=ServeSub(port=70000)).validate()
     assert "u16" in str(u16_over.value)

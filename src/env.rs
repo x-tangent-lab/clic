@@ -98,8 +98,6 @@ pub fn parse_env(
     let active_subs = resolve_active_subs(spec, active_subcommands);
     let mut consumed_custom = BTreeSet::new();
 
-    // 1. Explicit `EnvBinding::Custom` / `EnvBinding::CustomList` bindings
-    //    across root + active subcommands (first set variable in a list wins).
     let mut custom_targets: Vec<CustomEnvTarget<'_>> = Vec::new();
     collect_custom_bindings(spec.fields, &[], false, &mut custom_targets);
     let mut sub_prefix = Vec::new();
@@ -170,7 +168,6 @@ pub fn parse_env(
         }
     }
 
-    // 2. Prefixed `<PREFIX>_*` bindings.
     let root_no_env = spec.root_no_env();
     let Some(prefix) = spec.resolve_active_env_prefix() else {
         return finish(out, issues);
@@ -460,7 +457,6 @@ fn resolve_env_segments<'a>(
         return EnvMatch::Unknown;
     }
 
-    // 1. Try matching a declared field in the current scope.
     if let Some(field) = fields
         .iter()
         .find(|f| matches!(f.env, EnvBinding::Default) && f.name.eq_ignore_ascii_case(first))
@@ -484,7 +480,6 @@ fn resolve_env_segments<'a>(
         };
     }
 
-    // 1b. Try matching `<FIELD>_FILE` for a `secret_file` field in the current scope.
     if tail.is_empty()
         && let Some(base) = strip_file_suffix_ci(first)
         && let Some(field) = fields.iter().find(|f| {
@@ -502,7 +497,6 @@ fn resolve_env_segments<'a>(
         };
     }
 
-    // 2. Try matching a subcommand in the current scope.
     if let Some(sub) = subcommands
         .iter()
         .find(|s| s.config_key.eq_ignore_ascii_case(first))

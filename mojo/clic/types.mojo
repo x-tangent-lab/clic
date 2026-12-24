@@ -19,8 +19,7 @@ comptime EXIT_FAILED: Int = 125
 
 
 def exit_exited(code: Int) -> Int:
-    """Clamps an application exit code to `0..=255`; out-of-range codes return `255` (matching `clic::exit::exited`).
-    """
+    """Clamps an application exit code to `0..=255`; out-of-range codes return `255`."""
     if code < 0 or code > 255:
         return 255
     return code
@@ -627,8 +626,7 @@ def _run_newtype_field_validator[
 
 trait ClicCommand:
     """Optional trait implemented by a Mojo CLI struct to declare command-level
-    `clic` metadata in one place (mirroring `#[clic(...)]` / `@clic.command`).
-    """
+    `clic` metadata in one place."""
 
     @staticmethod
     def clic_command() -> Command:
@@ -637,8 +635,7 @@ trait ClicCommand:
 
 trait ClicSubcommand:
     """Optional trait implemented by a Mojo subcommand struct to override its
-    CLI name or description (mirroring `#[clic(name = ...)]` / `@clic.subcommand`).
-    """
+    CLI name, description, source defaults, or remaps."""
 
     @staticmethod
     def clic_subcommand() -> SubcommandInfo:
@@ -1137,7 +1134,7 @@ struct _OwnedState(Copyable, Deinitable):
 
 
 trait Prompter(Copyable, Deinitable):
-    """Lifetime-safe interactive prompter trait wrapped via
+    """Interactive prompter trait wrapped via
     `PrompterSpec.from_prompter(ArcPointer(my_prompter))`."""
 
     def is_interactive(self) -> Bool:
@@ -1151,7 +1148,7 @@ trait Prompter(Copyable, Deinitable):
 
 
 trait ConfigFormat(Copyable, Deinitable):
-    """Lifetime-safe custom configuration format trait wrapped via
+    """Custom configuration format trait wrapped via
     `FormatSpec.from_format(ArcPointer(my_format))`."""
 
     def extensions(self) -> List[String]:
@@ -1329,7 +1326,7 @@ struct FormatSpec(Copyable, Deinitable):
     """Pluggable configuration file format registered on [`ParseOptions`].
 
     Supports stateless callbacks (`FormatSpec(exts, parse_fn, serialize_fn)`),
-    lifetime-safe `ArcPointer`-owned state (`FormatSpec.with_state(...)`), and
+    `ArcPointer`-owned state (`FormatSpec.with_state(...)`), and
     `ConfigFormat` trait implementations (`FormatSpec.from_format(ArcPointer(...))`).
     """
 
@@ -1441,7 +1438,7 @@ struct FormatSpec(Copyable, Deinitable):
 
 
 struct PrompterSpec(Copyable, Deinitable):
-    """Lifetime-safe pluggable interactive prompter registered on [`ParseOptions`].
+    """Pluggable interactive prompter registered on [`ParseOptions`].
 
     Use `PrompterSpec(prompt=...)` for stateless callbacks,
     `PrompterSpec.with_state(ArcPointer(state), ...)` for stateful callbacks, or
@@ -2547,7 +2544,7 @@ struct Format(
 struct Map[V: Copyable & Deinitable & Defaultable](
     ClicType, Copyable, Defaultable, Deinitable, Equatable, Sized
 ):
-    """Named string-keyed table collection (mirrors `BTreeMap<String, V>`)."""
+    """Named string-keyed table collection."""
 
     var keys: List[String]
     var values: List[Self.V]
@@ -3877,8 +3874,7 @@ struct Flatten[
     no_env: Bool = False,
 ](ClicField, Copyable, Defaultable, Deinitable):
     """Flattens another Mojo struct's fields directly into the enclosing command
-    scope, structurally propagating inherited `no_cli` / `no_config` / `no_env`
-    defaults without duplicating JSON keys."""
+    scope, propagating `no_cli` / `no_config` / `no_env` defaults to its fields."""
 
     var value: Self.S
 

@@ -1,7 +1,5 @@
 # Governance
 
-Scope: ownership, decision authority, contribution mode, licensing, and versioning policy for `clic`.
-
 ## Maintainers and Decision Authority
 
 `clic` is maintained by `x-tangent-lab`. Maintainers own architecture, scope boundaries, API stability, security response, and releases.

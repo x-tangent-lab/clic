@@ -208,10 +208,6 @@ pub fn parse_remap_pattern_owned(
         .map_err(|msg| Error::from_issue(Issue::new(ErrorKind::Usage, msg)))
 }
 
-// ---------------------------------------------------------------------------
-// Scope chain types for compile-time & runtime validation
-// ---------------------------------------------------------------------------
-
 /// Linked list of enclosing command/subcommand scopes (root outermost), usable
 /// in `const fn` without allocation.
 pub(crate) enum ScopeChain<'a> {
@@ -282,10 +278,6 @@ impl CaptureTable {
         next
     }
 }
-
-// ---------------------------------------------------------------------------
-// Shared `const` string / segment helpers
-// ---------------------------------------------------------------------------
 
 /// Case-exact equality treating `_` and `-` as interchangeable so schema keys
 /// (`read_timeout`) and CLI segments (`read-timeout`) never silently collide.
@@ -378,10 +370,6 @@ pub(crate) const fn is_canon_excluded(
     false
 }
 
-// ---------------------------------------------------------------------------
-// Unified `const fn` remap syntax, expansion steps, and trie collision engine
-// ---------------------------------------------------------------------------
-
 /// Context passed through remap validation checks at both compile time and
 /// runtime.
 #[derive(Clone, Copy)]
@@ -461,7 +449,6 @@ const fn check_remap_syntax(remap: &RemapSpec) -> Result<(), &'static str> {
         }
     }
 
-    // Reject identity remaps (`a.b => a.b`).
     if remap.from.len() == remap.to.len() {
         let mut all_same = true;
         let mut k = 0;
@@ -1466,10 +1453,6 @@ const fn const_find_variant(
     None
 }
 
-// ---------------------------------------------------------------------------
-// Compile-time (`const fn`) entry point & unified `const` schema walker
-// ---------------------------------------------------------------------------
-
 enum WalkSink<'a> {
     Verify {
         ctx: &'a ConstCheckCtx<'a>,
@@ -1668,10 +1651,6 @@ const fn check_expanded_all(
     }
     None
 }
-
-// ---------------------------------------------------------------------------
-// Runtime remap expansion & validation (delegating to the unified `const` core)
-// ---------------------------------------------------------------------------
 
 fn strip_clic_prefix(msg: &'static str) -> &'static str {
     msg.strip_prefix("clic: ").unwrap_or(msg)
@@ -1901,10 +1880,6 @@ fn to_const_expanded(exp: &ExpandedRemap) -> ConstExpanded {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Runtime CLI matching and exclusive-remap checking
-// ---------------------------------------------------------------------------
-
 /// Result of matching a CLI flag or dotted path against an active remap.
 pub struct RemapMatch {
     /// Canonical config key prefix produced by the remap (including active
@@ -1927,7 +1902,6 @@ pub fn match_cli_remap(
     active_subs: &[&SubcommandSpec],
     segments: &[String],
 ) -> Option<RemapMatch> {
-    // 1. Innermost active subcommand outward.
     for depth in (0..active_subs.len()).rev() {
         let sub = active_subs[depth];
         if sub.remaps.is_empty() {
@@ -1944,7 +1918,6 @@ pub fn match_cli_remap(
             return Some(matched);
         }
     }
-    // 2. Root remaps.
     if !spec.remaps.is_empty() {
         let expanded =
             expand_scope_remaps(spec.name, spec.fields, spec.subcommands, spec.remaps, None);
@@ -2059,7 +2032,6 @@ fn match_in_expanded(expanded: &[ExpandedRemap], segments: &[String]) -> Option<
 /// When blocked, returns the suggested remapped CLI path (without leading `--`,
 /// such as `"to"` or `"other.to.web"`).
 pub fn find_exclusive_remap_hint(spec: &CommandSpec, full_canon: &[String]) -> Option<String> {
-    // 1. Check root exclusive remaps against `full_canon`.
     if !spec.remaps.is_empty() {
         let expanded =
             expand_scope_remaps(spec.name, spec.fields, spec.subcommands, spec.remaps, None);
@@ -2068,7 +2040,6 @@ pub fn find_exclusive_remap_hint(spec: &CommandSpec, full_canon: &[String]) -> O
         }
     }
 
-    // 2. Walk down any subcommands along `full_canon` and check their exclusive remaps.
     let mut subs = spec.subcommands;
     let mut depth = 0usize;
     while depth < full_canon.len() {

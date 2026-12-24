@@ -106,15 +106,12 @@ fn help_and_version_render_root_subcommand_hidden_and_meta_prefix() {
     assert!(stdout.contains("serve"), "{stdout}");
     assert!(stdout.contains("status"), "{stdout}");
     assert!(stdout.contains("env: SVC_TOKEN"), "{stdout}");
-    // Respects `meta(prefix)` (`--clic-unset`, `--clic-print-config`, and `--clic-interactive`).
     assert!(stdout.contains("--clic-unset"), "{stdout}");
     #[cfg(feature = "interactive")]
     assert!(stdout.contains("--clic-interactive"), "{stdout}");
     assert!(stdout.contains("--clic-print-config"), "{stdout}");
-    // Hidden field must not appear in help output.
     assert!(!stdout.contains("internal-debug"), "{stdout}");
 
-    // Subcommand help includes subcommand options, constraints, enum choices, and global options.
     let sub_help = ServiceCli::parse_from(["serve", "-h"], Vec::<(&str, &str)>::new()).unwrap();
     let Outcome::Exit { stdout, .. } = sub_help else {
         panic!("expected Exit");
@@ -177,11 +174,9 @@ port = 9090
         assert!(stdout.contains("tls = true  # from cli --tls"), "{stdout}");
         assert!(stdout.contains("level = \"low\"  # default"), "{stdout}");
         assert!(stdout.contains("labels = {}  # default"), "{stdout}");
-        // Raw secret values must NEVER leak.
         assert!(!stdout.contains("top-secret-token"), "{stdout}");
         assert!(!stdout.contains("db-secret-value"), "{stdout}");
 
-        // JSON format is valid JSON and also redacts all secrets.
         let json_out = ServiceCli::parse_with(
             [
                 "-c",
@@ -209,7 +204,6 @@ port = 9090
             clic::tree::Node::Scalar(clic::tree::Scalar::String("<redacted>".into()))
         );
 
-        // Unknown format returns Usage error.
         let bad_fmt = ServiceCli::parse_with(
             ["-c", "base.toml", "--clic-print-config=xml", "status"],
             [("SVC_TOKEN", "tok")],
@@ -245,10 +239,8 @@ fn print_default_config_generates_toml_template_and_valid_json() {
     assert!(stdout.contains("port = 8080"), "{stdout}");
     assert!(stdout.contains("labels = {}"), "{stdout}");
     assert!(!stdout.contains("labels = \"default\""), "{stdout}");
-    // `cli_only` field must not be emitted into config templates.
     assert!(!stdout.contains("dry_run"), "{stdout}");
 
-    // The generated TOML template must parse cleanly as valid TOML.
     #[cfg(feature = "toml")]
     {
         let dir = temp_dir("default-toml");
@@ -396,15 +388,13 @@ struct WizardCli {
 
 #[test]
 fn interactive_prompting_handles_missing_fields_reprompting_secrets_subcommands_and_gating() {
-    // 1. Full interactive wizard: secret prompt, subcommand pick by number,
-    // invalid int re-prompt, enum choice by number, bool [y/N], and skipped `no_prompt`.
     let (prompter, log) = MockPrompter::new([
-        Some("secret-xyz"), // api_key (secret!)
-        Some("1"),          // command -> deploy
-        Some("99"),         // replicas > max 10 -> re-prompt!
-        Some("3"),          // replicas valid
-        Some("2"),          // region -> high
-        Some("yes"),        // confirm -> true
+        Some("secret-xyz"),
+        Some("1"), // command -> deploy
+        Some("99"),
+        Some("3"),   // replicas valid
+        Some("2"),   // region -> high
+        Some("yes"), // confirm -> true
     ]);
     let res = WizardCli::parse_with(
         Vec::<&str>::new(),
@@ -427,7 +417,6 @@ fn interactive_prompting_handles_missing_fields_reprompting_secrets_subcommands_
         }
     );
     let recorded = log.lock().unwrap();
-    // First prompt (`api_key`) used `prompt_secret` (`secret == true`).
     assert!(
         recorded.prompts[0].1,
         "expected secret prompt: {:?}",
@@ -440,7 +429,6 @@ fn interactive_prompting_handles_missing_fields_reprompting_secrets_subcommands_
         recorded.errors
     );
 
-    // 2. `--interactive --print-config` records `# from prompt` and redacts secrets.
     let (prompter, _) = MockPrompter::new([
         Some("secret-pipe"), // api_key
         Some("deploy"),      // command by name
@@ -470,7 +458,6 @@ fn interactive_prompting_handles_missing_fields_reprompting_secrets_subcommands_
         "{stdout}"
     );
 
-    // 3. EOF returns `ErrorKind::Cancelled` (exit code 130).
     let (prompter, _) = MockPrompter::new([None]);
     let cancelled = WizardCli::parse_with(
         Vec::<&str>::new(),
@@ -481,7 +468,6 @@ fn interactive_prompting_handles_missing_fields_reprompting_secrets_subcommands_
     assert_eq!(cancelled.kind(), ErrorKind::Cancelled);
     assert_eq!(cancelled.exit_code(), exit::signaled(2));
 
-    // 4. `CI=true` suppresses interactive prompting even with an interactive prompter.
     let (prompter, log_ci) = MockPrompter::new([Some("should-not-be-read")]);
     let ci_err = WizardCli::parse_with(
         Vec::<&str>::new(),
@@ -492,7 +478,6 @@ fn interactive_prompting_handles_missing_fields_reprompting_secrets_subcommands_
     assert_eq!(ci_err.kind(), ErrorKind::Deserialize);
     assert!(log_ci.lock().unwrap().prompts.is_empty());
 
-    // 5. `--no-interactive` suppresses prompting.
     let (prompter, log_no) = MockPrompter::new([Some("should-not-be-read")]);
     let no_int = WizardCli::parse_with(
         ["--no-interactive"],
@@ -587,7 +572,6 @@ fn serde_bridge_deserializes_custom_serde_types_with_provenance() {
             }
         );
 
-        // Bad type inside `Serde<T>` surfaces with provenance (`cfg.toml:line`).
         fs::write(
             dir.join("bad.toml"),
             "[rule]\npattern = \"x\"\nlimit = \"nope\"\n",
@@ -606,7 +590,6 @@ fn serde_bridge_deserializes_custom_serde_types_with_provenance() {
             "expected nested path: {err}"
         );
 
-        // Serde enum (unit + newtype + struct variants) and malformed inline `{...}` syntax.
         #[derive(Debug, PartialEq)]
         enum SerdeMode {
             Auto,
@@ -717,8 +700,6 @@ fn serde_bridge_deserializes_custom_serde_types_with_provenance() {
 
 #[test]
 fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcommand_env() {
-    // 1. Secret redaction across Vec<Secret>, (Secret, u16), payload enum variants,
-    //    Option<Secret>, and CLI allow_cli provenance.
     #[derive(Debug, PartialEq, Clic)]
     enum Auth {
         Bearer(Secret<String>),
@@ -763,7 +744,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
         assert!(stdout.contains("<redacted>"), "{stdout}");
         assert!(stdout.contains("alice"), "{stdout}");
 
-        // `--print-default-config` also redacts secret defaults.
         let Outcome::Exit { stdout: tpl, .. } =
             VaultCli::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
         else {
@@ -773,8 +753,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
         assert!(tpl.contains("<redacted>"), "{tpl}");
     }
 
-    // 2. `--print-default-config` with Verbosity, Option<Struct>, EnvOnly, and numeric/expr defaults
-    //    produces valid TOML that parses cleanly even with `-v` on CLI!
     #[cfg(feature = "toml")]
     {
         #[derive(Debug, PartialEq, Clic)]
@@ -821,8 +799,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // 3. Nested 2-level subcommand completions (Bash, Zsh, Fish) with non-ident binary name,
-    //    escaped Fish quotes/backslashes, and hidden `!allow_cli` secrets.
     #[cfg(feature = "completions")]
     {
         #[derive(Debug, Clic)]
@@ -872,11 +848,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
         }
     }
 
-    // 4. Interactive prompting:
-    //    - `Option<NestedStruct>` is NOT force-prompted when absent.
-    //    - `PromptMode::Always` prompts even when root `interactive` is off, and `CI=0` allows it.
-    //    - `FieldSpec.validator` re-prompts on `u16` overflow and custom `validate` failures.
-    //    - Interactive subcommand selection loads `<PREFIX>_<SUB>__*` env vars before prompting!
     fn check_even_port(p: &u16) -> Result<(), String> {
         if p.is_multiple_of(2) {
             Ok(())
@@ -905,8 +876,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
         cmd: InteractiveSub,
     }
 
-    // Subcommand selected interactively -> `IAPP_SERVE__HOST` loaded from env automatically,
-    // so only `port` is prompted; `99999` (u16 overflow) and `8081` (odd) both re-prompt until `8080`!
     let (mock, log) = MockPrompter::new([Some("serve"), Some("99999"), Some("8081"), Some("8080")]);
     let Outcome::Run(parsed) = InteractiveApp::parse_with(
         Vec::<&str>::new(),
@@ -940,7 +909,6 @@ fn secret_redaction_nested_completions_template_roundtrip_and_interactive_subcom
         recorded.errors
     );
 
-    // `PromptMode::Always` works even when root struct does NOT set `#[clic(interactive)]`.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "alwaysapp")]
     struct AlwaysPromptCli {
@@ -1024,15 +992,10 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
         cli_only_opt: Option<String>,
         #[clic(env_only)]
         env_only_opt: Option<String>,
-        /// Nested struct whose only field is `no_config` must not emit an empty table.
         cli_group: CliOnlyGroup,
-        /// All-defaulted nested struct must expand as a table, never `"default"`.
         nested: NestedDefaults,
-        /// Optional group omitted -> must not emit `"default"`.
         opt_absent: Option<OptGroup>,
-        /// Optional group populated.
         opt_present: Option<OptGroup>,
-        /// Bare `#[clic(default)]` on `Option<String>` must not emit `"default"`.
         #[clic(default)]
         opt_str: Option<String>,
         #[clic(default)]
@@ -1093,7 +1056,6 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
             !stdout.contains("= \"default\"") && !stdout.contains(": \"default\""),
             "unexpected placeholder default in {fmt}:\n{stdout}"
         );
-        // Restricted non-config fields (`verbose`, `no_config`, `env_only`, and
         // an empty non-config nested struct) must be omitted from generated configs.
         assert!(
             !stdout.contains("verbose =") && !stdout.contains("\"verbose\""),
@@ -1119,8 +1081,6 @@ fn print_config_toml_and_json_roundtrip_all_value_shapes() {
         }) else {
             panic!("expected Run on {fmt} reload");
         };
-        // Config-loadable fields (including resolved verbosity) match identically;
-        // CLI/env-only fields reset to defaults.
         assert_eq!(
             reloaded.value.verbosity.level(),
             original.value.verbosity.level()
@@ -1188,8 +1148,6 @@ fn secret_redaction_configurable_marker_and_placeholder_detection() {
         let path = dir.join(format!("default.{ext}"));
         fs::write(&path, &stdout).unwrap();
 
-        // Reloading the printed config WITHOUT overriding secrets must fail with
-        // Validation errors pointing to the config file provenance (including for `Secret<u16>`).
         let err = DefaultMarkerCli::parse_with(
             ["-c", path.to_str().unwrap()],
             Vec::<(&str, &str)>::new(),
@@ -1206,7 +1164,6 @@ fn secret_redaction_configurable_marker_and_placeholder_detection() {
         assert!(msg.contains("`token`"), "{fmt}: {msg}");
         assert!(msg.contains("`pin`"), "{fmt}: {msg}");
 
-        // Overriding the redacted config fields via env succeeds cleanly.
         let Outcome::Run(reloaded) = DefaultMarkerCli::parse_with(
             ["-c", path.to_str().unwrap()],
             [
@@ -1227,10 +1184,6 @@ fn secret_redaction_configurable_marker_and_placeholder_detection() {
         assert_eq!(*reloaded.value.pin.unwrap().expose(), 9001);
     }
 
-    // Custom `#[clic(redacted = "__MASK__")]`:
-    // - renders `__MASK__` in `--help`, `--print-default-config`, and `--print-config`
-    // - allows loading a real secret literally equal to `"<redacted>"`
-    // - rejects `"__MASK__"` from config, env, `allow_cli`, and interactive prompt (re-prompting).
     #[derive(Debug, Clic)]
     #[clic(name = "seccust", interactive, redacted = "__MASK__")]
     struct CustomMarkerCli {
@@ -1259,7 +1212,6 @@ fn secret_redaction_configurable_marker_and_placeholder_detection() {
     assert!(def_toml.contains("token = \"__MASK__\""), "{def_toml}");
     assert!(!def_toml.contains("<redacted>"), "{def_toml}");
 
-    // Real secret literally equal to `"<redacted>"` is accepted when custom marker is `"__MASK__"`.
     let Outcome::Run(literal_ok) =
         CustomMarkerCli::parse_from(["--token", "<redacted>"], [("SECCUST_KEY", "<redacted>")])
             .unwrap()
@@ -1269,7 +1221,6 @@ fn secret_redaction_configurable_marker_and_placeholder_detection() {
     assert_eq!(literal_ok.value.token.expose(), "<redacted>");
     assert_eq!(literal_ok.value.key.expose(), "<redacted>");
 
-    // `--print-config` uses `"__MASK__"` and rejects it when loaded back from CLI or env.
     let Outcome::Exit {
         stdout: cust_toml, ..
     } = CustomMarkerCli::parse_from(
@@ -1293,7 +1244,6 @@ fn secret_redaction_configurable_marker_and_placeholder_detection() {
     assert_eq!(env_err.kind(), ErrorKind::Validation);
     assert!(env_err.to_string().contains("__MASK__"), "{env_err}");
 
-    // Interactive prompt re-prompts when the user enters the custom redaction placeholder.
     let (mock, log) = MockPrompter::new([Some("__MASK__"), Some("real-prompted-key")]);
     let Outcome::Run(prompted) = CustomMarkerCli::parse_with(
         Vec::<&str>::new(),
@@ -1681,8 +1631,6 @@ fn config_error_snippets_never_leak_same_line_or_syntax_secrets() {
 
     let dir = temp_dir("sec-snippets");
 
-    // 1. TOML inline table: sibling error on same line as secret must not echo the secret,
-    //    while a non-secret line error in the same file still keeps its snippet.
     let toml_inline = dir.join("inline.toml");
     fs::write(
         &toml_inline,
@@ -1699,7 +1647,6 @@ fn config_error_snippets_never_leak_same_line_or_syntax_secrets() {
     assert!(rendered.contains("inline.toml:1"), "{rendered}");
     assert!(rendered.contains("2 | other_port = 99999"), "{rendered}");
 
-    // 2. Single-line JSON: sibling error on same line as secret must not echo the secret.
     let json_inline = dir.join("inline.json");
     fs::write(
         &json_inline,
@@ -1718,7 +1665,6 @@ fn config_error_snippets_never_leak_same_line_or_syntax_secrets() {
     );
     assert!(rendered_json.contains("inline.json:1"), "{rendered_json}");
 
-    // 3. Syntax errors on secret lines in TOML and JSON must not echo the secret.
     let toml_syn = dir.join("syn.toml");
     fs::write(&toml_syn, "db = { password = \"hunter2\", port = ]\n").unwrap();
     let err_syn_toml = SecApp::parse_from(
@@ -1806,7 +1752,6 @@ fn evaluated_default_expressions_render_values_in_help_templates_and_print_confi
         unset_opt: Option<String>,
     }
 
-    // 1. `--help` prints evaluated values, not Rust source text.
     let Outcome::Exit { stdout: help, .. } =
         EvalDef::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
     else {
@@ -1821,8 +1766,6 @@ fn evaluated_default_expressions_render_values_in_help_templates_and_print_confi
     assert!(help.contains("[default: fast;"), "{help}");
     assert!(help.contains("[default: opt-val;"), "{help}");
 
-    // 2. `--print-default-config` and `--print-config` (TOML + JSON) emit exact values
-    //    and reload cleanly to identical structs.
     let dir = temp_dir("eval-defaults");
     let Outcome::Run(expected) =
         EvalDef::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap()
@@ -1924,7 +1867,6 @@ fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
         labels: BTreeMap<String, String>,
     }
 
-    // 1. Missing required map fails before issuing a single prompt (secret never asked).
     let (mock, log) = MockPrompter::new([Some("alice"), Some("super-secret")]);
     let err = MapApp::parse_with(
         Vec::<&str>::new(),
@@ -1940,7 +1882,6 @@ fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
         log.lock().unwrap().prompts
     );
 
-    // 2. Providing the unpromptable map lets interactive prompting complete normally.
     #[cfg(any(feature = "toml", feature = "json"))]
     {
         let (mock, log) = MockPrompter::new([Some("alice"), Some("super-secret")]);
@@ -1961,7 +1902,6 @@ fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
         assert_eq!(log.lock().unwrap().prompts.len(), 2);
     }
 
-    // 3. Required `no_prompt` or `Map` field missing also fails with 0 prompts.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "no-prompt-req", interactive)]
     struct BlockedReqApp {
@@ -1984,8 +1924,6 @@ fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
     assert!(msg.contains("labels"), "{msg}");
     assert!(log.lock().unwrap().prompts.is_empty());
 
-    // 4. Interactive subcommand selection stops before prompting subcommand fields
-    //    if the chosen subcommand has an unpromptable required field.
     #[derive(Debug, PartialEq, Clic)]
     enum SubCmd {
         Deploy {
@@ -2010,7 +1948,6 @@ fn interactive_fails_before_prompting_when_required_field_cannot_be_prompted() {
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Deserialize);
     assert!(err.to_string().contains("meta"), "{err}");
-    // Only the subcommand choice prompt ran; `target` was never prompted.
     let log_guard = log.lock().unwrap();
     assert_eq!(
         log_guard.prompts.len(),
@@ -2039,8 +1976,6 @@ fn print_config_sanitizes_control_chars_and_handles_extreme_and_non_finite_float
 
     let dir = temp_dir("print-edge");
 
-    // 1. Control characters in CLI values (including NUL-free ESC, BEL, BS, DEL, CR, LF)
-    //    must produce valid TOML comments and reload identically.
     let weird = "line1\x07\x08\x1b[31m\x7f\r\nline2\tok";
     let flag = format!("--text={weird}");
     let Outcome::Exit { stdout, .. } = EdgeApp::parse_from(
@@ -2061,8 +1996,6 @@ fn print_config_sanitizes_control_chars_and_handles_extreme_and_non_finite_float
     };
     assert_eq!(reloaded.value.text, weird);
 
-    // 2. Extreme finite floats (including 1e300, f64::MAX, f64::MIN_POSITIVE) round-trip
-    //    through both JSON and TOML `--print-config`.
     for raw in [
         "1e300",
         "-1e300",
@@ -2091,8 +2024,6 @@ fn print_config_sanitizes_control_chars_and_handles_extreme_and_non_finite_float
         }
     }
 
-    // 3. Non-finite floats (`inf`, `-inf`, `NaN`) round-trip through TOML, and fail
-    //    explicitly with `ErrorKind::Operation` when rendered as JSON (never `null`).
     for raw in ["inf", "-inf", "NaN"] {
         let Outcome::Exit { stdout, .. } = EdgeApp::parse_from(
             ["--val", raw, "--print-config", "toml"],
@@ -2212,8 +2143,6 @@ fn print_config_roundtrip_property_across_generated_matrix() {
 
     let dir = temp_dir("print-prop");
 
-    // Sweep 24 deterministic combinations covering every scalar, escape, control char,
-    // numeric extreme, list, map key, optional, enum, nested struct, color, and verbosity flag.
     for i in 0..24usize {
         let mut args: Vec<String> = Vec::new();
         for &vf in verbosities[i % verbosities.len()] {
@@ -2283,7 +2212,6 @@ fn print_config_roundtrip_property_across_generated_matrix() {
         }
     }
 
-    // Also verify `u64::MAX` (above TOML's signed i64 range) round-trips cleanly via JSON.
     let u64_max = u64::MAX.to_string();
     let Outcome::Exit {
         stdout: json_u64, ..
@@ -2373,8 +2301,6 @@ fn usage_errors_attach_active_scope_help_and_non_cli_errors_stay_silent() {
     let group_help = help_for(&["my-group", "--help"]);
     let status_help = help_for(&["status", "--help"]);
 
-    // 1. Missing required subcommand at root (even when a required field declared
-    //    earlier is also missing, so primary `kind()` is Deserialize while `exit_code()` is USAGE).
     let root_missing =
         ToolCli::parse_from(Vec::<&str>::new(), Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(root_missing.kind(), ErrorKind::Deserialize);
@@ -2385,20 +2311,17 @@ fn usage_errors_attach_active_scope_help_and_non_cli_errors_stay_silent() {
         "Display must stay unchanged: {root_missing}"
     );
 
-    // 2. Missing required subcommand at a nested renamed subcommand level gets that level's full help.
     let nested_missing = ToolCli::parse_from(["my-group"], [("TOOL_TOKEN", "tok")]).unwrap_err();
     assert_eq!(nested_missing.kind(), ErrorKind::Usage);
     assert_eq!(nested_missing.exit_code(), exit::USAGE);
     assert_eq!(nested_missing.help(), Some(group_help.as_str()));
     assert!(!nested_missing.to_string().contains("Usage:"));
 
-    // `PartialEq` compares issues only so attaching `help` never breaks error equality.
     assert_eq!(
         nested_missing,
         clic::Error::from_issues(nested_missing.issues().to_vec()).unwrap()
     );
 
-    // 3. Unknown subcommand at root and nested levels gets full help for that level.
     let root_unknown = ToolCli::parse_from(["bogus"], [("TOOL_TOKEN", "tok")]).unwrap_err();
     assert_eq!(root_unknown.kind(), ErrorKind::Usage);
     assert_eq!(root_unknown.help(), Some(root_help.as_str()));
@@ -2409,7 +2332,6 @@ fn usage_errors_attach_active_scope_help_and_non_cli_errors_stay_silent() {
     assert_eq!(nested_unknown.kind(), ErrorKind::Usage);
     assert_eq!(nested_unknown.help(), Some(group_help.as_str()));
 
-    // 4. Other CLI usage errors get a concise Usage line + `--help` hint at the active level.
     for (args, expected_usage, expected_try) in [
         (
             vec!["--bad-flag"],
@@ -2471,7 +2393,6 @@ fn usage_errors_attach_active_scope_help_and_non_cli_errors_stay_silent() {
         );
     }
 
-    // 5. Custom renamed help flag and `overrides = "bare"` are respected in the usage hint.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "bare-tool", overrides = "bare", meta(help = "usage"))]
     struct BareTool {
@@ -2486,14 +2407,11 @@ fn usage_errors_attach_active_scope_help_and_non_cli_errors_stay_silent() {
         )
     );
 
-    // 6. Non-CLI errors must never attach CLI help text.
-    // Validation failure (`min = 1`):
     let val_err =
         ToolCli::parse_from(["status", "--port", "0"], [("TOOL_TOKEN", "tok")]).unwrap_err();
     assert_eq!(val_err.kind(), ErrorKind::Validation);
     assert_eq!(val_err.help(), None);
 
-    // Deserialize failure (type mismatch and missing required field with valid subcommand):
     let type_err =
         ToolCli::parse_from(["status", "--port", "abc"], [("TOOL_TOKEN", "tok")]).unwrap_err();
     assert_eq!(type_err.kind(), ErrorKind::Deserialize);
@@ -2503,13 +2421,11 @@ fn usage_errors_attach_active_scope_help_and_non_cli_errors_stay_silent() {
     assert_eq!(missing_tok.kind(), ErrorKind::Deserialize);
     assert_eq!(missing_tok.help(), None);
 
-    // Operation failure (secret passed on CLI):
     let sec_err =
         ToolCli::parse_from(["--token", "leak", "status"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(sec_err.kind(), ErrorKind::Operation);
     assert_eq!(sec_err.help(), None);
 
-    // Config I/O, unsupported extension, and ambiguous discovered config files stay silent.
     #[cfg(any(feature = "toml", feature = "json"))]
     {
         let dir = temp_dir("usage-help-non-cli");
@@ -2556,7 +2472,6 @@ fn usage_errors_attach_active_scope_help_and_non_cli_errors_stay_silent() {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // 7. Interactive pre-check missing subcommand attaches full help; prompt cancellation stays silent.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "prompt-tool")]
     struct PromptTool {
@@ -2673,8 +2588,6 @@ fn compound_secret_defaults_redacted_and_prompt_secret_fails_closed() {
         }
     }
 
-    // Custom `Prompter` that forgets to override `prompt_secret` must fail closed
-    // without invoking `prompt_line`.
     struct LineOnlyPrompter {
         line_calls: usize,
     }
@@ -2709,7 +2622,6 @@ fn compound_secret_defaults_redacted_and_prompt_secret_fails_closed() {
         "{err}"
     );
 
-    // Non-secret prompt still succeeds on a line-only prompter.
     #[derive(Debug, Clic)]
     #[clic(name = "lineprompt", interactive)]
     struct LinePromptCli {
@@ -2902,7 +2814,6 @@ fn structured_prompter_yaml_render_and_custom_format_serialize() {
         cmd: Cmd,
     }
 
-    // 1. Structured `Prompter::prompt(&PromptRequest)` receives exact metadata for every prompt kind.
     #[derive(Debug, PartialEq, Eq)]
     struct Recorded {
         path: Vec<String>,
@@ -2970,24 +2881,20 @@ fn structured_prompter_yaml_render_and_custom_format_serialize() {
 
     let recorded = seen.lock().unwrap();
     assert_eq!(recorded.len(), 5, "{recorded:?}");
-    // Secret field hides its default from `PromptRequest::default()`.
     assert_eq!(recorded[0].path, ["token"]);
     assert_eq!(recorded[0].label, "Secret token");
     assert_eq!(recorded[0].kind, PromptKind::Secret);
     assert!(recorded[0].secret);
     assert_eq!(recorded[0].default, None);
-    // Enum field exposes choices.
     assert_eq!(recorded[1].path, ["mode"]);
     assert_eq!(recorded[1].kind, PromptKind::Choice);
     assert_eq!(recorded[1].choices, ["fast", "safe"]);
     assert!(recorded[1].required);
     assert!(!recorded[1].secret);
-    // List of unit enums exposes element choices.
     assert_eq!(recorded[2].path, ["modes"]);
     assert_eq!(recorded[2].kind, PromptKind::List);
     assert_eq!(recorded[2].choices, ["fast", "safe"]);
     assert_eq!(recorded[2].default.as_deref(), Some("[]"));
-    // Nested struct carries full dotted path.
     assert_eq!(recorded[3].path, ["db", "host"]);
     assert_eq!(recorded[3].label, "Database host");
     assert_eq!(recorded[3].kind, PromptKind::Text);
@@ -2999,7 +2906,6 @@ fn structured_prompter_yaml_render_and_custom_format_serialize() {
     assert_eq!(recorded[4].choices, ["serve", "status"]);
     assert!(recorded[4].required);
 
-    // Forced `--interactive` also populates `PromptKind::Bool` with default `"true"`.
     let seen_bool = Arc::new(Mutex::new(Vec::new()));
     let mock_bool = StructuredMock {
         answers: [
@@ -3045,7 +2951,6 @@ fn structured_prompter_yaml_render_and_custom_format_serialize() {
         Some("true")
     );
 
-    // 2. Custom `ConfigFormat::serialize` integrates with `--print-config` & `--print-default-config`.
     struct KvSerFormat;
     impl ConfigFormat for KvSerFormat {
         fn extensions(&self) -> &[&str] {
@@ -3141,7 +3046,6 @@ fn structured_prompter_yaml_render_and_custom_format_serialize() {
         "{ro_err}"
     );
 
-    // 3. YAML `--print-config` & `--print-default-config` (round-trip, comments, redaction, help/completions).
     #[cfg(feature = "yaml")]
     {
         let dir = temp_dir("pr23_yaml_render");
@@ -3192,7 +3096,6 @@ fn structured_prompter_yaml_render_and_custom_format_serialize() {
         assert!(yaml_eff.contains("host: \"a: b # c\""), "{yaml_eff}");
         assert!(yaml_eff.contains("port: 9191"), "{yaml_eff}");
 
-        // Round-trip emitted YAML back through `-c` (supplying real secret via env, stripping redacted line).
         let yaml_path = dir.join("effective.yaml");
         let loadable: String = yaml_eff
             .lines()
@@ -3215,8 +3118,6 @@ fn structured_prompter_yaml_render_and_custom_format_serialize() {
         assert_eq!(rt.value.db.host, "a: b # c");
         assert_eq!(rt.value.cmd, Cmd::Serve { port: 9191 });
 
-        // `--print-default-config=yml` emits docs, deprecations, env hints, redacted defaults,
-        // and parses cleanly as YAML when loaded back via `-c`!
         let Outcome::Exit {
             stdout: yaml_def, ..
         } = App::parse_from(["--print-default-config=yml"], Vec::<(&str, &str)>::new()).unwrap()
@@ -3266,7 +3167,6 @@ fn structured_prompter_yaml_render_and_custom_format_serialize() {
         assert_eq!(from_tpl.value.name, "demo");
         assert_eq!(from_tpl.value.cmd, Cmd::Serve { port: 8080 });
 
-        // `--help` and completions advertise `yaml`.
         let Outcome::Exit { stdout: help, .. } =
             App::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
         else {
@@ -3308,7 +3208,6 @@ fn colored_outcome_styles_help_errors_and_warnings_without_corrupting_machine_ou
         port: u16,
     }
 
-    // 1. Plain `write_outcome` emits zero ANSI escape codes for help, warnings, and errors.
     let help_res = ColorApp::parse_from(["--help"], Vec::<(&str, &str)>::new());
     let mut plain_out = Vec::new();
     let mut plain_err = Vec::new();
@@ -3319,7 +3218,6 @@ fn colored_outcome_styles_help_errors_and_warnings_without_corrupting_machine_ou
     let plain_help = String::from_utf8(plain_out).unwrap();
     assert!(!plain_help.contains("\x1b["), "{plain_help}");
 
-    // 2. `write_outcome_colored(..., true, true)` colorizes `--help`, errors, and warnings.
     let mut col_out = Vec::new();
     let mut col_err = Vec::new();
     assert_eq!(
@@ -3349,8 +3247,6 @@ fn colored_outcome_styles_help_errors_and_warnings_without_corrupting_machine_ou
     assert!(e_stderr.contains("\x1b[1;31merror:\x1b[0m"), "{e_stderr}");
     assert!(e_stderr.contains("\x1b[1;36mUsage:\x1b[0m"), "{e_stderr}");
 
-    // 3. Machine outputs (`--version`, `--print-default-config`) are NEVER colorized even when
-    //    `color_stdout == true`.
     let ver_res = ColorApp::parse_from(["--version"], Vec::<(&str, &str)>::new());
     let mut v_out = Vec::new();
     let mut v_err = Vec::new();
@@ -3450,7 +3346,6 @@ fn help_compact_vs_detailed_headings_wrapping_hidden_subcommands_and_help_verb()
         cmd: Sub,
     }
 
-    // 1. Compact `-h` keeps only first doc lines; detailed `--help` preserves multi-line paragraphs.
     let Outcome::Exit {
         stdout: compact,
         code: c1,
@@ -3483,7 +3378,6 @@ fn help_compact_vs_detailed_headings_wrapping_hidden_subcommands_and_help_verb()
         compact.contains("Examples:\n  helpapp serve input.txt"),
         "{compact}"
     );
-    // Hidden subcommand is omitted from `Commands:` while `help` verb is shown.
     assert!(!compact.contains("internal-diag"), "{compact}");
     assert!(compact.contains("  help "), "{compact}");
 
@@ -3510,7 +3404,6 @@ fn help_compact_vs_detailed_headings_wrapping_hidden_subcommands_and_help_verb()
         "{detailed}"
     );
 
-    // Custom headings receive ANSI bold cyan styling in `write_outcome_colored`.
     let mut col_out = Vec::new();
     let mut col_err = Vec::new();
     assert_eq!(
@@ -3533,7 +3426,6 @@ fn help_compact_vs_detailed_headings_wrapping_hidden_subcommands_and_help_verb()
         "{col_str}"
     );
 
-    // 2. `help [subcommand]` verb resolves root, subcommand, alias, hidden subcommand, and typo error.
     let Outcome::Exit {
         stdout: help_verb, ..
     } = HelpApp::parse_from(["help"], Vec::<(&str, &str)>::new()).unwrap()
@@ -3560,7 +3452,6 @@ fn help_compact_vs_detailed_headings_wrapping_hidden_subcommands_and_help_verb()
     );
     assert!(sub_help.contains("Serve examples:"), "{sub_help}");
 
-    // Hidden subcommand still runs on CLI and is omitted from typo suggestions.
     let Outcome::Run(hidden_run) = HelpApp::parse_from(
         ["internal-diag", "--level", "3"],
         Vec::<(&str, &str)>::new(),
@@ -3584,7 +3475,6 @@ fn help_compact_vs_detailed_headings_wrapping_hidden_subcommands_and_help_verb()
         "{bad_help_arg}"
     );
 
-    // 3. Terminal-width wrapping honors `COLUMNS` and `ParseOptions::with_help_width`.
     let Outcome::Exit {
         stdout: wrapped, ..
     } = HelpApp::parse_from(["--help"], [("COLUMNS", "60")]).unwrap()
@@ -3611,12 +3501,10 @@ fn help_compact_vs_detailed_headings_wrapping_hidden_subcommands_and_help_verb()
     };
     assert_eq!(wrapped, wrapped_opt);
 
-    // 4. Programmatic offline Rust renderers match CLI meta-action outputs.
     assert_eq!(clic::render_help::<HelpApp>(), detailed);
     assert_eq!(clic::render_help_for::<HelpApp>(&["serve"]), sub_help);
     assert_eq!(clic::render_version::<HelpApp>(), "helpapp 2.0.0\n");
 
-    // 5. Configurable `meta(help_subcommand = false)` allows a user `help` subcommand.
     #[derive(Debug, PartialEq, Clic)]
     enum CustomSubs {
         Help,
@@ -3702,7 +3590,6 @@ fn print_config_tolerates_omitted_cli_only_positional_diff_mode_scoped_default_a
         cmd: Cmd,
     }
 
-    // 1. `--print-config` succeeds even when required `cli_only` positional `target` is omitted.
     let Outcome::Exit {
         stdout: eff_toml,
         code,
@@ -3728,7 +3615,6 @@ fn print_config_tolerates_omitted_cli_only_positional_diff_mode_scoped_default_a
     assert!(!eff_toml.contains("TOP_SECRET_DEF"), "{eff_toml}");
     assert!(!eff_toml.contains("target"), "{eff_toml}");
 
-    // Still rejects invalid config values during `--print-config` even when `target` is omitted.
     let bad_pc = IntroApp::parse_from(
         ["--print-config", "serve", "--port", "0"],
         Vec::<(&str, &str)>::new(),
@@ -3736,7 +3622,6 @@ fn print_config_tolerates_omitted_cli_only_positional_diff_mode_scoped_default_a
     .unwrap_err();
     assert_eq!(bad_pc.kind(), ErrorKind::Validation);
 
-    // 2. `--print-config-diff` omits defaults and keeps only non-default overrides.
     let Outcome::Exit {
         stdout: diff_none, ..
     } = IntroApp::parse_from(["--print-config-diff", "serve"], Vec::<(&str, &str)>::new()).unwrap()
@@ -3784,8 +3669,6 @@ fn print_config_tolerates_omitted_cli_only_positional_diff_mode_scoped_default_a
     assert!(diff_json.contains("\"port\": 9090"), "{diff_json}");
     assert!(!diff_json.contains("\"host\""), "{diff_json}");
 
-    // 3. Subcommand-scoped `--print-default-config` emits only the selected subcommand section,
-    //    and hides `#[clic(hidden)]` subcommands in root templates.
     let root_def = clic::render_default_config::<IntroApp>(None).unwrap();
     assert!(root_def.contains("[serve]"), "{root_def}");
     assert!(!root_def.contains("[secret_admin]"), "{root_def}");
@@ -3827,7 +3710,6 @@ fn print_config_tolerates_omitted_cli_only_positional_diff_mode_scoped_default_a
 
     #[cfg(feature = "toml")]
     {
-        // Scoped template loads directly back into the command.
         let Outcome::Run(rt) = IntroApp::parse_with(
             ["serve", "file.txt"],
             Vec::<(&str, &str)>::new(),
@@ -3845,7 +3727,6 @@ fn print_config_tolerates_omitted_cli_only_positional_diff_mode_scoped_default_a
         );
     }
 
-    // 4. `--print-schema` emits valid JSON Schema Draft 2020-12 and matches `clic::render_schema`.
     let Outcome::Exit {
         stdout: schema_str, ..
     } = IntroApp::parse_from(["--print-schema"], Vec::<(&str, &str)>::new()).unwrap()
@@ -3895,7 +3776,6 @@ fn print_config_tolerates_omitted_cli_only_positional_diff_mode_scoped_default_a
         assert!(parsed_schema.contains_key("properties"));
     }
 
-    // Subcommand-scoped `--print-schema`.
     let Outcome::Exit {
         stdout: sub_schema, ..
     } = IntroApp::parse_from(["serve", "--print-schema"], Vec::<(&str, &str)>::new()).unwrap()
@@ -3957,11 +3837,9 @@ fn completions_fix_stray_bash_lines_nested_dotted_flags_positionals_hints_and_ba
     let zsh = clic::render_completions::<CompApp>("zsh").unwrap();
     let fish = clic::render_completions::<CompApp>("fish").unwrap();
 
-    // 1. No stray Bash `COMPREPLY` lines in Zsh or Fish!
     assert!(!zsh.contains("COMPREPLY"), "{zsh}");
     assert!(!fish.contains("COMPREPLY"), "{fish}");
 
-    // 2. Nested struct dotted flags & negation present in all 3 shells.
     for (shell_name, script) in [("bash", &bash), ("zsh", &zsh), ("fish", &fish)] {
         assert!(
             script.contains("--tls.cert") || script.contains("-l tls.cert"),
@@ -3975,7 +3853,6 @@ fn completions_fix_stray_bash_lines_nested_dotted_flags_positionals_hints_and_ba
             script.contains("--no-tls.enabled") || script.contains("-l no-tls.enabled"),
             "{shell_name}:\n{script}"
         );
-        // Hidden subcommand omitted; `help` verb and new built-ins present.
         assert!(!script.contains("secret-cmd"), "{shell_name}:\n{script}");
         assert!(script.contains("print-schema"), "{shell_name}:\n{script}");
         assert!(
@@ -3985,7 +3862,6 @@ fn completions_fix_stray_bash_lines_nested_dotted_flags_positionals_hints_and_ba
         assert!(script.contains("help"), "{shell_name}:\n{script}");
     }
 
-    // 3. Bash `--flag=value`, `value_hint` actions, and positional file completion.
     assert!(bash.contains("if [[ \"$cur\" == --*=* ]]; then"), "{bash}");
     assert!(
         bash.contains("compgen -P \"$opt=\" -W \"text json\""),
@@ -3996,13 +3872,11 @@ fn completions_fix_stray_bash_lines_nested_dotted_flags_positionals_hints_and_ba
     assert!(bash.contains("compgen -A hostname"), "{bash}");
     assert!(bash.contains("compgen -f -- \"$cur\""), "{bash}");
 
-    // 4. Zsh `value_hint` actions and positional `_files`.
     assert!(zsh.contains("_files -/"), "{zsh}");
     assert!(zsh.contains("_command_names -e"), "{zsh}");
     assert!(zsh.contains("_hosts"), "{zsh}");
     assert!(zsh.contains("'1:input:_files'"), "{zsh}");
 
-    // 5. Fish `value_hint` actions and positional `-F`.
     assert!(fish.contains("__fish_complete_directories"), "{fish}");
     assert!(fish.contains("__fish_complete_command"), "{fish}");
     assert!(fish.contains("__fish_print_hostnames"), "{fish}");
@@ -4011,7 +3885,6 @@ fn completions_fix_stray_bash_lines_nested_dotted_flags_positionals_hints_and_ba
         "{fish}"
     );
 
-    // 6. Zsh bare mode emits `bare_opts` with `key=` entries.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "barecomp", overrides = "bare")]
     struct BareComp {
@@ -4025,7 +3898,6 @@ fn completions_fix_stray_bash_lines_nested_dotted_flags_positionals_hints_and_ba
     assert!(bare_zsh.contains("'tls.cert=:"), "{bare_zsh}");
     assert!(!bare_zsh.contains("COMPREPLY"), "{bare_zsh}");
 
-    // 7. Generated Bash script passes `bash -n` syntax check.
     let status = std::process::Command::new("bash")
         .arg("-n")
         .stdin(std::process::Stdio::piped())
@@ -4077,7 +3949,6 @@ fn secret_file_env_cli_dotted_bare_conflicts_help_and_completions() {
     fs::write(&db_file, "db-s3cr3t\n").unwrap();
     fs::write(&redacted_file, "<redacted>\n").unwrap();
 
-    // 1. Prefixed `<PREFIX>_<FIELD>_FILE` strips exactly one trailing `\n` (preserving spaces).
     let Outcome::Run(from_env) = SfApp::parse_from(
         Vec::<&str>::new(),
         [
@@ -4109,7 +3980,6 @@ fn secret_file_env_cli_dotted_bare_conflicts_help_and_completions() {
         Some("crlf-secret")
     );
 
-    // 2. Strips at most one trailing newline, preserving internal newlines and second trailing `\n`.
     let Outcome::Run(multi) = SfApp::parse_from(
         ["--token-file", multi_file.to_str().unwrap()],
         Vec::<(&str, &str)>::new(),
@@ -4119,8 +3989,6 @@ fn secret_file_env_cli_dotted_bare_conflicts_help_and_completions() {
     };
     assert_eq!(multi.value.token.expose(), "line1\nline2\n");
 
-    // 3. CLI `--token-file` and dotted `--db.password-file` work without `allow_cli`,
-    //    while direct `--token` is still rejected!
     let Outcome::Run(from_cli) = SfApp::parse_from(
         [
             format!("--token-file={}", crlf_file.display()),
@@ -4148,7 +4016,6 @@ fn secret_file_env_cli_dotted_bare_conflicts_help_and_completions() {
     assert_eq!(direct_cli_err.kind(), ErrorKind::Operation);
     assert!(!direct_cli_err.to_string().contains("plain-leak"));
 
-    // 4. Setting both direct env var and `*_FILE` fails with Usage error (prefixed & custom).
     let conflict_prefixed = SfApp::parse_from(
         Vec::<&str>::new(),
         [
@@ -4179,7 +4046,6 @@ fn secret_file_env_cli_dotted_bare_conflicts_help_and_completions() {
         "{conflict_custom}"
     );
 
-    // 5. Missing file returns `ErrorKind::Io`; `<redacted>` in file is rejected fail-closed.
     let missing_err = SfApp::parse_from(
         ["--token-file", dir.join("nope.txt").to_str().unwrap()],
         Vec::<(&str, &str)>::new(),
@@ -4194,7 +4060,6 @@ fn secret_file_env_cli_dotted_bare_conflicts_help_and_completions() {
     .unwrap_err();
     assert_eq!(redacted_err.kind(), ErrorKind::Validation);
 
-    // 6. `--print-config` redacts secret bytes and keeps file provenance safely.
     let Outcome::Exit {
         stdout: pc_toml, ..
     } = SfApp::parse_from(
@@ -4213,7 +4078,6 @@ fn secret_file_env_cli_dotted_bare_conflicts_help_and_completions() {
     assert!(pc_toml.contains("--token-file"), "{pc_toml}");
     assert!(!pc_toml.contains("crlf-secret"), "{pc_toml}");
 
-    // 7. Bare mode (`overrides = "bare"`) accepts `token-file=<path>` and `db.password-file=<path>`.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "sfbare", overrides = "bare")]
     struct SfBare {
@@ -4242,7 +4106,6 @@ fn secret_file_env_cli_dotted_bare_conflicts_help_and_completions() {
         Some("db-s3cr3t")
     );
 
-    // 8. `--help`, `--print-default-config`, typo suggestion, and completions advertise `--*-file` & `*_FILE`.
     let help = clic::render_help::<SfApp>();
     assert!(help.contains("--token-file <file>"), "{help}");
     assert!(help.contains("--db.password-file <file>"), "{help}");
@@ -4341,17 +4204,11 @@ fn interactive_redacted_roundtrip_payload_enums_tuples_defaults_and_confirm() {
         net: NetPrompt,
     }
 
-    // 1. Full interactive session:
-    //    - `password` mismatches confirmation once, then matches
-    //    - `auth` picks `basic`, enters disallowed `root` -> enum validator re-prompts, then succeeds
-    //    - `endpoint` rejects non-numeric port on element 2 and re-prompts element 2
-    //    - `env_kind` accepts blank Enter to keep default (skipping confirmation!)
-    //    - `net.port` accepts blank Enter to keep default 8080
     let (mock, log) = MockPrompter::new([
         Some("first-pw"),
-        Some("wrong-confirm"), // mismatch!
+        Some("wrong-confirm"),
         Some("good-pw"),
-        Some("good-pw"), // confirmed!
+        Some("good-pw"),
         Some("basic"),
         Some("root"),
         Some("pw1"),
@@ -4359,9 +4216,9 @@ fn interactive_redacted_roundtrip_payload_enums_tuples_defaults_and_confirm() {
         Some("4"),   // 4 = basic
         Some("alice"),
         Some("basic-pw"),
-        Some("bad-basic-pw"), // mismatch inside struct variant confirm!
+        Some("bad-basic-pw"),
         Some("basic-pw"),
-        Some("basic-pw"), // confirmed!
+        Some("basic-pw"),
         Some("api.local"),
         Some("not-a-port"), // element 2 validation error -> re-prompts element 2
         Some("443"),
@@ -4405,7 +4262,6 @@ fn interactive_redacted_roundtrip_payload_enums_tuples_defaults_and_confirm() {
         "{errs:?}"
     );
 
-    // 2. Payload enum unit, newtype secret, and tuple variants + optional/defaulted tuple skip & override.
     let (mock2, _) = MockPrompter::new([
         Some("pw-ok"),
         Some("pw-ok"),
@@ -4441,7 +4297,7 @@ fn interactive_redacted_roundtrip_payload_enums_tuples_defaults_and_confirm() {
         Some("8000"),
         Some("ep"),
         Some("80"),
-        Some(""), // window forced blank on elem 1 -> keeps default (1, 10) without asking elem 2!
+        Some(""),
         Some(""), // env_kind blank -> Dev
         Some(""), // net.port blank -> 8080
     ]);
@@ -4456,8 +4312,6 @@ fn interactive_redacted_roundtrip_payload_enums_tuples_defaults_and_confirm() {
     assert_eq!(p3.value.auth, AuthMode::Pair("host-a".into(), 8000));
     assert_eq!(p3.value.window, (1, 10));
 
-    // 3. `"<redacted>"` round-trip re-prompting from `--print-config`:
-    //    Active interactive session re-prompts only redacted secrets; non-interactive fails closed!
     #[cfg(feature = "toml")]
     {
         let Outcome::Exit {
@@ -4491,7 +4345,6 @@ fn interactive_redacted_roundtrip_payload_enums_tuples_defaults_and_confirm() {
             "{saved_toml}"
         );
 
-        // Non-interactive reload of `<redacted>` config fails closed!
         let fail_closed = PromptApp::parse_with(
             ["--no-interactive"],
             Vec::<(&str, &str)>::new(),
@@ -4500,7 +4353,6 @@ fn interactive_redacted_roundtrip_payload_enums_tuples_defaults_and_confirm() {
         .unwrap_err();
         assert_eq!(fail_closed.kind(), ErrorKind::Validation);
 
-        // Interactive reload re-prompts `password` (required + confirm) and `backup` (optional: blank clears `<redacted>` -> None)!
         let (rt_mock, rt_log) = MockPrompter::new([
             Some("new-pw"),
             Some("new-pw"),
@@ -4520,11 +4372,9 @@ fn interactive_redacted_roundtrip_payload_enums_tuples_defaults_and_confirm() {
         assert_eq!(reloaded.value.backup, None);
         assert_eq!(reloaded.value.auth, AuthMode::None);
         assert_eq!(reloaded.value.endpoint, ("h".into(), 1));
-        // Only password (+ confirm) and backup were prompted — non-secret fields from config were NOT re-prompted!
         assert_eq!(rt_log.lock().unwrap().prompts.len(), 3);
     }
 
-    // 4. `prompt(confirm)` also works on bool and list fields.
     #[derive(Debug, PartialEq, Clic)]
     #[clic(name = "confirmmisc")]
     struct ConfirmMisc {
@@ -4537,11 +4387,11 @@ fn interactive_redacted_roundtrip_payload_enums_tuples_defaults_and_confirm() {
         Some("yes"),
         Some("no"), // mismatch bool
         Some("y"),
-        Some("yes"), // both true -> match!
+        Some("yes"),
         Some("a, b"),
         Some("a, c"), // mismatch list
         Some("a, b"),
-        Some("a,b"), // same trimmed items -> match!
+        Some("a,b"),
     ]);
     let Outcome::Run(cm) = ConfirmMisc::parse_with(
         Vec::<&str>::new(),

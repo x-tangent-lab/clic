@@ -529,8 +529,7 @@ pub fn discover_files_in(
         }
     };
 
-    // 1. System: `<system_root>/<name>/config.<ext>`, followed by any absolute
-    //    `$XDG_CONFIG_DIRS` entries ordered from lowest to highest XDG precedence.
+    // XDG_CONFIG_DIRS entries must be absolute and are ordered lowest-to-highest precedence.
     if discover.system {
         if let Some(path) =
             find_single_stems(&system_root.join(spec.name), &["config"], &extensions)?
@@ -553,9 +552,7 @@ pub fn discover_files_in(
         }
     }
 
-    // 2. User (XDG):
-    //    `$XDG_CONFIG_HOME/<name>/config.<ext>` (must be absolute per XDG spec)
-    //    or `$HOME/.config/<name>/config.<ext>`.
+    // XDG_CONFIG_HOME must be absolute per the XDG Base Directory spec.
     if discover.user {
         let user_dir = env_lookup("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
@@ -575,8 +572,7 @@ pub fn discover_files_in(
 
     let stems = spec.config_stems();
 
-    // 3. Walk-up: ancestor directories from top down to cwd's parent (or cwd if `local` is off),
-    //    stopping at filesystem (`st_dev`), owner-UID (`st_uid`), or `stop_at` boundaries.
+    // Walk-up stops at filesystem (`st_dev`), owner-UID (`st_uid`), or `stop_at` boundaries.
     if discover.walk_up {
         let abs_cwd = path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         for dir in walk_up_ancestors(
@@ -598,7 +594,6 @@ pub fn discover_files_in(
         }
     }
 
-    // 4. Local: `<cwd>/<stem>.<ext>` across all configured stems.
     if discover.local
         && let Some(path) = find_single_stems(cwd, stems, &extensions)?
     {
@@ -680,7 +675,6 @@ mod tests {
     fn walk_up_stops_at_dev_uid_stop_at_and_missing_boundaries() {
         let cwd = Path::new("/home/alice/work/repo/sub");
 
-        // Stops at UID change (`/home` owned by root).
         let uid_bounded = walk_up_ancestors(
             cwd,
             |p| match p.to_str()? {
@@ -703,7 +697,6 @@ mod tests {
             ]
         );
 
-        // Stops at filesystem device boundary (`/home/alice/work` on another mount).
         let dev_bounded = walk_up_ancestors(
             cwd,
             |p| match p.to_str()? {
@@ -720,8 +713,6 @@ mod tests {
             ]
         );
 
-        // Stops at a `stop_at` marker (e.g. `.git` at `/home/alice/work/repo`),
-        // including the repo root directory itself and excluding outer ancestors.
         let marker_bounded = walk_up_ancestors(
             cwd,
             |_| Some((1, 1000)),
@@ -735,7 +726,6 @@ mod tests {
             ]
         );
 
-        // Missing cwd yields no ancestors.
         assert!(walk_up_ancestors(cwd, |_| None, |_| false).is_empty());
     }
 }

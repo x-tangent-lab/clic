@@ -381,7 +381,6 @@ pub fn render_help_formatted(
         write_wrapped_block(&mut out, scope.before_help, width);
         out.push('\n');
     }
-    // Header
     out.push_str(&scope.cmd_display);
     if scope.active.is_empty()
         && let Some(ver) = spec.version
@@ -406,7 +405,6 @@ pub fn render_help_formatted(
     let (visible_opts, globals) =
         scope.collect_options(spec, env_prefix.as_deref(), scope_env_prefix.as_deref());
 
-    // Usage
     out.push('\n');
     let has_bare_options =
         spec.overrides == OverrideSyntax::Bare && (!visible_opts.is_empty() || !globals.is_empty());
@@ -417,7 +415,6 @@ pub fn render_help_formatted(
     let active_no_cli = scope.active_no_cli;
     let active_no_env = scope.active_no_env;
 
-    // Arguments (positionals)
     let positionals: Vec<&FieldSpec> = fields
         .iter()
         .filter(|f| f.positional && !f.hidden && f.exposes_on_cli_in(active_no_cli))
@@ -456,7 +453,6 @@ pub fn render_help_formatted(
         write_aligned_rows(&mut out, &rows, detailed, width);
     }
 
-    // Subcommands
     let visible_subs: Vec<&SubcommandSpec> = subcommands
         .iter()
         .filter(|s| !s.is_external && !s.hidden)
@@ -491,7 +487,6 @@ pub fn render_help_formatted(
         write_aligned_rows(&mut out, &rows, detailed, width);
     }
 
-    // Active scope options (grouped by optional custom `help_heading`)
     if !visible_opts.is_empty() {
         let mut ungrouped = Vec::new();
         let mut custom_groups: Vec<(&'static str, Vec<HelpOptionRow<'static>>)> = Vec::new();
@@ -533,7 +528,6 @@ pub fn render_help_formatted(
         }
     }
 
-    // Global / inherited options when viewing a subcommand's help
     if !globals.is_empty() {
         if spec.overrides == OverrideSyntax::Bare {
             out.push_str("\nGlobal options (key=value):\n");
@@ -547,7 +541,6 @@ pub fn render_help_formatted(
         write_aligned_rows(&mut out, &rows, detailed, width);
     }
 
-    // Built-in options
     out.push_str("\nBuilt-in options:\n");
     render_builtin_help(&mut out, spec, detailed, width);
 
@@ -2666,7 +2659,7 @@ fn parse_output_format<'a>(
     }
 }
 
-/// Internal annotated node used for clean TOML and JSON serialization.
+/// Internal annotated node used for TOML, JSON, and YAML rendering.
 enum RenderedNode {
     Table(Vec<(String, RenderedEntry)>),
     List(Vec<RenderedValue>),
@@ -2718,8 +2711,8 @@ fn build_scope_view(
     let has_verbosity_pack = fields.iter().any(|f| f.name == "verbose" && f.countable)
         && fields.iter().any(|f| f.name == "verbosity");
 
-    // 1. Declared fields allowed in config files (omitting CLI-only / env-only /
-    //    no_config fields so generated configs can be loaded back with `-c`).
+    // Omit CLI-only / env-only / `no_config` fields so generated configs can be
+    // loaded back with `-c`.
     for field in fields {
         emitted.insert(field.name);
         if !field_accepts_config(field, scope_no_config) {
@@ -2776,7 +2769,6 @@ fn build_scope_view(
         }
     }
 
-    // 2. Active subcommand (if any).
     if let Some((head, tail)) = active_subcommands.split_first()
         && let Some(sub) = subcommands.iter().find(|s| s.config_key == head)
     {
@@ -2809,7 +2801,6 @@ fn build_scope_view(
         }
     }
 
-    // 3. Any remaining dynamic keys in `table` (ignoring inactive sibling subcommands).
     for (key, entry) in table {
         if emitted.contains(key.as_str()) {
             continue;
@@ -4444,10 +4435,6 @@ fn build_scope_env_prefix(root: Option<&str>, active: &[&SubcommandSpec]) -> Opt
     Some(out)
 }
 
-// ---------------------------------------------------------------------------
-// Shell completion generators (`completions` feature)
-// ---------------------------------------------------------------------------
-
 #[cfg(feature = "completions")]
 fn shell_word(word: &str) -> String {
     if !word.is_empty()
@@ -4905,7 +4892,6 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
         out.push_str("    done\n\n");
     }
 
-    // Inline `--flag=value` completions.
     out.push_str("    if [[ \"$cur\" == --*=* ]]; then\n");
     out.push_str("        opt=\"${cur%%=*}\"\n");
     out.push_str("        val=\"${cur#*=}\"\n");
@@ -4928,7 +4914,6 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
     out.push_str("        esac\n");
     out.push_str("    fi\n\n");
 
-    // Space-separated `--flag value` / `-f value` completions.
     out.push_str("    case \"$cmd_path:$prev\" in\n");
     emit_bash_builtin_value_cases(&mut out, spec, "$cur", None, true);
     if spec.overrides.accepts_flags() {
@@ -5370,7 +5355,6 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
     );
     out.push_str("}\n");
 
-    // Emit recursive helper functions for nested subcommands.
     emit_zsh_subcommand_helpers(
         &mut out,
         spec,

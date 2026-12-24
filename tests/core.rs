@@ -1,4 +1,4 @@
-//! Core property and edge-case tests for `clic` 1.0: errors, warnings,
+//! Core property and edge-case tests for `clic`: errors, warnings,
 //! suggestions, exit codes, explicit ordering, and origin-tracked tree merging.
 
 use std::collections::BTreeMap;
@@ -189,8 +189,6 @@ fn tree_merges_unsets_with_null_and_rejects_lists_of_tables() {
         "from base.toml:3"
     );
 
-    // `set_at` with `Node::Table` merges onto an existing table instead of clobbering siblings,
-    // and inner `Scalar::Null` entries unset only those specific keys.
     let mut seed = Table::new();
     seed.insert(
         "extra".into(),
@@ -228,7 +226,6 @@ fn tree_merges_unsets_with_null_and_rejects_lists_of_tables() {
     assert!(!web.contains_key("extra"));
     assert_eq!(web["tls"].node, Node::Scalar(Scalar::Bool(true)));
 
-    // Unset removes an existing key and fails on missing or non-table intermediates.
     unset_at(
         &mut base,
         &["forwards".into(), "web".into(), "to".into()],
@@ -266,7 +263,6 @@ fn tree_merges_unsets_with_null_and_rejects_lists_of_tables() {
         "{into_scalar}"
     );
 
-    // Lists holding tables (direct or nested) are rejected with full key paths.
     let bad_file = Origin::file(
         "bad.toml",
         PathBuf::from("/cfg"),
@@ -290,7 +286,6 @@ fn tree_merges_unsets_with_null_and_rejects_lists_of_tables() {
     );
     assert!(err.to_string().ends_with("\n2 | items = [{}]"), "{err}");
 
-    // Path formatting & parsing round-trip bare and quoted keys.
     assert_eq!(
         parse_key_path(r#"env."a.b".'c=d'=val"#),
         Some((vec!["env".into(), "a.b".into(), "c=d".into()], "=val"))
@@ -408,12 +403,10 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         subcommand_required: false,
     };
 
-    // Plain default meta-flags collide with user's `interactive` field.
     let err = validate_command_spec(&base).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Usage);
     assert!(err.to_string().contains("meta(...)"), "{err}");
 
-    // Resolution 1: namespace clic's meta-flags (`MetaConfig::CLIC_PREFIXED`).
     let prefixed = CommandSpec {
         meta: MetaConfig {
             interactive: Some("clic-interactive"),
@@ -424,14 +417,12 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
     };
     assert!(validate_command_spec(&prefixed).is_ok());
 
-    // Resolution 2: config-only field never collides on CLI.
     let cfg_only = CommandSpec {
         fields: &[CONFIG_ONLY_INTERACTIVE],
         ..base
     };
     assert!(validate_command_spec(&cfg_only).is_ok());
 
-    // Resolution 3: disable built-in interactive flag.
     let no_builtin = CommandSpec {
         meta: MetaConfig {
             interactive: None,
@@ -442,14 +433,12 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
     };
     assert!(validate_command_spec(&no_builtin).is_ok());
 
-    // Resolution 4: `OverrideSyntax::Bare` isolates user fields from `--` meta-flags.
     let bare = CommandSpec {
         overrides: OverrideSyntax::Bare,
         ..base
     };
     assert!(validate_command_spec(&bare).is_ok());
 
-    // Duplicate built-in meta-flag names are rejected.
     let dup_meta = CommandSpec {
         fields: &[],
         meta: MetaConfig {
@@ -467,7 +456,6 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         "{dup_err}"
     );
 
-    // Subcommand shadowing a global flag is rejected.
     let shadowed = CommandSpec {
         fields: SUB_SHADOW.fields,
         subcommands: &[SUB_SHADOW],
@@ -489,7 +477,6 @@ fn value_readers_enforce_types_collect_all_errors_and_preserve_non_utf8_paths() 
     let cli = Origin::cli("--port=8080", PathBuf::from("/work"));
     let env = Origin::env("APP_TOKEN", PathBuf::from("/work"));
 
-    // Primitives, NonZero, network addresses, tuples, Vec, BTreeMap, custom FromStr.
     #[derive(Debug, PartialEq)]
     struct Tag(String);
     impl FromStr for Tag {
@@ -552,7 +539,6 @@ fn value_readers_enforce_types_collect_all_errors_and_preserve_non_utf8_paths() 
     );
     assert!(ctx.finish().is_ok());
 
-    // Relative paths resolve against file dir or cwd; rooted paths stay unchanged.
     let mut ctx = ReadCtx::new();
     let rel_file = clic::Path::read(
         &Entry::new(
@@ -602,7 +588,6 @@ fn value_readers_enforce_types_collect_all_errors_and_preserve_non_utf8_paths() 
         assert!(ctx.finish().is_ok());
     }
 
-    // Secrets redact in Debug, refuse CLI by default, accept env/file, and honor allow_cli.
     let secret = Secret::new("top-secret".to_owned());
     assert_eq!(format!("{secret:?}"), "\"<redacted>\"");
     assert_eq!(secret.expose(), "top-secret");
@@ -635,7 +620,6 @@ fn value_readers_enforce_types_collect_all_errors_and_preserve_non_utf8_paths() 
         "{err}"
     );
 
-    // Secrets reject the active redaction placeholder, and custom markers avoid conflicts.
     let mut ctx = ReadCtx::new();
     ctx.push("token");
     assert!(
@@ -677,7 +661,6 @@ fn value_readers_enforce_types_collect_all_errors_and_preserve_non_utf8_paths() 
     assert_eq!(err.kind(), ErrorKind::Validation);
     assert!(err.to_string().contains("__MASK__"), "{err}");
 
-    // Multi-error collection, strict shape rules, malformed inline TOML, and constraints.
     let mut ctx = ReadCtx::new();
     ctx.push("ports");
     let bad_list = Entry::new(
@@ -732,7 +715,6 @@ fn value_readers_enforce_types_collect_all_errors_and_preserve_non_utf8_paths() 
     assert_eq!(err.issues()[2].kind(), ErrorKind::Syntax);
     assert_eq!(err.issues()[3].kind(), ErrorKind::Validation);
 
-    // Constraints, source rules, unknown key hints, and cross-field relations.
     let mut ctx = ReadCtx::new();
     let entry = Entry::new(Node::typed("200"), cli.clone(), None);
     ctx.push("workers");
@@ -762,8 +744,6 @@ fn value_readers_enforce_types_collect_all_errors_and_preserve_non_utf8_paths() 
 
 #[test]
 fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
-    // 1. Deterministic exit code precedence across mixed issue kinds:
-    //    Cancelled (130) > Usage (2) > everything else (1).
     let mixed_usage = Error::from_issues(vec![
         Issue::new(ErrorKind::Deserialize, "bad int"),
         Issue::new(ErrorKind::Usage, "bad flag"),
@@ -785,7 +765,6 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
     .unwrap();
     assert_eq!(mixed_err.exit_code(), exit::ERROR);
 
-    // 2. `lay` and `set_at` strip nested `Scalar::Null` and never create phantom tables.
     let cli = Origin::cli("--k=v", PathBuf::from("/work"));
     let mut base = Table::new();
     set_at(
@@ -823,7 +802,6 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
         "Null inside newly inserted table must be stripped"
     );
 
-    // 3. `format_path` / `parse_key_path` round-trip control chars, quotes, backslashes, and Unicode.
     for key in ["a\"b\\c", "line\nbreak\ttab", "café", "esc\u{001b}seq"] {
         let formatted = format_path(["root", key]);
         let (parsed, tail) = parse_key_path(&formatted).expect("formatted path must parse back");
@@ -831,14 +809,12 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
         assert_eq!(parsed, vec!["root".to_owned(), key.to_owned()]);
     }
 
-    // `Origin::provenance` sanitizes newlines and redacts CLI secret arguments.
     let multiline_file = Origin::file("bad\nname.toml", PathBuf::from("/cfg"), "x = 1\n".into());
     assert!(!multiline_file.provenance(Some(0), false).contains('\n'));
     let secret_cli = Origin::cli("--token s3cr3t", PathBuf::from("/work"));
     assert_eq!(secret_cli.provenance(None, true), "from cli");
 
     // 4. Value edge cases: OsString, Box<T>, Written::resolve, empty clic::Path + NonEmpty,
-    //    float overflow, NaN / MinI128 on floats, and Secret error redaction.
     let mut ctx = ReadCtx::new();
     let os_val = std::ffi::OsString::read(
         &Entry::new(Node::typed("hello"), cli.clone(), None),
@@ -882,7 +858,6 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
     ));
     assert!(ctx.finish().is_err());
 
-    // Float overflow (`f64 -> f32` and `"1e500"`), `MinI128` on float, and `NaN` rejection.
     let mut ctx = ReadCtx::new();
     assert!(
         f32::read(
@@ -906,7 +881,6 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
     assert!(!ctx.check_float_constraints(&empty_entry, f64::NAN, &[Constraint::MinF64(0.0)],));
     assert_eq!(ctx.finish().unwrap_err().issues().len(), 4);
 
-    // Secret parse failure suppresses both raw value and file source line snippet.
     let secret_file = Origin::file(
         "secrets.toml",
         PathBuf::from("/cfg"),
@@ -926,8 +900,6 @@ fn exit_code_precedence_null_stripping_escaping_and_value_edge_cases() {
         "secret source line leaked in error: {err}"
     );
 
-    // 5. `validate_command_spec` catches duplicate config keys, unknown relation targets,
-    //    and `--no-<bool>` colliding with another user flag.
     let bad_spec = CommandSpec {
         name: "bad",
         version: None,
@@ -1033,7 +1005,6 @@ fn key_path_format_and_parse_roundtrip_invariant() {
         "-leading-dash",
     ];
 
-    // Single-segment round-trip invariant: `parse_key_path(format_path([s])) == ([s], "")`.
     for seg in tricky_segments {
         let formatted = format_path([seg]);
         let (parsed, rest) = parse_key_path(&formatted).unwrap_or_else(|| {
@@ -1047,7 +1018,6 @@ fn key_path_format_and_parse_roundtrip_invariant() {
         );
     }
 
-    // Multi-segment pairwise & 3-segment round-trip invariant across every boundary character.
     for (i, a) in tricky_segments.iter().enumerate() {
         let b = tricky_segments[(i * 7 + 3) % tricky_segments.len()];
         let c = tricky_segments[(i * 11 + 5) % tricky_segments.len()];
@@ -1064,7 +1034,6 @@ fn key_path_format_and_parse_roundtrip_invariant() {
         }
     }
 
-    // Trailing `=value` preservation after quoted keys with dots and escaped quotes.
     let (parsed, rest) = parse_key_path("routes.\"a.\\\"b=c\".to=10.0.0.1:80").unwrap();
     assert_eq!(parsed, vec!["routes", "a.\"b=c", "to"]);
     assert_eq!(rest, "=10.0.0.1:80");
@@ -3764,7 +3733,6 @@ fn kebab_case_matches_shared_corpus_and_invariants() {
         };
         let actual = to_kebab_case(input);
         assert_eq!(actual, expected, "input={input:?}");
-        // Idempotence and output invariants.
         assert_eq!(to_kebab_case(&actual), actual, "not idempotent: {input:?}");
         assert!(!actual.contains('_'), "underscore left in {actual:?}");
         assert!(
@@ -3800,7 +3768,6 @@ fn public_api_hygiene_origin_error_source_warnings_and_write_outcome() {
     use clic::tree::{Origin, SourceKind};
     use clic::{Format, LogLevel, Verbosity, Warning, WarningKind};
 
-    // 1. Origin read-only accessors preserve precomputed line offsets.
     let file_origin = Origin::file(
         "app.toml",
         PathBuf::from("/etc/app"),
@@ -3812,7 +3779,6 @@ fn public_api_hygiene_origin_error_source_warnings_and_write_outcome() {
     assert_eq!(file_origin.text(), Some("a = 1\nb = 2\n"));
     assert_eq!(file_origin.line(6).as_deref(), Some("2 | b = 2"));
 
-    // 2. Error::source() forwards wrapped std::io::Error without changing equality.
     #[cfg(feature = "toml")]
     {
         use std::error::Error as _;
@@ -3832,7 +3798,6 @@ fn public_api_hygiene_origin_error_source_warnings_and_write_outcome() {
         assert_eq!(err, clic::Error::from_issue(err.issues()[0].clone()));
     }
 
-    // 3. Structured Warning metadata and formatting across origin/path/line combinations.
     let w_plain = Warning::new("heads up");
     assert_eq!(w_plain.kind(), WarningKind::Other);
     assert_eq!(w_plain.kind().as_str(), "other");
@@ -3852,7 +3817,6 @@ fn public_api_hygiene_origin_error_source_warnings_and_write_outcome() {
         "warning: app.toml:4: `server.bind`: use `listen` instead\n4 | bind = \":80\""
     );
 
-    // 4. Verbosity::new and non-exhaustive Format wildcard matching.
     let verb = Verbosity::new(LogLevel::Debug);
     assert_eq!(verb.level(), LogLevel::Debug);
     let fmt_label = match Format::Json {
@@ -3862,8 +3826,6 @@ fn public_api_hygiene_origin_error_source_warnings_and_write_outcome() {
     };
     assert_eq!(fmt_label, "json");
 
-    // 5. Custom leaf Value needs only public TYPE_NAME + read + to_node (no TypeSpec),
-    //    and write_outcome routes Run warnings, Exit stdout, and Error+help cleanly.
     #[cfg(feature = "derive")]
     {
         use clic::tree::{Entry, Node, Scalar};
@@ -3892,7 +3854,6 @@ fn public_api_hygiene_origin_error_source_warnings_and_write_outcome() {
             env_label: Label,
         }
 
-        // Default renders via public `Value::to_node` and `--help` uses `TYPE_NAME`.
         let mut out_buf = Vec::new();
         let mut err_buf = Vec::new();
         let code = write_outcome(
@@ -3916,7 +3877,6 @@ fn public_api_hygiene_origin_error_source_warnings_and_write_outcome() {
         assert_eq!(code, clic::exit::OK);
         assert!(tpl.contains("env_label = \"prod\""), "{tpl}");
 
-        // write_outcome prints UnknownEnv warnings to stderr on Run.
         let mut out_buf = Vec::new();
         let mut err_buf = Vec::new();
         let parsed = write_outcome(
@@ -3935,7 +3895,6 @@ fn public_api_hygiene_origin_error_source_warnings_and_write_outcome() {
             "{stderr_str}"
         );
 
-        // write_outcome prints error + usage help to stderr and returns exit code 2.
         let mut out_buf = Vec::new();
         let mut err_buf = Vec::new();
         let err_code = write_outcome(
@@ -3986,7 +3945,6 @@ fn secret_serde_redacts_deserialization_and_syntax_errors() {
 
     let origin = Origin::env("APP_SECRET", PathBuf::from("/work"));
 
-    // 1. Typed scalar parse failures inside `Secret<Serde<T>>` never echo raw secret text.
     let canary_int = "SECRET_CANARY_INT_999";
     let mut ctx = ReadCtx::new();
     let e = Entry::new(Node::typed(canary_int), origin.clone(), None);
@@ -4011,7 +3969,6 @@ fn secret_serde_redacts_deserialization_and_syntax_errors() {
         ("SECRET_CANARY_CHAR", |e, c| {
             let _ = Secret::<Serde<char>>::read(e, c);
         }),
-        // Serde-generated `de::Error::custom` must also be redacted inside `Secret<Serde<T>>`.
         ("SECRET_CANARY_CUSTOM", |e, c| {
             let _ = Secret::<Serde<CustomSerdeToken>>::read(e, c);
         }),
@@ -4027,7 +3984,6 @@ fn secret_serde_redacts_deserialization_and_syntax_errors() {
         );
     }
 
-    // 2. Malformed inline syntax inside `Secret<Serde<BTreeMap<String, u16>>>` never echoes raw secret tokens.
     let syntax_canary = "SECRET_CANARY_SYNTAX";
     let mut ctx = ReadCtx::new();
     let bad_inline = Entry::new(
@@ -4043,7 +3999,6 @@ fn secret_serde_redacts_deserialization_and_syntax_errors() {
     assert_eq!(syn_err.kind(), ErrorKind::Syntax);
     assert!(!syn_err.to_string().contains(syntax_canary), "{syn_err}");
 
-    // 3. Non-secret `Serde<CustomSerdeToken>` still preserves full serde diagnostics.
     let mut ctx = ReadCtx::new();
     let plain = Entry::new(Node::typed("bogus-mode"), origin, None);
     assert!(Serde::<CustomSerdeToken>::read(&plain, &mut ctx).is_none());
@@ -4135,7 +4090,6 @@ fn std_collections_arc_cow_and_map_keys() {
     assert_eq!(len_err.kind(), ErrorKind::Deserialize);
     assert!(len_err.to_string().contains("length 2"), "{len_err}");
 
-    // 3. `Arc<T>` forwards implicit default, `CheckConstraints`, and `to_node`.
     const { assert!(<Arc<Option<u16>> as Value>::HAS_IMPLICIT_DEFAULT) };
     assert_eq!(
         <Arc<Option<u16>> as Value>::implicit_default(),
@@ -4165,8 +4119,6 @@ fn std_collections_arc_cow_and_map_keys() {
     assert_eq!(Cow::<'static, str>::parse_key("k").unwrap(), "k");
     assert_eq!(cow.format_key(), "hi");
 
-    // 5. Generalized `MapKey` on `BTreeMap<K, V>` and `HashMap<K, V>`:
-    //    `u16`, `IpAddr`, `NonZeroU16`, `char`, and custom `TagKey`.
     let mut tbl = Table::new();
     tbl.insert("80".into(), mk(Node::Scalar(Scalar::String("http".into()))));
     tbl.insert(
@@ -4197,8 +4149,6 @@ fn std_collections_arc_cow_and_map_keys() {
     assert_eq!(char::parse_key("x").unwrap(), 'x');
     assert!(char::parse_key("xy").is_err());
 
-    // 6. Duplicate normalized map keys (`"08"` vs `"8"`, `"::1"` vs `"0:0:0:0:0:0:0:1"`,
-    //    `"k-A"` vs `"k-a"`) are rejected cleanly instead of silently overwriting.
     let mut dup_u16 = Table::new();
     dup_u16.insert("08".into(), mk(Node::Scalar(Scalar::String("a".into()))));
     dup_u16.insert("8".into(), mk(Node::Scalar(Scalar::String("b".into()))));
@@ -4225,7 +4175,6 @@ fn std_collections_arc_cow_and_map_keys() {
     assert!(BTreeMap::<TagKey, u16>::read(&mk(Node::Table(dup_tag)), &mut ctx).is_none());
     assert_eq!(ctx.finish().unwrap_err().kind(), ErrorKind::Deserialize);
 
-    // 7. Invalid map key + invalid map value both collected in one pass; secret redacts key text.
     let mut bad_tbl = Table::new();
     bad_tbl.insert(
         "not-a-port".into(),
@@ -4315,7 +4264,6 @@ fn error_issue_warning_json_and_ansi_diagnostics() {
         assert_serialize(&WarningKind::Deprecated);
     }
 
-    // ANSI colored diagnostics contain escape sequences and preserve text.
     let c_err = err.display_colored();
     let c_warn = warn.display_colored();
     assert!(c_err.contains("\x1b[1;31merror:\x1b[0m"), "{c_err}");

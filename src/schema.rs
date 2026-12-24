@@ -2233,7 +2233,6 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
         assert_valid_field_constraints(&field.type_spec, field.constraints);
         const_check_type_constraints(&field.type_spec);
 
-        // Config key uniqueness (across own + flattened fields and subcommand sections).
         let mut k = 0;
         while k < i {
             if str_eq(fields[k].name, field.name) {
@@ -2249,8 +2248,6 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
             s += 1;
         }
 
-        // Validate `conflicts_with` and `requires` target existing fields (or
-        // dotted nested struct sibling paths) in this scope, and forbid self-references.
         let mut c = 0;
         while c < field.conflicts_with.len() {
             if relation_is_self_ref(field.name, field.conflicts_with[c]) {

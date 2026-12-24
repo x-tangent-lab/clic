@@ -116,7 +116,6 @@ fn end_to_end_layers_all_sources_and_formats_in_exact_precedence() {
     fs::create_dir_all(&project).unwrap();
     fs::create_dir_all(&explicit_dir).unwrap();
 
-    // Layer 1 (lowest file): system TOML
     fs::write(
         sys_etc.join("gateway/config.toml"),
         r#"
@@ -136,7 +135,6 @@ tls = false
     )
     .unwrap();
 
-    // Layer 2: user XDG JSON (overrides port, unsets `legacy` via null)
     fs::write(
         xdg_home.join("gateway/config.json"),
         r#"{
@@ -151,7 +149,6 @@ tls = false
     )
     .unwrap();
 
-    // Layer 3: walk-up TOML in `workspace/gateway.toml`
     fs::write(
         workspace.join("gateway.toml"),
         r#"
@@ -164,7 +161,6 @@ route_order = ["web", "api"]
     )
     .unwrap();
 
-    // Layer 4: local file in `workspace/subproject/gateway.*` (YAML when enabled, else TOML)
     #[cfg(feature = "yaml")]
     fs::write(
         project.join("gateway.yaml"),
@@ -178,24 +174,20 @@ route_order = ["web", "api"]
     )
     .unwrap();
 
-    // Layer 5: explicit env config (`GATEWAY_CONFIG`)
     let env_cfg = explicit_dir.join("env.toml");
     fs::write(&env_cfg, "[proxy]\nport = 5000\n").unwrap();
 
-    // Layer 6: explicit CLI `-c` config (overrides port to 6000)
     let cli_cfg = explicit_dir.join("cli.json");
     fs::write(&cli_cfg, r#"{ "proxy": { "port": 6000 } }"#).unwrap();
 
     let env_vars: Vec<(OsString, OsString)> = vec![
         ("XDG_CONFIG_HOME".into(), xdg_home.clone().into_os_string()),
         ("GATEWAY_CONFIG".into(), env_cfg.clone().into_os_string()),
-        // Layer 7: env overrides port to 7000 and adds `admin` route
         ("GATEWAY_PROXY__PORT".into(), "7000".into()),
         (
             "GATEWAY_PROXY__ROUTES__ADMIN__TARGET".into(),
             "127.0.0.1:9090".into(),
         ),
-        // Unknown prefixed var emits a non-fatal warning
         ("GATEWAY_PROXY__PRTO".into(), "1".into()),
     ];
 
@@ -214,7 +206,6 @@ route_order = ["web", "api"]
         "-dash-file.txt",
     ];
 
-    // Layer 8 & 9: CLI + interactive prompt filling missing `signing_key`.
     let outcome = GatewayCli::parse_with(
         args,
         env_vars.clone(),
@@ -229,7 +220,6 @@ route_order = ["web", "api"]
         panic!("expected Run");
     };
 
-    // All 6 files loaded in exact lowest -> highest precedence order.
     assert_eq!(parsed.files.len(), 6, "{:?}", parsed.files);
     assert_eq!(parsed.warnings.len(), 1, "{:?}", parsed.warnings);
     assert!(
@@ -244,7 +234,6 @@ route_order = ["web", "api"]
     assert_eq!(cli.format, Format::Json);
     assert!(cli.interactive);
     assert_eq!(cli.signing_key.expose(), "prompted-cluster-secret");
-    // Unset via `--clic-unset audit_log`.
     assert_eq!(cli.audit_log, None);
 
     let Action::Proxy {
@@ -258,17 +247,13 @@ route_order = ["web", "api"]
         panic!("expected Proxy");
     };
     assert_eq!(port, 7000);
-    // Relative `data_dir` from `project/gateway.*` resolves against `project/`.
     assert_eq!(data_dir.as_os_str(), project.join("local-data"));
-    // Positional starting with `-` accepted after `--`.
     assert_eq!(targets, [clic::Path::from(project.join("-dash-file.txt"))]);
-    // `legacy` unset by JSON null; `web` TLS toggled by CLI; `api` from user JSON; `admin` from env.
     assert!(!routes.contains_key("legacy"));
     assert_eq!(routes.len(), 3);
     assert!(routes["web"].tls);
     assert_eq!(routes["admin"].target, "127.0.0.1:9090");
 
-    // Explicit route ordering via `clic::ordered` picks ["web", "api"] and omits "admin".
     let ordered = clic::ordered(routes, route_order).unwrap();
     assert_eq!(
         ordered,
@@ -284,8 +269,6 @@ route_order = ["web", "api"]
         ]
     );
 
-    // `--clic-print-config` shows provenance across file, env, CLI, prompt, and default,
-    // while redacting `signing_key`.
     let mut print_args = vec!["--clic-print-config"];
     print_args.extend(args);
     let printed = GatewayCli::parse_with(
@@ -315,8 +298,6 @@ route_order = ["web", "api"]
         "{stdout}"
     );
 
-    // Pin every adjacent precedence boundary directly on the same fixture:
-    // local (4000) < GATEWAY_CONFIG (5000) < -c (6000) < env var (7000) < CLI flag (8000).
     let parse_port = |root_args: &[&str], sub_args: &[&str], extra_env: &[(&str, OsString)]| {
         let mut env: Vec<(OsString, OsString)> = vec![
             ("XDG_CONFIG_HOME".into(), xdg_home.clone().into_os_string()),
@@ -346,12 +327,10 @@ route_order = ["web", "api"]
         (port, res.files)
     };
 
-    // Local beats walk-up (3000), user (2000), and system (1000).
     let (p_local, files_local) = parse_port(&[], &[], &[]);
     assert_eq!(p_local, 4000);
     assert_eq!(files_local.len(), 4, "{files_local:?}");
 
-    // `GATEWAY_CONFIG` beats local (4000).
     let (p_env_cfg, files_env_cfg) = parse_port(
         &[],
         &[],
@@ -361,7 +340,6 @@ route_order = ["web", "api"]
     assert_eq!(files_env_cfg.len(), 5, "{files_env_cfg:?}");
     assert_eq!(files_env_cfg.last().unwrap(), &env_cfg);
 
-    // Explicit `-c` beats `GATEWAY_CONFIG` (5000) and loads strictly after it.
     let (p_cli_cfg, files_cli_cfg) = parse_port(
         &["-c", cli_cfg.to_str().unwrap()],
         &[],
@@ -372,7 +350,6 @@ route_order = ["web", "api"]
     assert_eq!(&files_cli_cfg[4], &env_cfg);
     assert_eq!(&files_cli_cfg[5], &cli_cfg);
 
-    // Env variable beats explicit `-c` (6000).
     let (p_env_var, _) = parse_port(
         &["-c", cli_cfg.to_str().unwrap()],
         &[],
@@ -383,7 +360,6 @@ route_order = ["web", "api"]
     );
     assert_eq!(p_env_var, 7000);
 
-    // Explicit CLI flag beats env variable (7000).
     let (p_cli_flag, _) = parse_port(
         &["-c", cli_cfg.to_str().unwrap()],
         &["-p", "8000"],
@@ -472,21 +448,15 @@ fn end_to_end_full_feature_matrix_layers_remaps_controls_prompts_and_roundtrip()
     enum Command {
         #[clic(remap("routes.*.to" => "dst.*"))]
         Deploy {
-            /// Listening port (validated even)
             #[clic(short = 'p', default = 8080, min = 2, max = 65534, validate = even_port)]
             port: u16,
-            /// Dotted endpoint value via plain `--endpoint=api.v2.local`
             #[clic(default = "localhost")]
             endpoint: String,
-            /// Named routes with dynamic map keys and subcommand-scoped remap
             #[clic(default)]
             routes: BTreeMap<String, ForwardSpec>,
-            /// Existing static struct sharing namespace with root `other.{2}.{1}`
             other: OtherNs,
-            /// Retry policy value enum
             #[clic(default = RetryPolicy::None)]
             retry: RetryPolicy,
-            /// Config path preserving written spelling + resolving relative to source
             manifest: Option<clic::Written>,
             /// Positional targets (accepting negative/flag-like tokens after `--`)
             #[clic(positional, default)]
@@ -520,13 +490,10 @@ fn end_to_end_full_feature_matrix_layers_remaps_controls_prompts_and_roundtrip()
         color: Color,
         #[clic(flatten)]
         audit: AuditFlat,
-        /// User `--interactive` and `--unset` freed by `meta(prefix, unset = "clear")`.
         interactive: bool,
         unset: Option<String>,
-        /// Per-field env opt-in under root `no_env`, combinable with `no_cli, no_config`.
         #[clic(env, no_cli, no_config, default = "us-east")]
         region: String,
-        /// Explicit custom env secret prompted if missing.
         #[clic(env = "MESH_AUTH_TOKEN")]
         token: Secret<String>,
         #[clic(conflicts_with = "dry_run")]
@@ -543,7 +510,6 @@ fn end_to_end_full_feature_matrix_layers_remaps_controls_prompts_and_roundtrip()
     fs::create_dir_all(&work).unwrap();
     fs::create_dir_all(&extra).unwrap();
 
-    // 1. Walk-up TOML in `org/mesh.toml`
     fs::write(
         parent.join("mesh.toml"),
         r#"
@@ -566,7 +532,6 @@ to = "127.0.0.1:80"
     )
     .unwrap();
 
-    // 2. Local JSON in `org/svc/mesh.json` (unsets `legacy`, sets `api`)
     fs::write(
         work.join("mesh.json"),
         r#"{
@@ -580,7 +545,6 @@ to = "127.0.0.1:80"
     )
     .unwrap();
 
-    // 3. Custom `.kv` explicit config passed via `-c`
     let kv_path = extra.join("override.kv");
     fs::write(&kv_path, "deploy.other.host = custom.kv.host\n").unwrap();
 
@@ -601,16 +565,11 @@ to = "127.0.0.1:80"
         "--clear",
         "release",
         "deploy",
-        // Plain long flag with dotted value (defect 1 regression guard).
         "--endpoint=api.v2.example.com",
-        // Exclusive short remap `-t` for `deploy.routes.web.to`.
         "-t",
         "10.0.0.10:443",
-        // Reordered root remap `other.{2}.{1}` merged into static `other` namespace.
         "--other.listen.metrics=0.0.0.0:9100",
-        // Subcommand-scoped dynamic remap `dst.*` -> `deploy.routes.*.to`.
         "--dst.metrics=10.0.0.20:9100",
-        // Quoted dynamic map key with dots and escaped quote.
         "--routes.\"edge.\\\"1\".to=10.0.0.30:80",
         "--",
         "-5",
@@ -626,7 +585,6 @@ to = "127.0.0.1:80"
     assert_eq!(parsed.files.len(), 3, "{:?}", parsed.files);
     assert_eq!(parsed.value.verbosity.level(), LogLevel::Info);
     assert_eq!(parsed.value.color, Color::Never);
-    // `release` was unset via `--clear release`, falling back to its schema default.
     assert_eq!(parsed.value.audit.release, "v1.0");
     assert!(parsed.value.interactive);
     assert_eq!(parsed.value.unset.as_deref(), Some("draft.v1"));
@@ -656,7 +614,6 @@ to = "127.0.0.1:80"
             max_ms: 500
         }
     );
-    // Relative `manifest` came from `org/mesh.toml`, so it resolves against `org/`.
     let manifest = manifest.as_ref().expect("manifest from org/mesh.toml");
     assert_eq!(manifest.text, "org-manifest.json");
     assert_eq!(manifest.resolve(), parent.join("org-manifest.json"));
@@ -667,8 +624,6 @@ to = "127.0.0.1:80"
     assert_eq!(routes["metrics"].to, "10.0.0.20:9100");
     assert_eq!(routes["edge.\"1"].to, "10.0.0.30:80");
 
-    // Source control enforcement:
-    // - `region` is `no_cli, no_config` -> rejected from CLI.
     assert_eq!(
         MeshCli::parse_with(
             ["--region=bad", "deploy"],
@@ -679,7 +634,6 @@ to = "127.0.0.1:80"
         .kind(),
         ErrorKind::Usage
     );
-    // - Exclusive canonical path `--deploy.routes.web.to` rejected with hint to `--to`.
     let excl_err = MeshCli::parse_with(
         ["deploy", "--routes.web.to=bad"],
         [("MESH_AUTH_TOKEN", "t")],
@@ -688,7 +642,6 @@ to = "127.0.0.1:80"
     .unwrap_err();
     assert_eq!(excl_err.kind(), ErrorKind::Usage);
     assert!(excl_err.to_string().contains("--to"), "{excl_err}");
-    // - Subcommand `no_cli` blocks `--secret-tag` while allowing opted-in `--mode`.
     assert!(
         MeshCli::parse_with(
             ["inspect", "--secret-tag=x"],
@@ -712,7 +665,6 @@ to = "127.0.0.1:80"
             secret_tag: "internal".into(),
         }
     );
-    // - `strict_env` turns unknown `MESH_*` var into `ErrorKind::Deserialize`.
     let strict_err = MeshCli::parse_with(
         ["deploy"],
         [("MESH_AUTH_TOKEN", "t"), ("MESH_REGIN", "bad")],
@@ -720,14 +672,12 @@ to = "127.0.0.1:80"
     )
     .unwrap_err();
     assert_eq!(strict_err.kind(), ErrorKind::Deserialize);
-    // - Cross-field `conflicts_with` and custom `validate` fail cleanly via `validate()`.
     let mut broken = parsed.value;
     broken.force = true;
     broken.dry_run = true;
     let val_err = broken.validate().unwrap_err();
     assert_eq!(val_err.kind(), ErrorKind::Validation);
 
-    // `--clic-print-config json` redacts secrets and expands nested structs as tables.
     let mut print_args = vec!["--clic-print-config", "json"];
     print_args.extend(cli_args);
     let Outcome::Exit { stdout, code, .. } =
