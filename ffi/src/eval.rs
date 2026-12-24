@@ -55,8 +55,8 @@ pub fn validate_prompted_field(
         if let Err(err) = ctx.finish() {
             return Err(err.to_string());
         }
-        if let Some(vid) = field.validator_id {
-            return validator(vid, &val);
+        for &vid in &field.validator_ids {
+            validator(vid, &val)?;
         }
         return Ok(());
     }
@@ -215,13 +215,13 @@ fn materialize_scope_inner(
                                     {
                                         field_ok = false;
                                     }
-                                    if let Some(vid) = f.validator_id
-                                        && let Err(msg) = validator(vid, &v)
-                                    {
-                                        ctx.with_secret(f.secret, |c| {
-                                            c.error(entry, ErrorKind::Validation, msg);
-                                        });
-                                        field_ok = false;
+                                    for &vid in &f.validator_ids {
+                                        if let Err(msg) = validator(vid, &v) {
+                                            ctx.with_secret(f.secret, |c| {
+                                                c.error(entry, ErrorKind::Validation, msg);
+                                            });
+                                            field_ok = false;
+                                        }
                                     }
                                     field_ok.then_some(v)
                                 }
@@ -237,52 +237,89 @@ fn materialize_scope_inner(
                         }
                     }
                     None => {
-                        let fallback = if f.has_default {
-                            f.default_value.clone().or(Some(JsonVal::Null))
-                        } else if f.countable {
-                            Some(JsonVal::Uint(0))
-                        } else {
-                            implicit_default(&f.ty)
-                        };
-                        match fallback {
-                            Some(v) => {
-                                let def_entry = Entry::new(
-                                    Node::Scalar(Scalar::Null),
-                                    Origin::file("default", PathBuf::new(), String::new()),
-                                    None,
-                                );
-                                let mut field_ok = true;
-                                if !f.constraints.is_empty()
-                                    && !ctx.with_secret(f.secret, |c| {
-                                        check_json_constraints(
-                                            &v,
-                                            &f.ty,
-                                            &def_entry,
-                                            f.constraints,
-                                            c,
-                                        )
-                                    })
-                                {
-                                    field_ok = false;
+                        if !f.has_default
+                            && !f.countable
+                            && let TypePlan::Struct(sub_scope) = &f.ty
+                            && sub_scope.all_defaulted()
+                        {
+                            let empty = Table::new();
+                            let built = materialize_scope(
+                                sub_scope,
+                                &empty,
+                                &[],
+                                None,
+                                ctx,
+                                validator,
+                                parser,
+                            );
+                            match built {
+                                Some(v) => {
+                                    let def_entry = Entry::new(
+                                        Node::Scalar(Scalar::Null),
+                                        Origin::file("default", PathBuf::new(), String::new()),
+                                        None,
+                                    );
+                                    let mut field_ok = true;
+                                    for &vid in &f.validator_ids {
+                                        if let Err(msg) = validator(vid, &v) {
+                                            ctx.with_secret(f.secret, |c| {
+                                                c.error(&def_entry, ErrorKind::Validation, msg);
+                                            });
+                                            field_ok = false;
+                                        }
+                                    }
+                                    field_ok.then_some(v)
                                 }
-                                if let Some(vid) = f.validator_id
-                                    && let Err(msg) = validator(vid, &v)
-                                {
-                                    ctx.with_secret(f.secret, |c| {
-                                        c.error(&def_entry, ErrorKind::Validation, msg);
-                                    });
-                                    field_ok = false;
-                                }
-                                if !field_ok {
-                                    ctx.pop();
-                                    ok = false;
-                                    continue;
-                                }
-                                Some(v)
+                                None => None,
                             }
-                            None => {
-                                ctx.missing(container, f.name);
-                                None
+                        } else {
+                            let fallback = if f.has_default {
+                                f.default_value.clone().or(Some(JsonVal::Null))
+                            } else if f.countable {
+                                Some(JsonVal::Uint(0))
+                            } else {
+                                implicit_default(&f.ty)
+                            };
+                            match fallback {
+                                Some(v) => {
+                                    let def_entry = Entry::new(
+                                        Node::Scalar(Scalar::Null),
+                                        Origin::file("default", PathBuf::new(), String::new()),
+                                        None,
+                                    );
+                                    let mut field_ok = true;
+                                    if !f.constraints.is_empty()
+                                        && !ctx.with_secret(f.secret, |c| {
+                                            check_json_constraints(
+                                                &v,
+                                                &f.ty,
+                                                &def_entry,
+                                                f.constraints,
+                                                c,
+                                            )
+                                        })
+                                    {
+                                        field_ok = false;
+                                    }
+                                    for &vid in &f.validator_ids {
+                                        if let Err(msg) = validator(vid, &v) {
+                                            ctx.with_secret(f.secret, |c| {
+                                                c.error(&def_entry, ErrorKind::Validation, msg);
+                                            });
+                                            field_ok = false;
+                                        }
+                                    }
+                                    if !field_ok {
+                                        ctx.pop();
+                                        ok = false;
+                                        continue;
+                                    }
+                                    Some(v)
+                                }
+                                None => {
+                                    ctx.missing(container, f.name);
+                                    None
+                                }
                             }
                         }
                     }
@@ -349,7 +386,51 @@ fn materialize_scope_inner(
         }
     }
 
-    ok.then_some(JsonVal::Object(out))
+    for sv in &scope.validators {
+        let Some(req_fields) = sv.fields else {
+            continue;
+        };
+        if req_fields
+            .iter()
+            .all(|name| out.iter().any(|(k, _)| k == name))
+        {
+            let subset = JsonVal::Object(
+                out.iter()
+                    .filter(|(k, _)| req_fields.iter().any(|name| name == k))
+                    .cloned()
+                    .collect(),
+            );
+            if let Err(msg) = validator(sv.id, &subset) {
+                match container {
+                    Some(entry) => ctx.error(entry, ErrorKind::Validation, msg),
+                    None => ctx.push_issue(
+                        Issue::new(ErrorKind::Validation, msg).with_path(ctx.path().to_vec()),
+                    ),
+                }
+                ok = false;
+            }
+        }
+    }
+
+    if !ok {
+        return None;
+    }
+    let obj = JsonVal::Object(out);
+    for sv in &scope.validators {
+        if sv.fields.is_some() {
+            continue;
+        }
+        if let Err(msg) = validator(sv.id, &obj) {
+            match container {
+                Some(entry) => ctx.error(entry, ErrorKind::Validation, msg),
+                None => ctx.push_issue(
+                    Issue::new(ErrorKind::Validation, msg).with_path(ctx.path().to_vec()),
+                ),
+            }
+            ok = false;
+        }
+    }
+    ok.then_some(obj)
 }
 
 fn read_type(
@@ -554,13 +635,31 @@ fn read_type(
                 None
             }
         },
-        TypePlan::Enum { variants, spec } => {
+        TypePlan::Enum {
+            variants,
+            spec,
+            validators,
+        } => {
             let (variant_name, payload_entry) = extract_enum_variant(entry, "enum", spec, ctx)?;
             let plan = variants.iter().find(|v| v.name == variant_name)?;
-            match &plan.payload {
-                None => (ctx.check_source(entry, SourceRule::Any)
-                    && check_unit_variant_payload(entry, payload_entry, variant_name, ctx))
-                .then(|| JsonVal::String(variant_name.to_owned())),
+            let built = match &plan.payload {
+                None => {
+                    if ctx.check_source(entry, SourceRule::Any)
+                        && check_unit_variant_payload(entry, payload_entry, variant_name, ctx)
+                    {
+                        let val = JsonVal::String(variant_name.to_owned());
+                        let mut v_ok = true;
+                        for &vid in &plan.validators {
+                            if let Err(msg) = validator(vid, &val) {
+                                ctx.error(entry, ErrorKind::Validation, msg);
+                                v_ok = false;
+                            }
+                        }
+                        v_ok.then_some(val)
+                    } else {
+                        None
+                    }
+                }
                 Some(payload_ty) => {
                     let Some(p) = payload_entry else {
                         ctx.error(
@@ -581,18 +680,35 @@ fn read_type(
                     } else {
                         None
                     };
-                    ctx.pop();
-                    val.map(|v| {
-                        JsonVal::Object(vec![
+                    let out = val.and_then(|v| {
+                        let wrapped = JsonVal::Object(vec![
                             (
                                 "variant".to_owned(),
                                 JsonVal::String(variant_name.to_owned()),
                             ),
                             ("value".to_owned(), v),
-                        ])
-                    })
+                        ]);
+                        let mut v_ok = true;
+                        for &vid in &plan.validators {
+                            if let Err(msg) = validator(vid, &wrapped) {
+                                ctx.error(p, ErrorKind::Validation, msg);
+                                v_ok = false;
+                            }
+                        }
+                        v_ok.then_some(wrapped)
+                    });
+                    ctx.pop();
+                    out
+                }
+            }?;
+            let mut enum_ok = true;
+            for &vid in validators {
+                if let Err(msg) = validator(vid, &built) {
+                    ctx.error(entry, ErrorKind::Validation, msg);
+                    enum_ok = false;
                 }
             }
+            enum_ok.then_some(built)
         }
         TypePlan::Struct(scope) => {
             let table = expect_table(entry, ctx)?;
@@ -625,24 +741,6 @@ fn implicit_default(ty: &TypePlan) -> Option<JsonVal> {
         TypePlan::Verbosity => Some(JsonVal::String("warn".to_owned())),
         TypePlan::Color => Some(JsonVal::String("auto".to_owned())),
         TypePlan::Format => Some(JsonVal::String("text".to_owned())),
-        TypePlan::Struct(scope) if scope.all_defaulted() => {
-            let empty = Table::new();
-            let mut ctx = ReadCtx::new();
-            let out = materialize_scope(
-                scope,
-                &empty,
-                &[],
-                None,
-                &mut ctx,
-                &mut |_, _| Ok(()),
-                &mut |_, _| {
-                    Err(ParseHookError::HookUnavailable(
-                        "unexpected parser call during implicit default".to_owned(),
-                    ))
-                },
-            );
-            if ctx.finish().is_ok() { out } else { None }
-        }
         _ => None,
     }
 }
@@ -768,10 +866,10 @@ pub fn validate_scope(
         ctx.with_secret(f.secret, |c| {
             let jv = node_to_json(&entry.node);
             let _ = check_json_constraints(&jv, &f.ty, &untracked, f.constraints, c);
-            if let Some(vid) = f.validator_id
-                && let Err(msg) = validator(vid, &jv)
-            {
-                c.error(&untracked, ErrorKind::Validation, msg);
+            for &vid in &f.validator_ids {
+                if let Err(msg) = validator(vid, &jv) {
+                    c.error(&untracked, ErrorKind::Validation, msg);
+                }
             }
             validate_type(&f.ty, entry, c, validator);
         });
@@ -786,6 +884,20 @@ pub fn validate_scope(
         ctx.push(sub.config_key);
         validate_scope(&sub.scope, sub_table, tail, ctx, validator);
         ctx.pop();
+    }
+
+    if !scope.validators.is_empty() {
+        let obj = JsonVal::Object(
+            values
+                .iter()
+                .map(|(k, e)| (k.clone(), node_to_json(&e.node)))
+                .collect(),
+        );
+        for sv in &scope.validators {
+            if let Err(msg) = validator(sv.id, &obj) {
+                ctx.error(&untracked, ErrorKind::Validation, msg);
+            }
+        }
     }
 }
 
@@ -831,41 +943,71 @@ fn validate_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx, validator: &mu
                 validate_scope(scope, table, &[], ctx, validator);
             }
         }
-        TypePlan::Enum { variants, spec } => match &entry.node {
-            Node::Scalar(Scalar::String(_)) => {
-                if let Some((vname, payload)) = extract_enum_variant(entry, "enum", spec, ctx) {
-                    let _ = check_unit_variant_payload(entry, payload, vname, ctx);
+        TypePlan::Enum {
+            variants,
+            spec,
+            validators,
+        } => {
+            let jv = node_to_json(&entry.node);
+            let mut valid_variant = false;
+            match &entry.node {
+                Node::Scalar(Scalar::String(_)) => {
+                    if let Some((vname, payload)) = extract_enum_variant(entry, "enum", spec, ctx)
+                        && check_unit_variant_payload(entry, payload, vname, ctx)
+                    {
+                        valid_variant = true;
+                        if let Some(plan) = variants.iter().find(|v| v.name == vname) {
+                            for &vid in &plan.validators {
+                                if let Err(msg) = validator(vid, &jv) {
+                                    ctx.error(entry, ErrorKind::Validation, msg);
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            Node::Table(table) => {
-                if let Some(Entry {
-                    node: Node::Scalar(Scalar::String(vname)),
-                    ..
-                }) = table.get("variant")
-                {
-                    if let Some(plan) = variants.iter().find(|v| v.name == vname) {
-                        if let Some(payload_ty) = &plan.payload
-                            && let Some(val_entry) = table.get("value")
-                        {
+                Node::Table(table) => {
+                    if let Some(Entry {
+                        node: Node::Scalar(Scalar::String(vname)),
+                        ..
+                    }) = table.get("variant")
+                    {
+                        if let Some(plan) = variants.iter().find(|v| v.name == vname) {
+                            valid_variant = true;
                             ctx.push(vname.clone());
-                            validate_type(payload_ty, val_entry, ctx, validator);
+                            if let Some(payload_ty) = &plan.payload
+                                && let Some(val_entry) = table.get("value")
+                            {
+                                validate_type(payload_ty, val_entry, ctx, validator);
+                            }
+                            for &vid in &plan.validators {
+                                if let Err(msg) = validator(vid, &jv) {
+                                    ctx.error(entry, ErrorKind::Validation, msg);
+                                }
+                            }
                             ctx.pop();
+                        } else {
+                            let names: Vec<&str> = spec.iter().map(|v| v.name).collect();
+                            let mut msg = format!(
+                                "unknown enum `{vname}` (expected one of: {})",
+                                names.join(", ")
+                            );
+                            if let Some(hint) = clic::suggest(vname, names) {
+                                msg.push_str(&format!("; did you mean `{hint}`?"));
+                            }
+                            ctx.error(entry, ErrorKind::Validation, msg);
                         }
-                    } else {
-                        let names: Vec<&str> = spec.iter().map(|v| v.name).collect();
-                        let mut msg = format!(
-                            "unknown enum `{vname}` (expected one of: {})",
-                            names.join(", ")
-                        );
-                        if let Some(hint) = clic::suggest(vname, names) {
-                            msg.push_str(&format!("; did you mean `{hint}`?"));
-                        }
+                    }
+                }
+                _ => {}
+            }
+            if valid_variant {
+                for &vid in validators {
+                    if let Err(msg) = validator(vid, &jv) {
                         ctx.error(entry, ErrorKind::Validation, msg);
                     }
                 }
             }
-            _ => {}
-        },
+        }
         _ => {}
     }
 }

@@ -100,10 +100,16 @@ Every callback receives NUL-terminated UTF-8 JSON and writes its UTF-8 JSON resp
 - **`format_cb`:**
   - `{ "id": "fmt0", "name": "app.kv", "text": "..." }` -> `{ "ok": { ... } }` or `{ "err": "..." }`
 - **`validate_cb`:**
-  - `{ "id": "v0", "value": ... }` -> `{ "ok": true }` or `{ "err": "..." }` (fails closed if a schema declares a `"validator"` without `validate_cb`).
+  - `{ "id": "v0", "value": ... }` -> `{ "ok": true }` or `{ "err": "..." }` (fails closed if a schema declares a `"validator"` / `"validators"` without `validate_cb`).
+  - Supported on fields (`"validator"` or `"validators"`), root commands, nested structs, subcommands, value enums, and enum variants (`"validators": ["v0", ...]`; scope validators may also use `{ "id": "v0", "fields": ["a", "b"] }` for flattened sub-structs so they still run when unrelated sibling fields fail).
 - **`parse_cb`:**
   - Invoked for leaf types declared as `{ "kind": "custom", "name": "duration", "parser": "p0" }`.
   - `{ "id": "p0", "value": "30s" }` -> `{ "ok": <json> }` or `{ "err": "..." }` (fails closed if `parse_cb` is null; error text and raw value are redacted when inside a secret).
+
+### Deprecations & Hidden Remaps
+
+- Any field, subcommand, enum variant, or remap may set `"deprecated": true` or `"deprecated": "use --new-flag instead"` to annotate `--help` / `--print-default-config` and emit structured `"warnings"` entries with `"kind": "deprecated"` and exact source provenance when used.
+- Any remap may set `"hidden": true` to omit it from `--help`, shell completions, and typo suggestions while continuing to accept it on the CLI.
 
 ## Build & Test
 
