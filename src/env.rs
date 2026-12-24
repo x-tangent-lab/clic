@@ -57,13 +57,13 @@
 //! # fn main() {}
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorKind, Issue, Warning, WarningKind, suggest};
-use crate::format::parse_inline_value;
+use crate::format::{parse_inline_value, read_secret_file_node};
 use crate::schema::{CommandSpec, EnvBinding, FieldSpec, SubcommandSpec, TypeSpec};
 use crate::tree::{Entry, Node, Origin, Scalar, SourceKind, Table, set_at};
 
@@ -114,28 +114,57 @@ pub fn parse_env(
     for target in &custom_targets {
         for &name in target.var_names {
             consumed_custom.insert(name.to_owned());
+            if target.secret_file {
+                consumed_custom.insert(format!("{name}_FILE"));
+            }
         }
         for &var_name in target.var_names {
-            let target_os = OsStr::new(var_name);
-            let start = sorted.partition_point(|(k, _)| k.as_os_str() < target_os);
-            let mut matched = false;
-            for &(k, v) in &sorted[start..] {
-                if k.as_os_str() != target_os {
-                    break;
-                }
-                matched = true;
-                insert_env_value(
-                    var_name,
-                    v,
-                    &target.path,
-                    target.ty,
-                    target.delimiter,
-                    cwd,
-                    &mut out.table,
-                    &mut issues,
+            let direct_vals = lookup_sorted_env(&sorted, OsStr::new(var_name));
+            let file_var = target.secret_file.then(|| format!("{var_name}_FILE"));
+            let file_vals = file_var
+                .as_deref()
+                .map(|fv| lookup_sorted_env(&sorted, OsStr::new(fv)))
+                .unwrap_or(&[]);
+            if !direct_vals.is_empty() && !file_vals.is_empty() {
+                let fv = file_var.as_deref().expect("checked");
+                issues.push(
+                    Issue::new(
+                        ErrorKind::Usage,
+                        format!("cannot set both `{var_name}` and `{fv}` in the environment"),
+                    )
+                    .with_origin(format!("env {fv}")),
                 );
+                break;
             }
-            if matched {
+            if !file_vals.is_empty() {
+                let fv = file_var.as_deref().expect("checked");
+                for &(_, v) in file_vals {
+                    insert_env_secret_file(
+                        fv,
+                        v,
+                        &target.path,
+                        target.ty,
+                        target.delimiter,
+                        cwd,
+                        &mut out.table,
+                        &mut issues,
+                    );
+                }
+                break;
+            }
+            if !direct_vals.is_empty() {
+                for &(_, v) in direct_vals {
+                    insert_env_value(
+                        var_name,
+                        v,
+                        &target.path,
+                        target.ty,
+                        target.delimiter,
+                        cwd,
+                        &mut out.table,
+                        &mut issues,
+                    );
+                }
                 break;
             }
         }
@@ -149,6 +178,8 @@ pub fn parse_env(
     let full_prefix = format!("{prefix}_");
     let config_var = spec.config_env_var();
     let mut known_env_names: Option<Vec<String>> = None;
+    let mut prefixed_sources: BTreeMap<Vec<String>, (Option<String>, Option<String>)> =
+        BTreeMap::new();
 
     for &(k, v) in &sorted {
         let Some(name) = k.to_str() else {
@@ -196,17 +227,62 @@ pub fn parse_env(
             &segments,
             root_no_env,
         ) {
-            EnvMatch::Resolved(path, ty, delimiter) => {
-                insert_env_value(
-                    name,
-                    v,
-                    &path,
-                    ty,
-                    delimiter,
-                    cwd,
-                    &mut out.table,
-                    &mut issues,
-                );
+            EnvMatch::Resolved {
+                path,
+                ty,
+                delimiter,
+                secret_file,
+            } => {
+                let slot = prefixed_sources.entry(path.clone()).or_default();
+                if secret_file {
+                    if let Some(direct) = &slot.0 {
+                        issues.push(
+                            Issue::new(
+                                ErrorKind::Usage,
+                                format!(
+                                    "cannot set both `{direct}` and `{name}` in the environment"
+                                ),
+                            )
+                            .with_origin(format!("env {name}")),
+                        );
+                        continue;
+                    }
+                    slot.1 = Some(name.to_owned());
+                    insert_env_secret_file(
+                        name,
+                        v,
+                        &path,
+                        ty,
+                        delimiter,
+                        cwd,
+                        &mut out.table,
+                        &mut issues,
+                    );
+                } else {
+                    if let Some(file_var) = &slot.1 {
+                        issues.push(
+                            Issue::new(
+                                ErrorKind::Usage,
+                                format!(
+                                    "cannot set both `{name}` and `{file_var}` in the environment"
+                                ),
+                            )
+                            .with_origin(format!("env {file_var}")),
+                        );
+                        continue;
+                    }
+                    slot.0 = Some(name.to_owned());
+                    insert_env_value(
+                        name,
+                        v,
+                        &path,
+                        ty,
+                        delimiter,
+                        cwd,
+                        &mut out.table,
+                        &mut issues,
+                    );
+                }
             }
             EnvMatch::InactiveSubcommand => {}
             EnvMatch::Unknown => {
@@ -304,8 +380,68 @@ fn insert_env_value(
     }
 }
 
+fn lookup_sorted_env<'a>(
+    sorted: &'a [(&'a OsString, &'a OsString)],
+    target_os: &OsStr,
+) -> &'a [(&'a OsString, &'a OsString)] {
+    let start = sorted.partition_point(|(k, _)| k.as_os_str() < target_os);
+    let end = sorted[start..]
+        .iter()
+        .take_while(|(k, _)| k.as_os_str() == target_os)
+        .count();
+    &sorted[start..start + end]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_env_secret_file(
+    var_name: &str,
+    raw_path: &OsString,
+    path: &[String],
+    target_ty: &TypeSpec,
+    delimiter: Option<char>,
+    cwd: &Path,
+    table: &mut Table,
+    issues: &mut Vec<Issue>,
+) {
+    let origin = Origin::env_secret_file(var_name, cwd.to_path_buf());
+    let node = match read_secret_file_node(
+        Path::new(raw_path.as_os_str()),
+        cwd,
+        Some(target_ty),
+        delimiter,
+        &origin,
+    ) {
+        Ok(node) => node,
+        Err(issue) => {
+            issues.push(issue);
+            return;
+        }
+    };
+    if let Err(issue) = set_at(table, path, Entry::new(node, origin, None)) {
+        issues.push(issue);
+    }
+}
+
+fn strip_file_suffix_ci(seg: &str) -> Option<&str> {
+    let bytes = seg.as_bytes();
+    if bytes.len() <= 5 {
+        return None;
+    }
+    let split = bytes.len() - 5;
+    if bytes[split..].eq_ignore_ascii_case(b"_file") {
+        Some(&seg[..split])
+    } else {
+        None
+    }
+}
+
 enum EnvMatch<'a> {
-    Resolved(Vec<String>, &'a TypeSpec, Option<char>),
+    Resolved {
+        path: Vec<String>,
+        ty: &'a TypeSpec,
+        delimiter: Option<char>,
+        secret_file: bool,
+    },
     InactiveSubcommand,
     Unknown,
 }
@@ -338,8 +474,31 @@ fn resolve_env_segments<'a>(
             child_no_env,
             &mut path,
         ) {
-            Some((ty, delim)) => EnvMatch::Resolved(path, ty, delim),
+            Some((ty, delimiter, secret_file)) => EnvMatch::Resolved {
+                path,
+                ty,
+                delimiter,
+                secret_file,
+            },
             None => EnvMatch::Unknown,
+        };
+    }
+
+    // 1b. Try matching `<FIELD>_FILE` for a `secret_file` field in the current scope.
+    if tail.is_empty()
+        && let Some(base) = strip_file_suffix_ci(first)
+        && let Some(field) = fields.iter().find(|f| {
+            matches!(f.env, EnvBinding::Default)
+                && f.secret_file
+                && f.name.eq_ignore_ascii_case(base)
+        })
+        && field.binds_default_env_in(scope_no_env)
+    {
+        return EnvMatch::Resolved {
+            path: vec![field.name.to_owned()],
+            ty: &field.type_spec,
+            delimiter: field.delimiter,
+            secret_file: true,
         };
     }
 
@@ -364,11 +523,21 @@ fn resolve_env_segments<'a>(
             tail,
             scope_no_env || sub.no_env,
         ) {
-            EnvMatch::Resolved(mut rest, ty, delim) => {
-                let mut path = Vec::with_capacity(rest.len() + 1);
-                path.push(sub.config_key.to_owned());
-                path.append(&mut rest);
-                EnvMatch::Resolved(path, ty, delim)
+            EnvMatch::Resolved {
+                mut path,
+                ty,
+                delimiter,
+                secret_file,
+            } => {
+                let mut full = Vec::with_capacity(path.len() + 1);
+                full.push(sub.config_key.to_owned());
+                full.append(&mut path);
+                EnvMatch::Resolved {
+                    path: full,
+                    ty,
+                    delimiter,
+                    secret_file,
+                }
             }
             other => other,
         };
@@ -383,21 +552,42 @@ fn resolve_type_tail<'a>(
     tail: &[&str],
     scope_no_env: bool,
     out: &mut Vec<String>,
-) -> Option<(&'a TypeSpec, Option<char>)> {
+) -> Option<(&'a TypeSpec, Option<char>, bool)> {
     let Some((&head, rest)) = tail.split_first() else {
-        return (!scope_no_env).then_some((ty, current_delimiter));
+        return (!scope_no_env).then_some((ty, current_delimiter, false));
     };
     if head.is_empty() {
         return None;
     }
     match ty.unwrap_wrappers() {
         TypeSpec::Struct(fields) => {
-            let field = fields.iter().find(|f| {
-                matches!(f.env, EnvBinding::Default) && f.name.eq_ignore_ascii_case(head)
-            })?;
-            let child_no_env = !field.binds_default_env_in(scope_no_env);
-            out.push(field.name.to_owned());
-            resolve_type_tail(&field.type_spec, field.delimiter, rest, child_no_env, out)
+            if let Some(field) = fields
+                .iter()
+                .find(|f| matches!(f.env, EnvBinding::Default) && f.name.eq_ignore_ascii_case(head))
+            {
+                let child_no_env = !field.binds_default_env_in(scope_no_env);
+                out.push(field.name.to_owned());
+                return resolve_type_tail(
+                    &field.type_spec,
+                    field.delimiter,
+                    rest,
+                    child_no_env,
+                    out,
+                );
+            }
+            if rest.is_empty()
+                && let Some(base) = strip_file_suffix_ci(head)
+                && let Some(field) = fields.iter().find(|f| {
+                    matches!(f.env, EnvBinding::Default)
+                        && f.secret_file
+                        && f.name.eq_ignore_ascii_case(base)
+                })
+                && field.binds_default_env_in(scope_no_env)
+            {
+                out.push(field.name.to_owned());
+                return Some((&field.type_spec, field.delimiter, true));
+            }
+            None
         }
         TypeSpec::Map(inner) => {
             // Dynamic map keys are lowercased deterministically for TOML/JSON interop.
@@ -412,7 +602,7 @@ fn resolve_type_tail<'a>(
             out.push(variant.name.to_owned());
             match variant.payload {
                 Some(payload) => resolve_type_tail(payload, None, rest, scope_no_env, out),
-                None => (rest.is_empty() && !scope_no_env).then_some((ty, None)),
+                None => (rest.is_empty() && !scope_no_env).then_some((ty, None, false)),
             }
         }
         _ => None,
@@ -440,6 +630,7 @@ struct CustomEnvTarget<'a> {
     path: Vec<String>,
     ty: &'a TypeSpec,
     delimiter: Option<char>,
+    secret_file: bool,
 }
 
 fn collect_custom_bindings<'a>(
@@ -462,6 +653,7 @@ fn collect_custom_bindings<'a>(
                 path: path.clone(),
                 ty: &field.type_spec,
                 delimiter: field.delimiter,
+                secret_file: field.secret_file,
             });
         }
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
@@ -478,6 +670,9 @@ fn collect_all_custom_names(
     for field in fields {
         for &var in field.env.custom_names() {
             out.insert(var.to_owned());
+            if field.secret_file {
+                out.insert(format!("{var}_FILE"));
+            }
         }
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
             collect_all_custom_names(nested, &[], out);
@@ -535,7 +730,12 @@ fn collect_field_env_names(
             TypeSpec::Struct(nested) => {
                 collect_field_env_names(nested, &format!("{name}__"), !binds, out);
             }
-            _ if binds => out.push(name),
+            _ if binds => {
+                if field.secret_file {
+                    out.push(format!("{name}_FILE"));
+                }
+                out.push(name);
+            }
             _ => {}
         }
     }

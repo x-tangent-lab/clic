@@ -199,12 +199,18 @@ use std::path::PathBuf;
 /// - `cli` / `config` / `env` / `env = "VAR"` / `env = ["NEW", "OLD"]` —
 ///   Per-field opt-ins overriding an enclosing `no_cli`, `no_config`, or
 ///   `no_env`, or explicit custom env var(s) in priority order (first set wins).
-/// - `prompt` / `prompt = "Label"` / `no_prompt` — Per-field interactive prompt
-///   control.
+/// - `prompt` / `prompt = "Label"` / `prompt(confirm)` /
+///   `prompt("Label", confirm)` / `no_prompt` — Per-field interactive prompt
+///   control (`confirm` requires double-entry verification on new input).
 /// - `cli_only` / `config_only` / `env_only` / `no_cli` / `no_config` / `no_env`
 ///   — Source layer restrictions (individual disables combine freely in any
 ///   order and apply recursively into nested structs, maps, lists, and tuples).
 /// - `allow_cli` — Allows a [`Secret<T>`] field to be passed on the CLI.
+/// - `secret_file` — Opts a [`Secret<T>`] field into `<VAR>_FILE` environment
+///   variable(s) and `--<flag>-file <path>` (or dotted `--section.<flag>-file`)
+///   file-backed secret loading without exposing secret bytes on the command
+///   line (strips at most one trailing `\n` or `\r\n`, rejects setting both
+///   `<VAR>` and `<VAR>_FILE` in the environment).
 /// - `min = <n>` / `max = <n>` / `gt = <n>` / `lt = <n>` / `non_empty` /
 ///   `min_len = <n>` / `max_len = <n>` / `unique` — Built-in declarative
 ///   numeric (including full `u128`), length, and list uniqueness bounds.

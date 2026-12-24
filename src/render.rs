@@ -448,6 +448,7 @@ pub fn render_help_formatted(
                     parent_default: None,
                     deprecated: field.deprecated,
                     heading: None,
+                    custom_doc: None,
                 };
                 build_field_aligned_row(&row, field, spec.overrides, spec.redacted)
             })
@@ -730,6 +731,7 @@ struct HelpOptionRow<'a> {
     parent_default: Option<String>,
     deprecated: Option<&'static str>,
     heading: Option<&'static str>,
+    custom_doc: Option<String>,
 }
 
 fn build_help_aligned_row(
@@ -755,7 +757,7 @@ fn build_help_aligned_row(
         }
         AlignedHelpRow {
             label: row.label.clone(),
-            doc: String::new(),
+            doc: row.custom_doc.clone().unwrap_or_default(),
             tags: meta_tags,
         }
     }
@@ -856,6 +858,7 @@ fn collect_help_options<'a>(
                     format_node_for_help(&entry.node, Some(&field.type_spec), spec.redacted)
                 }
             });
+        let heading = field.help_heading.or(walk.parent_heading);
         out.push(HelpOptionRow {
             label,
             long_prefix: walk.long_prefix.to_owned(),
@@ -869,8 +872,32 @@ fn collect_help_options<'a>(
             single_alias: None,
             parent_default,
             deprecated: field.deprecated,
-            heading: field.help_heading.or(walk.parent_heading),
+            heading,
+            custom_doc: None,
         });
+        if field.secret_file {
+            let file_label = if overrides.accepts_flags() {
+                format!("    --{}{}-file <file>", walk.long_prefix, field.long)
+            } else {
+                format!("    {}{}-file=<file>", walk.long_prefix, field.long)
+            };
+            out.push(HelpOptionRow {
+                label: file_label,
+                long_prefix: walk.long_prefix.to_owned(),
+                field: None,
+                scope_fields: None,
+                fallback_type: None,
+                env_prefix: None,
+                scope_no_cli: walk.scope_no_cli,
+                scope_no_env: true,
+                remaps_target: None,
+                single_alias: None,
+                parent_default: None,
+                deprecated: field.deprecated,
+                heading,
+                custom_doc: Some(format!("Read `{}` secret from file", field.name)),
+            });
+        }
     }
 }
 
@@ -951,6 +978,7 @@ fn collect_remap_help_options<'a>(
                 .deprecated
                 .or_else(|| leaf_field.and_then(|f| f.deprecated)),
             heading: leaf_field.and_then(|f| f.help_heading),
+            custom_doc: None,
         });
     }
 }
@@ -1010,6 +1038,7 @@ fn collect_remap_struct_leaves<'a>(
             parent_default: None,
             deprecated: remap_deprecated.or(field.deprecated),
             heading: field.help_heading,
+            custom_doc: None,
         });
     }
 }
@@ -1113,21 +1142,10 @@ fn build_field_aligned_row(
     } else if field.required {
         meta_tags.push("required".to_owned());
     }
-    if remaps_target.is_none() && field.source.allows(SourceKind::Env) {
-        match field.env {
-            EnvBinding::Custom(_) | EnvBinding::CustomList(_) => {
-                let names = field.env.custom_names();
-                if !names.is_empty() {
-                    meta_tags.push(format!("env: {}", names.join(", ")));
-                }
-            }
-            EnvBinding::Default if field.binds_default_env_in(scope_no_env) => {
-                if let Some(pfx) = scope_env_prefix {
-                    meta_tags.push(format!("env: {pfx}{}", field.name.to_ascii_uppercase()));
-                }
-            }
-            _ => {}
-        }
+    if remaps_target.is_none()
+        && let Some(env_hint) = default_env_hint(field, scope_env_prefix, scope_no_env)
+    {
+        meta_tags.push(format!("env: {env_hint}"));
     }
     let advertised = remaps_target.is_some() || field.advertises_on_cli_in(scope_no_cli);
     if !advertised && is_secret {
@@ -4231,11 +4249,27 @@ fn default_env_hint(
     match field.env {
         EnvBinding::Custom(_) | EnvBinding::CustomList(_) => {
             let names = field.env.custom_names();
-            (!names.is_empty()).then(|| names.join(", "))
+            if names.is_empty() {
+                return None;
+            }
+            if !field.secret_file {
+                return Some(names.join(", "));
+            }
+            let mut all = Vec::with_capacity(names.len() * 2);
+            for &name in names {
+                all.push(name.to_owned());
+                all.push(format!("{name}_FILE"));
+            }
+            Some(all.join(", "))
         }
-        EnvBinding::Default if field.binds_default_env_in(scope_no_env) => {
-            env_prefix.map(|p| format!("{p}{}", field.name.to_ascii_uppercase()))
-        }
+        EnvBinding::Default if field.binds_default_env_in(scope_no_env) => env_prefix.map(|p| {
+            let base = format!("{p}{}", field.name.to_ascii_uppercase());
+            if field.secret_file {
+                format!("{base}, {base}_FILE")
+            } else {
+                base
+            }
+        }),
         _ => None,
     }
 }
@@ -4552,22 +4586,35 @@ fn collect_field_completion_opts(
             collect_field_completion_opts(spec, nested, &canon, &next_long, !exposes, out);
             continue;
         }
-        if !exposes || !f.advertises_on_cli_in(scope_no_cli) {
+        if !exposes {
             continue;
         }
-        out.push(CompletionOpt {
-            long: format!("{long_prefix}{}", f.long),
-            short: if long_prefix.is_empty() {
-                f.short
-            } else {
-                None
-            },
-            doc: f.doc,
-            type_spec: Some(&f.type_spec),
-            value_hint: f.value_hint,
-            countable: f.countable,
-            allows_negation: f.allows_negation(),
-        });
+        if f.advertises_on_cli_in(scope_no_cli) {
+            out.push(CompletionOpt {
+                long: format!("{long_prefix}{}", f.long),
+                short: if long_prefix.is_empty() {
+                    f.short
+                } else {
+                    None
+                },
+                doc: f.doc,
+                type_spec: Some(&f.type_spec),
+                value_hint: f.value_hint,
+                countable: f.countable,
+                allows_negation: f.allows_negation(),
+            });
+        }
+        if f.secret_file {
+            out.push(CompletionOpt {
+                long: format!("{long_prefix}{}-file", f.long),
+                short: None,
+                doc: f.doc,
+                type_spec: None,
+                value_hint: ValueHint::Path,
+                countable: false,
+                allows_negation: false,
+            });
+        }
     }
 }
 
@@ -4694,10 +4741,15 @@ fn collect_bare_keys(
             collect_bare_keys(spec, nested, &canon, &next, !exposes, out);
             continue;
         }
-        if !exposes || !f.advertises_on_cli_in(scope_no_cli) {
+        if !exposes {
             continue;
         }
-        out.push((format!("{prefix}{}=", f.long), f.doc));
+        if f.advertises_on_cli_in(scope_no_cli) {
+            out.push((format!("{prefix}{}=", f.long), f.doc));
+        }
+        if f.secret_file && !f.hidden {
+            out.push((format!("{prefix}{}-file=", f.long), f.doc));
+        }
     }
 }
 
