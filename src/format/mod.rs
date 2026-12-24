@@ -70,8 +70,11 @@ use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
 
 use crate::error::{Error, ErrorKind, Issue};
-use crate::schema::CommandSpec;
-use crate::tree::{Node, Origin, Table, validate_no_table_in_list, validate_node_no_table_in_list};
+use crate::prompt::wipe_string;
+use crate::schema::{CommandSpec, TypeSpec};
+use crate::tree::{
+    Entry, Node, Origin, Scalar, Table, validate_no_table_in_list, validate_node_no_table_in_list,
+};
 
 /// A pluggable parser (and optional serializer) for a configuration file format
 /// (such as TOML, JSON, YAML, or a user-defined format).
@@ -407,6 +410,91 @@ pub fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Erro
         }
     };
     validate_node_no_table_in_list(&node, origin)?;
+    Ok(node)
+}
+
+/// Reads a file-backed secret from `raw_path` (resolved relative to `cwd`),
+/// strips at most one trailing newline (`\n` or `\r\n`), and parses it into a
+/// [`Node`] without ever echoing secret bytes in error diagnostics.
+pub(crate) fn read_secret_file_node(
+    raw_path: &Path,
+    cwd: &Path,
+    target_ty: Option<&TypeSpec>,
+    delimiter: Option<char>,
+    origin: &Rc<Origin>,
+) -> Result<Node, Issue> {
+    let resolved = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        cwd.join(raw_path)
+    };
+    let mut bytes = fs::read(&resolved).map_err(|err| {
+        Issue::new(
+            ErrorKind::Io,
+            format!(
+                "failed to read secret file `{}`: {}",
+                raw_path.display(),
+                err.to_string().trim_end()
+            ),
+        )
+        .with_origin(origin.name().to_owned())
+    })?;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    let sanitize_err = || {
+        Issue::new(
+            ErrorKind::Syntax,
+            format!(
+                "invalid structured value in secret file `{}`",
+                raw_path.display()
+            ),
+        )
+        .with_origin(origin.name().to_owned())
+    };
+    let node = match String::from_utf8(bytes) {
+        Ok(mut text) => {
+            let inner = target_ty.map(TypeSpec::unwrap_wrappers);
+            if let Some(TypeSpec::List(elem)) = inner
+                && let Some(delim) = delimiter
+                && !text.starts_with('[')
+            {
+                let res = if text.is_empty() {
+                    Ok(Node::List(Vec::new()))
+                } else {
+                    let mut entries = Vec::new();
+                    let mut parse_res = Ok(());
+                    for part in text.split(delim) {
+                        let item = if elem.expects_structured_inline() {
+                            match parse_inline_value(part, origin) {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    parse_res = Err(sanitize_err());
+                                    break;
+                                }
+                            }
+                        } else {
+                            Node::typed(part)
+                        };
+                        entries.push(Entry::new(item, Rc::clone(origin), None));
+                    }
+                    parse_res.map(|()| Node::List(entries))
+                };
+                wipe_string(&mut text);
+                res?
+            } else if target_ty.is_some_and(TypeSpec::expects_structured_inline) {
+                let res = parse_inline_value(&text, origin).map_err(|_| sanitize_err());
+                wipe_string(&mut text);
+                res?
+            } else {
+                Node::typed(text)
+            }
+        }
+        Err(err) => Node::Scalar(Scalar::OsString(OsString::from_vec(err.into_bytes()))),
+    };
     Ok(node)
 }
 

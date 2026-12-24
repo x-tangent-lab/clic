@@ -12,7 +12,7 @@ use crate::error::{Error, ErrorKind, Issue};
 use crate::schema::{
     CommandSpec, FieldSpec, MAX_REMAP_CAPTURES, MAX_REMAP_SEGS, MetaConfig, OverrideSyntax,
     RemapSegment, RemapSpec, SubcommandSpec, TypeSpec, has_builtin_negated, str_eq,
-    str_eq_no_prefix,
+    str_eq_file_suffix, str_eq_no_prefix,
 };
 use crate::tree::{SourceKind, format_path};
 
@@ -1030,15 +1030,22 @@ const fn check_expanded_against_fields_only(
                 {
                     return Some("clic: remap short flag collides with a CLI short flag");
                 }
-                if accepts_flags && alias.len() == 1 {
-                    if exp.allows_negation() && str_eq_no_prefix(f.long, root_seg) {
-                        return Some(
-                            "clic: boolean remap's `--no-<flag>` negation collides with a CLI option",
-                        );
+                if alias.len() == 1 {
+                    if accepts_flags {
+                        if exp.allows_negation() && str_eq_no_prefix(f.long, root_seg) {
+                            return Some(
+                                "clic: boolean remap's `--no-<flag>` negation collides with a CLI option",
+                            );
+                        }
+                        if f.allows_negation() && str_eq_no_prefix(root_seg, f.long) {
+                            return Some(
+                                "clic: remap alias collides with a boolean option's `--no-<flag>` negation",
+                            );
+                        }
                     }
-                    if f.allows_negation() && str_eq_no_prefix(root_seg, f.long) {
+                    if f.secret_file && str_eq_file_suffix(root_seg, f.long) {
                         return Some(
-                            "clic: remap alias collides with a boolean option's `--no-<flag>` negation",
+                            "clic: remap alias collides with a `secret_file` option's `--<flag>-file` flag",
                         );
                     }
                 }

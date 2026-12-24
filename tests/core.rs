@@ -3497,6 +3497,241 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                 ..base
             },
         ),
+        (
+            "valid secret_file on Secret<String> with prompt_confirm",
+            true,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "token",
+                    long: "token",
+                    type_spec: TypeSpec::Secret(&TypeSpec::String),
+                    secret: true,
+                    secret_file: true,
+                    prompt: PromptMode::Always(Some("API Token")),
+                    prompt_confirm: true,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid secret_file on non-secret String",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "token",
+                    long: "token",
+                    type_spec: TypeSpec::String,
+                    secret_file: true,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid secret_file on positional secret",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "token",
+                    long: "",
+                    type_spec: TypeSpec::Secret(&TypeSpec::String),
+                    positional: true,
+                    secret: true,
+                    secret_file: true,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid secret_file on Secret<bool>",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "flag",
+                    long: "flag",
+                    type_spec: TypeSpec::Secret(&TypeSpec::Bool),
+                    secret: true,
+                    secret_file: true,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid secret_file flag colliding with sibling flag",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "token",
+                        long: "token",
+                        type_spec: TypeSpec::Secret(&TypeSpec::String),
+                        secret: true,
+                        secret_file: true,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "other",
+                        long: "token-file",
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid secret_file flag colliding with built-in meta flag",
+            false,
+            CommandSpec {
+                meta: MetaConfig {
+                    config: Some("token-file"),
+                    ..MetaConfig::DEFAULT
+                },
+                fields: &[FieldSpec {
+                    name: "token",
+                    long: "token",
+                    type_spec: TypeSpec::Secret(&TypeSpec::String),
+                    secret: true,
+                    secret_file: true,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid secret_file flag colliding with boolean --no-<flag> negation",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "no_key",
+                        long: "no-key",
+                        type_spec: TypeSpec::Secret(&TypeSpec::String),
+                        secret: true,
+                        secret_file: true,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "key_file",
+                        long: "key-file",
+                        type_spec: TypeSpec::Bool,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid secret_file flag colliding with remap alias",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "token",
+                        long: "token",
+                        type_spec: TypeSpec::Secret(&TypeSpec::String),
+                        secret: true,
+                        secret_file: true,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                remaps: &[RemapSpec {
+                    from: &[RemapSegment::Literal("other")],
+                    to: &[RemapSegment::Literal("token-file")],
+                    short: None,
+                    exclusive: false,
+                    hidden: false,
+                    deprecated: None,
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid secret_file env colliding with sibling env var",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "token",
+                        long: "token",
+                        type_spec: TypeSpec::Secret(&TypeSpec::String),
+                        secret: true,
+                        secret_file: true,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "token_file",
+                        long: "alt",
+                        type_spec: TypeSpec::String,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid secret_file custom env colliding with another custom env var",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "token",
+                        long: "token",
+                        type_spec: TypeSpec::Secret(&TypeSpec::String),
+                        secret: true,
+                        secret_file: true,
+                        env: EnvBinding::Custom("API_KEY"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: TypeSpec::String,
+                        env: EnvBinding::Custom("API_KEY_FILE"),
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid prompt_confirm combined with PromptMode::Never",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "pw",
+                    long: "pw",
+                    type_spec: TypeSpec::String,
+                    prompt: PromptMode::Never,
+                    prompt_confirm: true,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid prompt_confirm on Tuple field",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "pair",
+                    long: "pair",
+                    type_spec: TypeSpec::Tuple(&[TypeSpec::String, TypeSpec::String]),
+                    prompt_confirm: true,
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
     ];
 
     for (label, expected_valid, spec) in cases {

@@ -2110,3 +2110,98 @@ def test_help_formatting_diff_config_scoped_default_schema_and_completions() -> 
     assert "COMPREPLY" not in zsh.stdout
     assert "_hosts" in zsh.stdout
     assert "internal" not in zsh.stdout
+
+
+def test_secret_file_and_interactive_prompting_completeness(
+    tmp_path: pathlib.Path,
+) -> None:
+    @dataclass
+    class AuthNone:
+        pass
+
+    @dataclass
+    class AuthBasic:
+        user: str
+        passwd: Annotated[Secret[str], clic.opt(prompt="Basic Pass", prompt_confirm=True)]
+
+    @clic.command(name="pypr42", interactive=True)
+    @dataclass
+    class PyPr42App:
+        token: Annotated[
+            Secret[str],
+            clic.opt(secret_file=True, prompt="API Token", prompt_confirm=True),
+        ]
+        auth: AuthNone | AuthBasic
+        endpoint: tuple[str, int]
+        port: Annotated[int, clic.opt(prompt=True)] = 8080
+
+    tok_file = tmp_path / "tok.txt"
+    tok_file.write_text("file-tok-value\r\n", encoding="utf-8")
+
+    # 1. `--token-file` works without `allow_cli`; `PYPR42_TOKEN_FILE` works; conflict fails.
+    cli_res = PyPr42App.parse_from(
+        ["--token-file", str(tok_file), "--auth", "auth-none", "--endpoint", '["h", 80]'],
+    )
+    assert isinstance(cli_res, Run)
+    assert cli_res.value.token.expose() == "file-tok-value"
+    assert cli_res.value.endpoint == ("h", 80)
+
+    env_res = PyPr42App.parse_from(
+        ["--auth", "auth-none", "--endpoint", '["h", 80]'],
+        env={"PYPR42_TOKEN_FILE": str(tok_file)},
+    )
+    assert isinstance(env_res, Run)
+    assert env_res.value.token.expose() == "file-tok-value"
+
+    with pytest.raises(ClicError) as conflict_exc:
+        PyPr42App.parse_from(
+            ["--auth", "auth-none", "--endpoint", '["h", 80]'],
+            env={"PYPR42_TOKEN": "direct", "PYPR42_TOKEN_FILE": str(tok_file)},
+        )
+    assert conflict_exc.value.kind == "usage"
+
+    # 2. Interactive prompting: confirm mismatch + retry, payload enum struct variant,
+    #    tuple prompting, and defaulted `prompt=True` Enter keeping default.
+    prompted = PyPr42App.parse_from(
+        [],
+        options=ParseOptions().with_mock_prompts(
+            [
+                "pw1",
+                "pw2",  # mismatch
+                "tok-ok",
+                "tok-ok",
+                "auth-basic",
+                "alice",
+                "sub-pw",
+                "sub-pw",
+                "svc.local",
+                "9000",
+                "",  # keep default port 8080
+            ]
+        ),
+    )
+    assert isinstance(prompted, Run)
+    assert prompted.value.token.expose() == "tok-ok"
+    assert isinstance(prompted.value.auth, AuthBasic)
+    assert prompted.value.auth.user == "alice"
+    assert prompted.value.auth.passwd.expose() == "sub-pw"
+    assert prompted.value.endpoint == ("svc.local", 9000)
+    assert prompted.value.port == 8080
+
+    # 3. `"<redacted>"` round-trip re-prompting.
+    cfg_text = 'token = "<redacted>"\nauth = "auth-none"\nendpoint = ["h", 443]\nport = 8081\n'
+    reprompted = PyPr42App.parse_from(
+        [],
+        options=ParseOptions()
+        .with_config_str("toml", cfg_text)
+        .with_mock_prompts(["reloaded-tok", "reloaded-tok"]),
+    )
+    assert isinstance(reprompted, Run)
+    assert reprompted.value.token.expose() == "reloaded-tok"
+    assert reprompted.value.port == 8081
+
+    # Help advertises `--token-file` and `PYPR42_TOKEN_FILE`.
+    h = PyPr42App.parse_from(["--help"])
+    assert isinstance(h, Exit)
+    assert "--token-file <file>" in h.stdout
+    assert "PYPR42_TOKEN_FILE" in h.stdout

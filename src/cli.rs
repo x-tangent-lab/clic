@@ -80,7 +80,7 @@ use std::rc::Rc;
 use crate::error::{
     Error, ErrorKind, Issue, Warning, WarningKind, format_deprecated_message, suggest,
 };
-use crate::format::parse_inline_value;
+use crate::format::{parse_inline_value, read_secret_file_node};
 use crate::remap::{
     ExpandedSeg, RemapMatch, TargetCursor, expand_scope_remaps, find_exclusive_remap_hint,
     match_cli_remap, match_cli_remap_short,
@@ -661,6 +661,28 @@ fn parse_args_inner(
                             continue;
                         }
                     }
+                    if let Some(base) = flag_part.strip_suffix("-file")
+                        && let Some((prefix, field)) = find_long_field(spec, &active_subs, base)
+                        && field.secret_file
+                    {
+                        let mut path = prefix;
+                        path.push(field.name.to_owned());
+                        if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
+                            return Err(usage_err(
+                                long_flag,
+                                format!("option `--{flag_part}` is remapped; use `--{hint}`"),
+                            ));
+                        }
+                        let mut cur = CliCursor {
+                            spec,
+                            args,
+                            idx: &mut idx,
+                            cwd,
+                            out,
+                        };
+                        handle_secret_file_flag(&mut cur, field, path, long_flag, inline_val)?;
+                        continue;
+                    }
 
                     // If the current scope has a required default subcommand and this flag
                     // belongs to that default subcommand, activate it automatically.
@@ -728,7 +750,8 @@ fn parse_args_inner(
             } else if let Some((segments, trailing)) = parse_key_path(long_body)
                 && (trailing.is_empty() || trailing.starts_with('='))
                 && (match_cli_remap(spec, &active_subs, &segments).is_some()
-                    || resolve_schema_path(spec, &active_subs, &segments, true).is_some())
+                    || resolve_schema_path(spec, &active_subs, &segments, true).is_some()
+                    || resolve_secret_file_path(spec, &active_subs, &segments).is_some())
             {
                 let bare_key = &long_body[..long_body.len() - trailing.len()];
                 let safe_flag = format!("--{bare_key}");
@@ -1065,7 +1088,35 @@ fn parse_args_inner(
                     push_typed_cli_value(&mut cur, target, &safe_flag, &raw_disp, Some(val))?;
                     continue;
                 }
-                if let Some(resolved) = resolve_schema_path(spec, &active_subs, &segments, true) {
+                let bare_resolved = resolve_schema_path(spec, &active_subs, &segments, true);
+                if bare_resolved.as_ref().is_none_or(|r| r.type_spec.is_none())
+                    && let Some(resolved) = resolve_secret_file_path(spec, &active_subs, &segments)
+                {
+                    if let Some(hint) = find_exclusive_remap_hint(spec, &resolved.path) {
+                        let msg = if spec.overrides == OverrideSyntax::Bare {
+                            format!("option `{safe_flag}` is remapped; use `{hint}=<value>`")
+                        } else {
+                            format!("option `{safe_flag}` is remapped; use `--{hint}`")
+                        };
+                        return Err(usage_err(&safe_flag, msg));
+                    }
+                    let mut cur = CliCursor {
+                        spec,
+                        args,
+                        idx: &mut idx,
+                        cwd,
+                        out,
+                    };
+                    handle_secret_file_flag(
+                        &mut cur,
+                        resolved.leaf_field.expect("secret_file leaf"),
+                        resolved.path,
+                        &safe_flag,
+                        Some(val),
+                    )?;
+                    continue;
+                }
+                if let Some(resolved) = bare_resolved {
                     if let Some(hint) = find_exclusive_remap_hint(spec, &resolved.path) {
                         let msg = if spec.overrides == OverrideSyntax::Bare {
                             format!("option `{safe_flag}` is remapped; use `{hint}=<value>`")
@@ -1597,6 +1648,22 @@ fn handle_dotted_long_flag(
         None => {}
     }
 
+    if let Some(resolved) = resolve_secret_file_path(cur.spec, active_subs, segments) {
+        if let Some(hint) = find_exclusive_remap_hint(cur.spec, &resolved.path) {
+            return Err(usage_err(
+                safe_flag,
+                format!("option `{safe_flag}` is remapped; use `--{hint}`"),
+            ));
+        }
+        return handle_secret_file_flag(
+            cur,
+            resolved.leaf_field.expect("secret_file leaf"),
+            resolved.path,
+            safe_flag,
+            inline_val,
+        );
+    }
+
     if let Some((resolved, via_remap, deprecated)) = fallback {
         push_deprecated_remap_warning(&mut cur.out.warnings, safe_flag, &resolved.path, deprecated);
         return emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, via_remap);
@@ -1736,6 +1803,55 @@ fn try_negatable_dotted<'a>(
         });
     }
     None
+}
+
+fn handle_secret_file_flag(
+    cur: &mut CliCursor<'_>,
+    field: &FieldSpec,
+    path: Vec<String>,
+    safe_flag: &str,
+    inline_val: Option<InlineVal<'_>>,
+) -> Result<(), Error> {
+    let raw_path: PathBuf = match inline_val {
+        Some(v) => v.to_path_buf(),
+        None => next_os_arg(cur.args, cur.idx, safe_flag)?.into(),
+    };
+    let label = format!("{safe_flag} {}", raw_path.display());
+    let origin = Origin::cli_secret_file(label, cur.cwd.to_path_buf());
+    let node = read_secret_file_node(
+        &raw_path,
+        cur.cwd,
+        Some(&field.type_spec),
+        field.delimiter,
+        &origin,
+    )
+    .map_err(Error::from_issue)?;
+    cur.out.ops.push(CliOp::Set {
+        path,
+        entry: Entry::new(node, origin, None),
+    });
+    Ok(())
+}
+
+fn resolve_secret_file_path<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+    segments: &[String],
+) -> Option<ResolvedPath<'a>> {
+    let last = segments.last()?;
+    let base = last
+        .strip_suffix("-file")
+        .or_else(|| last.strip_suffix("_file"))?;
+    if base.is_empty() {
+        return None;
+    }
+    let mut cand = segments.to_vec();
+    *cand.last_mut().expect("non-empty") = base.to_owned();
+    let resolved = resolve_schema_path(spec, active_subs, &cand, true)?;
+    resolved
+        .leaf_field
+        .is_some_and(|f| f.secret_file)
+        .then_some(resolved)
 }
 
 fn handle_field_flag(
@@ -2289,6 +2405,11 @@ fn default_sub_accepts_long(
         {
             return true;
         }
+    }
+    if let Some(base) = flag_part.strip_suffix("-file")
+        && find_long_field(spec, &probe, base).is_some_and(|(_, f)| f.secret_file)
+    {
+        return true;
     }
     false
 }
@@ -2914,10 +3035,14 @@ fn all_visible_long_flags(spec: &CommandSpec, active_subs: &[&SubcommandSpec]) -
     if spec.overrides.accepts_flags() {
         for field in spec.fields {
             if !field.positional
-                && field.advertises_on_cli_in(spec.no_cli)
                 && find_exclusive_remap_hint(spec, &[field.name.to_owned()]).is_none()
             {
-                flags.push(field.long.to_owned());
+                if field.advertises_on_cli_in(spec.no_cli) {
+                    flags.push(field.long.to_owned());
+                }
+                if field.secret_file && !field.hidden && field.exposes_on_cli_in(spec.no_cli) {
+                    flags.push(format!("{}-file", field.long));
+                }
             }
         }
         collect_remap_root_candidates(
@@ -2934,11 +3059,13 @@ fn all_visible_long_flags(spec: &CommandSpec, active_subs: &[&SubcommandSpec]) -
             for field in sub.fields {
                 let mut full = sub_prefix.clone();
                 full.push(field.name.to_owned());
-                if !field.positional
-                    && field.advertises_on_cli_in(no_cli)
-                    && find_exclusive_remap_hint(spec, &full).is_none()
-                {
-                    flags.push(field.long.to_owned());
+                if !field.positional && find_exclusive_remap_hint(spec, &full).is_none() {
+                    if field.advertises_on_cli_in(no_cli) {
+                        flags.push(field.long.to_owned());
+                    }
+                    if field.secret_file && !field.hidden && field.exposes_on_cli_in(no_cli) {
+                        flags.push(format!("{}-file", field.long));
+                    }
                 }
             }
             collect_remap_root_candidates(
@@ -2983,13 +3110,17 @@ fn all_visible_bare_keys(
 ) -> Vec<String> {
     let mut keys = Vec::new();
     for field in spec.fields {
-        if !field.positional
-            && field.advertises_on_cli_in(spec.no_cli)
-            && find_exclusive_remap_hint(spec, &[field.name.to_owned()]).is_none()
+        if !field.positional && find_exclusive_remap_hint(spec, &[field.name.to_owned()]).is_none()
         {
-            keys.push(field.long.to_owned());
-            if field.name != field.long {
-                keys.push(field.name.to_owned());
+            if field.advertises_on_cli_in(spec.no_cli) {
+                keys.push(field.long.to_owned());
+                if field.name != field.long {
+                    keys.push(field.name.to_owned());
+                }
+            }
+            if field.secret_file && !field.hidden && field.exposes_on_cli_in(spec.no_cli) {
+                keys.push(format!("{}-file", field.long));
+                keys.push(format!("{}_file", field.name));
             }
         }
     }
@@ -3007,13 +3138,16 @@ fn all_visible_bare_keys(
         for field in sub.fields {
             let mut full = sub_prefix.clone();
             full.push(field.name.to_owned());
-            if !field.positional
-                && field.advertises_on_cli_in(no_cli)
-                && find_exclusive_remap_hint(spec, &full).is_none()
-            {
-                keys.push(field.long.to_owned());
-                if field.name != field.long {
-                    keys.push(field.name.to_owned());
+            if !field.positional && find_exclusive_remap_hint(spec, &full).is_none() {
+                if field.advertises_on_cli_in(no_cli) {
+                    keys.push(field.long.to_owned());
+                    if field.name != field.long {
+                        keys.push(field.name.to_owned());
+                    }
+                }
+                if field.secret_file && !field.hidden && field.exposes_on_cli_in(no_cli) {
+                    keys.push(format!("{}-file", field.long));
+                    keys.push(format!("{}_file", field.name));
                 }
             }
         }

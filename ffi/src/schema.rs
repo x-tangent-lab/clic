@@ -178,6 +178,11 @@ fn find_field_in_type<'a>(ty: &'a TypePlan, path: &[String]) -> Option<&'a Field
     match ty {
         TypePlan::Optional(inner) | TypePlan::Secret(inner) => find_field_in_type(inner, path),
         TypePlan::Struct(scope) => scope.find_field(path),
+        TypePlan::Enum { variants, .. } => {
+            let (vname, rest) = path.split_first()?;
+            let variant = variants.iter().find(|v| v.name == vname)?;
+            find_field_in_type(variant.payload.as_ref()?, rest)
+        }
         _ => None,
     }
 }
@@ -810,7 +815,9 @@ fn parse_field(
     let variadic = opt_bool(table, "variadic")?.unwrap_or(positional && ty.is_list());
     let env = parse_field_env(table.get("env"), arena)?;
     let source = parse_source_rule(table.get("source"))?;
-    let prompt = parse_prompt_mode(table.get("prompt"), arena)?;
+    let (prompt, prompt_obj_confirm) = parse_prompt_mode(table.get("prompt"), arena)?;
+    let prompt_confirm = opt_bool(table, "prompt_confirm")?.unwrap_or(false) || prompt_obj_confirm;
+    let secret_file = opt_bool(table, "secret_file")?.unwrap_or(false);
     let allow_cli = opt_bool(table, "allow_cli")?.unwrap_or(false);
     let hidden = opt_bool(table, "hidden")?.unwrap_or(false);
     let deprecated = parse_deprecated(table.get("deprecated"), arena)?;
@@ -887,7 +894,9 @@ fn parse_field(
         env,
         source,
         prompt,
+        prompt_confirm,
         secret,
+        secret_file,
         allow_cli,
         hidden,
         deprecated,
@@ -1564,22 +1573,25 @@ fn parse_source_rule(entry: Option<&Entry>) -> Result<SourceRule, Error> {
     }
 }
 
-fn parse_prompt_mode(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<PromptMode, Error> {
+fn parse_prompt_mode(
+    entry: Option<&Entry>,
+    arena: &mut SchemaArena,
+) -> Result<(PromptMode, bool), Error> {
     let Some(entry) = entry else {
-        return Ok(PromptMode::Inherit);
+        return Ok((PromptMode::Inherit, false));
     };
     if matches!(entry.node, Node::Scalar(Scalar::Null)) {
-        return Ok(PromptMode::Inherit);
+        return Ok((PromptMode::Inherit, false));
     }
     let table = expect_object(entry, "prompt")?;
-    match req_str(table, "mode")? {
-        "inherit" => Ok(PromptMode::Inherit),
-        "never" => Ok(PromptMode::Never),
-        "always" => Ok(PromptMode::Always(
-            opt_str(table, "label")?.map(|s| arena.alloc_str(s)),
-        )),
-        other => Err(schema_err(format!("unknown `prompt` mode `{other}`"))),
-    }
+    let confirm = opt_bool(table, "confirm")?.unwrap_or(false);
+    let mode = match req_str(table, "mode")? {
+        "inherit" => PromptMode::Inherit,
+        "never" => PromptMode::Never,
+        "always" => PromptMode::Always(opt_str(table, "label")?.map(|s| arena.alloc_str(s))),
+        other => return Err(schema_err(format!("unknown `prompt` mode `{other}`"))),
+    };
+    Ok((mode, confirm))
 }
 
 fn parse_constraints(entry: Option<&Entry>) -> Result<Vec<Constraint>, Error> {

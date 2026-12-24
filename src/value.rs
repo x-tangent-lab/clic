@@ -130,7 +130,10 @@ impl ReadCtx {
     /// refuses CLI arguments unless `allow_cli_secret()` is active, and
     /// rejects values equal to the command's redaction placeholder sentinel.
     pub fn check_secret_entry(&mut self, entry: &Entry) -> bool {
-        if entry.from.kind() == SourceKind::Cli && !self.allow_cli_secret {
+        if entry.from.kind() == SourceKind::Cli
+            && !entry.from.is_secret_file()
+            && !self.allow_cli_secret
+        {
             self.error(
                 entry,
                 ErrorKind::Operation,

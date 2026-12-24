@@ -2367,3 +2367,138 @@ fn ffi_help_metadata_diff_config_scoped_defaults_schema_and_cli_only_positional(
 
     unsafe { clic_free_schema(handle) };
 }
+
+#[test]
+fn ffi_secret_file_redacted_reprompt_payload_enum_tuple_and_prompt_confirm() {
+    let dir = std::env::temp_dir().join(format!("clic_ffi_pr42_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tok_file = dir.join("token.txt");
+    std::fs::write(&tok_file, "ffi-file-secret\n").unwrap();
+
+    let schema = CString::new(
+        r#"{
+            "name": "ffipr42",
+            "interactive": true,
+            "fields": [
+                {
+                    "name": "token",
+                    "type": { "kind": "secret", "inner": { "kind": "string" } },
+                    "secret_file": true,
+                    "prompt": { "mode": "always", "label": "API Token", "confirm": true }
+                },
+                {
+                    "name": "auth",
+                    "type": {
+                        "kind": "enum",
+                        "variants": [
+                            { "name": "none", "payload": null },
+                            { "name": "bearer", "payload": { "kind": "secret", "inner": { "kind": "string" } } },
+                            {
+                                "name": "basic",
+                                "payload": {
+                                    "kind": "struct",
+                                    "fields": [
+                                        { "name": "user", "type": { "kind": "string" }, "constraints": [{ "kind": "min_len", "value": 3 }] },
+                                        { "name": "pass", "type": { "kind": "secret", "inner": { "kind": "string" } } }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "name": "pair",
+                    "type": { "kind": "tuple", "elems": [{ "kind": "string" }, { "kind": "int", "bits": "u16" }] }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let cp = unsafe { clic_compile_schema(schema.as_ptr(), &mut handle) };
+    let cs = unsafe { CStr::from_ptr(cp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(cp) };
+    assert!(!handle.is_null(), "{cs}");
+
+    // 1. CLI `--token-file` works without `allow_cli`; env conflict rejected.
+    let cli_req = CString::new(format!(
+        r#"{{"args":["--token-file","{}","--auth","none","--pair","[\"h\", 80]"],"env":[]}}"#,
+        tok_file.display()
+    ))
+    .unwrap();
+    let cli_ptr = unsafe { clic_run_compiled(handle, cli_req.as_ptr(), std::ptr::null()) };
+    let cli_resp = unsafe { CStr::from_ptr(cli_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(cli_ptr) };
+    assert!(cli_resp.contains(r#""status":"run""#), "{cli_resp}");
+    assert!(cli_resp.contains("ffi-file-secret"), "{cli_resp}");
+
+    let conflict_req = CString::new(format!(
+        r#"{{"args":["--auth","none","--pair","[\"h\", 80]"],"env":[["FFIPR42_TOKEN","a"],["FFIPR42_TOKEN_FILE","{}"]]}}"#,
+        tok_file.display()
+    ))
+    .unwrap();
+    let conflict_ptr =
+        unsafe { clic_run_compiled(handle, conflict_req.as_ptr(), std::ptr::null()) };
+    let conflict_resp = unsafe { CStr::from_ptr(conflict_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(conflict_ptr) };
+    assert!(
+        conflict_resp.contains(r#""status":"error""#),
+        "{conflict_resp}"
+    );
+    assert!(
+        conflict_resp.contains("FFIPR42_TOKEN_FILE"),
+        "{conflict_resp}"
+    );
+
+    // 2. Interactive prompting with `prompt_confirm` mismatch retry, struct variant enum with
+    //    live field constraint check, and tuple prompting.
+    let prompt_req = CString::new(
+        r#"{
+            "args": [],
+            "env": [],
+            "mock_prompts": ["p1", "p2", "final-tok", "final-tok", "basic", "ab", "alice", "s3cr3t", "svc.local", "bad", "8443"]
+        }"#,
+    )
+    .unwrap();
+    let p_ptr = unsafe { clic_run_compiled(handle, prompt_req.as_ptr(), std::ptr::null()) };
+    let p_resp = unsafe { CStr::from_ptr(p_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(p_ptr) };
+    assert!(p_resp.contains(r#""status":"run""#), "{p_resp}");
+    assert!(p_resp.contains(r#""token":"final-tok""#), "{p_resp}");
+    assert!(p_resp.contains(r#""user":"alice""#), "{p_resp}");
+    assert!(p_resp.contains(r#""pass":"s3cr3t""#), "{p_resp}");
+    assert!(p_resp.contains(r#""pair":["svc.local",8443]"#), "{p_resp}");
+
+    // 3. `"<redacted>"` config layer re-prompts secret when interactive is active.
+    let red_req = CString::new(
+        r#"{
+            "args": [],
+            "env": [],
+            "config_layers": [{ "kind": "str", "format": "json", "text": "{\"token\":\"<redacted>\",\"auth\":\"none\",\"pair\":[\"h\",80]}" }],
+            "mock_prompts": ["reprompted-tok", "reprompted-tok"]
+        }"#,
+    )
+    .unwrap();
+    let r_ptr = unsafe { clic_run_compiled(handle, red_req.as_ptr(), std::ptr::null()) };
+    let r_resp = unsafe { CStr::from_ptr(r_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(r_ptr) };
+    assert!(r_resp.contains(r#""status":"run""#), "{r_resp}");
+    assert!(r_resp.contains(r#""token":"reprompted-tok""#), "{r_resp}");
+
+    unsafe { clic_free_schema(handle) };
+    let _ = std::fs::remove_dir_all(&dir);
+}
