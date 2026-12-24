@@ -1,18 +1,44 @@
 [package]
-name = "clic"
+name = "x-tangent-lab-clic"
 version.workspace = true
-edition = "2024"
-publish = false
-description = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework driven by a single typed Rust structure."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/x-tangent-lab-clic"
+readme = "README.md"
+description = "Unified CLI, environment variable, multi-format config file, and interactive prompt library driven by a single typed Rust structure."
+keywords = ["cli", "config", "env", "prompt", "parser"]
+categories = ["command-line-interface", "config"]
+include = [
+    "/src/**",
+    "/examples/**",
+    "/tests/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
+
+[lib]
+name = "clic"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [workspace]
-members = [".", "derive", "ffi"]
+members = [".", "syntax", "derive", "ffi"]
 
 [workspace.package]
 version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/x-tangent-lab/clic"
 
 [workspace.dependencies]
-clic-derive = { path = "derive" }
+clic-syntax = { package = "x-tangent-lab-clic-syntax", version = "0.1.0", path = "syntax" }
+clic-derive = { package = "x-tangent-lab-clic-derive", version = "0.1.0", path = "derive" }
 saphyr = { version = "0.4.1", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false }
@@ -35,6 +61,7 @@ completions = []
 serde = ["dep:serde"]
 
 [dependencies]
+clic-syntax = { workspace = true }
 clic-derive = { workspace = true, optional = true }
 saphyr = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }

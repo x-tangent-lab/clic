@@ -1,9 +1,17 @@
 # CI description for this repository, run by a pinned cimple release.
 
 files:
-  rust-core = [./src/**, ./derive/**, ./Cargo.toml, ./Cargo.lock, ./rust-toolchain.toml]
+  rust-core = [
+    ./src/**,
+    ./syntax/**,
+    ./derive/**,
+    ./Cargo.toml,
+    ./Cargo.lock,
+    ./rust-toolchain.toml,
+  ]
   rust-all = [
     ./src/**,
+    ./syntax/**,
     ./derive/**,
     ./ffi/**,
     ./tests/**,
@@ -41,13 +49,13 @@ step version-sync [manifests]:
     py_lock = next(
         p["version"]
         for p in tomllib.load(open("python/uv.lock", "rb"))["package"]
-        if p["name"] == "clic"
+        if p["name"] == "x-tangent-lab-clic"
     )
     mojo = tomllib.load(open("mojo/pyproject.toml", "rb"))["project"]["version"]
     mojo_lock = next(
         p["version"]
         for p in tomllib.load(open("mojo/uv.lock", "rb"))["package"]
-        if p["name"] == "clic-mojo"
+        if p["name"] == "x-tangent-lab-clic-mojo"
     )
     assert ws == py == py_lock == mojo == mojo_lock, (
         f"version mismatch: Cargo.toml={ws}, python={py}/{py_lock}, mojo={mojo}/{mojo_lock}"
@@ -103,17 +111,17 @@ step test-feature-subsets [rust-core, ./tests/**] (clippy):
         interactive = "interactive"
         completions = "completions"
         toml-serde = "toml,serde"
-  $ cargo test -p clic --locked --no-default-features --features {{subset}}
+  $ cargo test -p x-tangent-lab-clic --locked --no-default-features --features {{subset}}
 
 step test-ffi-no-default [rust-core, ./ffi/**] (clippy):
-  $ cargo test -p clic-ffi --locked --no-default-features
+  $ cargo test -p x-tangent-lab-clic-ffi --locked --no-default-features
 
 step test-musl [rust-core, ./tests/**] (clippy):
   $ rustup target add x86_64-unknown-linux-musl
-  $ cargo test -p clic --target x86_64-unknown-linux-musl --locked --all-features
+  $ cargo test -p x-tangent-lab-clic --target x86_64-unknown-linux-musl --locked --all-features
 
 step build-ffi [rust-core, ./ffi/**] (clippy):
-  $ cargo build -p clic-ffi --locked --all-features
+  $ cargo build -p x-tangent-lab-clic-ffi --locked --all-features
 
 step test-python [python-pkg] <(build-ffi)>:
   $:
@@ -134,14 +142,36 @@ step test-python-wheel [rust-core, ./ffi/**, python-pkg] (
     set -eu
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
-    env -u CLIC_FFI_LIB uv build --wheel --out-dir "$tmp/wheels" python
-    uv venv "$tmp/venv"
-    uv pip install --python "$tmp/venv/bin/python" "$tmp/wheels"/clic-*.whl
+    env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir "$tmp/dist" python
+    # 1. Verify pre-built wheel install in an isolated directory.
+    uv venv "$tmp/venv-wheel"
+    uv pip install --python "$tmp/venv-wheel/bin/python" "$tmp/dist"/x_tangent_lab_clic-*.whl
     (
       cd "$tmp"
-      env -u CLIC_FFI_LIB "$tmp/venv/bin/python" -c \
+      env -u CLIC_FFI_LIB "$tmp/venv-wheel/bin/python" -c \
         "from dataclasses import dataclass; import clic; C = clic.command(name='w')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '9']).value.n == 9"
     )
+    # 2. Verify standalone sdist unpacked and built outside the Git repo.
+    mkdir -p "$tmp/sdist-extract"
+    tar -xzf "$tmp/dist"/x_tangent_lab_clic-*.tar.gz -C "$tmp/sdist-extract"
+    sdist_dir="$(find "$tmp/sdist-extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    uv venv "$tmp/venv-sdist"
+    env -u CLIC_FFI_LIB uv pip install --python "$tmp/venv-sdist/bin/python" --no-binary x-tangent-lab-clic "$sdist_dir"
+    (
+      cd "$tmp"
+      env -u CLIC_FFI_LIB "$tmp/venv-sdist/bin/python" -c \
+        "from dataclasses import dataclass; import clic; C = clic.command(name='s')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '11']).value.n == 11"
+    )
+    # 3. Verify editable install against a throwaway venv using prebuilt libclic_ffi.
+    uv venv "$tmp/venv-edit"
+    CLIC_FFI_LIB="${CARGO_TARGET_DIR:-$PWD/target}/debug/libclic_ffi.so" \
+      uv pip install --python "$tmp/venv-edit/bin/python" -e python
+    (
+      cd "$tmp"
+      env -u CLIC_FFI_LIB "$tmp/venv-edit/bin/python" -c \
+        "from dataclasses import dataclass; import clic; C = clic.command(name='e')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '13']).value.n == 13"
+    )
+    rm -f python/src/clic/libclic_ffi.so python/src/clic/libclic_ffi.dylib
 
 step test-mojo [mojo-pkg] <(build-ffi)>:
   $:
@@ -158,7 +188,7 @@ step test-stress-core [./tests/scenarios.rs] (clippy):
   $ cargo test --locked --all-features --test scenarios -- --ignored --nocapture
 
 step test-stress-ffi [./ffi/tests/stress.rs] (clippy):
-  $ cargo test -p clic-ffi --locked --all-features --test stress -- --ignored --nocapture
+  $ cargo test -p x-tangent-lab-clic-ffi --locked --all-features --test stress -- --ignored --nocapture
 
 step test-release [] (clippy):
   $ cargo test --workspace --locked --release --all-features

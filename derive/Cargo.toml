@@ -1,9 +1,21 @@
 [package]
-name = "clic-derive"
+name = "x-tangent-lab-clic-derive"
 version.workspace = true
-edition = "2024"
-publish = false
-description = "Zero-dependency derive macro for clic."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/x-tangent-lab-clic-derive"
+description = "Zero-dependency derive macro for x-tangent-lab-clic."
+keywords = ["cli", "config", "derive", "macro"]
+categories = ["command-line-interface", "development-tools::procedural-macro-helpers"]
 
 [lib]
+name = "clic_derive"
 proc-macro = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+clic-syntax = { workspace = true }

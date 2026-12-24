@@ -131,7 +131,7 @@ def _find_lib_path(env_path: String) raises -> String:
         return beside_pkg
 
     raise Error(
-        "could not find `libclic_ffi`; build it with `cargo build -p clic-ffi` "
+        "could not find `libclic_ffi`; build it with `cargo build -p x-tangent-lab-clic-ffi` "
         "and set `CLIC_FFI_LIB`, link `libclic_ffi.a` statically, or place "
         "`libclic_ffi.{so,dylib}` beside the binary or `clic` Mojo package"
     )

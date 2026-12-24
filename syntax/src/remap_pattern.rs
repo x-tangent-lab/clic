@@ -1,5 +1,5 @@
 //! Shared remap pattern syntax parser and capture-pair validator compiled into
-//! both `clic` and `clic-derive`.
+//! both `x-tangent-lab-clic` and `x-tangent-lab-clic-derive`.
 
 /// Maximum number of distinct `{1}`..=`{8}` capture placeholders per remap rule.
 pub const MAX_REMAP_CAPTURES: usize = 8;
@@ -10,7 +10,9 @@ pub const MAX_REMAP_SEGS: usize = 16;
 /// Owned counterpart of a remap path segment parsed from a remap pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnedRemapSeg {
+    /// Concrete literal path segment.
     Literal(String),
+    /// 1-indexed positional capture placeholder (`1..=MAX_REMAP_CAPTURES`).
     Capture(u8),
 }
 
@@ -142,7 +144,6 @@ pub fn parse_remap_pattern(
 
 /// Validates that `from` and `to` share an exact `1..=k` capture bijection and
 /// do not map a path onto itself.
-#[allow(dead_code)]
 pub fn validate_remap_pair(
     from: &[OwnedRemapSeg],
     to: &[OwnedRemapSeg],

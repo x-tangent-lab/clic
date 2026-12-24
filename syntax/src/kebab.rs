@@ -1,5 +1,6 @@
 //! Shared ASCII `PascalCase` / `snake_case` to `kebab-case` identifier
-//! conversion compiled into both `clic` and `clic-derive`.
+//! conversion compiled into both `x-tangent-lab-clic` and
+//! `x-tangent-lab-clic-derive`.
 
 /// Converts a `PascalCase` or `snake_case` identifier to `kebab-case` using
 /// ASCII case boundaries.

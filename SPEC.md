@@ -58,6 +58,6 @@ Detailed references live in their single canonical homes rather than being resta
 
 ### Workspace & language bindings contract
 
-- Workspace crates: `clic` (core library), `derive/` (`clic-derive`, internal proc-macro re-exported by `clic`), and `ffi/` (`clic-ffi`, C-ABI bridge).
+- Workspace crates: `x-tangent-lab-clic` (`clic` core library), `syntax/` (`x-tangent-lab-clic-syntax`, internal shared kebab/remap helpers), `derive/` (`x-tangent-lab-clic-derive`, internal proc-macro re-exported by `clic`), and `ffi/` (`x-tangent-lab-clic-ffi`, C-ABI bridge).
 - `clic-ffi` compiles schemas into an arena-owned `CompiledCommand` inside a bounded cache (freeing all allocations on rejection or eviction) and fails closed if a host validator callback returns no response.
 - Native single-struct bindings (`python/` and `mojo/`) delegate parsing, discovery, layering, validation, help, templates, completions, and prompting to `clic-ffi`, load `libclic_ffi` exclusively from `CLIC_FFI_LIB` or beside their own package directory, and keep their package manifests and lockfiles version-synced with `Cargo.toml`.

@@ -158,13 +158,13 @@ Directly instantiated structs run all declarative, enum, cross-field, and custom
 ## Build, test & distribution
 
 ```bash
-cargo build -p clic-ffi --all-features
+cargo build -p x-tangent-lab-clic-ffi --all-features
 mojo -I mojo mojo/tests/test_clic.mojo
 ```
 
 Compiled Mojo binaries (`mojo build -I mojo app.mojo -o dist/bin/app`) resolve `libclic_ffi` in this order (never checking CWD) and cache the loaded handle for the process lifetime:
 
 1. `CLIC_FFI_LIB` environment variable (if set)
-2. Statically linked / preloaded process symbols (`libclic_ffi.a` via `cargo build -p clic-ffi --release`)
+2. Statically linked / preloaded process symbols (`libclic_ffi.a` via `cargo build -p x-tangent-lab-clic-ffi --release`)
 3. Executable-relative `<exe_dir>/libclic_ffi.{so,dylib}` and `<exe_dir>/../lib/libclic_ffi.{so,dylib}`
 4. Package-relative directory beside `clic/ffi.mojo` (development runs)

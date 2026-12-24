@@ -1,12 +1,29 @@
 [package]
-name = "clic-ffi"
+name = "x-tangent-lab-clic-ffi"
 version.workspace = true
-edition = "2024"
-publish = false
-description = "C-ABI bridge exposing clic's runtime CLI, config, env, and prompt engine to non-Rust bindings."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/x-tangent-lab-clic-ffi"
+readme = "README.md"
+description = "C-ABI bridge exposing x-tangent-lab-clic's runtime CLI, config, env, and prompt engine to non-Rust bindings."
+keywords = ["cli", "config", "ffi", "c-abi"]
+categories = ["command-line-interface", "config", "api-bindings"]
+include = [
+    "/src/**",
+    "/include/**",
+    "/tests/**",
+    "/Cargo.toml",
+    "/README.md",
+]
 
 [lib]
+name = "clic_ffi"
 crate-type = ["cdylib", "rlib", "staticlib"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["toml", "json", "interactive", "completions"]
@@ -17,4 +34,4 @@ interactive = ["clic/interactive"]
 completions = ["clic/completions"]
 
 [dependencies]
-clic = { path = "..", default-features = false }
+clic = { package = "x-tangent-lab-clic", version = "0.1.0", path = "..", default-features = false }

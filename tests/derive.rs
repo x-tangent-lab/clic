@@ -2121,7 +2121,7 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-clic = {{ path = {manifest_dir:?}, default-features = false, features = ["derive"] }}
+clic = {{ package = "x-tangent-lab-clic", path = {manifest_dir:?}, default-features = false, features = ["derive"] }}
 "#
     );
     fs::write(dir.join("Cargo.toml"), cargo_toml).unwrap();
