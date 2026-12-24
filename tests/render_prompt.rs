@@ -1365,6 +1365,23 @@ fn terminal_prompter_secret_no_echo_and_ctrl_c_restores_echo_and_cancels() {
                     std::process::exit(43);
                 }
             },
+            "secret_sigtstp_resume" => {
+                match PtySecretCli::parse_with(empty_args, empty_env, opts) {
+                    Ok(Outcome::Run(parsed))
+                        if parsed.value.password.expose() == "resumed!pass" =>
+                    {
+                        std::process::exit(0)
+                    }
+                    other => {
+                        eprintln!("unexpected secret_sigtstp_resume result: {other:?}");
+                        std::process::exit(45);
+                    }
+                }
+            }
+            "secret_sigterm" | "secret_sighup" => {
+                let _ = PtySecretCli::parse_with(empty_args, empty_env, opts);
+                std::process::exit(46);
+            }
             other => {
                 eprintln!("unknown CLIC_PTY_CHILD mode: {other}");
                 std::process::exit(44);
@@ -1375,7 +1392,7 @@ fn terminal_prompter_secret_no_echo_and_ctrl_c_restores_echo_and_cancels() {
     let exe = std::env::current_exe().unwrap();
     let test_name = "terminal_prompter_secret_no_echo_and_ctrl_c_restores_echo_and_cancels";
     let driver = r#"
-import fcntl, os, pty, select, subprocess, sys, termios, time
+import fcntl, os, pty, select, signal, subprocess, sys, termios, time
 
 exe, test_name = sys.argv[1], sys.argv[2]
 
@@ -1474,9 +1491,118 @@ def run_case(mode, prompt_marker, expect_no_echo, send_bytes, forbid_bytes=None)
         os.close(master)
         os.close(slave)
 
+def run_signal_case(mode, sig_num, resume_secret=None):
+    master, slave = pty.openpty()
+    try:
+        attrs = termios.tcgetattr(slave)
+        attrs[3] |= (termios.ECHO | termios.ISIG | termios.ICANON)
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
+        env = os.environ.copy()
+        env.pop("CI", None)
+        env["CLIC_PTY_CHILD"] = mode
+
+        def setup_ctty():
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        # Spawn child directly inside its own PTY session while parent holds `slave` open
+        # on Linux/macOS; for SIGTSTP/SIGTERM/SIGHUP test via a wrapper leader so macOS
+        # keeps `slave` open after child termination.
+        wrapper = (
+            "import os, signal, subprocess, sys, termios, time\n"
+            "sig_num = int(sys.argv[1])\n"
+            "resume = sys.argv[2]\n"
+            "for s in (signal.SIGTSTP, signal.SIGTERM, signal.SIGHUP, signal.SIGTTOU, signal.SIGTTIN):\n"
+            "    signal.signal(s, signal.SIG_IGN)\n"
+            "def setup_child():\n"
+            "    os.setpgrp()\n"
+            "    os.tcsetpgrp(0, os.getpid())\n"
+            "    for s in (signal.SIGTSTP, signal.SIGTERM, signal.SIGHUP, signal.SIGTTOU, signal.SIGTTIN):\n"
+            "        signal.signal(s, signal.SIG_DFL)\n"
+            "p = subprocess.Popen(sys.argv[3:], preexec_fn=setup_child)\n"
+            "deadline = time.monotonic() + 5.0\n"
+            "while bool(termios.tcgetattr(0)[3] & termios.ECHO):\n"
+            "    if time.monotonic() > deadline: sys.exit(80)\n"
+            "    time.sleep(0.01)\n"
+            "os.kill(p.pid, sig_num)\n"
+            "if resume:\n"
+            "    pid, st = os.waitpid(p.pid, os.WUNTRACED)\n"
+            "    if not os.WIFSTOPPED(st): sys.exit(81)\n"
+            "    if not bool(termios.tcgetattr(0)[3] & termios.ECHO): sys.exit(82)\n"
+            "    os.kill(p.pid, signal.SIGCONT)\n"
+            "    deadline = time.monotonic() + 5.0\n"
+            "    while bool(termios.tcgetattr(0)[3] & termios.ECHO):\n"
+            "        if time.monotonic() > deadline: sys.exit(83)\n"
+            "        time.sleep(0.01)\n"
+            "    os.write(2, b'__RESUMED__')\n"
+            "    rc = p.wait()\n"
+            "    if not bool(termios.tcgetattr(0)[3] & termios.ECHO): sys.exit(84)\n"
+            "    sys.exit(rc)\n"
+            "else:\n"
+            "    pid, st = os.waitpid(p.pid, 0)\n"
+            "    if not os.WIFSIGNALED(st) or os.WTERMSIG(st) != sig_num: sys.exit(85)\n"
+            "    if not bool(termios.tcgetattr(0)[3] & termios.ECHO): sys.exit(86)\n"
+            "    sys.exit(0)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", wrapper, str(sig_num), resume_secret or "", exe, "--exact", test_name, "--nocapture"],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            preexec_fn=setup_ctty,
+            close_fds=True,
+        )
+
+        buf = bytearray()
+        if resume_secret:
+            deadline = time.monotonic() + 5.0
+            while b"__RESUMED__" not in buf:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    proc.kill()
+                    raise AssertionError(f"{mode}: timed out waiting for resume marker, got {bytes(buf)!r}")
+                r, _, _ = select.select([master], [], [], min(rem, 0.1))
+                if r:
+                    try:
+                        chunk = os.read(master, 4096)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    except OSError:
+                        break
+            os.write(master, resume_secret.encode() + b"\n")
+
+        deadline = time.monotonic() + 5.0
+        while proc.poll() is None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                proc.kill()
+                raise AssertionError(f"{mode}: timed out waiting for exit, got {bytes(buf)!r}")
+            r, _, _ = select.select([master], [], [], min(rem, 0.1))
+            if r:
+                try:
+                    chunk = os.read(master, 4096)
+                    if chunk:
+                        buf.extend(chunk)
+                except OSError:
+                    break
+
+        if proc.returncode != 0:
+            raise AssertionError(f"{mode}: failed with code {proc.returncode}; output={bytes(buf)!r}")
+        if resume_secret and resume_secret.encode() in buf:
+            raise AssertionError(f"{mode}: resumed secret leaked to PTY output: {bytes(buf)!r}")
+    finally:
+        os.close(master)
+        os.close(slave)
+
 run_case("secret_ctrl_c", b"Password", True, b"\x03")
 run_case("line_ctrl_c", b"Username", False, b"\x03")
 run_case("secret_ok", b"Password", True, b"s3cr3t!pass\n", forbid_bytes=b"s3cr3t!pass")
+run_signal_case("secret_sigtstp_resume", int(signal.SIGTSTP), resume_secret="resumed!pass")
+run_signal_case("secret_sigterm", int(signal.SIGTERM))
+run_signal_case("secret_sighup", int(signal.SIGHUP))
 "#;
 
     let output = std::process::Command::new("python3")
@@ -2705,4 +2831,135 @@ fn usage_errors_attach_active_scope_help_and_non_cli_errors_stay_silent() {
     assert_eq!(cancel_err.help(), None);
 
     assert!(status_help.contains("Usage: tool status [OPTIONS]"));
+}
+
+#[test]
+fn compound_secret_defaults_redacted_and_prompt_secret_fails_closed() {
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "cmpsec", redacted = "__MASK__", interactive)]
+    struct CompoundSecCli {
+        #[clic(default = vec![Secret::new("CANARY_VEC".into())])]
+        tokens: Vec<Secret<String>>,
+        #[clic(default)]
+        empty_tokens: Vec<Secret<String>>,
+        #[clic(default = BTreeMap::from([("prod".into(), Secret::new("CANARY_MAP".into()))]))]
+        keys: BTreeMap<String, Secret<String>>,
+        #[clic(default = ("admin".into(), Secret::new("CANARY_TUP".into())))]
+        cred: (String, Secret<String>),
+        #[clic(default = Some(vec![Secret::new("CANARY_OPT".into())]))]
+        opt_tokens: Option<Vec<Secret<String>>>,
+        #[clic(default = Some(Secret::new("CANARY_SINGLE".into())))]
+        opt_single: Option<Secret<String>>,
+        #[clic(default)]
+        none_secret: Option<Secret<String>>,
+        #[clic(default = "ok")]
+        plain: String,
+    }
+
+    let canaries = [
+        "CANARY_VEC",
+        "CANARY_MAP",
+        "CANARY_TUP",
+        "CANARY_OPT",
+        "CANARY_SINGLE",
+    ];
+
+    let Outcome::Exit { stdout: help, .. } =
+        CompoundSecCli::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    for canary in canaries {
+        assert!(!help.contains(canary), "--help leaked {canary}:\n{help}");
+    }
+    assert!(help.contains("default: __MASK__"), "{help}");
+    assert!(help.contains("default: []"), "{help}");
+    assert!(
+        !help.contains("--none-secret <string>  [default:"),
+        "{help}"
+    );
+
+    for fmt in ["toml", "json"] {
+        let Outcome::Exit { stdout: def, .. } =
+            CompoundSecCli::parse_from(["--print-default-config", fmt], Vec::<(&str, &str)>::new())
+                .unwrap()
+        else {
+            panic!("expected default config Exit for {fmt}");
+        };
+        for canary in canaries {
+            assert!(
+                !def.contains(canary),
+                "--print-default-config {fmt} leaked {canary}:\n{def}"
+            );
+        }
+        if fmt == "toml" {
+            assert!(def.contains("empty_tokens = []"), "{def}");
+            assert!(def.contains("# default: __MASK__"), "{def}");
+        }
+
+        let Outcome::Exit { stdout: eff, .. } =
+            CompoundSecCli::parse_from(["--print-config", fmt], Vec::<(&str, &str)>::new())
+                .unwrap()
+        else {
+            panic!("expected print-config Exit for {fmt}");
+        };
+        for canary in canaries {
+            assert!(
+                !eff.contains(canary),
+                "--print-config {fmt} leaked {canary}:\n{eff}"
+            );
+        }
+    }
+
+    // Custom `Prompter` that forgets to override `prompt_secret` must fail closed
+    // without invoking `prompt_line`.
+    struct LineOnlyPrompter {
+        line_calls: usize,
+    }
+
+    impl Prompter for LineOnlyPrompter {
+        fn is_interactive(&self) -> bool {
+            true
+        }
+
+        fn prompt_line(&mut self, _prompt: &str) -> io::Result<Option<String>> {
+            self.line_calls += 1;
+            Ok(Some("plain-answer".into()))
+        }
+    }
+
+    #[derive(Debug, Clic)]
+    #[clic(name = "secprompt", interactive)]
+    struct SecPromptCli {
+        password: Secret<String>,
+    }
+
+    let err = SecPromptCli::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(LineOnlyPrompter { line_calls: 0 }),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Io, "{err}");
+    assert!(
+        err.to_string()
+            .contains("secret prompting is not supported"),
+        "{err}"
+    );
+
+    // Non-secret prompt still succeeds on a line-only prompter.
+    #[derive(Debug, Clic)]
+    #[clic(name = "lineprompt", interactive)]
+    struct LinePromptCli {
+        username: String,
+    }
+    let Outcome::Run(ok) = LinePromptCli::parse_with(
+        Vec::<&str>::new(),
+        Vec::<(&str, &str)>::new(),
+        ParseOptions::new().with_prompter(LineOnlyPrompter { line_calls: 0 }),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(ok.value.username, "plain-answer");
 }
