@@ -3,14 +3,26 @@
 from std.collections import List
 
 
+def json_encode_float64(v: Float64) -> String:
+    """Encodes a `Float64` for `clic-ffi` JSON (`"NaN"`, `"Infinity"`, `"-Infinity"`, or finite number)."""
+    if v != v:
+        return '"NaN"'
+    var pos_inf = Float64(1.0) / Float64(0.0)
+    if v == pos_inf:
+        return '"Infinity"'
+    if v == -pos_inf:
+        return '"-Infinity"'
+    return String(v)
+
+
 struct _JsonNode(Copyable, Defaultable, Deinitable):
     """Flat arena node inside [`JsonDoc`]; avoids recursive struct definitions.
     """
 
-    var kind: Int  # 0=null, 1=bool, 2=int, 3=float, 4=string, 5=array, 6=object, 7=uint64
+    var kind: Int  # 0=null, 1=bool, 2=int128, 3=float, 4=string, 5=array, 6=object, 7=uint128
     var bool_val: Bool
-    var int_val: Int64
-    var uint_val: UInt64
+    var int_val: Int128
+    var uint_val: UInt128
     var float_val: Float64
     var str_val: String
     var children: List[Int]
@@ -56,16 +68,37 @@ struct JsonDoc(Copyable, Defaultable, Deinitable):
             raise Error("expected JSON bool")
         return self.nodes[idx].bool_val
 
-    def as_int(self, idx: Int) raises -> Int64:
+    def as_int128(self, idx: Int) raises -> Int128:
         if self.nodes[idx].kind == 2:
             return self.nodes[idx].int_val
+        raise Error("expected signed 128-bit JSON int")
+
+    def as_uint128(self, idx: Int) raises -> UInt128:
+        if self.nodes[idx].kind == 7:
+            return self.nodes[idx].uint_val
+        if self.nodes[idx].kind == 2 and self.nodes[idx].int_val >= 0:
+            return UInt128(self.nodes[idx].int_val)
+        raise Error("expected unsigned 128-bit JSON int")
+
+    def as_int(self, idx: Int) raises -> Int64:
+        if self.nodes[idx].kind == 2:
+            var v = self.nodes[idx].int_val
+            if v >= Int128(Int64.MIN) and v <= Int128(Int64.MAX):
+                return Int64(v)
+            raise Error("JSON integer out of range for Int64")
         raise Error("expected JSON int")
 
     def as_uint(self, idx: Int) raises -> UInt64:
         if self.nodes[idx].kind == 7:
-            return self.nodes[idx].uint_val
+            var v = self.nodes[idx].uint_val
+            if v <= UInt128(UInt64.MAX):
+                return UInt64(v)
+            raise Error("JSON integer out of range for UInt64")
         if self.nodes[idx].kind == 2 and self.nodes[idx].int_val >= 0:
-            return UInt64(self.nodes[idx].int_val)
+            var v = UInt128(self.nodes[idx].int_val)
+            if v <= UInt128(UInt64.MAX):
+                return UInt64(v)
+            raise Error("JSON integer out of range for UInt64")
         raise Error("expected unsigned JSON int")
 
     def as_float(self, idx: Int) raises -> Float64:
@@ -137,7 +170,7 @@ struct JsonDoc(Copyable, Defaultable, Deinitable):
         if node.kind == 7:
             return String(node.uint_val)
         if node.kind == 3:
-            return String(node.float_val)
+            return json_encode_float64(node.float_val)
         if node.kind == 4:
             return json_quote(node.str_val)
         if node.kind == 5:
@@ -315,12 +348,16 @@ struct _JsonParser:
                             or Int(self.src.as_bytes()[self.pos + 1])
                             != ord("u")
                         ):
-                            raise Error("unpaired UTF-16 surrogate in JSON")
+                            raise Error("unpaired UTF-16 high surrogate in JSON")
                         self.pos += 2
                         var low = self._parse_hex4()
+                        if low < 0xDC00 or low > 0xDFFF:
+                            raise Error("invalid UTF-16 low surrogate in JSON")
                         code = (
                             0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
                         )
+                    elif code >= 0xDC00 and code <= 0xDFFF:
+                        raise Error("unpaired UTF-16 low surrogate in JSON")
                     _append_utf8(out_bytes, code)
                 else:
                     raise Error("invalid JSON escape")
@@ -352,8 +389,11 @@ struct _JsonParser:
         var n = len(b)
         var start = self.pos
         var is_float = False
+        var is_neg = False
         if self.pos < n and Int(b[self.pos]) == ord("-"):
+            is_neg = True
             self.pos += 1
+        var digit_start = self.pos
         while self.pos < n:
             var c = Int(b[self.pos])
             if c >= ord("0") and c <= ord("9"):
@@ -367,35 +407,47 @@ struct _JsonParser:
                         self.pos += 1
             else:
                 break
+        if self.pos == digit_start:
+            raise Error("invalid JSON number at offset " + String(start))
         var raw = String(self.src[byte = start : self.pos])
         var node = _JsonNode()
         if is_float:
             node.kind = 3
             node.float_val = atof(raw)
-        elif Int(b[start]) == ord("-"):
-            node.kind = 2
-            node.int_val = Int64(atol(raw))
         else:
-            var acc: UInt64 = 0
+            var acc: UInt128 = 0
             var overflow = False
-            var max_div10: UInt64 = 1844674407370955161
-            var max_rem: UInt64 = 5
-            for j in range(start, self.pos):
-                var d = UInt64(Int(b[j]) - ord("0"))
-                if acc > max_div10 or (acc == max_div10 and d > max_rem):
+            comptime MAX_DIV10: UInt128 = 34028236692093846346337460743176821145
+            comptime MAX_REM: UInt128 = 5
+            for j in range(digit_start, self.pos):
+                var d = UInt128(Int(b[j]) - ord("0"))
+                if acc > MAX_DIV10 or (acc == MAX_DIV10 and d > MAX_REM):
                     overflow = True
                     break
                 acc = acc * 10 + d
-            if overflow:
-                node.kind = 3
-                node.float_val = atof(raw)
-            elif acc <= UInt64(9223372036854775807):
-                node.kind = 2
-                node.int_val = Int64(acc)
-                node.uint_val = acc
+            comptime I128_MIN_MAG: UInt128 = 170141183460469231731687303715884105728
+            comptime I128_MAX_MAG: UInt128 = 170141183460469231731687303715884105727
+            if is_neg:
+                if overflow or acc > I128_MIN_MAG:
+                    node.kind = 3
+                    node.float_val = atof(raw)
+                elif acc == I128_MIN_MAG:
+                    node.kind = 2
+                    node.int_val = Int128.MIN
+                else:
+                    node.kind = 2
+                    node.int_val = -Int128(acc)
             else:
-                node.kind = 7
-                node.uint_val = acc
+                if overflow:
+                    node.kind = 3
+                    node.float_val = atof(raw)
+                elif acc <= I128_MAX_MAG:
+                    node.kind = 2
+                    node.int_val = Int128(acc)
+                    node.uint_val = acc
+                else:
+                    node.kind = 7
+                    node.uint_val = acc
         return self.doc._push(node^)
 
     def _parse_array(mut self) raises -> Int:

@@ -30,6 +30,7 @@ from .types import (
     ClicVariant,
     Color,
     Command,
+    ConfigFormat,
     ConfigLayer,
     Discover,
     Flatten,
@@ -48,6 +49,7 @@ from .types import (
     Parsed,
     ParseOptions,
     Path,
+    Prompter,
     PrompterSpec,
     PromptIsInteractiveFn,
     PromptLineFn,
@@ -473,6 +475,8 @@ def _run_internal[
         req_parts.append('"default_format":' + json_quote(opts.default_format))
     if opts.stdin:
         req_parts.append('"stdin":' + json_quote(opts.stdin.value()))
+    if opts.help_width:
+        req_parts.append('"help_width":' + String(opts.help_width.value()))
     if len(opts.config_layers) > 0:
         var layer_parts = List[String]()
         for i in range(len(opts.config_layers)):
@@ -495,7 +499,7 @@ def _run_internal[
         req_parts.append('"custom_formats":[' + _join(fmt_descs, ",") + "]")
 
     var has_prompter = Bool(opts.prompter)
-    var prompter_storage = PrompterSpec(prompt_line=_unused_prompt_line)
+    var prompter_storage = PrompterSpec()
     if has_prompter:
         prompter_storage = opts.prompter.value().copy()
         req_parts.append('"custom_prompter":true')
@@ -503,7 +507,10 @@ def _run_internal[
         var mp_parts = List[String]()
         ref mp = opts.mock_prompts.value()
         for i in range(len(mp)):
-            mp_parts.append(json_quote(mp[i]))
+            if mp[i]:
+                mp_parts.append(json_quote(mp[i].value()))
+            else:
+                mp_parts.append("null")
         req_parts.append('"mock_prompts":[' + _join(mp_parts, ",") + "]")
 
     var hctx = _HookContext(
@@ -538,10 +545,36 @@ def _run_internal[
     return _decode_outcome[S](doc)
 
 
-def _unused_prompt_line(
-    user_data: Int, prompt: String
-) raises -> Optional[String]:
-    return None
+def parse_from[
+    S: Copyable & Deinitable & Defaultable
+](
+    args: List[String],
+    env: Dict[String, String] = Dict[String, String](),
+    *,
+    command: Optional[Command] = None,
+    options: ParseOptions = ParseOptions(),
+    cwd: String = "",
+    system_config_dir: String = "",
+    mock_prompts: Optional[List[Optional[String]]] = None,
+) -> Outcome[S]:
+    """Pure, non-exiting parse of `args` and `env` into a reflected Mojo struct
+    `S`, returning `Outcome[S]` (`is_run()`, `is_exit()`, or `is_err()`)."""
+    var opts = options.copy()
+    if cwd.byte_length() > 0:
+        opts.cwd = cwd
+    if system_config_dir.byte_length() > 0:
+        opts.system_config_dir = system_config_dir
+    if mock_prompts:
+        opts.mock_prompts = mock_prompts.copy()
+        opts.prompter = None
+    return _run_internal[S](
+        args,
+        env,
+        use_process_env=False,
+        interactive_tty=False,
+        command=command,
+        opts=opts,
+    )
 
 
 def parse_from[
@@ -554,24 +587,20 @@ def parse_from[
     options: ParseOptions = ParseOptions(),
     cwd: String = "",
     system_config_dir: String = "",
-    mock_prompts: Optional[List[String]] = None,
+    var mock_prompts: List[String],
 ) -> Outcome[S]:
-    """Pure, non-exiting parse of `args` and `env` into a reflected Mojo struct
-    `S`, returning `Outcome[S]` (`is_run()`, `is_exit()`, or `is_err()`)."""
-    var opts = options.copy()
-    if cwd.byte_length() > 0:
-        opts.cwd = cwd
-    if system_config_dir.byte_length() > 0:
-        opts.system_config_dir = system_config_dir
-    if mock_prompts:
-        opts.mock_prompts = mock_prompts.copy()
-    return _run_internal[S](
+    """Convenience overload accepting a plain `List[String]` for `mock_prompts`."""
+    var wrapped = List[Optional[String]]()
+    for i in range(len(mock_prompts)):
+        wrapped.append(Optional[String](mock_prompts[i]))
+    return parse_from[S](
         args,
         env,
-        use_process_env=False,
-        interactive_tty=False,
         command=command,
-        opts=opts,
+        options=options,
+        cwd=cwd,
+        system_config_dir=system_config_dir,
+        mock_prompts=Optional[List[Optional[String]]](wrapped^),
     )
 
 
@@ -612,7 +641,7 @@ def parse_details[
         exit(Int32(out.err.exit_code))
     for i in range(len(out.warnings)):
         print(out.warnings[i], file=stderr)
-    return Parsed[S](out.value.copy(), out.files.copy(), out.warnings.copy())
+    return Parsed[S](out.value().copy(), out.files.copy(), out.warnings.copy())
 
 
 def parse[
@@ -679,10 +708,10 @@ def check[
 
 def validate[
     S: Copyable & Deinitable & Defaultable
-](ref value: S, *, command: Optional[Command] = None,) raises:
+](ref value: S, *, command: Optional[Command] = None,) raises ClicError:
     """Validates a directly instantiated Mojo struct `S` against all declarative
     constraints, enum variants, cross-field relations, and custom field validators,
-    raising `Error` if any issues are found."""
+    raising typed `ClicError` if any issues are found."""
     var err = check(value, command=command)
     if err:
-        raise Error(err.value().message)
+        raise err.value().copy()

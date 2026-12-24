@@ -4,8 +4,8 @@ Zero-dependency Mojo bindings for `clic` driven by compile-time struct reflectio
 
 ## Scope
 
-- **One schema (`@fieldwise_init struct`):** root options, nested structs, `Map[V]` named collections, variadic `Tup[*Ts]` tuples, unit and payload `ValueEnum[*Variants]`, positionals, unbounded variadic `Subcommand[*Variants]`, defaults, declarative bounds, custom `validate` callbacks, and docs live in one reflected Mojo struct.
-- **Full Rust parity:** shares `clic`'s exact layering engine, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`/`LogLevel`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), CLI argument remapping (`Remap`), `Meta` / `MetaFlag` prefixing/renames/disables, `overrides="bare"|"both"`, custom `FormatSpec`, custom `PrompterSpec`, live re-prompting custom validators, typed `ClicError`, and direct `clic.validate(cli)`.
+- **One schema (`@fieldwise_init struct`):** root options, nested structs, generic `Optional[T]` / `List[T]` / `Set[T]`, `Dict[String, V]` / `Map[V]` named collections, variadic `Tup[*Ts]` tuples, all 12 integer widths (`Int`..`Int128`, `UInt`..`UInt128`), `std.pathlib.Path` (literal) vs `clic.Path` (config-relative), unit and payload `ValueEnum[*Variants]`, positionals, unbounded variadic `Subcommand[*Variants]`, defaults, declarative bounds, custom `validate` callbacks, and docs live in one reflected Mojo struct.
+- **Full Rust parity & lifetime safety:** shares `clic`'s exact layering engine, provenance comments (`--print-config`), starter templates (`--print-default-config`), JSON Schema export (`--print-schema`), shell completions (`--completions`), `Secret[T]` redaction and `*_FILE` secret loading, `Path` / `Written` relative resolution, option packs (`Verbosity`/`LogLevel`, `Color`, `Format`, including `Opt`-wrapped custom defaults and source controls), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), CLI argument remapping (`Remap`), `Meta` / `MetaFlag` prefixing/renames/disables, `overrides="bare"|"both"`, `ArcPointer`-backed lifetime-safe `ConfigFormat` / `FormatSpec` and `Prompter` / `PrompterSpec`, live re-prompting custom validators, typed `raises ClicError`, and direct `clic.validate(cli)`.
 
 For the layer precedence order and discovered config file locations, see [`src/run.rs`](../src/run.rs).
 
@@ -138,25 +138,33 @@ Directly instantiated structs run all declarative, enum, cross-field, and custom
 - **`ClicVariant` / `VariantInfo(name=..., about=..., newtype=...)`**: Optional trait configuring a value-enum variant struct.
 - **`clic.parse[Cli](*, command=None, options=ParseOptions()) -> Cli`**: Process entrypoint reading `sys.argv[1:]`, process env, and config files; handles meta-actions (`--help`, `--version`, `--print-config`, `--print-default-config`, `--completions`), prints warnings/errors to `stderr`, and exits with standardized `clic` exit codes.
 - **`clic.parse_details[Cli](*, command=None, options=ParseOptions()) -> Parsed[Cli]`**: Same as `parse`, returning `Parsed[Cli]` (`value`, `files`, `warnings`).
-- **`clic.parse_from[Cli](args, env=..., *, command=None, options=ParseOptions(), cwd="", system_config_dir="", mock_prompts=None) -> Outcome[Cli]`**: Pure, non-exiting parse returning a 3-state `Outcome[Cli]` (`is_run()`, `is_exit()`, `is_err()`, `.err: ClicError`, `.unwrap() raises`).
+- **`clic.parse_from[Cli](args, env=..., *, command=None, options=ParseOptions(), cwd="", system_config_dir="", mock_prompts=None) -> Outcome[Cli]`**: Pure, non-exiting parse returning a 3-state `Outcome[Cli]` (`is_run()`, `is_exit()`, `is_err()`, `.value()`, `.err: ClicError`, `.unwrap() raises ClicError`).
 - **`clic.check(cli, *, command=None) -> Optional[ClicError]`**: Non-throwing validation of a directly instantiated struct, returning structured `ClicError` (`kind`, `exit_code`, `message`, `issues`) on failure.
-- **`clic.validate(cli, *, command=None) raises`**: Runs all declarative bounds, enum checks, cross-field relations, and custom `validate` callbacks on a directly instantiated struct, raising `Error` on failure.
+- **`clic.validate(cli, *, command=None) raises ClicError`**: Runs all declarative bounds, enum checks, cross-field relations, and custom `validate` callbacks on a directly instantiated struct, raising typed `ClicError` on failure.
 
 ### Field wrapper `Opt[T, ...]`
-- **CLI & naming:** `short`, `long`, `doc`, `positional`, `count`, `hidden`, `no_negate` (disable `--no-<flag>` on a `Bool` field), `choices` (comma-separated unit choice enum shorthand).
-- **Environment & sources:** `cli`, `config`, `env`, `env_opt_in`, `no_env`, `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `allow_cli` (opt-in CLI secret passing); individual disables combine freely.
-- **Prompting:** `prompt=True` (default label), `prompt_label="..."`, `no_prompt=True`.
-- **Defaults & validation:** `default`, `default_empty`, `min`, `max`, `min_float`, `max_float`, `non_empty`, `validate=my_fn` (`def(T) raises -> None`; runs live during interactive prompting, parsing, and `clic.validate`), `conflicts_with`, `requires`.
+- **Traits & ergonomics:** conditionally conforms to `Equatable`, `Comparable`, `Writable`, and `Boolable` whenever `T` does; supports option packs (`Opt[Verbosity, ...]`, `Opt[Color, ...]`, `Opt[Format, ...]`) and `ValueEnum` newtype payloads.
+- **CLI & naming:** `short`, `long`, `doc`, `help_heading`, `value_name`, `value_hint`, `positional`, `trailing`, `last`, `count`, `default_missing_value`, `delimiter`, `hidden`, `no_negate`, `choices` (comma-separated unit choice enum shorthand, preserving `Optional`/`Secret`/`List`/`Set` wrappers).
+- **Environment & sources:** `cli`, `config`, `env`, `env_opt_in`, `no_env`, `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `allow_cli`, `secret_file`; conflicting combinations are rejected at compile time.
+- **Prompting:** `prompt=True`, `prompt_label="..."`, `prompt_confirm=True`, `no_prompt=True`.
+- **Defaults & validation:** `default`, `default_empty`, `min`/`max`/`gt`/`lt`, `min_i128`/`max_i128`/`gt_i128`/`lt_i128`, `min_u128`/`max_u128`/`gt_u128`/`lt_u128`, `min_float`/`max_float`/`gt_float`/`lt_float`, `non_empty`, `min_len`/`max_len`, `unique`, `parse=my_parser`, `validate=my_fn`, `conflicts_with`, `requires`.
 
 ### Core types, packs, and hooks
-- **Wrappers & containers:** `Secret[T]` (`.expose()`, redacted `Writable`), `Path`, `Written` (`.text`, `.folder`, `.resolve()`), `Map[V]`, `Seq[T]`, `Maybe[T]`, `Tup[*Ts]`, `ValueEnum[*Variants]`, `Subcommand[*Variants, required=True]`, `Flatten[S]`, `ordered(map, order)`.
+- **Wrappers & containers:** `Secret[T]` (`.expose()`, redacted `Writable`), `clic.Path` (config-file-relative, `.as_os_path()`) vs `std.pathlib.Path` (literal), `Written` (`.text`, `.folder`, `.resolve()`), generic `Optional[T]` / `List[T]` / `Set[T]`, `Dict[String, V]`, `Map[V]` (`m[k]`, `k in m`, `get_ref`), `Seq[T]`, `Maybe[T]`, `Tup[*Ts]`, `ValueEnum[*Variants]` (`get_ref`), `Subcommand[*Variants, required=True]` (`get_ref`), `Flatten[S, no_cli=..., no_config=..., no_env=...]`, `ordered(map_or_dict, order) raises ClicError`.
 - **Option packs:** `Verbosity` + ordered `LogLevel` (`QUIET`..`TRACE`), `Color` (`.use_color(is_terminal, env)`), `Format` (`TEXT`, `JSON`).
-- **Config & hooks:** `Discover`, `Remap(source, target, *, short="", exclusive=False)`, `Meta` + `MetaFlag` (`MetaFlag.default()`, `MetaFlag.disabled()`, `MetaFlag.rename("...")`), `ParseOptions`, `FormatSpec`, `PrompterSpec`.
-- **Errors & exit codes:** `ClicError` (`.kind`, `.exit_code`, `.message`, `.issues`, `.help`), `Issue`, `Warning` (`.kind`, `.message`, `.origin`, `.path`, `.line`), `EXIT_OK`, `EXIT_ERROR`, `EXIT_USAGE`, `EXIT_FAILED`, `exit_exited(code)`, `exit_signaled(sig)`.
+- **Config & lifetime-safe hooks:** `Discover`, `Remap(...)`, `Meta` + `MetaFlag`, `ParseOptions` (including `.with_help_width(n)` and `None`-capable `mock_prompts`), `ConfigFormat` trait / `FormatSpec` (`FormatSpec(...)`, `.with_state(exts, ArcPointer(...), ...)`, `.from_format(ArcPointer(...))`), `Prompter` trait / `PrompterSpec` (`PrompterSpec(...)`, `.with_state(ArcPointer(...), ...)`, `.from_prompter(ArcPointer(...))`).
+- **Errors & exit codes:** `ClicError` (`Equatable`, `Writable`), `Issue` (`Equatable`, `Writable`), `Warning`, `EXIT_OK`, `EXIT_ERROR`, `EXIT_USAGE`, `EXIT_FAILED`, `exit_exited(code)`, `exit_signaled(sig)`.
 
-## Build & test
+## Build, test & distribution
 
 ```bash
 cargo build -p clic-ffi --all-features
 mojo -I mojo mojo/tests/test_clic.mojo
 ```
+
+Compiled Mojo binaries (`mojo build -I mojo app.mojo -o dist/bin/app`) resolve `libclic_ffi` in this order (never checking CWD) and cache the loaded handle for the process lifetime:
+
+1. `CLIC_FFI_LIB` environment variable (if set)
+2. Statically linked / preloaded process symbols (`libclic_ffi.a` via `cargo build -p clic-ffi --release`)
+3. Executable-relative `<exe_dir>/libclic_ffi.{so,dylib}` and `<exe_dir>/../lib/libclic_ffi.{so,dylib}`
+4. Package-relative directory beside `clic/ffi.mojo` (development runs)

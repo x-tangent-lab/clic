@@ -6,7 +6,7 @@ publish = false
 description = "C-ABI bridge exposing clic's runtime CLI, config, env, and prompt engine to non-Rust bindings."
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib", "rlib", "staticlib"]
 
 [features]
 default = ["toml", "json", "interactive", "completions"]
