@@ -25,81 +25,67 @@ pip install x-tangent-lab-clic  # bundles libclic_ffi; imported as `import clic`
 ## Quick Start
 
 ```rust,no_run
+use std::collections::BTreeMap;
 use clic::{Clic, Secret, Verbosity};
 
-/// Example service CLI.
-#[derive(Debug, Clic)]
-#[clic(name = "svc", version, discover(user, local))] // auto-discovered config files
-struct Cli {
-    #[clic(flatten)]
-    verbosity: Verbosity, // built-in `-v`/`-q`/`--verbosity` option pack
-    #[clic(env = "API_TOKEN")]
-    token: Secret<String>, // redacted in Debug/--print-config; refused on CLI by default
-    #[clic(subcommand)]
-    cmd: Command,
+fn even(n: &u16) -> Result<(), String> {
+    if n.is_multiple_of(2) { Ok(()) } else { Err(format!("{n} must be even")) }
+}
+
+#[derive(Debug, Default, Clic)]
+struct Route {
+    #[clic(default = "127.0.0.1:80")]
+    to: String,
 }
 
 #[derive(Debug, Clic)]
 enum Command {
-    /// Run the HTTP server
+    /// Run the server
+    #[clic(
+        remap("routes.web.to" => "to", short = 't', exclusive), // compile-checked CLI alias
+        remap("routes.{1}.{2}" => "route.{2}.{1}"), // dynamic BTreeMap remap
+    )]
     Serve {
         #[clic(short = 'p', default = 8080, min = 1, max = 65535)] // bounds + default
         port: u16,
+        #[clic(default = 4, min = 2, max = 16, validate = even)] // custom validator
+        workers: u16,
+        #[clic(conflicts_with = "unix_socket")] // cross-field relation
+        host: Option<String>,
+        unix_socket: Option<String>,
+        #[clic(default)]
+        routes: BTreeMap<String, Route>, // merged recursively across config/env/CLI
     },
     /// Check service status
     Status,
 }
 
+/// Example service CLI.
+#[derive(Debug, Clic)]
+#[clic(name = "svc", version, discover(user, local), interactive, meta(prefix))]
+struct Cli {
+    #[clic(flatten)]
+    verbosity: Verbosity, // built-in `-v`/`-q`/`--verbosity` option pack
+    #[clic(env = "API_TOKEN")]
+    token: Secret<String>, // redacted in Debug/--print-config; no-echo TTY prompt
+    #[clic(no_cli, default = "prod")] // env/config-only field
+    region: String,
+    #[clic(subcommand)]
+    cmd: Command,
+}
+
 fn main() {
-    // Merges config files, `SVC_*` env vars, and CLI flags; handles `--help`,
-    // `--version`, `--print-config`, `--print-schema`, and `--completions`.
+    // Merges config files, `SVC_*` env vars, CLI flags, and TTY prompts; handles
+    // `--help`, `--version`, `--clic-print-config`, `--clic-print-schema`, and completions.
     let cli = Cli::parse();
     println!("{cli:?}");
 }
 ```
 
 ```bash
-API_TOKEN=secret svc -c prod.toml -vv serve -p 9000
-svc --print-config serve          # effective config with file:line / env / cli provenance
-svc --print-default-config > svc.toml
-```
-
-### Validation, Source Controls & Remaps
-
-```rust,no_run
-use std::collections::BTreeMap;
-use clic::Clic;
-
-fn must_be_even(n: &u16) -> Result<(), String> {
-    if n.is_multiple_of(2) { Ok(()) } else { Err(format!("{n} must be even")) }
-}
-
-#[derive(Debug, Default, Clic)]
-struct Forward {
-    #[clic(default = "127.0.0.1:80")]
-    to: String,
-}
-
-#[derive(Debug, Clic)]
-#[clic(
-    name = "proxy",
-    interactive, // TTY-only prompting for missing values (no-echo for secrets)
-    no_config, // frees `-c`/`--config` for user fields
-    meta(prefix), // moves built-ins to `--clic-*` so `--interactive` stays free
-    remap("forwards.web.to" => "to", short = 't', exclusive), // compile-checked CLI alias
-    remap("forwards.{1}.{2}" => "route.{2}.{1}"), // dynamic BTreeMap remap
-)]
-struct Proxy {
-    #[clic(min = 2, max = 16, validate = must_be_even)] // bounds + custom validator
-    workers: u16,
-    #[clic(conflicts_with = "unix_socket")] // cross-field relation
-    listen: Option<String>,
-    unix_socket: Option<String>,
-    #[clic(no_cli, default = "prod")] // env-only field
-    region: String,
-    #[clic(default)]
-    forwards: BTreeMap<String, Forward>,
-}
+API_TOKEN=secret svc -c prod.toml -vv serve -p 9000 -t 10.0.0.1:80 --route.to.api 10.0.0.2:8080
+svc --clic-print-config serve            # effective config with file:line / env / cli provenance
+svc --clic-print-default-config > svc.toml
 ```
 
 For full runnable programs, see [`examples/demo.rs`](examples/demo.rs), [`examples/custom_format.rs`](examples/custom_format.rs), [`python/README.md`](python/README.md), and [`mojo/README.md`](mojo/README.md).
