@@ -1,0 +1,17 @@
+[package]
+name = "x-tangent-lab-clic-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/x-tangent-lab-clic-syntax"
+description = "Internal shared kebab-case and remap-pattern syntax helpers for x-tangent-lab-clic."
+keywords = ["cli", "config", "parser"]
+categories = ["command-line-interface"]
+
+[lib]
+name = "clic_syntax"
+
+[package.metadata.docs.rs]
+all-features = true

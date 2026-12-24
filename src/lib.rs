@@ -21,14 +21,12 @@ mod cli;
 mod env;
 pub mod error;
 pub mod format;
-#[allow(missing_docs)]
-mod kebab;
+pub(crate) use clic_syntax::kebab;
 pub mod packs;
 pub mod prompt;
 #[allow(missing_docs)]
 mod remap;
-#[allow(missing_docs)]
-mod remap_pattern;
+pub(crate) use clic_syntax::remap_pattern;
 #[allow(missing_docs)]
 mod render;
 pub mod run;
