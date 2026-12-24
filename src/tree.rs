@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::error::{Error, ErrorKind, Issue};
+use crate::error::{Error, ErrorKind, Issue, Warning, WarningKind};
 use crate::schema::{CommandSpec, FieldSpec, SubcommandSpec, TypeSpec};
 
 /// Keys and entries of a merged table.
@@ -253,6 +253,30 @@ impl Entry {
         self.issue_maybe_secret(kind, path, message, false)
     }
 
+    fn provenance_parts(&self, is_secret: bool) -> (Option<String>, Option<String>) {
+        let mut origin = if is_secret && self.from.kind == SourceKind::Cli {
+            Some("cli".to_owned())
+        } else if !self.from.name.is_empty() {
+            Some(self.from.name.clone())
+        } else {
+            None
+        };
+        let line_num = self.at.and_then(|at| self.from.line_number(at));
+        let suppress_snippet =
+            is_secret || line_num.is_some_and(|num| self.from.is_secret_line(num));
+        let line = if !suppress_snippet {
+            self.at.and_then(|at| self.from.line(at))
+        } else {
+            if self.from.kind == SourceKind::File
+                && let Some(num) = line_num
+            {
+                origin = Some(format!("{}:{num}", self.from.name));
+            }
+            None
+        };
+        (origin, line)
+    }
+
     /// Builds an [`Issue`] located at this entry and `path`, suppressing
     /// cleartext CLI values and source snippets when `is_secret` is true.
     pub fn issue_maybe_secret(
@@ -262,27 +286,35 @@ impl Entry {
         message: impl Into<String>,
         is_secret: bool,
     ) -> Issue {
-        let origin_label = if is_secret && self.from.kind == SourceKind::Cli {
-            "cli".to_owned()
-        } else {
-            self.from.name.clone()
-        };
+        let (origin, line) = self.provenance_parts(is_secret);
         let mut issue = Issue::new(kind, message).with_path(path);
-        if !origin_label.is_empty() {
-            issue = issue.with_origin(origin_label);
+        if let Some(origin) = origin {
+            issue = issue.with_origin(origin);
         }
-        let line_num = self.at.and_then(|at| self.from.line_number(at));
-        let suppress_snippet =
-            is_secret || line_num.is_some_and(|num| self.from.is_secret_line(num));
-        if !suppress_snippet && let Some(line) = self.at.and_then(|at| self.from.line(at)) {
+        if let Some(line) = line {
             issue = issue.with_line(line);
-        } else if suppress_snippet
-            && self.from.kind == SourceKind::File
-            && let Some(num) = line_num
-        {
-            issue = issue.with_origin(format!("{}:{num}", self.from.name));
         }
         issue
+    }
+
+    /// Builds a [`Warning`] located at this entry and `path`, suppressing
+    /// cleartext CLI values and source snippets when `is_secret` is true.
+    pub(crate) fn warning_maybe_secret(
+        &self,
+        kind: WarningKind,
+        path: Vec<String>,
+        message: impl Into<String>,
+        is_secret: bool,
+    ) -> Warning {
+        let (origin, line) = self.provenance_parts(is_secret);
+        let mut warning = Warning::typed(kind, message).with_path(path);
+        if let Some(origin) = origin {
+            warning = warning.with_origin(origin);
+        }
+        if let Some(line) = line {
+            warning = warning.with_line(line);
+        }
+        warning
     }
 }
 

@@ -421,6 +421,27 @@ impl fmt::Display for Warning {
     }
 }
 
+/// Formats a consistent deprecation warning message for `subject` with an
+/// optional user-provided replacement `note`.
+pub(crate) fn format_deprecated_message(subject: &str, note: &str) -> String {
+    let note = note.trim();
+    if note.is_empty() {
+        format!("{subject} is deprecated")
+    } else {
+        format!("{subject} is deprecated: {note}")
+    }
+}
+
+/// Formats a single-line deprecation tag for `--help` and template comments.
+pub(crate) fn format_deprecated_tag(note: &str) -> String {
+    let note = crate::tree::sanitize_comment(note.trim());
+    if note.is_empty() {
+        "deprecated".to_owned()
+    } else {
+        format!("deprecated: {note}")
+    }
+}
+
 /// Finds the closest candidate to `input` using optimal string alignment
 /// (Damerau-Levenshtein) distance, returning `None` when nothing is close
 /// enough to be a plausible typo.

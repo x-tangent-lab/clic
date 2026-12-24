@@ -61,7 +61,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use crate::error::{Error, ErrorKind, Issue};
+use crate::error::{Error, ErrorKind, Issue, format_deprecated_tag};
 #[cfg(feature = "completions")]
 use crate::remap::{ExpandedRemap, ExpandedSeg};
 use crate::remap::{TargetCursor, expand_scope_remaps, find_exclusive_remap_hint};
@@ -353,6 +353,7 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
                 remaps_target: None,
                 single_alias: None,
                 parent_default: None,
+                deprecated: field.deprecated,
             };
             render_field_help_line(&mut out, &row, field, spec.overrides, spec.redacted);
         }
@@ -369,10 +370,14 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
             .max(10);
         for sub in subcommands {
             let first_line = sub.about.lines().next().unwrap_or("");
+            let dep_suffix = sub
+                .deprecated
+                .map(|note| format!(" [{}]", format_deprecated_tag(note)))
+                .unwrap_or_default();
             if first_line.is_empty() {
-                let _ = writeln!(out, "  {}", sub.name);
+                let _ = writeln!(out, "  {}{dep_suffix}", sub.name);
             } else {
-                let _ = writeln!(out, "  {:<width$}  {first_line}", sub.name);
+                let _ = writeln!(out, "  {:<width$}  {first_line}{dep_suffix}", sub.name);
             }
         }
     }
@@ -419,6 +424,7 @@ struct HelpOptionRow<'a> {
     remaps_target: Option<String>,
     single_alias: Option<&'static str>,
     parent_default: Option<String>,
+    deprecated: Option<&'static str>,
 }
 
 fn render_help_row(
@@ -431,6 +437,9 @@ fn render_help_row(
         render_field_help_line(out, row, field, overrides, redacted);
     } else {
         let mut meta_tags = Vec::new();
+        if let Some(note) = row.deprecated {
+            meta_tags.push(format_deprecated_tag(note));
+        }
         if let Some(target) = &row.remaps_target {
             meta_tags.push(format!("remaps {target}"));
         }
@@ -551,6 +560,7 @@ fn collect_help_options<'a>(
             remaps_target: None,
             single_alias: None,
             parent_default,
+            deprecated: field.deprecated,
         });
     }
 }
@@ -568,7 +578,7 @@ fn collect_remap_help_options<'a>(
     }
     let expanded = expand_scope_remaps(scope_name, fields, subcommands, remaps, None);
     for exp in expanded {
-        if exp.is_secret && !exp.allow_cli {
+        if exp.hidden || (exp.is_secret && !exp.allow_cli) {
             continue;
         }
         if let Some(f) = exp.leaf_field
@@ -585,7 +595,14 @@ fn collect_remap_help_options<'a>(
             && !nested.is_empty()
             && !exp.is_secret
         {
-            collect_remap_struct_leaves(&alias_disp, &canon_disp, nested, overrides, out);
+            collect_remap_struct_leaves(
+                &alias_disp,
+                &canon_disp,
+                nested,
+                exp.deprecated,
+                overrides,
+                out,
+            );
             continue;
         }
         let ty = exp.cursor.type_spec();
@@ -594,6 +611,7 @@ fn collect_remap_help_options<'a>(
         let is_bool = exp.cursor.is_bool();
         let label = format_remap_label(&alias_disp, exp.short, ty, countable, is_bool, overrides);
         let single_alias = exp.single_literal();
+        let leaf_field = exp.leaf_field.filter(|f| ty == Some(&f.type_spec));
         out.push(HelpOptionRow {
             label,
             long_prefix: if single_alias.is_some() {
@@ -601,7 +619,7 @@ fn collect_remap_help_options<'a>(
             } else {
                 ".".to_owned()
             },
-            field: exp.leaf_field.filter(|f| ty == Some(&f.type_spec)),
+            field: leaf_field,
             fallback_type: ty,
             env_prefix: None,
             scope_no_cli: false,
@@ -609,6 +627,9 @@ fn collect_remap_help_options<'a>(
             remaps_target: Some(canon_disp),
             single_alias,
             parent_default: None,
+            deprecated: exp
+                .deprecated
+                .or_else(|| leaf_field.and_then(|f| f.deprecated)),
         });
     }
 }
@@ -617,6 +638,7 @@ fn collect_remap_struct_leaves<'a>(
     alias_prefix: &str,
     canon_prefix: &str,
     fields: &'static [FieldSpec],
+    remap_deprecated: Option<&'static str>,
     overrides: OverrideSyntax,
     out: &mut Vec<HelpOptionRow<'a>>,
 ) {
@@ -630,7 +652,14 @@ fn collect_remap_struct_leaves<'a>(
             && !nested.is_empty()
             && !(field.secret || field.type_spec.is_secret())
         {
-            collect_remap_struct_leaves(&child_alias, &child_canon, nested, overrides, out);
+            collect_remap_struct_leaves(
+                &child_alias,
+                &child_canon,
+                nested,
+                remap_deprecated.or(field.deprecated),
+                overrides,
+                out,
+            );
             continue;
         }
         if !field.advertises_on_cli_in(false) {
@@ -655,6 +684,7 @@ fn collect_remap_struct_leaves<'a>(
             remaps_target: Some(child_canon),
             single_alias: None,
             parent_default: None,
+            deprecated: remap_deprecated.or(field.deprecated),
         });
     }
 }
@@ -732,6 +762,9 @@ fn render_field_help_line(
 
     let mut meta_tags = Vec::new();
     let is_secret = field.secret || field.type_spec.is_secret();
+    if let Some(note) = row.deprecated.or(field.deprecated) {
+        meta_tags.push(format_deprecated_tag(note));
+    }
     if let Some(target) = remaps_target {
         meta_tags.push(format!("remaps {target}"));
     }
@@ -1709,6 +1742,9 @@ fn emit_default_toml_scope(
                 let _ = writeln!(out, "# {}", crate::tree::sanitize_comment(line));
             }
         }
+        if let Some(note) = field.deprecated {
+            let _ = writeln!(out, "# {}", format_deprecated_tag(note));
+        }
         let k = format_toml_key(field.name);
         let env_hint = default_env_hint(field, opts.env_prefix, opts.scope_no_env);
         if let Some(rendered_entry) = resolve_default_entry_with_parent(
@@ -1774,6 +1810,9 @@ fn emit_default_toml_scope(
                 let _ = writeln!(out, "# {}", crate::tree::sanitize_comment(line));
             }
         }
+        if let Some(note) = field.deprecated {
+            let _ = writeln!(out, "# {}", format_deprecated_tag(note));
+        }
         let hdr_pfx = if child_commented { "# " } else { "" };
         let _ = writeln!(
             out,
@@ -1833,6 +1872,9 @@ fn emit_default_toml_scope(
             for line in sub.about.lines() {
                 let _ = writeln!(out, "# {}", crate::tree::sanitize_comment(line));
             }
+        }
+        if let Some(note) = sub.deprecated {
+            let _ = writeln!(out, "# {}", format_deprecated_tag(note));
         }
         let _ = writeln!(out, "[{}]", format_path(next.iter().map(String::as_str)));
         let next_env = opts
@@ -2207,7 +2249,7 @@ fn collect_scope_completion_opts(
 
 #[cfg(feature = "completions")]
 fn collect_remap_completion_opts(exp: &ExpandedRemap, out: &mut Vec<CompletionOpt>) {
-    if exp.is_secret && !exp.allow_cli {
+    if exp.hidden || (exp.is_secret && !exp.allow_cli) {
         return;
     }
     if exp.leaf_field.is_some_and(|f| f.hidden) {
