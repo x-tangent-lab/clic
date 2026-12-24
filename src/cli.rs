@@ -94,11 +94,25 @@ use crate::tree::{
 /// Built-in meta-action requested on the CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetaAction {
-    Help { subcommand_path: Vec<String> },
+    Help {
+        subcommand_path: Vec<String>,
+        detailed: bool,
+    },
     Version,
-    PrintConfig { format: Option<String> },
-    PrintDefaultConfig { format: Option<String> },
-    Completions { shell: String },
+    PrintConfig {
+        format: Option<String>,
+        diff: bool,
+    },
+    PrintDefaultConfig {
+        format: Option<String>,
+        subcommand_path: Vec<String>,
+    },
+    PrintSchema {
+        subcommand_path: Vec<String>,
+    },
+    Completions {
+        shell: String,
+    },
 }
 
 /// One CLI mutation applied on top of config files and environment variables.
@@ -387,6 +401,7 @@ fn parse_args_inner(
                 }
                 out.meta = Some(MetaAction::Help {
                     subcommand_path: out.subcommand_cli_names.clone(),
+                    detailed: true,
                 });
                 return Ok(());
             }
@@ -476,7 +491,32 @@ fn parse_args_inner(
                         extra_formats,
                     ),
                 };
-                out.meta = Some(MetaAction::PrintConfig { format });
+                out.meta = Some(MetaAction::PrintConfig {
+                    format,
+                    diff: false,
+                });
+                continue;
+            }
+            if spec.meta.print_config_diff == Some(flag_part) {
+                let format = match inline_val {
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| {
+                                usage_err(
+                                    long_flag,
+                                    format!("value for `{long_flag}` must be valid UTF-8"),
+                                )
+                            })?
+                            .to_owned(),
+                    ),
+                    None => take_optional_format_arg(
+                        args,
+                        &mut idx,
+                        active_subcommands(spec, &active_subs),
+                        extra_formats,
+                    ),
+                };
+                out.meta = Some(MetaAction::PrintConfig { format, diff: true });
                 continue;
             }
             if spec.meta.print_default_config == Some(flag_part) {
@@ -498,7 +538,22 @@ fn parse_args_inner(
                         extra_formats,
                     ),
                 };
-                out.meta = Some(MetaAction::PrintDefaultConfig { format });
+                out.meta = Some(MetaAction::PrintDefaultConfig {
+                    format,
+                    subcommand_path: out.subcommand_cli_names.clone(),
+                });
+                return Ok(());
+            }
+            if spec.meta.print_schema == Some(flag_part) {
+                if inline_val.is_some() {
+                    return Err(usage_err(
+                        long_flag,
+                        format!("option `--{flag_part}` does not take a value"),
+                    ));
+                }
+                out.meta = Some(MetaAction::PrintSchema {
+                    subcommand_path: out.subcommand_cli_names.clone(),
+                });
                 return Ok(());
             }
             if spec.meta.completions == Some(flag_part) {
@@ -765,6 +820,7 @@ fn parse_args_inner(
                 if ch == 'h' && spec.meta.short_help {
                     out.meta = Some(MetaAction::Help {
                         subcommand_path: out.subcommand_cli_names.clone(),
+                        detailed: false,
                     });
                     return Ok(());
                 }
@@ -1122,21 +1178,60 @@ fn parse_args_inner(
             continue;
         };
 
-        // Plain word: subcommand, positional argument, default subcommand positional, or external catch-all.
+        // Plain word: subcommand, built-in `help [subcommand...]`, positional argument,
+        // default subcommand positional, or external catch-all.
         let subcommands = active_subcommands(spec, &active_subs);
         if (pos_index == 0 || !has_positional_slot(spec, &active_subs, pos_index))
             && !subcommands.is_empty()
-            && let Some(sub) = subcommands.iter().find(|s| s.matches_cli(arg))
         {
-            enter_subcommand(
-                sub,
-                &mut active_subs,
-                out,
-                &mut pos_index,
-                &mut last_pos_index,
-                &mut trailing_active,
-            );
-            continue;
+            if let Some(sub) = subcommands.iter().find(|s| s.matches_cli(arg)) {
+                enter_subcommand(
+                    sub,
+                    &mut active_subs,
+                    out,
+                    &mut pos_index,
+                    &mut last_pos_index,
+                    &mut trailing_active,
+                );
+                continue;
+            }
+            if spec.meta.help_subcommand == Some(arg) && subcommands.iter().any(|s| !s.is_external)
+            {
+                let mut help_path = out.subcommand_cli_names.clone();
+                let mut cur_subs = subcommands;
+                for raw_tok in &args[idx..] {
+                    let Some(tok) = raw_tok.to_str() else {
+                        let disp = raw_tok.to_string_lossy();
+                        return Err(usage_err(&disp, format!("unknown subcommand `{disp}`"))
+                            .with_help(render_help(spec, &help_path)));
+                    };
+                    if let Some(matched) = cur_subs.iter().find(|s| s.matches_cli(tok)) {
+                        help_path.push(matched.name.to_owned());
+                        cur_subs = matched.subcommands;
+                    } else if cur_subs.iter().any(|s| !s.is_external) {
+                        let mut names: Vec<&str> = Vec::new();
+                        for sub in cur_subs {
+                            if !sub.is_external && !sub.hidden {
+                                names.push(sub.name);
+                                names.extend_from_slice(sub.aliases);
+                            }
+                        }
+                        let mut msg = format!("unknown subcommand `{tok}`");
+                        if let Some(hint) = suggest(tok, names.iter().copied()) {
+                            msg.push_str(&format!("; did you mean `{hint}`?"));
+                        }
+                        return Err(usage_err(tok, msg).with_help(render_help(spec, &help_path)));
+                    } else {
+                        return Err(usage_err(tok, format!("unexpected argument `{tok}`"))
+                            .with_help(render_help(spec, &help_path)));
+                    }
+                }
+                out.meta = Some(MetaAction::Help {
+                    subcommand_path: help_path,
+                    detailed: true,
+                });
+                return Ok(());
+            }
         }
 
         if has_positional_slot(spec, &active_subs, pos_index) {
@@ -1195,11 +1290,16 @@ fn parse_args_inner(
 
         if subcommands.iter().any(|s| !s.is_external) {
             let mut names: Vec<&str> = Vec::new();
+            let mut any_visible = false;
             for sub in subcommands {
-                if !sub.is_external {
+                if !sub.is_external && !sub.hidden {
+                    any_visible = true;
                     names.push(sub.name);
                     names.extend_from_slice(sub.aliases);
                 }
+            }
+            if any_visible && let Some(help_verb) = spec.meta.help_subcommand {
+                names.push(help_verb);
             }
             let mut msg = format!("unknown subcommand `{arg}`");
             if let Some(hint) = suggest(arg, names.iter().copied()) {
@@ -2921,11 +3021,15 @@ fn all_visible_bare_keys(
     }
     if include_subcommands {
         for sub in spec.subcommands {
-            keys.push(sub.name.to_owned());
+            if !sub.is_external && !sub.hidden {
+                keys.push(sub.name.to_owned());
+            }
         }
         for active in active_subs {
             for sub in active.subcommands {
-                keys.push(sub.name.to_owned());
+                if !sub.is_external && !sub.hidden {
+                    keys.push(sub.name.to_owned());
+                }
             }
         }
     }

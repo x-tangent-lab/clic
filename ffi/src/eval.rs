@@ -317,7 +317,12 @@ fn materialize_scope_inner(
                                     Some(v)
                                 }
                                 None => {
-                                    ctx.missing(container, f.name);
+                                    if !(ctx.is_printing_config()
+                                        && f.positional
+                                        && f.source == SourceRule::CliOnly)
+                                    {
+                                        ctx.missing(container, f.name);
+                                    }
                                     None
                                 }
                             }

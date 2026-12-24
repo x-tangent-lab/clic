@@ -48,6 +48,9 @@ pub struct VariantDef {
     pub cli_name: String,
     pub config_key: String,
     pub doc: String,
+    pub before_help: Option<String>,
+    pub after_help: Option<String>,
+    pub hidden: bool,
     pub aliases: Vec<String>,
     pub hidden_aliases: Vec<String>,
     pub is_default: bool,
@@ -127,8 +130,11 @@ pub struct MetaAttrs {
     pub interactive: MetaFlagAttr,
     pub no_interactive: MetaFlagAttr,
     pub print_config: MetaFlagAttr,
+    pub print_config_diff: MetaFlagAttr,
     pub print_default_config: MetaFlagAttr,
+    pub print_schema: MetaFlagAttr,
     pub completions: MetaFlagAttr,
+    pub help_subcommand: MetaFlagAttr,
 }
 
 impl Default for MetaAttrs {
@@ -146,8 +152,11 @@ impl Default for MetaAttrs {
             interactive: MetaFlagAttr::Default,
             no_interactive: MetaFlagAttr::Default,
             print_config: MetaFlagAttr::Default,
+            print_config_diff: MetaFlagAttr::Default,
             print_default_config: MetaFlagAttr::Default,
+            print_schema: MetaFlagAttr::Default,
             completions: MetaFlagAttr::Default,
+            help_subcommand: MetaFlagAttr::Default,
         }
     }
 }
@@ -168,6 +177,8 @@ pub struct ContainerAttrs {
     pub name: Option<String>,
     pub version: VersionAttr,
     pub about: Option<String>,
+    pub before_help: Option<String>,
+    pub after_help: Option<String>,
     pub env_prefix: EnvPrefixAttr,
     pub strict_env: bool,
     pub discover: DiscoverAttrs,
@@ -190,6 +201,8 @@ impl Default for ContainerAttrs {
             name: None,
             version: VersionAttr::None,
             about: None,
+            before_help: None,
+            after_help: None,
             env_prefix: EnvPrefixAttr::Auto,
             strict_env: false,
             discover: DiscoverAttrs::default(),
@@ -256,9 +269,22 @@ pub enum LeafParserAttr {
     ParseFn(Span, Vec<TokenTree>),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ValueHintAttr {
+    #[default]
+    None,
+    Path,
+    Dir,
+    Command,
+    Hostname,
+}
+
 pub struct FieldAttrs {
     pub short: Option<(char, Span)>,
     pub long: Option<(String, Span)>,
+    pub help_heading: Option<String>,
+    pub value_name: Option<String>,
+    pub value_hint: ValueHintAttr,
     pub positional: bool,
     pub trailing: bool,
     pub last: bool,
@@ -297,6 +323,9 @@ impl Default for FieldAttrs {
         Self {
             short: None,
             long: None,
+            help_heading: None,
+            value_name: None,
+            value_hint: ValueHintAttr::None,
             positional: false,
             trailing: false,
             last: false,
@@ -853,6 +882,9 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
             cli_name,
             config_key,
             doc,
+            before_help: variant_attrs.before_help,
+            after_help: variant_attrs.after_help,
+            hidden: variant_attrs.hidden,
             aliases: variant_attrs.aliases,
             hidden_aliases: variant_attrs.hidden_aliases,
             is_default: variant_attrs.is_default,
@@ -878,6 +910,9 @@ fn parse_variants(stream: TokenStream) -> Result<Vec<VariantDef>, DeriveError> {
 #[derive(Default)]
 struct VariantAttrs {
     explicit_name: Option<String>,
+    before_help: Option<String>,
+    after_help: Option<String>,
+    hidden: bool,
     aliases: Vec<String>,
     hidden_aliases: Vec<String>,
     is_default: bool,
@@ -907,6 +942,13 @@ fn parse_variant_attrs(group: Group, attrs: &mut VariantAttrs) -> Result<(), Der
                 }
                 attrs.explicit_name = Some(val);
             }
+            "before_help" => {
+                attrs.before_help = Some(expect_eq_string(&mut cur, key.span(), "before_help")?);
+            }
+            "after_help" => {
+                attrs.after_help = Some(expect_eq_string(&mut cur, key.span(), "after_help")?);
+            }
+            "hidden" => attrs.hidden = true,
             "alias" => {
                 let val = expect_eq_string(&mut cur, key.span(), "alias")?;
                 validate_flag_name(&val, key.span(), "alias")?;
@@ -966,7 +1008,14 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
         let key_str = key.to_string();
         if !matches!(
             key_str.as_str(),
-            "about" | "no_cli" | "no_config" | "no_env" | "remap" | "validate"
+            "about"
+                | "before_help"
+                | "after_help"
+                | "no_cli"
+                | "no_config"
+                | "no_env"
+                | "remap"
+                | "validate"
         ) {
             attrs.has_root_attr = true;
         }
@@ -988,6 +1037,12 @@ fn parse_container_attrs(group: Group, attrs: &mut ContainerAttrs) -> Result<(),
             }
             "about" => {
                 attrs.about = Some(expect_eq_string(&mut cur, key.span(), "about")?);
+            }
+            "before_help" => {
+                attrs.before_help = Some(expect_eq_string(&mut cur, key.span(), "before_help")?);
+            }
+            "after_help" => {
+                attrs.after_help = Some(expect_eq_string(&mut cur, key.span(), "after_help")?);
             }
             "env_prefix" => {
                 let val = expect_eq_string(&mut cur, key.span(), "env_prefix")?;
@@ -1261,12 +1316,23 @@ fn parse_meta_attrs(group: Group, meta: &mut MetaAttrs) -> Result<(), DeriveErro
             "print_config" => {
                 meta.print_config = expect_eq_meta_flag(&mut cur, key.span(), "print_config")?;
             }
+            "print_config_diff" => {
+                meta.print_config_diff =
+                    expect_eq_meta_flag(&mut cur, key.span(), "print_config_diff")?;
+            }
             "print_default_config" => {
                 meta.print_default_config =
                     expect_eq_meta_flag(&mut cur, key.span(), "print_default_config")?;
             }
+            "print_schema" => {
+                meta.print_schema = expect_eq_meta_flag(&mut cur, key.span(), "print_schema")?;
+            }
             "completions" => {
                 meta.completions = expect_eq_meta_flag(&mut cur, key.span(), "completions")?;
+            }
+            "help_subcommand" => {
+                meta.help_subcommand =
+                    expect_eq_meta_flag(&mut cur, key.span(), "help_subcommand")?;
             }
             other => {
                 return Err(DeriveError::new(
@@ -1310,6 +1376,43 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                     ));
                 }
                 attrs.long = Some((val, key.span()));
+            }
+            "help_heading" => {
+                let val = expect_eq_string(&mut cur, key.span(), "help_heading")?;
+                if val.is_empty() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "`help_heading` must not be empty",
+                    ));
+                }
+                attrs.help_heading = Some(val);
+            }
+            "value_name" => {
+                let val = expect_eq_string(&mut cur, key.span(), "value_name")?;
+                if val.is_empty() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "`value_name` must not be empty",
+                    ));
+                }
+                attrs.value_name = Some(val);
+            }
+            "value_hint" => {
+                let val = expect_eq_string(&mut cur, key.span(), "value_hint")?;
+                attrs.value_hint = match val.as_str() {
+                    "path" => ValueHintAttr::Path,
+                    "dir" => ValueHintAttr::Dir,
+                    "command" => ValueHintAttr::Command,
+                    "hostname" => ValueHintAttr::Hostname,
+                    other => {
+                        return Err(DeriveError::new(
+                            key.span(),
+                            format!(
+                                "unknown `value_hint` value `{other}` (expected `\"path\"`, `\"dir\"`, `\"command\"`, or `\"hostname\"`)"
+                            ),
+                        ));
+                    }
+                };
             }
             "positional" => attrs.positional = true,
             "trailing" => attrs.trailing = true,

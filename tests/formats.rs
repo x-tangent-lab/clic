@@ -273,6 +273,8 @@ fn auto_discovery_respects_precedence_and_rejects_ambiguous_formats() {
         name: "myapp",
         version: None,
         about: "",
+        before_help: "",
+        after_help: "",
         env_prefix: EnvPrefix::Auto,
         strict_env: false,
         discover: Discover {
@@ -774,6 +776,8 @@ fn discovery_xdg_dirs_multi_stem_stop_at_extensionless_and_yaml_inline() {
             name: "myapp",
             version: None,
             about: "",
+            before_help: "",
+            after_help: "",
             env_prefix: EnvPrefix::Auto,
             strict_env: false,
             discover: Discover {

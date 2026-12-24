@@ -2015,3 +2015,98 @@ def test_constraints_len_gt_lt_unique_and_dotted_defaulted_relations() -> None:
     assert "requires: --tls.key" in h.stdout
     assert "conflicts with: --port, --tls.cert" in h.stdout
     assert "unique" in h.stdout
+
+
+def test_help_formatting_diff_config_scoped_default_schema_and_completions() -> None:
+    import json
+
+    @clic.subcommand(hidden=True)
+    @dataclass
+    class Internal:
+        flag: bool = False
+
+    @clic.subcommand(before_help="Serve banner.", after_help="Serve footer.")
+    @dataclass
+    class ServeReq:
+        """Start the server.
+
+        Runs until interrupted.
+        """
+
+        target: Annotated[
+            str,
+            clic.opt(positional=True, cli_only=True, value_name="TARGET", value_hint="path"),
+        ]
+        port: Annotated[int, clic.opt(short="p", value_name="PORT")] = 8080
+
+    @clic.command(
+        name="pypr41",
+        version="1.0.0",
+        before_help="Before py.",
+        after_help="After py.",
+    )
+    @dataclass
+    class PyPr41App:
+        """Root summary.
+
+        Detailed root paragraph.
+        """
+
+        cmd: Annotated[ServeReq | Internal, clic.opt(subcommand=True)]
+        host: Annotated[
+            str,
+            clic.opt(
+                doc="Bind host\n\nSecond host line.",
+                help_heading="Network",
+                value_name="HOST",
+                value_hint="hostname",
+            ),
+        ] = "localhost"
+        secret: Secret[str] = field(default_factory=lambda: Secret("PY_SCHEMA_SECRET"))
+
+    h_short = PyPr41App.parse_from(["-h"])
+    assert isinstance(h_short, Exit)
+    assert "Before py." in h_short.stdout
+    assert "Network:" in h_short.stdout
+    assert "--host <HOST>" in h_short.stdout
+    assert "Detailed root paragraph." not in h_short.stdout
+    assert "internal" not in h_short.stdout
+
+    h_verb = PyPr41App.parse_from(["help", "serve-req"])
+    assert isinstance(h_verb, Exit)
+    assert "Serve banner." in h_verb.stdout
+    assert "Runs until interrupted." in h_verb.stdout
+    assert "<TARGET>" in h_verb.stdout
+    assert "Serve footer." in h_verb.stdout
+
+    # `--print-config` & `--print-config-diff` tolerate omitted required `cli_only` positional.
+    pc = PyPr41App.parse_from(["--print-config", "serve-req", "--port", "9090"])
+    assert isinstance(pc, Exit)
+    assert "port = 9090" in pc.stdout
+    assert "PY_SCHEMA_SECRET" not in pc.stdout
+
+    diff = PyPr41App.parse_from(["--print-config-diff=json", "serve-req", "--port", "9090"])
+    assert isinstance(diff, Exit)
+    parsed_diff = json.loads(diff.stdout)
+    assert parsed_diff == {"serve_req": {"port": 9090}}
+
+    # Subcommand-scoped `--print-default-config` and `--print-schema`.
+    sub_def = PyPr41App.parse_from(["serve-req", "--print-default-config=json"])
+    assert isinstance(sub_def, Exit)
+    assert json.loads(sub_def.stdout) == {"serve_req": {"port": 8080}}
+
+    sch = PyPr41App.parse_from(["--print-schema"])
+    assert isinstance(sch, Exit)
+    doc = json.loads(sch.stdout)
+    assert doc["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert doc["properties"]["secret"]["writeOnly"] is True
+    assert "default" not in doc["properties"]["secret"]
+    assert "internal" not in doc["properties"]
+    assert "PY_SCHEMA_SECRET" not in sch.stdout
+
+    # Completions omit stray Bash lines in Zsh/Fish and honor `value_hint`.
+    zsh = PyPr41App.parse_from(["--completions", "zsh"])
+    assert isinstance(zsh, Exit)
+    assert "COMPREPLY" not in zsh.stdout
+    assert "_hosts" in zsh.stdout
+    assert "internal" not in zsh.stdout

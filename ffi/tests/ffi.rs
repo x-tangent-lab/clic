@@ -2250,3 +2250,120 @@ fn ffi_constraints_unique_u128_and_dotted_defaulted_relations() {
 
     unsafe { clic_free_schema(handle) };
 }
+
+#[test]
+fn ffi_help_metadata_diff_config_scoped_defaults_schema_and_cli_only_positional() {
+    let schema = CString::new(
+        r#"{
+            "name": "ffipr41",
+            "version": "1.0.0",
+            "about": "First summary line.\n\nDetailed second paragraph.",
+            "before_help": "FFI before banner.",
+            "after_help": "FFI after footer.",
+            "fields": [
+                {
+                    "name": "host",
+                    "doc": "Bind host\n\nSecond host line.",
+                    "help_heading": "Network",
+                    "value_name": "HOST",
+                    "value_hint": "hostname",
+                    "type": { "kind": "string" },
+                    "has_default": true,
+                    "default_value": "localhost"
+                },
+                {
+                    "name": "token",
+                    "type": { "kind": "secret", "inner": { "kind": "string" } },
+                    "has_default": true,
+                    "default_value": "FFI_SECRET_CANARY"
+                }
+            ],
+            "subcommands": [
+                {
+                    "name": "serve",
+                    "about": "Serve traffic",
+                    "fields": [
+                        {
+                            "name": "port",
+                            "short": "p",
+                            "type": { "kind": "int", "bits": "u16" },
+                            "has_default": true,
+                            "default_value": 8080
+                        },
+                        {
+                            "name": "input",
+                            "positional": true,
+                            "source": "cli_only",
+                            "value_name": "FILE",
+                            "type": { "kind": "string" }
+                        }
+                    ]
+                },
+                {
+                    "name": "internal",
+                    "hidden": true,
+                    "fields": []
+                }
+            ],
+            "subcommand_required": true
+        }"#,
+    )
+    .unwrap();
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let cp = unsafe { clic_compile_schema(schema.as_ptr(), &mut handle) };
+    let cs = unsafe { CStr::from_ptr(cp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(cp) };
+    assert!(!handle.is_null(), "{cs}");
+
+    let run_args = |args_json: &str| -> String {
+        let req = CString::new(args_json).unwrap();
+        let ptr = unsafe { clic_run_compiled(handle, req.as_ptr(), std::ptr::null()) };
+        let resp = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { clic_free(ptr) };
+        resp
+    };
+
+    // Compact `-h` vs detailed `help` verb.
+    let compact = run_args(r#"{"args":["-h"],"env":[]}"#);
+    assert!(compact.contains("FFI before banner."), "{compact}");
+    assert!(compact.contains("Network:"), "{compact}");
+    assert!(compact.contains("--host <HOST>"), "{compact}");
+    assert!(!compact.contains("Detailed second paragraph."), "{compact}");
+    assert!(!compact.contains("internal"), "{compact}");
+
+    let detailed = run_args(r#"{"args":["help"],"env":[]}"#);
+    assert!(
+        detailed.contains("Detailed second paragraph."),
+        "{detailed}"
+    );
+    assert!(detailed.contains("Second host line."), "{detailed}");
+    assert!(detailed.contains("FFI after footer."), "{detailed}");
+
+    // `--print-config` tolerates omitted required `cli_only` positional `input`, and `--print-config-diff` omits defaults.
+    let pc = run_args(r#"{"args":["--print-config","serve","--port","9090"],"env":[]}"#);
+    assert!(pc.contains(r#""status":"exit""#), "{pc}");
+    assert!(pc.contains("port = 9090"), "{pc}");
+    assert!(!pc.contains("FFI_SECRET_CANARY"), "{pc}");
+
+    let diff =
+        run_args(r#"{"args":["--print-config-diff=json","serve","--port","9090"],"env":[]}"#);
+    assert!(diff.contains(r#""status":"exit""#), "{diff}");
+    assert!(diff.contains("9090"), "{diff}");
+    assert!(!diff.contains("localhost"), "{diff}");
+
+    // Subcommand-scoped `--print-default-config` and `--print-schema`.
+    let sub_def = run_args(r#"{"args":["serve","--print-default-config"],"env":[]}"#);
+    assert!(sub_def.contains("[serve]"), "{sub_def}");
+    assert!(!sub_def.contains("localhost"), "{sub_def}");
+
+    let schema_out = run_args(r#"{"args":["--print-schema"],"env":[]}"#);
+    assert!(
+        schema_out.contains("https://json-schema.org/draft/2020-12/schema"),
+        "{schema_out}"
+    );
+    assert!(schema_out.contains("writeOnly"), "{schema_out}");
+    assert!(!schema_out.contains("FFI_SECRET_CANARY"), "{schema_out}");
+    assert!(!schema_out.contains("internal"), "{schema_out}");
+
+    unsafe { clic_free_schema(handle) };
+}

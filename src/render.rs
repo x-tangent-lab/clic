@@ -66,6 +66,8 @@ use crate::format::{ConfigFormat, FormatRegistry};
 #[cfg(feature = "completions")]
 use crate::remap::{ExpandedRemap, ExpandedSeg};
 use crate::remap::{TargetCursor, expand_scope_remaps, find_exclusive_remap_hint};
+#[cfg(feature = "completions")]
+use crate::schema::ValueHint;
 use crate::schema::{
     CommandSpec, Constraint, EnvBinding, FieldSpec, OverrideSyntax, RemapSpec, SubcommandSpec,
     TypeSpec, field_accepts_config, type_has_cli_opt_in,
@@ -88,6 +90,8 @@ struct ResolvedHelpScope {
     active: Vec<&'static SubcommandSpec>,
     cmd_display: String,
     about: &'static str,
+    before_help: &'static str,
+    after_help: &'static str,
     fields: &'static [FieldSpec],
     subcommands: &'static [SubcommandSpec],
     subcommand_required: bool,
@@ -106,25 +110,37 @@ impl ResolvedHelpScope {
             cmd_display.push_str(sub.name);
         }
 
-        let (about, fields, subcommands, subcommand_required, remaps, active_name) =
-            match active.last() {
-                Some(sub) => (
-                    sub.about,
-                    sub.fields,
-                    sub.subcommands,
-                    sub.subcommand_required,
-                    sub.remaps,
-                    sub.name,
-                ),
-                None => (
-                    spec.about,
-                    spec.fields,
-                    spec.subcommands,
-                    spec.subcommand_required,
-                    spec.remaps,
-                    spec.name,
-                ),
-            };
+        let (
+            about,
+            before_help,
+            after_help,
+            fields,
+            subcommands,
+            subcommand_required,
+            remaps,
+            active_name,
+        ) = match active.last() {
+            Some(sub) => (
+                sub.about,
+                sub.before_help,
+                sub.after_help,
+                sub.fields,
+                sub.subcommands,
+                sub.subcommand_required,
+                sub.remaps,
+                sub.name,
+            ),
+            None => (
+                spec.about,
+                spec.before_help,
+                spec.after_help,
+                spec.fields,
+                spec.subcommands,
+                spec.subcommand_required,
+                spec.remaps,
+                spec.name,
+            ),
+        };
 
         let active_no_cli = spec.no_cli || active.iter().any(|s| s.no_cli);
         let active_no_env = spec.root_no_env() || active.iter().any(|s| s.no_env);
@@ -133,6 +149,8 @@ impl ResolvedHelpScope {
             active,
             cmd_display,
             about,
+            before_help,
+            after_help,
             fields,
             subcommands,
             subcommand_required,
@@ -165,6 +183,7 @@ impl ResolvedHelpScope {
                 scope_no_cli: self.active_no_cli,
                 scope_no_env: self.active_no_env,
                 parent_defaults: None,
+                parent_heading: None,
             },
             self.fields,
             &mut visible_opts,
@@ -190,6 +209,7 @@ impl ResolvedHelpScope {
                     scope_no_cli: spec.no_cli,
                     scope_no_env: spec.root_no_env(),
                     parent_defaults: None,
+                    parent_heading: None,
                 },
                 spec.fields,
                 &mut globals,
@@ -220,6 +240,7 @@ impl ResolvedHelpScope {
                         scope_no_cli: parent_no_cli,
                         scope_no_env: parent_no_env,
                         parent_defaults: None,
+                        parent_heading: None,
                     },
                     sub.fields,
                     &mut globals,
@@ -251,7 +272,7 @@ impl ResolvedHelpScope {
                 && !field.hidden
                 && field.exposes_on_cli_in(self.active_no_cli)
             {
-                let upper = field.name.to_ascii_uppercase();
+                let upper = positional_display_name(field);
                 if field.variadic {
                     if field.required {
                         let _ = write!(out, " <{upper}>...");
@@ -276,7 +297,7 @@ impl ResolvedHelpScope {
             let any_req = last_positionals.iter().any(|f| f.required);
             let mut parts = String::from("--");
             for field in &last_positionals {
-                let upper = field.name.to_ascii_uppercase();
+                let upper = positional_display_name(field);
                 if field.variadic {
                     if field.required {
                         let _ = write!(parts, " <{upper}>...");
@@ -295,7 +316,10 @@ impl ResolvedHelpScope {
                 let _ = write!(out, " [{parts}]");
             }
         }
-        let named_subs = self.subcommands.iter().any(|s| !s.is_external);
+        let named_subs = self
+            .subcommands
+            .iter()
+            .any(|s| !s.is_external && (!s.hidden || self.subcommand_required));
         let has_default_sub = self.subcommands.iter().any(|s| s.is_default);
         if named_subs {
             if self.subcommand_required && !has_default_sub {
@@ -305,6 +329,13 @@ impl ResolvedHelpScope {
             }
         }
         out.push('\n');
+    }
+}
+
+fn positional_display_name(field: &FieldSpec) -> String {
+    match field.value_name {
+        Some(name) => name.to_owned(),
+        None => field.name.to_ascii_uppercase(),
     }
 }
 
@@ -329,11 +360,27 @@ pub(crate) fn render_usage_hint(spec: &CommandSpec, subcommand_path: &[String]) 
     out
 }
 
-/// Renders `--help` / `-h` for the root command or a nested subcommand path.
+/// Renders detailed `--help` for the root command or a nested subcommand path
+/// without terminal-width wrapping.
 pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
+    render_help_formatted(spec, subcommand_path, true, None)
+}
+
+/// Renders `--help` (`detailed = true`) or compact `-h` (`detailed = false`)
+/// with optional terminal-width word wrapping.
+pub fn render_help_formatted(
+    spec: &CommandSpec,
+    subcommand_path: &[String],
+    detailed: bool,
+    width: Option<usize>,
+) -> String {
     let scope = ResolvedHelpScope::resolve(spec, subcommand_path);
 
     let mut out = String::new();
+    if !scope.before_help.is_empty() {
+        write_wrapped_block(&mut out, scope.before_help, width);
+        out.push('\n');
+    }
     // Header
     out.push_str(&scope.cmd_display);
     if scope.active.is_empty()
@@ -344,8 +391,12 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
     }
     out.push('\n');
     if !scope.about.is_empty() {
-        out.push_str(scope.about);
-        out.push('\n');
+        if detailed {
+            write_wrapped_block(&mut out, scope.about, width);
+        } else {
+            let first = scope.about.lines().next().unwrap_or("");
+            write_wrapped_block(&mut out, first, width);
+        }
     }
 
     let env_prefix = spec.resolve_active_env_prefix();
@@ -373,45 +424,46 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
         .collect();
     if !positionals.is_empty() {
         out.push_str("\nArguments:\n");
-        for field in positionals {
-            let upper = field.name.to_ascii_uppercase();
-            let label = match (field.required, field.variadic) {
-                (true, true) => format!("<{upper}>..."),
-                (true, false) => format!("<{upper}>"),
-                (false, true) => format!("[{upper}]..."),
-                (false, false) => format!("[{upper}]"),
-            };
-            let row = HelpOptionRow {
-                label,
-                long_prefix: String::new(),
-                field: Some(field),
-                scope_fields: Some(fields),
-                fallback_type: None,
-                env_prefix: scope_env_prefix.clone(),
-                scope_no_cli: active_no_cli,
-                scope_no_env: active_no_env,
-                remaps_target: None,
-                single_alias: None,
-                parent_default: None,
-                deprecated: field.deprecated,
-            };
-            render_field_help_line(&mut out, &row, field, spec.overrides, spec.redacted);
-        }
+        let rows: Vec<AlignedHelpRow> = positionals
+            .into_iter()
+            .map(|field| {
+                let upper = positional_display_name(field);
+                let label = match (field.required, field.variadic) {
+                    (true, true) => format!("<{upper}>..."),
+                    (true, false) => format!("<{upper}>"),
+                    (false, true) => format!("[{upper}]..."),
+                    (false, false) => format!("[{upper}]"),
+                };
+                let row = HelpOptionRow {
+                    label,
+                    long_prefix: String::new(),
+                    field: Some(field),
+                    scope_fields: Some(fields),
+                    fallback_type: None,
+                    env_prefix: scope_env_prefix.clone(),
+                    scope_no_cli: active_no_cli,
+                    scope_no_env: active_no_env,
+                    remaps_target: None,
+                    single_alias: None,
+                    parent_default: None,
+                    deprecated: field.deprecated,
+                    heading: None,
+                };
+                build_field_aligned_row(&row, field, spec.overrides, spec.redacted)
+            })
+            .collect();
+        write_aligned_rows(&mut out, &rows, detailed, width);
     }
 
     // Subcommands
-    let visible_subs: Vec<&SubcommandSpec> =
-        subcommands.iter().filter(|s| !s.is_external).collect();
+    let visible_subs: Vec<&SubcommandSpec> = subcommands
+        .iter()
+        .filter(|s| !s.is_external && !s.hidden)
+        .collect();
     if !visible_subs.is_empty() {
         out.push_str("\nCommands:\n");
-        let width = visible_subs
-            .iter()
-            .map(|s| s.name.len())
-            .max()
-            .unwrap_or(0)
-            .max(10);
+        let mut rows: Vec<AlignedHelpRow> = Vec::with_capacity(visible_subs.len() + 1);
         for sub in visible_subs {
-            let first_line = sub.about.lines().next().unwrap_or("");
             let mut tags = Vec::new();
             if sub.is_default {
                 tags.push("default".to_owned());
@@ -422,28 +474,61 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
             if let Some(note) = sub.deprecated {
                 tags.push(format_deprecated_tag(note));
             }
-            let suffix = if tags.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", tags.join("; "))
-            };
-            if first_line.is_empty() {
-                let _ = writeln!(out, "  {}{suffix}", sub.name);
-            } else {
-                let _ = writeln!(out, "  {:<width$}  {first_line}{suffix}", sub.name);
-            }
+            rows.push(AlignedHelpRow {
+                label: sub.name.to_owned(),
+                doc: sub.about.to_owned(),
+                tags,
+            });
         }
+        if let Some(help_verb) = spec.meta.help_subcommand {
+            rows.push(AlignedHelpRow {
+                label: help_verb.to_owned(),
+                doc: "Print this message or the help of the given subcommand(s)".to_owned(),
+                tags: Vec::new(),
+            });
+        }
+        write_aligned_rows(&mut out, &rows, detailed, width);
     }
 
-    // Active scope options (expanding nested structs into dotted leaves)
+    // Active scope options (grouped by optional custom `help_heading`)
     if !visible_opts.is_empty() {
-        if spec.overrides == OverrideSyntax::Bare {
-            out.push_str("\nOptions (key=value):\n");
-        } else {
-            out.push_str("\nOptions:\n");
-        }
+        let mut ungrouped = Vec::new();
+        let mut custom_groups: Vec<(&'static str, Vec<HelpOptionRow<'static>>)> = Vec::new();
         for row in visible_opts {
-            render_help_row(&mut out, &row, spec.overrides, spec.redacted);
+            if let Some(heading) = row.heading {
+                if let Some((_, group)) = custom_groups.iter_mut().find(|(h, _)| *h == heading) {
+                    group.push(row);
+                } else {
+                    custom_groups.push((heading, vec![row]));
+                }
+            } else {
+                ungrouped.push(row);
+            }
+        }
+        if !ungrouped.is_empty() {
+            if spec.overrides == OverrideSyntax::Bare {
+                out.push_str("\nOptions (key=value):\n");
+            } else {
+                out.push_str("\nOptions:\n");
+            }
+            let rows: Vec<AlignedHelpRow> = ungrouped
+                .iter()
+                .map(|row| build_help_aligned_row(row, spec.overrides, spec.redacted))
+                .collect();
+            write_aligned_rows(&mut out, &rows, detailed, width);
+        }
+        for (heading, group) in custom_groups {
+            out.push('\n');
+            out.push_str(heading);
+            if !heading.ends_with(':') {
+                out.push(':');
+            }
+            out.push('\n');
+            let rows: Vec<AlignedHelpRow> = group
+                .iter()
+                .map(|row| build_help_aligned_row(row, spec.overrides, spec.redacted))
+                .collect();
+            write_aligned_rows(&mut out, &rows, detailed, width);
         }
     }
 
@@ -454,16 +539,181 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
         } else {
             out.push_str("\nGlobal options:\n");
         }
-        for row in globals {
-            render_help_row(&mut out, &row, spec.overrides, spec.redacted);
-        }
+        let rows: Vec<AlignedHelpRow> = globals
+            .iter()
+            .map(|row| build_help_aligned_row(row, spec.overrides, spec.redacted))
+            .collect();
+        write_aligned_rows(&mut out, &rows, detailed, width);
     }
 
     // Built-in options
     out.push_str("\nBuilt-in options:\n");
-    render_builtin_help(&mut out, spec);
+    render_builtin_help(&mut out, spec, detailed, width);
+
+    if !scope.after_help.is_empty() {
+        out.push('\n');
+        write_wrapped_block(&mut out, scope.after_help, width);
+    }
 
     out
+}
+
+struct AlignedHelpRow {
+    label: String,
+    doc: String,
+    tags: Vec<String>,
+}
+
+fn wrap_paragraph(text: &str, max_width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        if cur.is_empty() {
+            cur.push_str(word);
+            cur_len = wlen;
+        } else if cur_len + 1 + wlen <= max_width {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_len += 1 + wlen;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            cur.push_str(word);
+            cur_len = wlen;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn write_wrapped_block(out: &mut String, text: &str, width: Option<usize>) {
+    let Some(w) = width else {
+        out.push_str(text);
+        if !text.ends_with('\n') {
+            out.push('\n');
+        }
+        return;
+    };
+    let max_w = w.max(20);
+    for raw_line in text.lines() {
+        if raw_line.trim().is_empty() {
+            out.push('\n');
+            continue;
+        }
+        let leading_spaces = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        let avail = max_w.saturating_sub(leading_spaces).max(16);
+        let indent = " ".repeat(leading_spaces);
+        for wrapped in wrap_paragraph(raw_line, avail) {
+            out.push_str(&indent);
+            out.push_str(&wrapped);
+            out.push('\n');
+        }
+    }
+}
+
+fn write_aligned_rows(
+    out: &mut String,
+    rows: &[AlignedHelpRow],
+    detailed: bool,
+    width: Option<usize>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let max_label = rows
+        .iter()
+        .map(|r| r.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let pad_col = match width {
+        Some(w) => max_label.clamp(10, (w / 2).clamp(12, 32)),
+        None => max_label.clamp(10, 44),
+    };
+    let indent = 2 + pad_col + 2;
+    let indent_str = " ".repeat(indent);
+
+    for row in rows {
+        let mut raw_lines: Vec<String> = if detailed {
+            row.doc.lines().map(|l| l.trim_end().to_owned()).collect()
+        } else {
+            let first = row.doc.lines().next().unwrap_or("").trim();
+            if first.is_empty() {
+                Vec::new()
+            } else {
+                vec![first.to_owned()]
+            }
+        };
+        if !row.tags.is_empty() {
+            let tag_str = format!("[{}]", row.tags.join("; "));
+            if let Some(last) = raw_lines.iter_mut().rev().find(|l| !l.trim().is_empty()) {
+                last.push(' ');
+                last.push_str(&tag_str);
+            } else {
+                raw_lines.clear();
+                raw_lines.push(tag_str);
+            }
+        }
+
+        let label_len = row.label.chars().count();
+        match width {
+            None => {
+                if raw_lines.is_empty() {
+                    let _ = writeln!(out, "  {}", row.label);
+                } else {
+                    if label_len <= pad_col {
+                        let pad = " ".repeat(pad_col - label_len);
+                        let _ = writeln!(out, "  {}{pad}  {}", row.label, raw_lines[0]);
+                    } else {
+                        let _ = writeln!(out, "  {}  {}", row.label, raw_lines[0]);
+                    }
+                    for cont in &raw_lines[1..] {
+                        if cont.is_empty() {
+                            out.push('\n');
+                        } else {
+                            let _ = writeln!(out, "{indent_str}{cont}");
+                        }
+                    }
+                }
+            }
+            Some(w) => {
+                let max_w = w.max(36);
+                let desc_w = max_w.saturating_sub(indent).max(16);
+                let mut wrapped_lines: Vec<String> = Vec::new();
+                for line in &raw_lines {
+                    if line.trim().is_empty() {
+                        wrapped_lines.push(String::new());
+                    } else {
+                        wrapped_lines.extend(wrap_paragraph(line, desc_w));
+                    }
+                }
+                if wrapped_lines.is_empty() {
+                    let _ = writeln!(out, "  {}", row.label);
+                } else if label_len <= pad_col {
+                    let pad = " ".repeat(pad_col - label_len);
+                    let _ = writeln!(out, "  {}{pad}  {}", row.label, wrapped_lines[0]);
+                    for cont in &wrapped_lines[1..] {
+                        if cont.is_empty() {
+                            out.push('\n');
+                        } else {
+                            let _ = writeln!(out, "{indent_str}{cont}");
+                        }
+                    }
+                } else {
+                    let _ = writeln!(out, "  {}", row.label);
+                    for cont in &wrapped_lines {
+                        if cont.is_empty() {
+                            out.push('\n');
+                        } else {
+                            let _ = writeln!(out, "{indent_str}{cont}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct HelpOptionRow<'a> {
@@ -479,16 +729,16 @@ struct HelpOptionRow<'a> {
     single_alias: Option<&'static str>,
     parent_default: Option<String>,
     deprecated: Option<&'static str>,
+    heading: Option<&'static str>,
 }
 
-fn render_help_row(
-    out: &mut String,
+fn build_help_aligned_row(
     row: &HelpOptionRow<'_>,
     overrides: OverrideSyntax,
     redacted: &str,
-) {
+) -> AlignedHelpRow {
     if let Some(field) = row.field {
-        render_field_help_line(out, row, field, overrides, redacted);
+        build_field_aligned_row(row, field, overrides, redacted)
     } else {
         let mut meta_tags = Vec::new();
         if let Some(note) = row.deprecated {
@@ -503,11 +753,11 @@ fn render_help_row(
                 meta_tags.push(format!("possible values: {}", names.join(", ")));
             }
         }
-        let _ = write!(out, "  {:<28}", row.label);
-        if !meta_tags.is_empty() {
-            let _ = write!(out, " [{}]", meta_tags.join("; "));
+        AlignedHelpRow {
+            label: row.label.clone(),
+            doc: String::new(),
+            tags: meta_tags,
         }
-        out.push('\n');
     }
 }
 
@@ -519,6 +769,7 @@ struct HelpWalk<'a> {
     scope_no_cli: bool,
     scope_no_env: bool,
     parent_defaults: Option<&'a Table>,
+    parent_heading: Option<&'static str>,
 }
 
 fn collect_help_options<'a>(
@@ -579,6 +830,7 @@ fn collect_help_options<'a>(
                     scope_no_cli: !exposes,
                     scope_no_env: child_no_env,
                     parent_defaults: child_defaults,
+                    parent_heading: field.help_heading.or(walk.parent_heading),
                 },
                 nested,
                 out,
@@ -591,7 +843,8 @@ fn collect_help_options<'a>(
         let label = if field.advertises_on_cli_in(walk.scope_no_cli) {
             format_option_label(field, walk.long_prefix, overrides)
         } else {
-            format!("    {}{} <secret>", walk.long_prefix, field.name)
+            let ph = field.value_name.unwrap_or("secret");
+            format!("    {}{} <{ph}>", walk.long_prefix, field.name)
         };
         let parent_default = walk
             .parent_defaults
@@ -616,6 +869,7 @@ fn collect_help_options<'a>(
             single_alias: None,
             parent_default,
             deprecated: field.deprecated,
+            heading: field.help_heading.or(walk.parent_heading),
         });
     }
 }
@@ -670,6 +924,7 @@ fn collect_remap_help_options<'a>(
             &alias_disp,
             exp.short,
             ty,
+            leaf_field.and_then(|f| f.value_name),
             countable,
             is_bool,
             has_missing_val,
@@ -695,6 +950,7 @@ fn collect_remap_help_options<'a>(
             deprecated: exp
                 .deprecated
                 .or_else(|| leaf_field.and_then(|f| f.deprecated)),
+            heading: leaf_field.and_then(|f| f.help_heading),
         });
     }
 }
@@ -734,6 +990,7 @@ fn collect_remap_struct_leaves<'a>(
             &child_alias,
             None,
             Some(&field.type_spec),
+            field.value_name,
             field.countable,
             field.type_spec.is_bool(),
             field.default_missing_value.is_some(),
@@ -752,21 +1009,24 @@ fn collect_remap_struct_leaves<'a>(
             single_alias: None,
             parent_default: None,
             deprecated: remap_deprecated.or(field.deprecated),
+            heading: field.help_heading,
         });
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_remap_label(
     alias: &str,
     short: Option<char>,
     ty: Option<&TypeSpec>,
+    value_name: Option<&str>,
     countable: bool,
     is_bool: bool,
     has_missing_val: bool,
     overrides: OverrideSyntax,
 ) -> String {
     if !overrides.accepts_flags() {
-        let placeholder = ty.map_or("value", field_value_placeholder);
+        let placeholder = value_name.unwrap_or_else(|| ty.map_or("value", field_value_placeholder));
         return format!("    {alias}=<{placeholder}>");
     }
     let mut s = String::new();
@@ -777,7 +1037,7 @@ fn format_remap_label(
     }
     let _ = write!(s, "--{alias}");
     if !countable && !is_bool {
-        let placeholder = ty.map_or("value", field_value_placeholder);
+        let placeholder = value_name.unwrap_or_else(|| ty.map_or("value", field_value_placeholder));
         if has_missing_val {
             let _ = write!(s, "[=<{placeholder}>]");
         } else {
@@ -789,7 +1049,9 @@ fn format_remap_label(
 
 fn format_option_label(field: &FieldSpec, long_prefix: &str, overrides: OverrideSyntax) -> String {
     if !overrides.accepts_flags() {
-        let ty = field_value_placeholder(&field.type_spec);
+        let ty = field
+            .value_name
+            .unwrap_or_else(|| field_value_placeholder(&field.type_spec));
         return format!("    {long_prefix}{}=<{ty}>", field.long);
     }
     let mut s = String::new();
@@ -802,7 +1064,9 @@ fn format_option_label(field: &FieldSpec, long_prefix: &str, overrides: Override
     }
     let _ = write!(s, "--{long_prefix}{}", field.long);
     if !field.countable && !field.type_spec.is_bool() {
-        let ty = field_value_placeholder(&field.type_spec);
+        let ty = field
+            .value_name
+            .unwrap_or_else(|| field_value_placeholder(&field.type_spec));
         if field.default_missing_value.is_some() {
             let _ = write!(s, "[=<{ty}>]");
         } else {
@@ -821,14 +1085,12 @@ fn field_value_placeholder(ty: &TypeSpec) -> &'static str {
     }
 }
 
-fn render_field_help_line(
-    out: &mut String,
+fn build_field_aligned_row(
     row: &HelpOptionRow<'_>,
     field: &FieldSpec,
     overrides: OverrideSyntax,
     redacted: &str,
-) {
-    let label = &row.label;
+) -> AlignedHelpRow {
     let long_prefix = &row.long_prefix;
     let scope_env_prefix = row.env_prefix.as_deref();
     let scope_no_cli = row.scope_no_cli;
@@ -945,16 +1207,11 @@ fn render_field_help_line(
         }
     }
 
-    let first_doc = field.doc.lines().next().unwrap_or("");
-    let _ = write!(out, "  {label:<28}");
-    if !first_doc.is_empty() {
-        out.push_str("  ");
-        out.push_str(first_doc);
+    AlignedHelpRow {
+        label: row.label.clone(),
+        doc: field.doc.to_owned(),
+        tags: meta_tags,
     }
-    if !meta_tags.is_empty() {
-        let _ = write!(out, " [{}]", meta_tags.join("; "));
-    }
-    out.push('\n');
 }
 
 fn format_relation_target(
@@ -1005,58 +1262,72 @@ fn format_relation_target(
 /// (bold cyan section headers, bold option/command labels, dimmed metadata tags).
 pub(crate) fn colorize_help(help: &str) -> String {
     let mut out = String::with_capacity(help.len() + 128);
+    let mut prev_blank = true;
     for line in help.split_inclusive('\n') {
         let (content, newline) = match line.strip_suffix('\n') {
             Some(c) => (c, "\n"),
             None => (line, ""),
         };
+        let is_blank = content.is_empty();
         if let Some(rest) = content.strip_prefix("Usage: ") {
             out.push_str("\x1b[1;36mUsage:\x1b[0m \x1b[1m");
             out.push_str(rest);
             out.push_str("\x1b[0m");
             out.push_str(newline);
+            prev_blank = false;
             continue;
         }
-        if matches!(
-            content,
-            "Arguments:"
-                | "Commands:"
-                | "Options:"
-                | "Options (key=value):"
-                | "Global options:"
-                | "Global options (key=value):"
-                | "Built-in options:"
-        ) {
+        if prev_blank
+            && !content.starts_with(' ')
+            && content.ends_with(':')
+            && content
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+        {
             out.push_str("\x1b[1;36m");
             out.push_str(content);
             out.push_str("\x1b[0m");
             out.push_str(newline);
+            prev_blank = false;
             continue;
         }
         if content.starts_with("  ") {
             let trimmed = content.trim_start_matches(' ');
             let lead_len = content.len() - trimmed.len();
-            if let Some(split_pos) = find_double_space_after_token(trimmed) {
-                let (head, tail) = trimmed.split_at(split_pos);
+            if lead_len <= 6 {
+                if let Some(split_pos) = find_double_space_after_token(trimmed) {
+                    let (head, tail) = trimmed.split_at(split_pos);
+                    out.push_str(&content[..lead_len]);
+                    out.push_str("\x1b[1m");
+                    out.push_str(head);
+                    out.push_str("\x1b[0m");
+                    push_dimmed_meta_tail(&mut out, tail);
+                    out.push_str(newline);
+                    prev_blank = false;
+                    continue;
+                }
+                if trimmed.starts_with('-') || trimmed.starts_with('<') || trimmed.starts_with('[')
+                {
+                    out.push_str(&content[..lead_len]);
+                    out.push_str("\x1b[1m");
+                    out.push_str(trimmed);
+                    out.push_str("\x1b[0m");
+                    out.push_str(newline);
+                    prev_blank = false;
+                    continue;
+                }
+            } else {
                 out.push_str(&content[..lead_len]);
-                out.push_str("\x1b[1m");
-                out.push_str(head);
-                out.push_str("\x1b[0m");
-                push_dimmed_meta_tail(&mut out, tail);
+                push_dimmed_meta_tail(&mut out, trimmed);
                 out.push_str(newline);
-                continue;
-            }
-            if trimmed.starts_with('-') || trimmed.starts_with('<') || trimmed.starts_with('[') {
-                out.push_str(&content[..lead_len]);
-                out.push_str("\x1b[1m");
-                out.push_str(trimmed);
-                out.push_str("\x1b[0m");
-                out.push_str(newline);
+                prev_blank = false;
                 continue;
             }
         }
         out.push_str(content);
         out.push_str(newline);
+        prev_blank = is_blank;
     }
     out
 }
@@ -1086,22 +1357,29 @@ fn push_dimmed_meta_tail(out: &mut String, tail: &str) {
     }
 }
 
-fn render_builtin_help(out: &mut String, spec: &CommandSpec) {
+fn render_builtin_help(out: &mut String, spec: &CommandSpec, detailed: bool, width: Option<usize>) {
     let meta = &spec.meta;
-    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut rows: Vec<AlignedHelpRow> = Vec::new();
+    let push = |rows: &mut Vec<AlignedHelpRow>, label: String, doc: &str| {
+        rows.push(AlignedHelpRow {
+            label,
+            doc: doc.to_owned(),
+            tags: Vec::new(),
+        });
+    };
     let help_flag = if meta.short_help {
         format!("-h, --{}", meta.help)
     } else {
         format!("    --{}", meta.help)
     };
-    rows.push((help_flag, "Print help".into()));
+    push(&mut rows, help_flag, "Print help");
     if spec.version.is_some() {
         let flag = if meta.short_version {
             format!("-V, --{}", meta.version)
         } else {
             format!("    --{}", meta.version)
         };
-        rows.push((flag, "Print version".into()));
+        push(&mut rows, flag, "Print version");
     }
     if let Some(cfg) = meta.config {
         let flag = if meta.short_config {
@@ -1109,59 +1387,79 @@ fn render_builtin_help(out: &mut String, spec: &CommandSpec) {
         } else {
             format!("    --{cfg} <file>")
         };
-        rows.push((
+        push(
+            &mut rows,
             flag,
-            "Load an explicit configuration file (repeatable)".into(),
-        ));
+            "Load an explicit configuration file (repeatable)",
+        );
     }
     if spec.discover.any()
         && let Some(no_cfg) = meta.no_config
     {
-        rows.push((
+        push(
+            &mut rows,
             format!("    --{no_cfg}"),
-            "Disable auto-discovered configuration files".into(),
-        ));
+            "Disable auto-discovered configuration files",
+        );
     }
     if let Some(unset) = meta.unset {
-        rows.push((
+        push(
+            &mut rows,
             format!("    --{unset} <path>"),
-            "Remove an inherited configuration key".into(),
-        ));
+            "Remove an inherited configuration key",
+        );
     }
     if let Some(int) = meta.interactive {
-        rows.push((
+        push(
+            &mut rows,
             format!("    --{int}"),
-            "Prompt interactively for missing values on a terminal".into(),
-        ));
+            "Prompt interactively for missing values on a terminal",
+        );
     }
     if let Some(no_int) = meta.no_interactive {
-        rows.push((
+        push(
+            &mut rows,
             format!("    --{no_int}"),
-            "Disable interactive prompting".into(),
-        ));
+            "Disable interactive prompting",
+        );
     }
     if let Some(pc) = meta.print_config {
-        rows.push((
+        push(
+            &mut rows,
             format!("    --{pc} [{}]", print_format_help_spec()),
-            "Print effective configuration with provenance".into(),
-        ));
+            "Print effective configuration with provenance",
+        );
+    }
+    if let Some(pcd) = meta.print_config_diff {
+        push(
+            &mut rows,
+            format!("    --{pcd} [{}]", print_format_help_spec()),
+            "Print non-default effective configuration with provenance",
+        );
     }
     if let Some(pdc) = meta.print_default_config {
-        rows.push((
+        push(
+            &mut rows,
             format!("    --{pdc} [{}]", print_format_help_spec()),
-            "Print generated default configuration template".into(),
-        ));
+            "Print generated default configuration template",
+        );
+    }
+    if let Some(ps) = meta.print_schema {
+        push(
+            &mut rows,
+            format!("    --{ps}"),
+            "Print JSON Schema for configuration files",
+        );
     }
     if let Some(comp) = meta.completions {
-        rows.push((
+        push(
+            &mut rows,
             format!("    --{comp} <bash|zsh|fish>"),
-            "Emit shell completion script".into(),
-        ));
+            "Emit shell completion script",
+        );
     }
 
-    for (flag, desc) in rows {
-        let _ = writeln!(out, "  {flag:<28}  {desc}");
-    }
+    write_aligned_rows(out, &rows, detailed, width);
 }
 
 const fn print_format_help_spec() -> &'static str {
@@ -1196,26 +1494,45 @@ pub fn render_print_config(
     loaded_files: &[PathBuf],
     format: Option<&str>,
 ) -> Result<String, Error> {
-    render_print_config_with_formats(spec, active_subcommands, tree, loaded_files, format, None)
+    render_print_config_with_options(
+        spec,
+        active_subcommands,
+        tree,
+        loaded_files,
+        format,
+        None,
+        false,
+    )
 }
 
-/// Renders `--print-config` using built-in format renderers or a registered
-/// custom [`ConfigFormat`] implementing [`ConfigFormat::serialize`].
-pub(crate) fn render_print_config_with_formats(
+/// Renders `--print-config` or `--print-config-diff` (`diff = true`) using
+/// built-in format renderers or a registered custom [`ConfigFormat`]
+/// implementing [`ConfigFormat::serialize`].
+pub(crate) fn render_print_config_with_options(
     spec: &CommandSpec,
     active_subcommands: &[String],
     tree: &Table,
     loaded_files: &[PathBuf],
     format: Option<&str>,
     formats: Option<&FormatRegistry>,
+    diff: bool,
 ) -> Result<String, Error> {
     let fmt = parse_output_format(format, formats)?;
     let resolved = build_effective_view(spec, active_subcommands, tree);
+    let resolved = if diff {
+        filter_non_default_entries(resolved)
+    } else {
+        resolved
+    };
     match fmt {
         OutputFormat::Toml => {
             let mut out = String::new();
             emit_comment_header(&mut out, loaded_files, active_subcommands);
-            emit_toml_table_inner(&mut out, &[], &resolved, true)?;
+            if diff && resolved.is_empty() {
+                out.push_str("# (all values match defaults)\n");
+            } else {
+                emit_toml_table_inner(&mut out, &[], &resolved, true)?;
+            }
             Ok(out)
         }
         OutputFormat::Json => {
@@ -1228,7 +1545,11 @@ pub(crate) fn render_print_config_with_formats(
         OutputFormat::Yaml => {
             let mut out = String::new();
             emit_comment_header(&mut out, loaded_files, active_subcommands);
-            emit_yaml_table(&mut out, &resolved, 0, true);
+            if diff && resolved.is_empty() {
+                out.push_str("# (all values match defaults)\n{}\n");
+            } else {
+                emit_yaml_table(&mut out, &resolved, 0, true);
+            }
             Ok(out)
         }
         OutputFormat::Custom { ext, format } => {
@@ -1242,6 +1563,41 @@ pub(crate) fn render_print_config_with_formats(
             }
         }
     }
+}
+
+fn filter_non_default_entries(
+    entries: Vec<(String, RenderedEntry)>,
+) -> Vec<(String, RenderedEntry)> {
+    let mut out = Vec::new();
+    for (key, entry) in entries {
+        match entry.node {
+            RenderedNode::Table(children) => {
+                let was_empty = children.is_empty();
+                let filtered = filter_non_default_entries(children);
+                if !filtered.is_empty() || (was_empty && entry.provenance != "default") {
+                    out.push((
+                        key,
+                        RenderedEntry {
+                            node: RenderedNode::Table(filtered),
+                            provenance: entry.provenance,
+                        },
+                    ));
+                }
+            }
+            other => {
+                if entry.provenance != "default" {
+                    out.push((
+                        key,
+                        RenderedEntry {
+                            node: other,
+                            provenance: entry.provenance,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn emit_comment_header(out: &mut String, loaded_files: &[PathBuf], active_subcommands: &[String]) {
@@ -1265,86 +1621,201 @@ pub fn render_print_default_config(
     spec: &CommandSpec,
     format: Option<&str>,
 ) -> Result<String, Error> {
-    render_print_default_config_with_formats(spec, format, None)
+    render_print_default_config_scoped(spec, &[], format, None)
 }
 
-/// Renders `--print-default-config` using built-in format renderers or a
-/// registered custom [`ConfigFormat`] implementing [`ConfigFormat::serialize`].
-pub(crate) fn render_print_default_config_with_formats(
+/// Renders `--print-default-config` (scoped to `subcommand_path` when
+/// non-empty) using built-in format renderers or a registered custom
+/// [`ConfigFormat`] implementing [`ConfigFormat::serialize`].
+pub(crate) fn render_print_default_config_scoped(
     spec: &CommandSpec,
+    subcommand_path: &[String],
     format: Option<&str>,
     formats: Option<&FormatRegistry>,
 ) -> Result<String, Error> {
     let fmt = parse_output_format(format, formats)?;
+    let active = resolve_help_subs(spec, subcommand_path);
+    if !subcommand_path.is_empty() && active.len() != subcommand_path.len() {
+        return Err(Error::from_issue(Issue::new(
+            ErrorKind::Usage,
+            format!("unknown subcommand path `{}`", subcommand_path.join(" ")),
+        )));
+    }
+    let env_prefix = spec.resolve_active_env_prefix();
+    let Some(&target_sub) = active.last() else {
+        return match fmt {
+            OutputFormat::Toml => {
+                let mut out = String::new();
+                let _ = writeln!(out, "# Default configuration template for {}", spec.name);
+                let root_env = env_prefix.as_deref().map(|p| format!("{p}_"));
+                emit_default_toml_scope(
+                    &mut out,
+                    &[],
+                    spec.fields,
+                    spec.subcommands,
+                    DefaultTomlOpts {
+                        env_prefix: root_env.as_deref(),
+                        scope_no_config: spec.no_config,
+                        scope_no_env: spec.root_no_env(),
+                        commented_out: false,
+                        redacted: spec.redacted,
+                        parent_defaults: None,
+                        parent_secret: false,
+                    },
+                );
+                Ok(out)
+            }
+            OutputFormat::Json => {
+                let table = build_default_json_scope(
+                    spec.fields,
+                    spec.subcommands,
+                    spec.no_config,
+                    spec.redacted,
+                    None,
+                    false,
+                );
+                let mut out = String::new();
+                emit_json_table(&mut out, &table, 0)?;
+                out.push('\n');
+                Ok(out)
+            }
+            #[cfg(feature = "yaml")]
+            OutputFormat::Yaml => {
+                let mut out = String::new();
+                let _ = writeln!(out, "# Default configuration template for {}", spec.name);
+                let root_env = env_prefix.as_deref().map(|p| format!("{p}_"));
+                emit_default_yaml_scope(
+                    &mut out,
+                    0,
+                    spec.fields,
+                    spec.subcommands,
+                    DefaultTomlOpts {
+                        env_prefix: root_env.as_deref(),
+                        scope_no_config: spec.no_config,
+                        scope_no_env: spec.root_no_env(),
+                        commented_out: false,
+                        redacted: spec.redacted,
+                        parent_defaults: None,
+                        parent_secret: false,
+                    },
+                );
+                Ok(out)
+            }
+            OutputFormat::Custom { ext, format } => {
+                let entries = build_default_json_scope(
+                    spec.fields,
+                    spec.subcommands,
+                    spec.no_config,
+                    spec.redacted,
+                    None,
+                    false,
+                );
+                let table = rendered_entries_to_table(&entries);
+                match format.serialize(&table) {
+                    Some(res) => res,
+                    None => Err(Error::from_issue(Issue::new(
+                        ErrorKind::Usage,
+                        format!("config format `{ext}` does not support serialization"),
+                    ))),
+                }
+            }
+        };
+    };
+
+    let mut cmd_display = spec.name.to_owned();
+    let mut path_keys = Vec::with_capacity(active.len());
+    for sub in &active {
+        cmd_display.push(' ');
+        cmd_display.push_str(sub.name);
+        path_keys.push(sub.config_key.to_owned());
+    }
+    let sub_no_config = spec.no_config || active.iter().any(|s| s.no_config);
+    let sub_no_env = spec.root_no_env() || active.iter().any(|s| s.no_env);
+    let sub_env_prefix = build_scope_env_prefix(env_prefix.as_deref(), &active);
+
     match fmt {
         OutputFormat::Toml => {
             let mut out = String::new();
-            let _ = writeln!(out, "# Default configuration template for {}", spec.name);
-            let env_prefix = spec.resolve_active_env_prefix();
-            let root_env = env_prefix.as_deref().map(|p| format!("{p}_"));
-            emit_default_toml_scope(
-                &mut out,
-                &[],
-                spec.fields,
-                spec.subcommands,
-                DefaultTomlOpts {
-                    env_prefix: root_env.as_deref(),
-                    scope_no_config: spec.no_config,
-                    scope_no_env: spec.root_no_env(),
-                    commented_out: false,
-                    redacted: spec.redacted,
-                    parent_defaults: None,
-                    parent_secret: false,
-                },
-            );
+            let _ = writeln!(out, "# Default configuration template for {cmd_display}");
+            if !(sub_no_config && !sub_has_any_config_field(target_sub, sub_no_config)) {
+                if !target_sub.about.is_empty() {
+                    for line in target_sub.about.lines() {
+                        let _ = writeln!(out, "# {}", crate::tree::sanitize_comment(line));
+                    }
+                }
+                if let Some(note) = target_sub.deprecated {
+                    let _ = writeln!(out, "# {}", format_deprecated_tag(note));
+                }
+                let _ = writeln!(
+                    out,
+                    "[{}]",
+                    format_path(path_keys.iter().map(String::as_str))
+                );
+                emit_default_toml_scope(
+                    &mut out,
+                    &path_keys,
+                    target_sub.fields,
+                    target_sub.subcommands,
+                    DefaultTomlOpts {
+                        env_prefix: sub_env_prefix.as_deref(),
+                        scope_no_config: sub_no_config,
+                        scope_no_env: sub_no_env,
+                        commented_out: false,
+                        redacted: spec.redacted,
+                        parent_defaults: None,
+                        parent_secret: false,
+                    },
+                );
+            }
             Ok(out)
         }
         OutputFormat::Json => {
-            let table = build_default_json_scope(
-                spec.fields,
-                spec.subcommands,
-                spec.no_config,
-                spec.redacted,
-                None,
-                false,
-            );
+            let entries =
+                build_scoped_default_entries(&path_keys, target_sub, sub_no_config, spec.redacted);
             let mut out = String::new();
-            emit_json_table(&mut out, &table, 0)?;
+            emit_json_table(&mut out, &entries, 0)?;
             out.push('\n');
             Ok(out)
         }
         #[cfg(feature = "yaml")]
         OutputFormat::Yaml => {
             let mut out = String::new();
-            let _ = writeln!(out, "# Default configuration template for {}", spec.name);
-            let env_prefix = spec.resolve_active_env_prefix();
-            let root_env = env_prefix.as_deref().map(|p| format!("{p}_"));
-            emit_default_yaml_scope(
-                &mut out,
-                0,
-                spec.fields,
-                spec.subcommands,
-                DefaultTomlOpts {
-                    env_prefix: root_env.as_deref(),
-                    scope_no_config: spec.no_config,
-                    scope_no_env: spec.root_no_env(),
-                    commented_out: false,
-                    redacted: spec.redacted,
-                    parent_defaults: None,
-                    parent_secret: false,
-                },
-            );
+            let _ = writeln!(out, "# Default configuration template for {cmd_display}");
+            if !(sub_no_config && !sub_has_any_config_field(target_sub, sub_no_config)) {
+                let has_active = default_yaml_scope_has_active(
+                    target_sub.fields,
+                    target_sub.subcommands,
+                    sub_no_config,
+                    spec.redacted,
+                    None,
+                    false,
+                );
+                let hdr_pfx = if has_active { "" } else { "# " };
+                for (depth, key) in path_keys.iter().enumerate() {
+                    push_indent(&mut out, depth * 2);
+                    let _ = writeln!(out, "{hdr_pfx}{}:", format_yaml_key(key));
+                }
+                emit_default_yaml_scope(
+                    &mut out,
+                    path_keys.len() * 2,
+                    target_sub.fields,
+                    target_sub.subcommands,
+                    DefaultTomlOpts {
+                        env_prefix: sub_env_prefix.as_deref(),
+                        scope_no_config: sub_no_config,
+                        scope_no_env: sub_no_env,
+                        commented_out: !has_active,
+                        redacted: spec.redacted,
+                        parent_defaults: None,
+                        parent_secret: false,
+                    },
+                );
+            }
             Ok(out)
         }
         OutputFormat::Custom { ext, format } => {
-            let entries = build_default_json_scope(
-                spec.fields,
-                spec.subcommands,
-                spec.no_config,
-                spec.redacted,
-                None,
-                false,
-            );
+            let entries =
+                build_scoped_default_entries(&path_keys, target_sub, sub_no_config, spec.redacted);
             let table = rendered_entries_to_table(&entries);
             match format.serialize(&table) {
                 Some(res) => res,
@@ -1355,6 +1826,729 @@ pub(crate) fn render_print_default_config_with_formats(
             }
         }
     }
+}
+
+fn build_scoped_default_entries(
+    path_keys: &[String],
+    target_sub: &SubcommandSpec,
+    sub_no_config: bool,
+    redacted: &'static str,
+) -> Vec<(String, RenderedEntry)> {
+    if sub_no_config && !sub_has_any_config_field(target_sub, sub_no_config) {
+        return Vec::new();
+    }
+    let mut inner = build_default_json_scope(
+        target_sub.fields,
+        target_sub.subcommands,
+        sub_no_config,
+        redacted,
+        None,
+        false,
+    );
+    for key in path_keys.iter().rev() {
+        inner = vec![(
+            key.clone(),
+            RenderedEntry {
+                node: RenderedNode::Table(inner),
+                provenance: "default".into(),
+            },
+        )];
+    }
+    inner
+}
+
+/// Renders a JSON Schema Draft 2020-12 document describing configuration files
+/// for `spec`.
+pub fn render_schema(spec: &CommandSpec) -> String {
+    render_schema_scoped(spec, &[])
+}
+
+/// Renders a JSON Schema Draft 2020-12 document for `spec`, scoped to
+/// `subcommand_path` when non-empty.
+pub(crate) fn render_schema_scoped(spec: &CommandSpec, subcommand_path: &[String]) -> String {
+    let active = resolve_help_subs(spec, subcommand_path);
+    let mut title = spec.name.to_owned();
+    for sub in &active {
+        title.push(' ');
+        title.push_str(sub.name);
+    }
+
+    let mut root_props: Vec<(String, JsonNode)> = vec![
+        (
+            "$schema".to_owned(),
+            JsonNode::Str("https://json-schema.org/draft/2020-12/schema".to_owned()),
+        ),
+        ("title".to_owned(), JsonNode::Str(title)),
+    ];
+
+    let scope_obj = if let Some(&target) = active.last() {
+        if !target.about.is_empty() {
+            root_props.push((
+                "description".to_owned(),
+                JsonNode::Str(target.about.to_owned()),
+            ));
+        }
+        let sub_no_config = spec.no_config || active.iter().any(|s| s.no_config);
+        let mut inner = build_scope_schema_object(
+            target.fields,
+            target.subcommands,
+            sub_no_config,
+            spec.redacted,
+            false,
+        );
+        for sub in active.iter().rev() {
+            let wrapper = vec![
+                ("type".to_owned(), JsonNode::Str("object".to_owned())),
+                (
+                    "properties".to_owned(),
+                    JsonNode::Object(vec![(sub.config_key.to_owned(), inner)]),
+                ),
+                ("additionalProperties".to_owned(), JsonNode::Bool(false)),
+            ];
+            inner = JsonNode::Object(wrapper);
+        }
+        inner
+    } else {
+        if !spec.about.is_empty() {
+            root_props.push((
+                "description".to_owned(),
+                JsonNode::Str(spec.about.to_owned()),
+            ));
+        }
+        build_scope_schema_object(
+            spec.fields,
+            spec.subcommands,
+            spec.no_config,
+            spec.redacted,
+            false,
+        )
+    };
+
+    if let JsonNode::Object(fields) = scope_obj {
+        root_props.extend(fields);
+    }
+
+    let mut out = String::new();
+    emit_json_node(&mut out, &JsonNode::Object(root_props), 0);
+    out.push('\n');
+    out
+}
+
+enum JsonNode {
+    Null,
+    Bool(bool),
+    Int(i128),
+    Uint(u128),
+    Float(f64),
+    Str(String),
+    Array(Vec<JsonNode>),
+    Object(Vec<(String, JsonNode)>),
+}
+
+fn emit_json_node(out: &mut String, node: &JsonNode, indent: usize) {
+    match node {
+        JsonNode::Null => out.push_str("null"),
+        JsonNode::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonNode::Int(v) => {
+            let _ = write!(out, "{v}");
+        }
+        JsonNode::Uint(v) => {
+            let _ = write!(out, "{v}");
+        }
+        JsonNode::Float(v) => {
+            if v.is_finite() {
+                out.push_str(&format_finite_float(*v));
+            } else {
+                out.push_str("null");
+            }
+        }
+        JsonNode::Str(s) => push_quoted_string(out, s),
+        JsonNode::Array(items) if items.is_empty() => out.push_str("[]"),
+        JsonNode::Array(items) => {
+            let simple = items.iter().all(|item| {
+                matches!(
+                    item,
+                    JsonNode::Null
+                        | JsonNode::Bool(_)
+                        | JsonNode::Int(_)
+                        | JsonNode::Uint(_)
+                        | JsonNode::Float(_)
+                        | JsonNode::Str(_)
+                )
+            });
+            if simple {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    emit_json_node(out, item, indent);
+                }
+                out.push(']');
+            } else {
+                out.push_str("[\n");
+                let child_indent = indent + 2;
+                for (i, item) in items.iter().enumerate() {
+                    push_indent(out, child_indent);
+                    emit_json_node(out, item, child_indent);
+                    if i + 1 < items.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                push_indent(out, indent);
+                out.push(']');
+            }
+        }
+        JsonNode::Object(entries) if entries.is_empty() => out.push_str("{}"),
+        JsonNode::Object(entries) => {
+            out.push_str("{\n");
+            let child_indent = indent + 2;
+            for (i, (k, v)) in entries.iter().enumerate() {
+                push_indent(out, child_indent);
+                push_quoted_string(out, k);
+                out.push_str(": ");
+                emit_json_node(out, v, child_indent);
+                if i + 1 < entries.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(out, indent);
+            out.push('}');
+        }
+    }
+}
+
+fn rendered_node_to_json_node(node: &RenderedNode) -> Option<JsonNode> {
+    match node {
+        RenderedNode::Table(children) => {
+            let mut entries = Vec::with_capacity(children.len());
+            for (k, v) in children {
+                entries.push((k.clone(), rendered_node_to_json_node(&v.node)?));
+            }
+            Some(JsonNode::Object(entries))
+        }
+        RenderedNode::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(rendered_value_to_json_node(item)?);
+            }
+            Some(JsonNode::Array(out))
+        }
+        RenderedNode::Value(val) => rendered_value_to_json_node(val),
+    }
+}
+
+fn rendered_value_to_json_node(val: &RenderedValue) -> Option<JsonNode> {
+    match val {
+        RenderedValue::String(s) => Some(JsonNode::Str(s.clone())),
+        RenderedValue::Int(v) => Some(JsonNode::Int(*v)),
+        RenderedValue::Uint(v) => Some(JsonNode::Uint(*v)),
+        RenderedValue::Float(v) => v.is_finite().then_some(JsonNode::Float(*v)),
+        RenderedValue::Bool(b) => Some(JsonNode::Bool(*b)),
+        RenderedValue::Null => Some(JsonNode::Null),
+        RenderedValue::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(rendered_value_to_json_node(item)?);
+            }
+            Some(JsonNode::Array(out))
+        }
+        RenderedValue::EmptyTable => Some(JsonNode::Object(Vec::new())),
+    }
+}
+
+fn build_scope_schema_object(
+    fields: &[FieldSpec],
+    subcommands: &[SubcommandSpec],
+    scope_no_config: bool,
+    redacted: &'static str,
+    parent_secret: bool,
+) -> JsonNode {
+    let mut properties: Vec<(String, JsonNode)> = Vec::new();
+    let mut required: Vec<JsonNode> = Vec::new();
+
+    for field in fields {
+        if !field_accepts_config(field, scope_no_config) {
+            continue;
+        }
+        let allows = field.allows_config_in(scope_no_config);
+        let schema = build_field_schema(field, !allows, redacted, parent_secret);
+        properties.push((field.name.to_owned(), schema));
+        if allows && field.required && !field.type_spec.is_optional() {
+            required.push(JsonNode::Str(field.name.to_owned()));
+        }
+    }
+
+    for sub in subcommands {
+        if sub.is_external || sub.hidden {
+            continue;
+        }
+        let sub_no_config = scope_no_config || sub.no_config;
+        if sub_no_config && !sub_has_any_config_field(sub, sub_no_config) {
+            continue;
+        }
+        let mut sub_obj = match build_scope_schema_object(
+            sub.fields,
+            sub.subcommands,
+            sub_no_config,
+            redacted,
+            parent_secret,
+        ) {
+            JsonNode::Object(v) => v,
+            _ => Vec::new(),
+        };
+        let mut meta = Vec::new();
+        if !sub.about.is_empty() {
+            meta.push((
+                "description".to_owned(),
+                JsonNode::Str(sub.about.to_owned()),
+            ));
+        }
+        if sub.deprecated.is_some() {
+            meta.push(("deprecated".to_owned(), JsonNode::Bool(true)));
+        }
+        meta.append(&mut sub_obj);
+        properties.push((sub.config_key.to_owned(), JsonNode::Object(meta)));
+    }
+
+    let mut obj = vec![
+        ("type".to_owned(), JsonNode::Str("object".to_owned())),
+        ("properties".to_owned(), JsonNode::Object(properties)),
+    ];
+    if !required.is_empty() {
+        obj.push(("required".to_owned(), JsonNode::Array(required)));
+    }
+    obj.push(("additionalProperties".to_owned(), JsonNode::Bool(false)));
+    JsonNode::Object(obj)
+}
+
+fn build_field_schema(
+    field: &FieldSpec,
+    child_no_config: bool,
+    redacted: &'static str,
+    parent_secret: bool,
+) -> JsonNode {
+    let is_secret = parent_secret || field.secret || field.type_spec.is_secret();
+    let is_optional = field.type_spec.is_optional();
+    let mut base = build_type_schema(
+        field.type_spec.unwrap_wrappers(),
+        field.constraints,
+        child_no_config,
+        redacted,
+        is_secret,
+    );
+
+    if is_optional {
+        base = JsonNode::Object(vec![(
+            "anyOf".to_owned(),
+            JsonNode::Array(vec![
+                base,
+                JsonNode::Object(vec![("type".to_owned(), JsonNode::Str("null".to_owned()))]),
+            ]),
+        )]);
+    }
+
+    let mut entries = match base {
+        JsonNode::Object(v) => v,
+        _ => Vec::new(),
+    };
+    let mut prefix = Vec::new();
+    if !field.doc.is_empty() {
+        prefix.push((
+            "description".to_owned(),
+            JsonNode::Str(field.doc.to_owned()),
+        ));
+    }
+    if field.deprecated.is_some() {
+        prefix.push(("deprecated".to_owned(), JsonNode::Bool(true)));
+    }
+    if is_secret {
+        prefix.push(("writeOnly".to_owned(), JsonNode::Bool(true)));
+    }
+    prefix.append(&mut entries);
+
+    if !is_secret
+        && !field.type_spec.contains_secret()
+        && let Some(def_entry) = resolve_default_entry(field, redacted)
+        && let Some(def_json) = rendered_node_to_json_node(&def_entry.node)
+    {
+        prefix.push(("default".to_owned(), def_json));
+    }
+    JsonNode::Object(prefix)
+}
+
+#[derive(Clone, Copy)]
+enum SchemaInt {
+    Signed(i128),
+    Unsigned(u128),
+}
+
+impl SchemaInt {
+    fn to_json(self) -> JsonNode {
+        match self {
+            Self::Signed(v) => JsonNode::Int(v),
+            Self::Unsigned(v) => JsonNode::Uint(v),
+        }
+    }
+
+    fn cmp_val(self, other: Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Signed(a), Self::Signed(b)) => a.cmp(&b),
+            (Self::Unsigned(a), Self::Unsigned(b)) => a.cmp(&b),
+            (Self::Signed(a), Self::Unsigned(b)) => {
+                if a < 0 {
+                    std::cmp::Ordering::Less
+                } else {
+                    (a as u128).cmp(&b)
+                }
+            }
+            (Self::Unsigned(a), Self::Signed(b)) => {
+                if b < 0 {
+                    std::cmp::Ordering::Greater
+                } else {
+                    a.cmp(&(b as u128))
+                }
+            }
+        }
+    }
+}
+
+fn int_bit_bounds(bits: &str) -> (Option<SchemaInt>, Option<SchemaInt>) {
+    match bits {
+        "i8" => (
+            Some(SchemaInt::Signed(i128::from(i8::MIN))),
+            Some(SchemaInt::Signed(i128::from(i8::MAX))),
+        ),
+        "i16" => (
+            Some(SchemaInt::Signed(i128::from(i16::MIN))),
+            Some(SchemaInt::Signed(i128::from(i16::MAX))),
+        ),
+        "i32" => (
+            Some(SchemaInt::Signed(i128::from(i32::MIN))),
+            Some(SchemaInt::Signed(i128::from(i32::MAX))),
+        ),
+        "i64" => (
+            Some(SchemaInt::Signed(i128::from(i64::MIN))),
+            Some(SchemaInt::Signed(i128::from(i64::MAX))),
+        ),
+        "i128" => (
+            Some(SchemaInt::Signed(i128::MIN)),
+            Some(SchemaInt::Signed(i128::MAX)),
+        ),
+        "u8" => (
+            Some(SchemaInt::Unsigned(0)),
+            Some(SchemaInt::Unsigned(u128::from(u8::MAX))),
+        ),
+        "u16" => (
+            Some(SchemaInt::Unsigned(0)),
+            Some(SchemaInt::Unsigned(u128::from(u16::MAX))),
+        ),
+        "u32" => (
+            Some(SchemaInt::Unsigned(0)),
+            Some(SchemaInt::Unsigned(u128::from(u32::MAX))),
+        ),
+        "u64" => (
+            Some(SchemaInt::Unsigned(0)),
+            Some(SchemaInt::Unsigned(u128::from(u64::MAX))),
+        ),
+        "u128" => (
+            Some(SchemaInt::Unsigned(0)),
+            Some(SchemaInt::Unsigned(u128::MAX)),
+        ),
+        "usize" => (Some(SchemaInt::Unsigned(0)), None),
+        _ => (None, None),
+    }
+}
+
+fn build_type_schema(
+    ty: &TypeSpec,
+    constraints: &[Constraint],
+    scope_no_config: bool,
+    redacted: &'static str,
+    parent_secret: bool,
+) -> JsonNode {
+    match ty {
+        TypeSpec::Bool => JsonNode::Object(vec![(
+            "type".to_owned(),
+            JsonNode::Str("boolean".to_owned()),
+        )]),
+        TypeSpec::Integer(bits) => {
+            let (mut min_v, mut max_v) = int_bit_bounds(bits);
+            let mut gt_v: Option<SchemaInt> = None;
+            let mut lt_v: Option<SchemaInt> = None;
+            for c in constraints {
+                match *c {
+                    Constraint::MinI128(v) => {
+                        let s = SchemaInt::Signed(v);
+                        min_v = Some(match min_v {
+                            Some(cur) if cur.cmp_val(s) == std::cmp::Ordering::Greater => cur,
+                            _ => s,
+                        });
+                    }
+                    Constraint::MinU128(v) => {
+                        let s = SchemaInt::Unsigned(v);
+                        min_v = Some(match min_v {
+                            Some(cur) if cur.cmp_val(s) == std::cmp::Ordering::Greater => cur,
+                            _ => s,
+                        });
+                    }
+                    Constraint::MaxI128(v) => {
+                        let s = SchemaInt::Signed(v);
+                        max_v = Some(match max_v {
+                            Some(cur) if cur.cmp_val(s) == std::cmp::Ordering::Less => cur,
+                            _ => s,
+                        });
+                    }
+                    Constraint::MaxU128(v) => {
+                        let s = SchemaInt::Unsigned(v);
+                        max_v = Some(match max_v {
+                            Some(cur) if cur.cmp_val(s) == std::cmp::Ordering::Less => cur,
+                            _ => s,
+                        });
+                    }
+                    Constraint::GtI128(v) => {
+                        let s = SchemaInt::Signed(v);
+                        gt_v = Some(match gt_v {
+                            Some(cur) if cur.cmp_val(s) == std::cmp::Ordering::Greater => cur,
+                            _ => s,
+                        });
+                    }
+                    Constraint::GtU128(v) => {
+                        let s = SchemaInt::Unsigned(v);
+                        gt_v = Some(match gt_v {
+                            Some(cur) if cur.cmp_val(s) == std::cmp::Ordering::Greater => cur,
+                            _ => s,
+                        });
+                    }
+                    Constraint::LtI128(v) => {
+                        let s = SchemaInt::Signed(v);
+                        lt_v = Some(match lt_v {
+                            Some(cur) if cur.cmp_val(s) == std::cmp::Ordering::Less => cur,
+                            _ => s,
+                        });
+                    }
+                    Constraint::LtU128(v) => {
+                        let s = SchemaInt::Unsigned(v);
+                        lt_v = Some(match lt_v {
+                            Some(cur) if cur.cmp_val(s) == std::cmp::Ordering::Less => cur,
+                            _ => s,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let mut obj = vec![("type".to_owned(), JsonNode::Str("integer".to_owned()))];
+            if let Some(gt) = gt_v {
+                if let Some(min) = min_v
+                    && min.cmp_val(gt) == std::cmp::Ordering::Greater
+                {
+                    obj.push(("minimum".to_owned(), min.to_json()));
+                } else {
+                    obj.push(("exclusiveMinimum".to_owned(), gt.to_json()));
+                }
+            } else if let Some(min) = min_v {
+                obj.push(("minimum".to_owned(), min.to_json()));
+            }
+            if let Some(lt) = lt_v {
+                if let Some(max) = max_v
+                    && max.cmp_val(lt) == std::cmp::Ordering::Less
+                {
+                    obj.push(("maximum".to_owned(), max.to_json()));
+                } else {
+                    obj.push(("exclusiveMaximum".to_owned(), lt.to_json()));
+                }
+            } else if let Some(max) = max_v {
+                obj.push(("maximum".to_owned(), max.to_json()));
+            }
+            JsonNode::Object(obj)
+        }
+        TypeSpec::Float(_) => {
+            let mut obj = vec![("type".to_owned(), JsonNode::Str("number".to_owned()))];
+            for c in constraints {
+                match *c {
+                    Constraint::MinF64(v) if v.is_finite() => {
+                        obj.push(("minimum".to_owned(), JsonNode::Float(v)));
+                    }
+                    Constraint::MaxF64(v) if v.is_finite() => {
+                        obj.push(("maximum".to_owned(), JsonNode::Float(v)));
+                    }
+                    Constraint::GtF64(v) if v.is_finite() => {
+                        obj.push(("exclusiveMinimum".to_owned(), JsonNode::Float(v)));
+                    }
+                    Constraint::LtF64(v) if v.is_finite() => {
+                        obj.push(("exclusiveMaximum".to_owned(), JsonNode::Float(v)));
+                    }
+                    _ => {}
+                }
+            }
+            JsonNode::Object(obj)
+        }
+        TypeSpec::Char => JsonNode::Object(vec![
+            ("type".to_owned(), JsonNode::Str("string".to_owned())),
+            ("minLength".to_owned(), JsonNode::Uint(1)),
+            ("maxLength".to_owned(), JsonNode::Uint(1)),
+        ]),
+        TypeSpec::String | TypeSpec::Path | TypeSpec::Written | TypeSpec::Custom(_) => {
+            let mut obj = vec![("type".to_owned(), JsonNode::Str("string".to_owned()))];
+            let (min_len, max_len, _) = extract_len_unique(constraints);
+            if let Some(min) = min_len {
+                obj.push(("minLength".to_owned(), JsonNode::Uint(min as u128)));
+            }
+            if let Some(max) = max_len {
+                obj.push(("maxLength".to_owned(), JsonNode::Uint(max as u128)));
+            }
+            JsonNode::Object(obj)
+        }
+        TypeSpec::Optional(inner) => {
+            let inner_schema =
+                build_type_schema(inner, constraints, scope_no_config, redacted, parent_secret);
+            JsonNode::Object(vec![(
+                "anyOf".to_owned(),
+                JsonNode::Array(vec![
+                    inner_schema,
+                    JsonNode::Object(vec![("type".to_owned(), JsonNode::Str("null".to_owned()))]),
+                ]),
+            )])
+        }
+        TypeSpec::Secret(inner) => {
+            let mut obj =
+                match build_type_schema(inner, constraints, scope_no_config, redacted, true) {
+                    JsonNode::Object(v) => v,
+                    _ => Vec::new(),
+                };
+            if !obj.iter().any(|(k, _)| k == "writeOnly") {
+                obj.push(("writeOnly".to_owned(), JsonNode::Bool(true)));
+            }
+            JsonNode::Object(obj)
+        }
+        TypeSpec::List(elem) => {
+            let elem_schema =
+                build_type_schema(elem, &[], scope_no_config, redacted, parent_secret);
+            let mut obj = vec![
+                ("type".to_owned(), JsonNode::Str("array".to_owned())),
+                ("items".to_owned(), elem_schema),
+            ];
+            let (min_len, max_len, unique) = extract_len_unique(constraints);
+            if let Some(min) = min_len {
+                obj.push(("minItems".to_owned(), JsonNode::Uint(min as u128)));
+            }
+            if let Some(max) = max_len {
+                obj.push(("maxItems".to_owned(), JsonNode::Uint(max as u128)));
+            }
+            if unique {
+                obj.push(("uniqueItems".to_owned(), JsonNode::Bool(true)));
+            }
+            JsonNode::Object(obj)
+        }
+        TypeSpec::Map(val_ty) => {
+            let val_schema =
+                build_type_schema(val_ty, &[], scope_no_config, redacted, parent_secret);
+            let mut obj = vec![
+                ("type".to_owned(), JsonNode::Str("object".to_owned())),
+                ("additionalProperties".to_owned(), val_schema),
+            ];
+            let (min_len, max_len, _) = extract_len_unique(constraints);
+            if let Some(min) = min_len {
+                obj.push(("minProperties".to_owned(), JsonNode::Uint(min as u128)));
+            }
+            if let Some(max) = max_len {
+                obj.push(("maxProperties".to_owned(), JsonNode::Uint(max as u128)));
+            }
+            JsonNode::Object(obj)
+        }
+        TypeSpec::Tuple(elems) => {
+            let prefix_items: Vec<JsonNode> = elems
+                .iter()
+                .map(|e| build_type_schema(e, &[], scope_no_config, redacted, parent_secret))
+                .collect();
+            let count = elems.len() as u128;
+            JsonNode::Object(vec![
+                ("type".to_owned(), JsonNode::Str("array".to_owned())),
+                ("prefixItems".to_owned(), JsonNode::Array(prefix_items)),
+                ("minItems".to_owned(), JsonNode::Uint(count)),
+                ("maxItems".to_owned(), JsonNode::Uint(count)),
+                ("items".to_owned(), JsonNode::Bool(false)),
+            ])
+        }
+        TypeSpec::Enum(variants) => {
+            if variants.iter().all(|v| v.payload.is_none()) {
+                let vals = variants
+                    .iter()
+                    .map(|v| JsonNode::Str(v.name.to_owned()))
+                    .collect();
+                JsonNode::Object(vec![
+                    ("type".to_owned(), JsonNode::Str("string".to_owned())),
+                    ("enum".to_owned(), JsonNode::Array(vals)),
+                ])
+            } else {
+                let branches: Vec<JsonNode> = variants
+                    .iter()
+                    .map(|v| {
+                        let mut b = Vec::new();
+                        if !v.doc.is_empty() {
+                            b.push(("description".to_owned(), JsonNode::Str(v.doc.to_owned())));
+                        }
+                        if v.deprecated.is_some() {
+                            b.push(("deprecated".to_owned(), JsonNode::Bool(true)));
+                        }
+                        match v.payload {
+                            None => {
+                                b.push(("const".to_owned(), JsonNode::Str(v.name.to_owned())));
+                            }
+                            Some(payload_ty) => {
+                                let p_schema = build_type_schema(
+                                    payload_ty,
+                                    &[],
+                                    scope_no_config,
+                                    redacted,
+                                    parent_secret,
+                                );
+                                b.push(("type".to_owned(), JsonNode::Str("object".to_owned())));
+                                b.push((
+                                    "properties".to_owned(),
+                                    JsonNode::Object(vec![(v.name.to_owned(), p_schema)]),
+                                ));
+                                b.push((
+                                    "required".to_owned(),
+                                    JsonNode::Array(vec![JsonNode::Str(v.name.to_owned())]),
+                                ));
+                                b.push(("additionalProperties".to_owned(), JsonNode::Bool(false)));
+                            }
+                        }
+                        JsonNode::Object(b)
+                    })
+                    .collect();
+                JsonNode::Object(vec![("oneOf".to_owned(), JsonNode::Array(branches))])
+            }
+        }
+        TypeSpec::Struct(fields) => {
+            build_scope_schema_object(fields, &[], scope_no_config, redacted, parent_secret)
+        }
+    }
+}
+
+fn extract_len_unique(constraints: &[Constraint]) -> (Option<usize>, Option<usize>, bool) {
+    let mut min_len: Option<usize> = None;
+    let mut max_len: Option<usize> = None;
+    let mut unique = false;
+    for c in constraints {
+        match *c {
+            Constraint::NonEmpty => {
+                min_len = Some(min_len.map_or(1, |m| m.max(1)));
+            }
+            Constraint::MinLen(n) => {
+                min_len = Some(min_len.map_or(n, |m| m.max(n)));
+            }
+            Constraint::MaxLen(n) => {
+                max_len = Some(max_len.map_or(n, |m| m.min(n)));
+            }
+            Constraint::Unique => unique = true,
+            _ => {}
+        }
+    }
+    (min_len, max_len, unique)
 }
 
 /// Serializes a format-agnostic [`Table`] as TOML.
@@ -2333,7 +3527,7 @@ fn default_yaml_scope_has_active(
         }
     }
     for sub in subcommands {
-        if sub.is_external {
+        if sub.is_external || sub.hidden {
             continue;
         }
         let sub_no_config = scope_no_config || sub.no_config;
@@ -2551,7 +3745,7 @@ fn emit_default_yaml_scope(
     }
 
     for sub in subcommands {
-        if sub.is_external {
+        if sub.is_external || sub.hidden {
             continue;
         }
         let sub_no_config = opts.scope_no_config || sub.no_config;
@@ -2885,7 +4079,7 @@ fn emit_default_toml_scope(
     }
 
     for sub in subcommands {
-        if sub.is_external {
+        if sub.is_external || sub.hidden {
             continue;
         }
         let mut next = path.to_vec();
@@ -3000,7 +4194,7 @@ fn build_default_json_scope(
         }
     }
     for sub in subcommands {
-        if sub.is_external {
+        if sub.is_external || sub.hidden {
             continue;
         }
         let sub_no_config = scope_no_config || sub.no_config;
@@ -3247,13 +4441,134 @@ fn sanitize_shell_ident(name: &str) -> String {
 }
 
 #[cfg(feature = "completions")]
+#[derive(Clone, Copy)]
+enum CompletionAction {
+    None,
+    Enum(&'static [crate::schema::VariantSpec]),
+    Path,
+    Dir,
+    Command,
+    Hostname,
+}
+
+#[cfg(feature = "completions")]
+fn resolve_completion_action(hint: ValueHint, ty: Option<&'static TypeSpec>) -> CompletionAction {
+    match hint {
+        ValueHint::Path => return CompletionAction::Path,
+        ValueHint::Dir => return CompletionAction::Dir,
+        ValueHint::Command => return CompletionAction::Command,
+        ValueHint::Hostname => return CompletionAction::Hostname,
+        ValueHint::None => {}
+    }
+    let Some(ty) = ty else {
+        return CompletionAction::None;
+    };
+    match ty.unwrap_wrappers() {
+        TypeSpec::Enum(variants) => CompletionAction::Enum(variants),
+        TypeSpec::Path | TypeSpec::Written => CompletionAction::Path,
+        TypeSpec::List(elem) => match elem.unwrap_wrappers() {
+            TypeSpec::Enum(variants) => CompletionAction::Enum(variants),
+            TypeSpec::Path | TypeSpec::Written => CompletionAction::Path,
+            _ => CompletionAction::None,
+        },
+        _ => CompletionAction::None,
+    }
+}
+
+#[cfg(feature = "completions")]
 struct CompletionOpt {
     long: String,
     short: Option<char>,
     doc: &'static str,
     type_spec: Option<&'static TypeSpec>,
+    value_hint: ValueHint,
     countable: bool,
     allows_negation: bool,
+}
+
+#[cfg(feature = "completions")]
+struct CompletionPos {
+    label: String,
+    doc: &'static str,
+    variadic: bool,
+    action: CompletionAction,
+}
+
+#[cfg(feature = "completions")]
+fn collect_scope_positionals(
+    fields: &'static [FieldSpec],
+    scope_no_cli: bool,
+) -> Vec<CompletionPos> {
+    let mut out = Vec::new();
+    for f in fields {
+        if !f.positional || !f.advertises_on_cli_in(scope_no_cli) {
+            continue;
+        }
+        let action = resolve_completion_action(f.value_hint, Some(&f.type_spec));
+        out.push(CompletionPos {
+            label: f.value_name.unwrap_or(f.name).to_owned(),
+            doc: f.doc,
+            variadic: f.variadic,
+            action,
+        });
+    }
+    out
+}
+
+#[cfg(feature = "completions")]
+fn collect_field_completion_opts(
+    spec: &CommandSpec,
+    fields: &'static [FieldSpec],
+    canon_prefix: &[String],
+    long_prefix: &str,
+    scope_no_cli: bool,
+    out: &mut Vec<CompletionOpt>,
+) {
+    for f in fields {
+        if f.positional || f.hidden || !f.source.allows(SourceKind::Cli) {
+            continue;
+        }
+        let exposes = f.exposes_on_cli_in(scope_no_cli);
+        if !exposes && !type_has_cli_opt_in(&f.type_spec) {
+            continue;
+        }
+        let mut canon = canon_prefix.to_vec();
+        canon.push(f.name.to_owned());
+        if find_exclusive_remap_hint(spec, &canon).is_some() {
+            continue;
+        }
+        if matches!(f.type_spec.unwrap_wrappers(), TypeSpec::Map(_)) {
+            let mut probe = canon.clone();
+            probe.push("*".to_owned());
+            if find_exclusive_remap_hint(spec, &probe).is_some() {
+                continue;
+            }
+        }
+        if let TypeSpec::Struct(nested) = f.type_spec.unwrap_wrappers()
+            && !nested.is_empty()
+            && !(f.secret || f.type_spec.is_secret())
+        {
+            let next_long = format!("{long_prefix}{}.", f.long);
+            collect_field_completion_opts(spec, nested, &canon, &next_long, !exposes, out);
+            continue;
+        }
+        if !exposes || !f.advertises_on_cli_in(scope_no_cli) {
+            continue;
+        }
+        out.push(CompletionOpt {
+            long: format!("{long_prefix}{}", f.long),
+            short: if long_prefix.is_empty() {
+                f.short
+            } else {
+                None
+            },
+            doc: f.doc,
+            type_spec: Some(&f.type_spec),
+            value_hint: f.value_hint,
+            countable: f.countable,
+            allows_negation: f.allows_negation(),
+        });
+    }
 }
 
 #[cfg(feature = "completions")]
@@ -3267,31 +4582,7 @@ fn collect_scope_completion_opts(
     scope_no_cli: bool,
 ) -> Vec<CompletionOpt> {
     let mut opts = Vec::new();
-    for f in fields {
-        if f.positional || !f.advertises_on_cli_in(scope_no_cli) {
-            continue;
-        }
-        let mut canon = canon_prefix.to_vec();
-        canon.push(f.name.to_owned());
-        if find_exclusive_remap_hint(spec, &canon).is_some() {
-            continue;
-        }
-        if matches!(f.type_spec.unwrap_wrappers(), TypeSpec::Map(_)) {
-            let mut probe = canon;
-            probe.push("*".to_owned());
-            if find_exclusive_remap_hint(spec, &probe).is_some() {
-                continue;
-            }
-        }
-        opts.push(CompletionOpt {
-            long: f.long.to_owned(),
-            short: f.short,
-            doc: f.doc,
-            type_spec: Some(&f.type_spec),
-            countable: f.countable,
-            allows_negation: f.allows_negation(),
-        });
-    }
+    collect_field_completion_opts(spec, fields, canon_prefix, "", scope_no_cli, &mut opts);
     if !remaps.is_empty() {
         for exp in expand_scope_remaps(scope_name, fields, subcommands, remaps, None) {
             collect_remap_completion_opts(&exp, &mut opts);
@@ -3326,6 +4617,10 @@ fn collect_remap_completion_opts(exp: &ExpandedRemap, out: &mut Vec<CompletionOp
     }
     let ty = exp.cursor.type_spec();
     let doc = exp.leaf_field.map_or("", |f| f.doc);
+    let value_hint = exp
+        .leaf_field
+        .filter(|f| ty == Some(&f.type_spec))
+        .map_or(ValueHint::None, |f| f.value_hint);
     let countable =
         exp.leaf_field.is_some_and(|f| f.countable) && exp.leaf_field.map(|f| &f.type_spec) == ty;
     out.push(CompletionOpt {
@@ -3333,6 +4628,7 @@ fn collect_remap_completion_opts(exp: &ExpandedRemap, out: &mut Vec<CompletionOp
         short: exp.short,
         doc,
         type_spec: ty,
+        value_hint,
         countable,
         allows_negation: exp.allows_negation(),
     });
@@ -3361,6 +4657,7 @@ fn collect_remap_struct_completion_opts(
             short: None,
             doc: f.doc,
             type_spec: Some(&f.type_spec),
+            value_hint: f.value_hint,
             countable: f.countable,
             allows_negation: f.allows_negation(),
         });
@@ -3405,6 +4702,38 @@ fn collect_bare_keys(
 }
 
 #[cfg(feature = "completions")]
+fn collect_scope_bare_entries(
+    spec: &CommandSpec,
+    scope: &CompletionScope<'_>,
+) -> Vec<(String, &'static str)> {
+    let mut bare = Vec::new();
+    collect_bare_keys(
+        spec,
+        scope.fields,
+        scope.canon_prefix,
+        "",
+        scope.no_cli,
+        &mut bare,
+    );
+    if !scope.remaps.is_empty() {
+        let mut remap_opts = Vec::new();
+        for exp in expand_scope_remaps(
+            scope.name,
+            scope.fields,
+            scope.subcommands,
+            scope.remaps,
+            None,
+        ) {
+            collect_remap_completion_opts(&exp, &mut remap_opts);
+        }
+        for opt in remap_opts {
+            bare.push((format!("{}=", opt.long), opt.doc));
+        }
+    }
+    bare
+}
+
+#[cfg(feature = "completions")]
 struct CompletionScope<'a> {
     name: &'a str,
     fields: &'static [FieldSpec],
@@ -3442,7 +4771,7 @@ fn collect_scope_flags(
             scope.no_cli,
         ) {
             flags.push(format!("--{}", opt.long));
-            if opt.allows_negation && !opt.long.contains('.') {
+            if opt.allows_negation {
                 flags.push(format!("--no-{}", opt.long));
             }
             if let Some(ch) = opt.short {
@@ -3450,35 +4779,37 @@ fn collect_scope_flags(
             }
         }
     } else {
-        let mut bare = Vec::new();
-        collect_bare_keys(
-            spec,
-            scope.fields,
-            scope.canon_prefix,
-            "",
-            scope.no_cli,
-            &mut bare,
-        );
-        for (key_eq, _) in bare {
+        for (key_eq, _) in collect_scope_bare_entries(spec, scope) {
             flags.push(key_eq);
-        }
-        if !scope.remaps.is_empty() {
-            let mut remap_opts = Vec::new();
-            for exp in expand_scope_remaps(
-                scope.name,
-                scope.fields,
-                scope.subcommands,
-                scope.remaps,
-                None,
-            ) {
-                collect_remap_completion_opts(&exp, &mut remap_opts);
-            }
-            for opt in remap_opts {
-                flags.push(format!("{}=", opt.long));
-            }
         }
     }
     flags
+}
+
+#[cfg(feature = "completions")]
+fn bash_compgen_action(
+    action: CompletionAction,
+    val_var: &str,
+    prefix_opt: Option<&str>,
+) -> Option<String> {
+    let pfx = match prefix_opt {
+        Some(opt) => format!("-P \"{opt}=\" "),
+        None => String::new(),
+    };
+    match action {
+        CompletionAction::None => None,
+        CompletionAction::Enum(variants) => {
+            let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
+            Some(format!(
+                "$(compgen {pfx}-W \"{}\" -- \"{val_var}\")",
+                vals.join(" ")
+            ))
+        }
+        CompletionAction::Path => Some(format!("$(compgen {pfx}-f -- \"{val_var}\")")),
+        CompletionAction::Dir => Some(format!("$(compgen {pfx}-d -- \"{val_var}\")")),
+        CompletionAction::Command => Some(format!("$(compgen {pfx}-c -- \"{val_var}\")")),
+        CompletionAction::Hostname => Some(format!("$(compgen {pfx}-A hostname -- \"{val_var}\")")),
+    }
 }
 
 #[cfg(feature = "completions")]
@@ -3494,56 +4825,8 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
         no_cli: spec.no_cli,
     };
     let root_flags = collect_scope_flags(spec, &root_scope, true);
-
-    let mut out = String::new();
-    let _ = writeln!(out, "{fn_name}() {{");
-    out.push_str("    local cur prev cmd_path\n");
-    out.push_str("    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n");
-    out.push_str("    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n");
-    out.push_str("    cmd_path=\"\"\n");
-    if !spec.subcommands.is_empty() {
-        out.push_str("    for ((i=1; i<COMP_CWORD; i++)); do\n");
-        out.push_str("        case \"$cmd_path:${COMP_WORDS[i]}\" in\n");
-        emit_bash_subcommand_transitions(&mut out, "", spec.subcommands);
-        out.push_str("        esac\n");
-        out.push_str("    done\n\n");
-    }
-
-    // Value completions for built-ins, root options, and per-subcommand options.
-    out.push_str("    case \"$cmd_path:$prev\" in\n");
-    if let Some(cfg) = spec.meta.config {
-        let pat = if spec.meta.short_config {
-            format!("*:-c|*:--{cfg}")
-        } else {
-            format!("*:--{cfg}")
-        };
-        let _ = writeln!(
-            out,
-            "        {pat}) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;"
-        );
-    }
-    if let Some(pc) = spec.meta.print_config {
-        let _ = writeln!(
-            out,
-            "        *:--{pc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
-            print_format_completion_words()
-        );
-    }
-    if let Some(pdc) = spec.meta.print_default_config {
-        let _ = writeln!(
-            out,
-            "        *:--{pdc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
-            print_format_completion_words()
-        );
-    }
-    if let Some(comp) = spec.meta.completions {
-        let _ = writeln!(
-            out,
-            "        *:--{comp}) COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"$cur\") ); return 0 ;;"
-        );
-    }
-    if spec.overrides.accepts_flags() {
-        let root_opts = collect_scope_completion_opts(
+    let root_opts = if spec.overrides.accepts_flags() {
+        collect_scope_completion_opts(
             spec,
             spec.name,
             spec.fields,
@@ -3551,9 +4834,64 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
             spec.remaps,
             &[],
             spec.no_cli,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{fn_name}() {{");
+    out.push_str("    local cur prev cmd_path opt val\n");
+    out.push_str("    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n");
+    out.push_str("    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n");
+    out.push_str("    cmd_path=\"\"\n");
+    if spec.subcommands.iter().any(|s| !s.is_external && !s.hidden) {
+        out.push_str("    for ((i=1; i<COMP_CWORD; i++)); do\n");
+        out.push_str("        case \"$cmd_path:${COMP_WORDS[i]}\" in\n");
+        emit_bash_subcommand_transitions(&mut out, "", spec.subcommands);
+        out.push_str("        esac\n");
+        out.push_str("    done\n\n");
+    }
+
+    // Inline `--flag=value` completions.
+    out.push_str("    if [[ \"$cur\" == --*=* ]]; then\n");
+    out.push_str("        opt=\"${cur%%=*}\"\n");
+    out.push_str("        val=\"${cur#*=}\"\n");
+    out.push_str("        case \"$cmd_path:$opt\" in\n");
+    emit_bash_builtin_value_cases(&mut out, spec, "$val", Some("$opt"), false);
+    if spec.overrides.accepts_flags() {
+        emit_bash_value_cases(&mut out, "*", &root_opts, "$val", Some("$opt"), false);
+        emit_bash_subcommand_value_cases(
+            &mut out,
+            spec,
+            "",
+            &[],
+            spec.no_cli,
+            spec.subcommands,
+            "$val",
+            Some("$opt"),
+            false,
         );
-        emit_bash_value_cases(&mut out, "*", &root_opts);
-        emit_bash_subcommand_value_cases(&mut out, spec, "", &[], spec.no_cli, spec.subcommands);
+    }
+    out.push_str("        esac\n");
+    out.push_str("    fi\n\n");
+
+    // Space-separated `--flag value` / `-f value` completions.
+    out.push_str("    case \"$cmd_path:$prev\" in\n");
+    emit_bash_builtin_value_cases(&mut out, spec, "$cur", None, true);
+    if spec.overrides.accepts_flags() {
+        emit_bash_value_cases(&mut out, "*", &root_opts, "$cur", None, true);
+        emit_bash_subcommand_value_cases(
+            &mut out,
+            spec,
+            "",
+            &[],
+            spec.no_cli,
+            spec.subcommands,
+            "$cur",
+            None,
+            true,
+        );
     }
     out.push_str("    esac\n\n");
 
@@ -3568,20 +4906,22 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
         spec.subcommands,
     );
     let mut top_words = root_flags;
+    let mut any_visible_sub = false;
     for sub in spec.subcommands {
-        if sub.is_external {
+        if sub.is_external || sub.hidden {
             continue;
         }
+        any_visible_sub = true;
         top_words.push(sub.name.to_owned());
         for &alias in sub.aliases {
             top_words.push(alias.to_owned());
         }
     }
-    let _ = writeln!(
-        out,
-        "        *) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ) ;;",
-        top_words.join(" ")
-    );
+    if any_visible_sub && let Some(help_verb) = spec.meta.help_subcommand {
+        top_words.push(help_verb.to_owned());
+    }
+    let root_pos = collect_scope_positionals(spec.fields, spec.no_cli);
+    emit_bash_scope_reply(&mut out, "*", &top_words, &root_pos);
     out.push_str("    esac\n");
     out.push_str("}\n");
     let _ = writeln!(out, "complete -F {fn_name} {}", shell_word(name));
@@ -3589,9 +4929,94 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
 }
 
 #[cfg(feature = "completions")]
+fn emit_bash_builtin_value_cases(
+    out: &mut String,
+    spec: &CommandSpec,
+    val_var: &str,
+    prefix_opt: Option<&str>,
+    include_short: bool,
+) {
+    let pfx = match prefix_opt {
+        Some(opt) => format!("-P \"{opt}=\" "),
+        None => String::new(),
+    };
+    let indent = if prefix_opt.is_some() {
+        "            "
+    } else {
+        "        "
+    };
+    if let Some(cfg) = spec.meta.config {
+        let pat = if include_short && spec.meta.short_config {
+            format!("*:-c|*:--{cfg}")
+        } else {
+            format!("*:--{cfg}")
+        };
+        let _ = writeln!(
+            out,
+            "{indent}{pat}) COMPREPLY=( $(compgen {pfx}-f -- \"{val_var}\") ); return 0 ;;"
+        );
+    }
+    if let Some(pc) = spec.meta.print_config {
+        let _ = writeln!(
+            out,
+            "{indent}*:--{pc}) COMPREPLY=( $(compgen {pfx}-W \"{}\" -- \"{val_var}\") ); return 0 ;;",
+            print_format_completion_words()
+        );
+    }
+    if let Some(pcd) = spec.meta.print_config_diff {
+        let _ = writeln!(
+            out,
+            "{indent}*:--{pcd}) COMPREPLY=( $(compgen {pfx}-W \"{}\" -- \"{val_var}\") ); return 0 ;;",
+            print_format_completion_words()
+        );
+    }
+    if let Some(pdc) = spec.meta.print_default_config {
+        let _ = writeln!(
+            out,
+            "{indent}*:--{pdc}) COMPREPLY=( $(compgen {pfx}-W \"{}\" -- \"{val_var}\") ); return 0 ;;",
+            print_format_completion_words()
+        );
+    }
+    if let Some(comp) = spec.meta.completions {
+        let _ = writeln!(
+            out,
+            "{indent}*:--{comp}) COMPREPLY=( $(compgen {pfx}-W \"bash zsh fish\" -- \"{val_var}\") ); return 0 ;;"
+        );
+    }
+}
+
+#[cfg(feature = "completions")]
+fn emit_bash_scope_reply(
+    out: &mut String,
+    pat: &str,
+    words: &[String],
+    positionals: &[CompletionPos],
+) {
+    let pos_exprs: Vec<String> = positionals
+        .iter()
+        .filter_map(|p| bash_compgen_action(p.action, "$cur", None))
+        .collect();
+    if pos_exprs.is_empty() {
+        let _ = writeln!(
+            out,
+            "        {pat}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ) ;;",
+            words.join(" ")
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "        {pat}) if [[ \"$cur\" == -* ]]; then COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); else COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") {} ); fi ;;",
+            words.join(" "),
+            words.join(" "),
+            pos_exprs.join(" ")
+        );
+    }
+}
+
+#[cfg(feature = "completions")]
 fn emit_bash_subcommand_transitions(out: &mut String, prefix: &str, subs: &[SubcommandSpec]) {
     for sub in subs {
-        if sub.is_external {
+        if sub.is_external || sub.hidden {
             continue;
         }
         let next = if prefix.is_empty() {
@@ -3613,6 +5038,7 @@ fn emit_bash_subcommand_transitions(out: &mut String, prefix: &str, subs: &[Subc
 }
 
 #[cfg(feature = "completions")]
+#[allow(clippy::too_many_arguments)]
 fn emit_bash_subcommand_value_cases(
     out: &mut String,
     spec: &CommandSpec,
@@ -3620,9 +5046,12 @@ fn emit_bash_subcommand_value_cases(
     canon_prefix: &[String],
     parent_no_cli: bool,
     subs: &'static [SubcommandSpec],
+    val_var: &str,
+    prefix_opt: Option<&str>,
+    include_short: bool,
 ) {
     for sub in subs {
-        if sub.is_external {
+        if sub.is_external || sub.hidden {
             continue;
         }
         let next = if prefix.is_empty() {
@@ -3633,7 +5062,7 @@ fn emit_bash_subcommand_value_cases(
         let mut next_canon = canon_prefix.to_vec();
         next_canon.push(sub.config_key.to_owned());
         let sub_no_cli = parent_no_cli || sub.no_cli;
-        let scope_pat = if sub.subcommands.iter().all(|s| s.is_external) {
+        let scope_pat = if sub.subcommands.iter().all(|s| s.is_external || s.hidden) {
             next.clone()
         } else {
             format!("{next}|{next}:*")
@@ -3647,7 +5076,7 @@ fn emit_bash_subcommand_value_cases(
             &next_canon,
             sub_no_cli,
         );
-        emit_bash_value_cases(out, &scope_pat, &opts);
+        emit_bash_value_cases(out, &scope_pat, &opts, val_var, prefix_opt, include_short);
         emit_bash_subcommand_value_cases(
             out,
             spec,
@@ -3655,6 +5084,9 @@ fn emit_bash_subcommand_value_cases(
             &next_canon,
             sub_no_cli,
             sub.subcommands,
+            val_var,
+            prefix_opt,
+            include_short,
         );
     }
 }
@@ -3670,7 +5102,7 @@ fn emit_bash_scope_cases(
     subs: &'static [SubcommandSpec],
 ) {
     for sub in subs {
-        if sub.is_external {
+        if sub.is_external || sub.hidden {
             continue;
         }
         let next = if prefix.is_empty() {
@@ -3692,20 +5124,22 @@ fn emit_bash_scope_cases(
         let mut combined = collect_scope_flags(spec, &sub_scope, false);
         combined.extend(inherited_flags.iter().cloned());
         let mut words = combined.clone();
+        let mut any_visible_child = false;
         for child in sub.subcommands {
-            if child.is_external {
+            if child.is_external || child.hidden {
                 continue;
             }
+            any_visible_child = true;
             words.push(child.name.to_owned());
             for &alias in child.aliases {
                 words.push(alias.to_owned());
             }
         }
-        let _ = writeln!(
-            out,
-            "        \"{next}\") COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ) ;;",
-            words.join(" ")
-        );
+        if any_visible_child && let Some(help_verb) = spec.meta.help_subcommand {
+            words.push(help_verb.to_owned());
+        }
+        let pos = collect_scope_positionals(sub.fields, sub_no_cli);
+        emit_bash_scope_reply(out, &format!("\"{next}\""), &words, &pos);
         emit_bash_scope_cases(
             out,
             spec,
@@ -3719,36 +5153,48 @@ fn emit_bash_scope_cases(
 }
 
 #[cfg(feature = "completions")]
-fn emit_bash_value_cases(out: &mut String, scope_pat: &str, opts: &[CompletionOpt]) {
+fn emit_bash_value_cases(
+    out: &mut String,
+    scope_pat: &str,
+    opts: &[CompletionOpt],
+    val_var: &str,
+    prefix_opt: Option<&str>,
+    include_short: bool,
+) {
+    let indent = if prefix_opt.is_some() {
+        "            "
+    } else {
+        "        "
+    };
     for opt in opts {
-        let Some(ty) = opt.type_spec else {
+        let action = resolve_completion_action(opt.value_hint, opt.type_spec);
+        let Some(expr) = bash_compgen_action(action, val_var, prefix_opt) else {
             continue;
         };
         let pats: Vec<String> = scope_pat
             .split('|')
-            .flat_map(|sp| match opt.short {
-                Some(ch) => vec![format!("{sp}:-{ch}"), format!("{sp}:--{}", opt.long)],
-                None => vec![format!("{sp}:--{}", opt.long)],
+            .flat_map(|sp| match (include_short, opt.short) {
+                (true, Some(ch)) => vec![format!("{sp}:-{ch}"), format!("{sp}:--{}", opt.long)],
+                _ => vec![format!("{sp}:--{}", opt.long)],
             })
             .collect();
         let pat = pats.join("|");
-        match ty.unwrap_wrappers() {
-            TypeSpec::Enum(variants) => {
-                let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
-                let _ = writeln!(
-                    out,
-                    "        {pat}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
-                    vals.join(" ")
-                );
-            }
-            TypeSpec::Path => {
-                let _ = writeln!(
-                    out,
-                    "        {pat}) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;"
-                );
-            }
-            _ => {}
+        let _ = writeln!(out, "{indent}{pat}) COMPREPLY=( {expr} ); return 0 ;;");
+    }
+}
+
+#[cfg(feature = "completions")]
+fn zsh_action_suffix(label: &str, action: CompletionAction) -> String {
+    match action {
+        CompletionAction::None => format!(":{label}: "),
+        CompletionAction::Enum(variants) => {
+            let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
+            format!(":{label}:({})", vals.join(" "))
         }
+        CompletionAction::Path => format!(":{label}:_files"),
+        CompletionAction::Dir => format!(":{label}:_files -/"),
+        CompletionAction::Command => format!(":{label}:_command_names -e"),
+        CompletionAction::Hostname => format!(":{label}:_hosts"),
     }
 }
 
@@ -3759,7 +5205,7 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "#compdef {name}\n");
     let _ = writeln!(out, "{fn_name}() {{");
-    out.push_str("    local -a opts commands\n");
+    out.push_str("    local -a opts commands bare_opts\n");
     out.push_str("    opts=(\n");
     if spec.meta.short_help {
         let _ = writeln!(
@@ -3808,6 +5254,13 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
             print_format_completion_words()
         );
     }
+    if let Some(pcd) = spec.meta.print_config_diff {
+        let _ = writeln!(
+            out,
+            "        '--{pcd}[Print non-default effective config]:format:({})'",
+            print_format_completion_words()
+        );
+    }
     if let Some(pdc) = spec.meta.print_default_config {
         let _ = writeln!(
             out,
@@ -3815,19 +5268,8 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
             print_format_completion_words()
         );
     }
-    if let Some(pc) = spec.meta.print_config {
-        let _ = writeln!(
-            out,
-            "        *:--{pc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
-            print_format_completion_words()
-        );
-    }
-    if let Some(pdc) = spec.meta.print_default_config {
-        let _ = writeln!(
-            out,
-            "        *:--{pdc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
-            print_format_completion_words()
-        );
+    if let Some(ps) = spec.meta.print_schema {
+        let _ = writeln!(out, "        '--{ps}[Print JSON Schema]'");
     }
     if let Some(comp) = spec.meta.completions {
         let _ = writeln!(
@@ -3849,7 +5291,31 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
     }
     out.push_str("    )\n");
 
-    emit_zsh_subcommand_dispatch(&mut out, &fn_name, spec.subcommands, "    ", "$opts");
+    let root_scope = CompletionScope {
+        name: spec.name,
+        fields: spec.fields,
+        subcommands: spec.subcommands,
+        remaps: spec.remaps,
+        canon_prefix: &[],
+        no_cli: spec.no_cli,
+    };
+    let root_bare = if !spec.overrides.accepts_flags() {
+        collect_scope_bare_entries(spec, &root_scope)
+    } else {
+        Vec::new()
+    };
+    let root_pos = collect_scope_positionals(spec.fields, spec.no_cli);
+
+    emit_zsh_scope_dispatch(
+        &mut out,
+        spec,
+        &fn_name,
+        spec.subcommands,
+        &root_pos,
+        &root_bare,
+        "    ",
+        "$opts",
+    );
     out.push_str("}\n");
 
     // Emit recursive helper functions for nested subcommands.
@@ -3868,41 +5334,96 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
 }
 
 #[cfg(feature = "completions")]
-fn emit_zsh_subcommand_dispatch(
+#[allow(clippy::too_many_arguments)]
+fn emit_zsh_scope_dispatch(
     out: &mut String,
+    spec: &CommandSpec,
     fn_prefix: &str,
     subcommands: &[SubcommandSpec],
+    positionals: &[CompletionPos],
+    bare_entries: &[(String, &'static str)],
     indent: &str,
     opts_expr: &str,
 ) {
-    if subcommands.iter().all(|s| s.is_external) {
-        let _ = writeln!(out, "{indent}_arguments -s {opts_expr}");
+    let visible_subs: Vec<&SubcommandSpec> = subcommands
+        .iter()
+        .filter(|s| !s.is_external && !s.hidden)
+        .collect();
+    if visible_subs.is_empty() {
+        let mut extra_specs = Vec::new();
+        for (idx, pos) in positionals.iter().enumerate() {
+            let label = sanitize_shell_desc(&pos.label);
+            let suffix = zsh_action_suffix(&label, pos.action);
+            if pos.variadic {
+                extra_specs.push(format!("'*{suffix}'"));
+            } else {
+                extra_specs.push(format!("'{}{suffix}'", idx + 1));
+            }
+        }
+        if !bare_entries.is_empty() {
+            let _ = writeln!(out, "{indent}bare_opts=(");
+            for (key_eq, doc) in bare_entries {
+                let desc = sanitize_shell_desc(doc);
+                let _ = writeln!(out, "{indent}    '{key_eq}:{desc}'");
+            }
+            let _ = writeln!(out, "{indent})");
+            extra_specs.push("'*::key=value:->bare'".to_owned());
+            let _ = writeln!(
+                out,
+                "{indent}_arguments -s {opts_expr} {}",
+                extra_specs.join(" ")
+            );
+            let _ = writeln!(
+                out,
+                "{indent}[[ \"$state\" == bare ]] && _describe -t options 'option' bare_opts -S ''"
+            );
+        } else if extra_specs.is_empty() {
+            let _ = writeln!(out, "{indent}_arguments -s {opts_expr}");
+        } else {
+            let _ = writeln!(
+                out,
+                "{indent}_arguments -s {opts_expr} {}",
+                extra_specs.join(" ")
+            );
+        }
         return;
     }
     let _ = writeln!(out, "{indent}commands=(");
-    for sub in subcommands {
-        if sub.is_external {
-            continue;
-        }
+    for sub in &visible_subs {
         let desc = sanitize_shell_desc(sub.about);
         let _ = writeln!(out, "{indent}    '{}:{desc}'", sub.name);
         for &alias in sub.aliases {
             let _ = writeln!(out, "{indent}    '{alias}:{desc}'");
         }
     }
+    if let Some(help_verb) = spec.meta.help_subcommand {
+        let _ = writeln!(out, "{indent}    '{help_verb}:Print help for a subcommand'");
+    }
     let _ = writeln!(out, "{indent})");
+    if !bare_entries.is_empty() {
+        let _ = writeln!(out, "{indent}bare_opts=(");
+        for (key_eq, doc) in bare_entries {
+            let desc = sanitize_shell_desc(doc);
+            let _ = writeln!(out, "{indent}    '{key_eq}:{desc}'");
+        }
+        let _ = writeln!(out, "{indent})");
+    }
     let _ = writeln!(
         out,
         "{indent}_arguments -s {opts_expr} '1:command:->cmd' '*::arg:->args'"
     );
     let _ = writeln!(out, "{indent}case \"$state\" in");
-    let _ = writeln!(out, "{indent}    cmd) _describe 'command' commands ;;");
+    if bare_entries.is_empty() {
+        let _ = writeln!(out, "{indent}    cmd) _describe 'command' commands ;;");
+    } else {
+        let _ = writeln!(
+            out,
+            "{indent}    cmd) _describe 'command' commands; _describe -t options 'option' bare_opts -S '' ;;"
+        );
+    }
     let _ = writeln!(out, "{indent}    args)");
     let _ = writeln!(out, "{indent}        case \"$words[1]\" in");
-    for sub in subcommands {
-        if sub.is_external {
-            continue;
-        }
+    for sub in visible_subs {
         let child_fn = format!("{fn_prefix}_{}", sanitize_shell_ident(sub.name));
         let mut names = vec![sub.name];
         names.extend_from_slice(sub.aliases);
@@ -3928,7 +5449,7 @@ fn emit_zsh_subcommand_helpers(
     subcommands: &'static [SubcommandSpec],
 ) {
     for sub in subcommands {
-        if sub.is_external {
+        if sub.is_external || sub.hidden {
             continue;
         }
         let child_fn = format!("{fn_prefix}_{}", sanitize_shell_ident(sub.name));
@@ -3936,8 +5457,16 @@ fn emit_zsh_subcommand_helpers(
         next_canon.push(sub.config_key.to_owned());
         let sub_no_cli = parent_no_cli || sub.no_cli;
         let _ = writeln!(out, "\n{child_fn}() {{");
-        out.push_str("    local -a sub_opts commands\n");
+        out.push_str("    local -a sub_opts commands bare_opts\n");
         out.push_str("    sub_opts=(\n");
+        let sub_scope = CompletionScope {
+            name: sub.name,
+            fields: sub.fields,
+            subcommands: sub.subcommands,
+            remaps: sub.remaps,
+            canon_prefix: &next_canon,
+            no_cli: sub_no_cli,
+        };
         if overrides.accepts_flags() {
             let sub_opts = collect_scope_completion_opts(
                 spec,
@@ -3951,7 +5480,22 @@ fn emit_zsh_subcommand_helpers(
             emit_zsh_opt_specs(out, &sub_opts);
         }
         out.push_str("    )\n");
-        emit_zsh_subcommand_dispatch(out, &child_fn, sub.subcommands, "    ", "$opts $sub_opts");
+        let sub_bare = if !overrides.accepts_flags() {
+            collect_scope_bare_entries(spec, &sub_scope)
+        } else {
+            Vec::new()
+        };
+        let sub_pos = collect_scope_positionals(sub.fields, sub_no_cli);
+        emit_zsh_scope_dispatch(
+            out,
+            spec,
+            &child_fn,
+            sub.subcommands,
+            &sub_pos,
+            &sub_bare,
+            "    ",
+            "$opts $sub_opts",
+        );
         out.push_str("}\n");
         emit_zsh_subcommand_helpers(
             out,
@@ -3970,23 +5514,77 @@ fn emit_zsh_opt_specs(out: &mut String, opts: &[CompletionOpt]) {
     for opt in opts {
         let desc = sanitize_shell_desc(opt.doc);
         let label_name = opt.long.rsplit('.').next().unwrap_or(&opt.long);
-        let suffix = match opt.type_spec.map(TypeSpec::unwrap_wrappers) {
-            Some(TypeSpec::Bool) => String::new(),
-            Some(TypeSpec::Enum(variants)) => {
-                let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
-                format!(":{label_name}:({})", vals.join(" "))
+        let is_flag_only = opt.countable
+            || opt
+                .type_spec
+                .is_some_and(|t| matches!(t.unwrap_wrappers(), TypeSpec::Bool));
+        let suffix = if is_flag_only {
+            String::new()
+        } else {
+            let action = resolve_completion_action(opt.value_hint, opt.type_spec);
+            match action {
+                CompletionAction::None => match opt.type_spec.map(TypeSpec::unwrap_wrappers) {
+                    Some(other) => format!(":{}: ", other.label()),
+                    None => ":value: ".to_owned(),
+                },
+                other => zsh_action_suffix(label_name, other),
             }
-            Some(TypeSpec::Path) => format!(":{label_name}:_files"),
-            _ if opt.countable => String::new(),
-            Some(other) => format!(":{}: ", other.label()),
-            None => ":value: ".to_owned(),
         };
         let _ = writeln!(out, "        '--{}[{desc}]{suffix}'", opt.long);
-        if opt.allows_negation && !opt.long.contains('.') {
+        if opt.allows_negation {
             let _ = writeln!(out, "        '--no-{}[Disable {}]'", opt.long, opt.long);
         }
         if let Some(ch) = opt.short {
             let _ = writeln!(out, "        '-{ch}[{desc}]{suffix}'");
+        }
+    }
+}
+
+#[cfg(feature = "completions")]
+fn fish_action_args(action: CompletionAction, is_flag: bool) -> String {
+    match action {
+        CompletionAction::None => {
+            if is_flag {
+                " -r".to_owned()
+            } else {
+                String::new()
+            }
+        }
+        CompletionAction::Enum(variants) => {
+            let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
+            if is_flag {
+                format!(" -x -a '{}'", vals.join(" "))
+            } else {
+                format!(" -f -a '{}'", vals.join(" "))
+            }
+        }
+        CompletionAction::Path => {
+            if is_flag {
+                " -r -F".to_owned()
+            } else {
+                " -F".to_owned()
+            }
+        }
+        CompletionAction::Dir => {
+            if is_flag {
+                " -r -f -a '(__fish_complete_directories)'".to_owned()
+            } else {
+                " -f -a '(__fish_complete_directories)'".to_owned()
+            }
+        }
+        CompletionAction::Command => {
+            if is_flag {
+                " -x -a '(__fish_complete_command)'".to_owned()
+            } else {
+                " -f -a '(__fish_complete_command)'".to_owned()
+            }
+        }
+        CompletionAction::Hostname => {
+            if is_flag {
+                " -x -a '(__fish_print_hostnames)'".to_owned()
+            } else {
+                " -f -a '(__fish_print_hostnames)'".to_owned()
+            }
         }
     }
 }
@@ -4054,6 +5652,13 @@ fn render_fish_completions(spec: &CommandSpec) -> String {
             print_format_completion_words()
         );
     }
+    if let Some(pcd) = spec.meta.print_config_diff {
+        let _ = writeln!(
+            out,
+            "complete -c {name} -l {pcd} -a '{}' -d 'Print non-default effective config'",
+            print_format_completion_words()
+        );
+    }
     if let Some(pdc) = spec.meta.print_default_config {
         let _ = writeln!(
             out,
@@ -4061,18 +5666,10 @@ fn render_fish_completions(spec: &CommandSpec) -> String {
             print_format_completion_words()
         );
     }
-    if let Some(pc) = spec.meta.print_config {
+    if let Some(ps) = spec.meta.print_schema {
         let _ = writeln!(
             out,
-            "        *:--{pc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
-            print_format_completion_words()
-        );
-    }
-    if let Some(pdc) = spec.meta.print_default_config {
-        let _ = writeln!(
-            out,
-            "        *:--{pdc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
-            print_format_completion_words()
+            "complete -c {name} -l {ps} -d 'Print JSON Schema for configuration files'"
         );
     }
     if let Some(comp) = spec.meta.completions {
@@ -4104,17 +5701,21 @@ fn emit_fish_subcommands(
     parent_no_cli: bool,
     subcommands: &'static [SubcommandSpec],
 ) {
-    if subcommands.iter().all(|s| s.is_external) {
+    let visible_subs: Vec<&SubcommandSpec> = subcommands
+        .iter()
+        .filter(|s| !s.is_external && !s.hidden)
+        .collect();
+    if visible_subs.is_empty() {
         return;
     }
     let cmd = spec.name;
     let mut siblings: Vec<&str> = Vec::new();
-    for s in subcommands {
-        if s.is_external {
-            continue;
-        }
+    for s in &visible_subs {
         siblings.push(s.name);
         siblings.extend_from_slice(s.aliases);
+    }
+    if let Some(help_verb) = spec.meta.help_subcommand {
+        siblings.push(help_verb);
     }
     let mut parts: Vec<String> = ancestors
         .iter()
@@ -4126,10 +5727,7 @@ fn emit_fish_subcommands(
     ));
     let sub_cond = parts.join("; and ");
 
-    for sub in subcommands {
-        if sub.is_external {
-            continue;
-        }
+    for sub in &visible_subs {
         let desc = sanitize_fish_desc(sub.about);
         let _ = writeln!(
             out,
@@ -4142,6 +5740,15 @@ fn emit_fish_subcommands(
                 "complete -c {cmd} -n '{sub_cond}' -f -a '{alias}' -d '{desc}'"
             );
         }
+    }
+    if let Some(help_verb) = spec.meta.help_subcommand {
+        let _ = writeln!(
+            out,
+            "complete -c {cmd} -n '{sub_cond}' -f -a '{help_verb}' -d 'Print help for a subcommand'"
+        );
+    }
+
+    for sub in visible_subs {
         let mut names = vec![sub.name];
         names.extend_from_slice(sub.aliases);
         let sub_tokens = names.join(" ");
@@ -4188,42 +5795,20 @@ fn emit_fish_fields(
         Some(c) => format!(" -n '{c}'"),
         None => String::new(),
     };
+    for pos in collect_scope_positionals(scope.fields, scope.no_cli) {
+        let action_arg = fish_action_args(pos.action, false);
+        if !action_arg.is_empty() {
+            let desc = sanitize_fish_desc(pos.doc);
+            let _ = writeln!(out, "complete -c {cmd}{cond_arg}{action_arg} -d '{desc}'");
+        }
+    }
     if !spec.overrides.accepts_flags() {
-        let mut bare = Vec::new();
-        collect_bare_keys(
-            spec,
-            scope.fields,
-            scope.canon_prefix,
-            "",
-            scope.no_cli,
-            &mut bare,
-        );
-        for (key_eq, doc) in bare {
+        for (key_eq, doc) in collect_scope_bare_entries(spec, scope) {
             let desc = sanitize_fish_desc(doc);
             let _ = writeln!(
                 out,
                 "complete -c {cmd}{cond_arg} -f -a '{key_eq}' -d '{desc}'"
             );
-        }
-        if !scope.remaps.is_empty() {
-            let mut remap_opts = Vec::new();
-            for exp in expand_scope_remaps(
-                scope.name,
-                scope.fields,
-                scope.subcommands,
-                scope.remaps,
-                None,
-            ) {
-                collect_remap_completion_opts(&exp, &mut remap_opts);
-            }
-            for opt in remap_opts {
-                let desc = sanitize_fish_desc(opt.doc);
-                let _ = writeln!(
-                    out,
-                    "complete -c {cmd}{cond_arg} -f -a '{}=' -d '{desc}'",
-                    opt.long
-                );
-            }
         }
         return;
     }
@@ -4241,22 +5826,22 @@ fn emit_fish_fields(
             Some(ch) => format!(" -s {ch}"),
             None => String::new(),
         };
-        let extra = match opt.type_spec.map(TypeSpec::unwrap_wrappers) {
-            Some(TypeSpec::Bool) => String::new(),
-            Some(TypeSpec::Enum(variants)) => {
-                let vals: Vec<&str> = variants.iter().map(|v| v.name).collect();
-                format!(" -x -a '{}'", vals.join(" "))
-            }
-            Some(TypeSpec::Path) => " -r -F".to_owned(),
-            _ if opt.countable => String::new(),
-            _ => " -r".to_owned(),
+        let is_flag_only = opt.countable
+            || opt
+                .type_spec
+                .is_some_and(|t| matches!(t.unwrap_wrappers(), TypeSpec::Bool));
+        let extra = if is_flag_only {
+            String::new()
+        } else {
+            let action = resolve_completion_action(opt.value_hint, opt.type_spec);
+            fish_action_args(action, true)
         };
         let _ = writeln!(
             out,
             "complete -c {cmd}{cond_arg}{short} -l {}{extra} -d '{desc}'",
             opt.long
         );
-        if opt.allows_negation && !opt.long.contains('.') {
+        if opt.allows_negation {
             let _ = writeln!(
                 out,
                 "complete -c {cmd}{cond_arg} -l no-{} -d 'Disable {}'",
