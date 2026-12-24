@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 
-from setuptools import setup
+from setuptools import Distribution, setup
 from setuptools.command.build_py import build_py as _build_py
 from setuptools.command.sdist import sdist as _sdist
 
@@ -123,6 +123,13 @@ class _Sdist(_sdist):
                 )
 
 
+class _BinaryDistribution(Distribution):
+    """Force platlib wheel layout so `libclic_ffi` passes `auditwheel`."""
+
+    def has_ext_modules(self) -> bool:
+        return True
+
+
 class _BdistWheel(_bdist_wheel):
     def finalize_options(self) -> None:
         super().finalize_options()
@@ -133,4 +140,7 @@ class _BdistWheel(_bdist_wheel):
         return ("py3", "none", plat)
 
 
-setup(cmdclass={"build_py": _BuildPy, "bdist_wheel": _BdistWheel, "sdist": _Sdist})
+setup(
+    distclass=_BinaryDistribution,
+    cmdclass={"build_py": _BuildPy, "bdist_wheel": _BdistWheel, "sdist": _Sdist},
+)
