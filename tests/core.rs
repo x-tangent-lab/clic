@@ -331,6 +331,7 @@ fn schema_validation_catches_builtin_collisions_and_allows_meta_prefix_or_config
         name: "run",
         config_key: "run",
         about: "Run a task.",
+        deprecated: None,
         no_cli: false,
         no_config: false,
         no_env: false,
@@ -1182,12 +1183,14 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("to")],
                         short: Some('t'),
                         exclusive: true,
+                        ..RemapSpec::PLACEHOLDER
                     },
                     RemapSpec {
                         from: &[RemapSegment::Literal("forwards"), RemapSegment::Capture(1)],
                         to: &[RemapSegment::Literal("f"), RemapSegment::Capture(1)],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                     RemapSpec {
                         from: &[
@@ -1202,6 +1205,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         ],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                 ],
                 ..base
@@ -1217,6 +1221,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("tls")],
                         short: None,
                         exclusive: true,
+                        ..RemapSpec::PLACEHOLDER
                     },
                     RemapSpec {
                         from: &[
@@ -1227,6 +1232,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                 ],
                 ..base
@@ -1275,6 +1281,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Capture(1)],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1306,6 +1313,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Capture(2), RemapSegment::Capture(1)],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1341,6 +1349,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     ],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1354,6 +1363,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("other"), RemapSegment::Capture(1)],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1389,6 +1399,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     ],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1411,6 +1422,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("port")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1428,6 +1440,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("web")],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                     RemapSpec {
                         from: &[
@@ -1438,6 +1451,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("web"), RemapSegment::Literal("to")],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                 ],
                 ..base
@@ -1455,6 +1469,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("web")],
                     short: Some('w'),
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1476,6 +1491,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("tls")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1489,6 +1505,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1501,6 +1518,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     name: "serve",
                     config_key: "serve",
                     about: "",
+                    deprecated: None,
                     no_cli: false,
                     no_config: false,
                     no_env: false,
@@ -1518,6 +1536,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("port")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1530,6 +1549,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     name: "serve",
                     config_key: "serve",
                     about: "",
+                    deprecated: None,
                     no_cli: false,
                     no_config: false,
                     no_env: false,
@@ -1538,6 +1558,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("target")],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     }],
                     fields: SUB_FIELDS,
                     subcommands: &[],
@@ -1552,6 +1573,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("target")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1565,6 +1587,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     name: "serve",
                     config_key: "serve",
                     about: "",
+                    deprecated: None,
                     no_cli: false,
                     no_config: false,
                     no_env: false,
@@ -1573,6 +1596,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("listen-port")],
                         short: Some('p'),
                         exclusive: true,
+                        ..RemapSpec::PLACEHOLDER
                     }],
                     fields: SUB_FIELDS,
                     subcommands: &[],
@@ -1595,6 +1619,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("to")],
                         short: Some('t'),
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                     RemapSpec {
                         from: &[
@@ -1605,6 +1630,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("listen")],
                         short: Some('t'),
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                 ],
                 ..base
@@ -1623,6 +1649,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("f"), RemapSegment::Capture(1)],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -1929,6 +1956,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     name: "serve",
                     config_key: "serve",
                     about: "",
+                    deprecated: None,
                     no_cli: false,
                     no_config: false,
                     no_env: false,
@@ -2094,6 +2122,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     name: "serve",
                     config_key: "serve",
                     about: "",
+                    deprecated: None,
                     no_cli: false,
                     no_config: false,
                     no_env: false,
@@ -2176,6 +2205,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     name: "serve",
                     config_key: "serve",
                     about: "",
+                    deprecated: None,
                     no_cli: false,
                     no_config: false,
                     no_env: false,
@@ -2219,6 +2249,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         name: "run",
                         config_key: "run",
                         about: "",
+                        deprecated: None,
                         no_cli: false,
                         no_config: false,
                         no_env: false,
@@ -2231,6 +2262,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         name: "run",
                         config_key: "run",
                         about: "",
+                        deprecated: None,
                         no_cli: false,
                         no_config: false,
                         no_env: false,
@@ -2258,6 +2290,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     name: "serve",
                     config_key: "serve",
                     about: "",
+                    deprecated: None,
                     no_cli: false,
                     no_config: false,
                     no_env: false,
@@ -2284,6 +2317,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("x")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2297,6 +2331,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("x")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2314,6 +2349,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("deep")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2333,6 +2369,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("in")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2355,6 +2392,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("x"), RemapSegment::Capture(1)],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2371,6 +2409,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("config")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2387,6 +2426,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("host")],
                     short: Some('h'),
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2418,6 +2458,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("host")],
                     short: Some('p'),
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2445,6 +2486,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("tls")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2475,6 +2517,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("no-tls")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2491,6 +2534,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("inner")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2503,6 +2547,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     name: "serve",
                     config_key: "serve",
                     about: "",
+                    deprecated: None,
                     no_cli: false,
                     no_config: false,
                     no_env: false,
@@ -2519,6 +2564,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("serve")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2549,6 +2595,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("port"), RemapSegment::Literal("sub")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2568,6 +2615,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     ],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2580,6 +2628,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     name: "serve",
                     config_key: "serve",
                     about: "",
+                    deprecated: None,
                     no_cli: false,
                     no_config: false,
                     no_env: false,
@@ -2588,6 +2637,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("other")],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     }],
                     fields: SUB_FIELDS,
                     subcommands: &[],
@@ -2606,6 +2656,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("tls")],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                     RemapSpec {
                         from: &[
@@ -2615,6 +2666,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("no-tls")],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                 ],
                 ..base
@@ -2630,6 +2682,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("f"), RemapSegment::Capture(1)],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                     RemapSpec {
                         from: &[
@@ -2639,6 +2692,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("f"), RemapSegment::Literal("host")],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                 ],
                 ..base
@@ -2657,12 +2711,14 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                         to: &[RemapSegment::Literal("dup")],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                     RemapSpec {
                         from: &[RemapSegment::Literal("inner"), RemapSegment::Literal("tls")],
                         to: &[RemapSegment::Literal("dup")],
                         short: None,
                         exclusive: false,
+                        ..RemapSpec::PLACEHOLDER
                     },
                 ],
                 ..base
@@ -2686,6 +2742,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                             name: "fast",
                             doc: "",
                             payload: None,
+                            deprecated: None,
                         }]),
                         ..FieldSpec::PLACEHOLDER
                     },
@@ -2698,6 +2755,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     to: &[RemapSegment::Literal("mode"), RemapSegment::Literal("sub")],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },
@@ -2720,6 +2778,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                             name: "ssh",
                             doc: "",
                             payload: Some(&OTHER_OK_STRUCT),
+                            deprecated: None,
                         }]),
                         ..FieldSpec::PLACEHOLDER
                     },
@@ -2735,6 +2794,7 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                     ],
                     short: None,
                     exclusive: false,
+                    ..RemapSpec::PLACEHOLDER
                 }],
                 ..base
             },

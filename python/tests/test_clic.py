@@ -1489,3 +1489,142 @@ def test_custom_leaf_parser_hook() -> None:
         @dataclass
         class BadParseCount:
             n: Annotated[int, clic.opt(count=True, parse=int)] = 0
+
+
+def test_container_validators_deprecations_and_hidden_remaps(
+    tmp_path: pathlib.Path,
+) -> None:
+    def check_range(r: Any) -> str | None:
+        return "lo must be <= hi" if r.lo > r.hi else None
+
+    def check_flat(f: Any) -> str | None:
+        return "min_w must be <= max_w" if f.min_w > f.max_w else None
+
+    def check_sub(s: Any) -> str | None:
+        return "unlucky worker count" if s.workers == 13 else None
+
+    def check_variant(v: Any) -> str | None:
+        return "interval must be > 0" if v.value <= 0 else None
+
+    def check_root_sub(app: Any) -> str | None:
+        if app.port == 9999 and isinstance(app.cmd, OldServe):
+            return "port 9999 forbidden with old-serve"
+        return None
+
+    def check_root_port(app: Any) -> str | None:
+        if app.port == 6666:
+            return "port 6666 reserved"
+        return None
+
+    @clic.subcommand(validate=check_range)
+    @dataclass
+    class RangeCfg:
+        lo: int = 1
+        hi: int = 10
+
+    @clic.subcommand(validate=check_flat)
+    @dataclass
+    class FlatCfg:
+        min_w: int = 1
+        max_w: int = 4
+
+    @clic.subcommand(deprecated="use serve", validate=check_sub)
+    @dataclass
+    class OldServe:
+        workers: int = 2
+
+    @clic.variant(newtype=True, validate=check_variant)
+    @dataclass
+    class Every:
+        value: int
+
+    @clic.variant(deprecated="use every")
+    @dataclass
+    class LegacySched:
+        pass
+
+    @clic.command(
+        name="pypr22",
+        validate=[check_root_sub, check_root_port],
+        remaps=[
+            clic.Remap("port", "legacy-port", hidden=True, deprecated="use --port"),
+        ],
+    )
+    @dataclass
+    class PyPr22:
+        port: int = 8080
+        old_host: Annotated[str | None, clic.opt(deprecated="use --port")] = None
+        old_secret: Annotated[Secret[str] | None, clic.opt(deprecated=True)] = None
+        range: RangeCfg = field(default_factory=RangeCfg)
+        flat: Annotated[FlatCfg, clic.opt(flatten=True)] = field(
+            default_factory=FlatCfg
+        )
+        sched: Every | LegacySched = field(default_factory=lambda: Every(value=10))
+        cmd: Annotated[OldServe | None, clic.opt(subcommand=True)] = None
+
+    # 1. Clean baseline emits zero warnings.
+    base = PyPr22.parse_from([])
+    assert isinstance(base, Run)
+    assert base.warnings == ()
+
+    # 2. `--help` omits hidden remap and shows deprecation annotations.
+    help_out = PyPr22.parse_from(["--help"])
+    assert isinstance(help_out, Exit)
+    assert "legacy-port" not in help_out.stdout
+    assert "deprecated: use --port" in help_out.stdout
+    assert "deprecated: use serve" in help_out.stdout
+
+    # 3. Deprecations across config (including secret snippet redaction), hidden remap, variant, subcommand.
+    cfg = tmp_path / "app.toml"
+    cfg.write_text(
+        'old_host = "h"\nold_secret = "PY_DEP_SECRET_CANARY"\nsched = "legacy-sched"\n',
+        encoding="utf-8",
+    )
+    dep = PyPr22.parse_from(["-c", str(cfg), "--legacy-port=4040", "old-serve"])
+    assert isinstance(dep, Run)
+    assert dep.value.port == 4040
+    assert isinstance(dep.value.sched, LegacySched)
+    assert isinstance(dep.value.cmd, OldServe)
+    assert len(dep.warnings) == 5
+    assert all(w.kind == "deprecated" for w in dep.warnings)
+    for w in dep.warnings:
+        assert "PY_DEP_SECRET_CANARY" not in str(w)
+    secret_w = next(w for w in dep.warnings if w.path == ("old_secret",))
+    assert secret_w.line is None
+
+    # 4. Container validators run during parsing (root with active subcommand, nested, flat, subcommand, variant).
+    with pytest.raises(ClicError) as bad_parse:
+        PyPr22.parse_from(
+            ["--range.lo=20", "--range.hi=5", "--min-w=9", "--max-w=2", "--sched={ every = 0 }"]
+        )
+    assert bad_parse.value.kind == "validation"
+    assert "lo must be <= hi" in bad_parse.value.message
+    assert "min_w must be <= max_w" in bad_parse.value.message
+    assert "interval must be > 0" in bad_parse.value.message
+
+    with pytest.raises(ClicError) as bad_root_sub:
+        PyPr22.parse_from(["--port=9999", "old-serve"])
+    assert bad_root_sub.value.kind == "validation"
+    assert "port 9999 forbidden with old-serve" in bad_root_sub.value.message
+
+    with pytest.raises(ClicError) as bad_sub:
+        PyPr22.parse_from(["old-serve", "--workers=13"])
+    assert bad_sub.value.kind == "validation"
+    assert "unlucky worker count" in bad_sub.value.message
+
+    # 5. Direct `.validate()` invokes all container validators cleanly.
+    PyPr22(port=8080, cmd=OldServe(workers=2)).validate()
+    with pytest.raises(ClicError) as bad_direct:
+        PyPr22(
+            port=9999,
+            range=RangeCfg(lo=9, hi=1),
+            flat=FlatCfg(min_w=8, max_w=2),
+            sched=Every(value=0),
+            cmd=OldServe(workers=13),
+        ).validate()
+    assert bad_direct.value.kind == "validation"
+    assert "port 9999 forbidden with old-serve" in bad_direct.value.message
+    assert "lo must be <= hi" in bad_direct.value.message
+    assert "min_w must be <= max_w" in bad_direct.value.message
+    assert "interval must be > 0" in bad_direct.value.message
+    assert "unlucky worker count" in bad_direct.value.message

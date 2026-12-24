@@ -1483,3 +1483,225 @@ fn ffi_abi_v3_custom_leaf_parser_hook() {
 
     unsafe { clic_free_schema(handle) };
 }
+
+#[test]
+fn ffi_container_validators_deprecations_and_hidden_remaps() {
+    extern "C" fn container_validate_cb(
+        _user_data: *mut c_void,
+        req_json: *const c_char,
+        write_result: ClicWriteResult,
+        rust_ctx: *mut c_void,
+    ) {
+        let raw = unsafe { CStr::from_ptr(req_json) }.to_str().unwrap();
+        let doc = parse_json(raw);
+        let id = str_field(&doc, "id");
+        let resp = match id {
+            "v_root" => {
+                let Node::Table(obj) = &doc["value"].node else {
+                    panic!("expected root object: {raw}");
+                };
+                let port = match obj["port"].node {
+                    Node::Scalar(Scalar::Int(n)) => n,
+                    Node::Scalar(Scalar::Uint(n)) => n as i128,
+                    _ => 0,
+                };
+                if port == 9999 && obj.contains_key("old_serve") {
+                    r#"{"err":"port 9999 forbidden with old_serve"}"#
+                } else {
+                    r#"{"ok":true}"#
+                }
+            }
+            "v_range" => {
+                let Node::Table(obj) = &doc["value"].node else {
+                    panic!("expected range object: {raw}");
+                };
+                let lo = match obj["lo"].node {
+                    Node::Scalar(Scalar::Int(n)) => n,
+                    Node::Scalar(Scalar::Uint(n)) => n as i128,
+                    _ => 0,
+                };
+                let hi = match obj["hi"].node {
+                    Node::Scalar(Scalar::Int(n)) => n,
+                    Node::Scalar(Scalar::Uint(n)) => n as i128,
+                    _ => 0,
+                };
+                if lo > hi {
+                    r#"{"err":"lo must be <= hi"}"#
+                } else {
+                    r#"{"ok":true}"#
+                }
+            }
+            "v_sub" => {
+                let Node::Table(obj) = &doc["value"].node else {
+                    panic!("expected sub object: {raw}");
+                };
+                let workers = match obj["workers"].node {
+                    Node::Scalar(Scalar::Int(n)) => n,
+                    Node::Scalar(Scalar::Uint(n)) => n as i128,
+                    _ => 0,
+                };
+                if workers == 13 {
+                    r#"{"err":"unlucky worker count"}"#
+                } else {
+                    r#"{"ok":true}"#
+                }
+            }
+            _ => r#"{"ok":true}"#,
+        };
+        unsafe { write_result(rust_ctx, resp.as_ptr().cast(), resp.len()) };
+    }
+
+    let schema_json = CString::new(
+        r#"{
+            "name": "ffipr22",
+            "validators": ["v_root"],
+            "remaps": [
+                {"from": "port", "to": "legacy-port", "hidden": true, "deprecated": "use --port"}
+            ],
+            "fields": [
+                {"name": "port", "type": {"kind": "int", "bits": "u16"}, "has_default": true, "default_value": 8080},
+                {"name": "old_host", "type": {"kind": "optional", "inner": {"kind": "string"}}, "deprecated": "use port"},
+                {"name": "old_secret", "type": {"kind": "optional", "inner": {"kind": "secret", "inner": {"kind": "string"}}}, "deprecated": true},
+                {"name": "mode", "type": {"kind": "enum", "variants": [
+                    {"name": "fast", "payload": null},
+                    {"name": "legacy", "payload": null, "deprecated": "use fast"}
+                ]}, "has_default": true, "default_value": "fast"},
+                {"name": "range", "type": {"kind": "struct", "validators": ["v_range"], "fields": [
+                    {"name": "lo", "type": {"kind": "int", "bits": "u16"}, "has_default": true, "default_value": 1},
+                    {"name": "hi", "type": {"kind": "int", "bits": "u16"}, "has_default": true, "default_value": 10}
+                ]}}
+            ],
+            "subcommands": [
+                {
+                    "name": "old-serve",
+                    "config_key": "old_serve",
+                    "deprecated": "use serve",
+                    "validators": ["v_sub"],
+                    "fields": [
+                        {"name": "workers", "type": {"kind": "int", "bits": "u16"}, "has_default": true, "default_value": 2}
+                    ]
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let comp_p = unsafe { clic_compile_schema(schema_json.as_ptr(), &mut handle) };
+    let comp_s = unsafe { CStr::from_ptr(comp_p) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(comp_p) };
+    assert!(!handle.is_null(), "compile failed: {comp_s}");
+
+    let hooks = ClicHooks {
+        validate_cb: Some(container_validate_cb),
+        ..ClicHooks::new()
+    };
+
+    // 1. `--help` omits hidden remap and shows `[deprecated: ...]` on deprecated fields and subcommands.
+    let help_req = CString::new(r#"{"args":["--help"],"env":[]}"#).unwrap();
+    let help_p = unsafe { clic_run_compiled(handle, help_req.as_ptr(), &hooks) };
+    let help_s = unsafe { CStr::from_ptr(help_p) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(help_p) };
+    let help_doc = parse_json(&help_s);
+    let help_out = str_field(&help_doc, "stdout");
+    assert!(!help_out.contains("legacy-port"), "{help_out}");
+    assert!(help_out.contains("deprecated: use port"), "{help_out}");
+    assert!(help_out.contains("deprecated: use serve"), "{help_out}");
+
+    // 2. Hidden deprecated remap + deprecated field/secret/variant/subcommand emit structured warnings.
+    let dir = std::env::temp_dir().join(format!("clic_ffi_pr22_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("cfg.json");
+    std::fs::write(
+        &cfg,
+        "{\n  \"old_host\": \"h\",\n  \"old_secret\": \"FFI_DEP_SECRET_CANARY\",\n  \"mode\": \"legacy\"\n}\n",
+    )
+    .unwrap();
+    let req_ok = CString::new(format!(
+        r#"{{"args":["-c","{}","--legacy-port","9000","old-serve"],"env":[]}}"#,
+        cfg.display()
+    ))
+    .unwrap();
+    let p_ok = unsafe { clic_run_compiled(handle, req_ok.as_ptr(), &hooks) };
+    let s_ok = unsafe { CStr::from_ptr(p_ok) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p_ok) };
+    let r_ok = parse_json(&s_ok);
+    assert_eq!(str_field(&r_ok, "status"), "run", "{s_ok}");
+    let Node::List(warnings) = &r_ok["warnings"].node else {
+        panic!("expected warnings list: {s_ok}");
+    };
+    assert_eq!(warnings.len(), 5, "expected 5 deprecation warnings: {s_ok}");
+    let mut saw_secret_warning = false;
+    for w in warnings {
+        let Node::Table(wt) = &w.node else {
+            panic!("expected warning object");
+        };
+        assert_eq!(str_field(wt, "kind"), "deprecated");
+        assert!(
+            !str_field(wt, "formatted").contains("FFI_DEP_SECRET_CANARY"),
+            "secret leaked in warning: {s_ok}"
+        );
+        if str_field(wt, "message") == "field `old_secret` is deprecated" {
+            assert_eq!(wt["line"].node, Node::Scalar(Scalar::Null));
+            saw_secret_warning = true;
+        }
+    }
+    assert!(
+        saw_secret_warning,
+        "missing old_secret deprecation warning: {s_ok}"
+    );
+
+    // 3. Container validators run on root, nested struct, and subcommand in `clic_run_compiled`.
+    let req_bad = CString::new(
+        r#"{"args":["--port","9999","--range.lo","20","--range.hi","5","old-serve","--workers","13"],"env":[]}"#,
+    )
+    .unwrap();
+    let p_bad = unsafe { clic_run_compiled(handle, req_bad.as_ptr(), &hooks) };
+    let s_bad = unsafe { CStr::from_ptr(p_bad) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(p_bad) };
+    assert!(s_bad.contains("lo must be <= hi"), "{s_bad}");
+    assert!(s_bad.contains("unlucky worker count"), "{s_bad}");
+
+    let req_root_bad = CString::new(r#"{"args":["--port","9999","old-serve"],"env":[]}"#).unwrap();
+    let p_rbad = unsafe { clic_run_compiled(handle, req_root_bad.as_ptr(), &hooks) };
+    let s_rbad = unsafe { CStr::from_ptr(p_rbad) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(p_rbad) };
+    assert!(
+        s_rbad.contains("port 9999 forbidden with old_serve"),
+        "{s_rbad}"
+    );
+
+    // 4. Direct `clic_validate_compiled` also invokes root, nested struct, and subcommand validators.
+    let val_req = CString::new(
+        r#"{"values":{"port":9999,"range":{"lo":10,"hi":2},"old_serve":{"workers":13}},"subcommands":["old_serve"]}"#,
+    )
+    .unwrap();
+    let p_val = unsafe { clic_validate_compiled(handle, val_req.as_ptr(), &hooks) };
+    let s_val = unsafe { CStr::from_ptr(p_val) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(p_val) };
+    assert!(s_val.contains("lo must be <= hi"), "{s_val}");
+    assert!(s_val.contains("unlucky worker count"), "{s_val}");
+    assert!(
+        s_val.contains("port 9999 forbidden with old_serve"),
+        "{s_val}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    unsafe { clic_free_schema(handle) };
+}

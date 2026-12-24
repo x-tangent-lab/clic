@@ -2963,3 +2963,111 @@ fn compound_secret_defaults_redacted_and_prompt_secret_fails_closed() {
     };
     assert_eq!(ok.value.username, "plain-answer");
 }
+
+#[test]
+fn help_default_config_and_completions_annotate_deprecations_and_omit_hidden_remaps() {
+    #[derive(Debug, PartialEq, Clic)]
+    struct Port(u16);
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Schedule {
+        Every(u64, String),
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum Cmd {
+        /// Active server command
+        Serve,
+        /// Legacy alias command
+        #[clic(deprecated = "use `serve` instead")]
+        OldServe,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(
+        name = "deprender",
+        remap("port" => "hidden-port", hidden, deprecated = "use --port"),
+        remap("port" => "visible-old-port", deprecated = "use --port"),
+    )]
+    struct DepApp {
+        /// Listening port
+        #[clic(default = Port(8080))]
+        port: Port,
+        /// Legacy hostname
+        #[clic(deprecated = "use --port")]
+        old_host: Option<String>,
+        /// Bare deprecated flag
+        #[clic(deprecated)]
+        legacy_mode: bool,
+        /// Tuple-variant schedule
+        #[clic(default = Schedule::Every(15, "s".into()))]
+        schedule: Schedule,
+        #[clic(subcommand)]
+        cmd: Option<Cmd>,
+    }
+
+    let Outcome::Exit { stdout: help, .. } =
+        DepApp::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help Exit");
+    };
+    assert!(
+        !help.contains("hidden-port"),
+        "hidden remap appeared in --help:\n{help}"
+    );
+    assert!(
+        help.contains("--visible-old-port") && help.contains("deprecated: use --port"),
+        "expected visible deprecated remap in --help:\n{help}"
+    );
+    assert!(
+        help.contains("--old-host") && help.contains("[deprecated: use --port"),
+        "expected deprecated field annotation in --help:\n{help}"
+    );
+    assert!(
+        help.contains("--legacy-mode") && help.contains("[deprecated;"),
+        "expected bare deprecated field annotation in --help:\n{help}"
+    );
+    assert!(
+        help.contains("old-serve") && help.contains("[deprecated: use `serve` instead]"),
+        "expected deprecated subcommand annotation in --help:\n{help}"
+    );
+    assert!(
+        help.contains("default: 8080"),
+        "expected newtype default in --help:\n{help}"
+    );
+
+    let Outcome::Exit {
+        stdout: def_toml, ..
+    } = DepApp::parse_from(["--print-default-config"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected default config Exit");
+    };
+    assert!(def_toml.contains("port = 8080"), "{def_toml}");
+    assert!(
+        def_toml.contains("every = [15, \"s\"]"),
+        "expected tuple variant default in --print-default-config:\n{def_toml}"
+    );
+    assert!(def_toml.contains("# deprecated: use --port"), "{def_toml}");
+    assert!(def_toml.contains("# deprecated\n"), "{def_toml}");
+    assert!(
+        def_toml.contains("# deprecated: use `serve` instead"),
+        "{def_toml}"
+    );
+
+    #[cfg(feature = "completions")]
+    for shell in ["bash", "zsh", "fish"] {
+        let Outcome::Exit { stdout: comp, .. } =
+            DepApp::parse_from(["--completions", shell], Vec::<(&str, &str)>::new()).unwrap()
+        else {
+            panic!("expected completions Exit for {shell}");
+        };
+        assert!(
+            !comp.contains("hidden-port"),
+            "hidden remap leaked into {shell} completions:\n{comp}"
+        );
+        assert!(
+            comp.contains("visible-old-port"),
+            "visible remap missing from {shell} completions:\n{comp}"
+        );
+    }
+}
