@@ -717,7 +717,7 @@ pub use crate::format::{ConfigFormat, FormatRegistry};
 pub use crate::packs::{Color, Format, LogLevel, Verbosity};
 #[cfg(feature = "interactive")]
 pub use crate::prompt::TerminalPrompter;
-pub use crate::prompt::{NoPrompt, Prompter};
+pub use crate::prompt::{NoPrompt, PromptKind, PromptRequest, Prompter};
 pub use crate::run::{Clic, ParseOptions, write_outcome};
 #[cfg(feature = "serde")]
 pub use crate::serde_bridge::Serde;

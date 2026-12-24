@@ -75,15 +75,124 @@ use crate::schema::{
 };
 use crate::tree::{Entry, Node, Origin, Scalar, SourceKind, Table, set_at};
 
+/// Shape of the value requested by an interactive prompt.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    /// Plain text or scalar value (string, number, path, character).
+    Text,
+    /// Secret value that must not be echoed in plaintext.
+    Secret,
+    /// Boolean yes/no confirmation.
+    Bool,
+    /// Selection from a fixed list of choices (enum variant or subcommand).
+    Choice,
+    /// Comma-separated list of scalar or enum items.
+    List,
+}
+
+impl PromptKind {
+    /// Stable lowercase identifier used in FFI / binding payloads.
+    #[doc(hidden)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Secret => "secret",
+            Self::Bool => "bool",
+            Self::Choice => "choice",
+            Self::List => "list",
+        }
+    }
+}
+
+/// Structured context passed to [`Prompter::prompt`] describing a single
+/// interactive field or subcommand prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptRequest<'a> {
+    prompt: &'a str,
+    path: &'a [String],
+    label: &'a str,
+    kind: PromptKind,
+    choices: &'a [&'a str],
+    default: Option<&'a str>,
+    required: bool,
+    secret: bool,
+}
+
+impl<'a> PromptRequest<'a> {
+    /// Pre-formatted line prompt text (matching what [`Prompter::prompt_line`]
+    /// and [`Prompter::prompt_secret`] receive).
+    pub fn prompt(&self) -> &'a str {
+        self.prompt
+    }
+
+    /// Configuration key path segments for the prompted target (empty when
+    /// prompting for a root subcommand).
+    pub fn path(&self) -> &'a [String] {
+        self.path
+    }
+
+    /// Human-readable label for the prompted field or subcommand.
+    pub fn label(&self) -> &'a str {
+        self.label
+    }
+
+    /// Expected shape of the prompted value.
+    pub fn kind(&self) -> PromptKind {
+        self.kind
+    }
+
+    /// Valid choice labels for [`PromptKind::Choice`] (and element choices for
+    /// [`PromptKind::List`] of unit enums); empty otherwise.
+    pub fn choices(&self) -> &'a [&'a str] {
+        self.choices
+    }
+
+    /// Display text of the field's default value, if one exists and the field
+    /// is not secret.
+    pub fn default(&self) -> Option<&'a str> {
+        self.default
+    }
+
+    /// Whether an empty input is rejected.
+    pub fn is_required(&self) -> bool {
+        self.required
+    }
+
+    /// Whether input must be read without echoing characters.
+    pub fn is_secret(&self) -> bool {
+        self.secret
+    }
+}
+
 /// Abstraction for interactive line and secret prompting.
 ///
 /// `clic` provides [`NoPrompt`] (used by [`crate::Clic::parse_from`]) and,
 /// when the `interactive` feature is enabled, `TerminalPrompter` (used by
 /// [`crate::Clic::parse`]). Callers can inject a custom implementation via
 /// [`crate::ParseOptions::with_prompter`] for tests or third-party TUIs.
+///
+/// Simple prompters implement [`Prompter::prompt_line`] (and
+/// [`Prompter::prompt_secret`] for non-echoing secret entry). Rich TUIs can
+/// override [`Prompter::prompt`] to inspect the structured [`PromptRequest`]
+/// (key path, label, kind, choices, default, required, secret).
 pub trait Prompter {
     /// Whether this prompter is connected to an interactive session.
     fn is_interactive(&self) -> bool;
+
+    /// Displays a structured [`PromptRequest`] and reads the user's answer.
+    /// Returns `Ok(None)` on EOF / cancellation.
+    ///
+    /// Defaults to calling [`Prompter::prompt_secret`] when
+    /// `request.is_secret()` is `true`, and [`Prompter::prompt_line`]
+    /// otherwise.
+    fn prompt(&mut self, request: &PromptRequest<'_>) -> io::Result<Option<String>> {
+        if request.is_secret() {
+            self.prompt_secret(request.prompt())
+        } else {
+            self.prompt_line(request.prompt())
+        }
+    }
 
     /// Displays `prompt` (typically to `stderr`) and reads a single line of
     /// input. Returns `Ok(None)` on EOF / cancellation.
@@ -132,7 +241,17 @@ impl Prompter for NoPrompt {
 /// answers from `stdin`, gated strictly on `std::io::IsTerminal`.
 #[cfg(feature = "interactive")]
 #[derive(Debug, Default)]
-pub struct TerminalPrompter;
+pub struct TerminalPrompter {
+    _private: (),
+}
+
+#[cfg(feature = "interactive")]
+impl TerminalPrompter {
+    /// Creates a new line-oriented terminal prompter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 #[cfg(feature = "interactive")]
 impl Prompter for TerminalPrompter {
@@ -1389,12 +1508,16 @@ where
     let selected: Option<&SubcommandSpec> = if let Some(key) = active_subcommands.get(depth) {
         subcommands.iter().find(|s| s.config_key == key)
     } else if (subcommand_required && session.global_active) || session.forced {
-        prompt_subcommand_choice(subcommands, subcommand_required, session.prompter)?.inspect(
-            |sub| {
-                active_subcommands.push(sub.config_key.to_owned());
-                newly_selected = true;
-            },
-        )
+        prompt_subcommand_choice(
+            &session.path,
+            subcommands,
+            subcommand_required,
+            session.prompter,
+        )?
+        .inspect(|sub| {
+            active_subcommands.push(sub.config_key.to_owned());
+            newly_selected = true;
+        })
     } else {
         None
     };
@@ -1451,6 +1574,7 @@ where
 }
 
 fn prompt_subcommand_choice<'a>(
+    path: &[String],
     subcommands: &'a [SubcommandSpec],
     required: bool,
     prompter: &mut dyn Prompter,
@@ -1460,11 +1584,22 @@ fn prompt_subcommand_choice<'a>(
         .enumerate()
         .map(|(i, s)| format!("{}) {}", i + 1, s.name))
         .collect();
+    let choice_names: Vec<&str> = subcommands.iter().map(|s| s.name).collect();
     let suffix = if required { "" } else { " (blank for none)" };
-    let label = format!("Command [{}]{suffix}: ", choices.join(", "));
+    let prompt = format!("Command [{}]{suffix}: ", choices.join(", "));
+    let request = PromptRequest {
+        prompt: &prompt,
+        path,
+        label: "Command",
+        kind: PromptKind::Choice,
+        choices: &choice_names,
+        default: None,
+        required,
+        secret: false,
+    };
 
     loop {
-        let raw = read_line_or_cancel(prompter, &label, false)?;
+        let raw = read_prompt_or_cancel(prompter, &request)?;
         let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
             if !required {
@@ -1563,7 +1698,7 @@ fn prompt_single_field(
     let path = session.path.clone();
 
     match ty {
-        TypeSpec::Bool => prompt_bool(&path, &label, field, session),
+        TypeSpec::Bool => prompt_bool(&path, &label, field, secret, session),
         TypeSpec::Enum(variants) => prompt_enum(&path, &label, field, variants, secret, session),
         TypeSpec::List(elem) => prompt_list(&path, &label, field, elem, secret, session),
         TypeSpec::Tuple(_) | TypeSpec::Map(_) | TypeSpec::Struct(_) => Ok(None),
@@ -1575,6 +1710,7 @@ fn prompt_bool(
     path: &[String],
     label: &str,
     field: &FieldSpec,
+    secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
     let default_true = field
@@ -1583,10 +1719,33 @@ fn prompt_bool(
         .map_or(field.default_display == Some("true"), |node| {
             matches!(node, Node::Scalar(Scalar::Bool(true)))
         });
-    let hint = if default_true { "[Y/n]" } else { "[y/N]" };
+    let hint = if secret {
+        "[y/n]"
+    } else if default_true {
+        "[Y/n]"
+    } else {
+        "[y/N]"
+    };
     let prompt = format!("{label} {hint}: ");
+    let default_str = if secret {
+        None
+    } else if default_true {
+        Some("true")
+    } else {
+        Some("false")
+    };
+    let request = PromptRequest {
+        prompt: &prompt,
+        path,
+        label,
+        kind: PromptKind::Bool,
+        choices: &[],
+        default: default_str,
+        required: field.required,
+        secret,
+    };
     loop {
-        let raw = read_line_or_cancel(session.prompter, &prompt, false)?;
+        let raw = read_prompt_or_cancel(session.prompter, &request)?;
         let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -1622,7 +1781,10 @@ fn prompt_enum(
         .enumerate()
         .map(|(i, v)| format!("{}) {}", i + 1, v.name))
         .collect();
-    let def = crate::render::resolve_default_help_text(field, session.redacted)
+    let choice_names: Vec<&str> = variants.iter().map(|v| v.name).collect();
+    let default_shown = crate::render::resolve_default_help_text(field, session.redacted);
+    let def = default_shown
+        .as_deref()
         .map(|shown| {
             if secret {
                 " [default set]".to_owned()
@@ -1632,8 +1794,22 @@ fn prompt_enum(
         })
         .unwrap_or_default();
     let prompt = format!("{label} ({}){def}: ", choices.join(", "));
+    let request = PromptRequest {
+        prompt: &prompt,
+        path,
+        label,
+        kind: PromptKind::Choice,
+        choices: &choice_names,
+        default: if secret {
+            None
+        } else {
+            default_shown.as_deref()
+        },
+        required: field.required,
+        secret,
+    };
     loop {
-        let raw = read_line_or_cancel(session.prompter, &prompt, secret)?;
+        let raw = read_prompt_or_cancel(session.prompter, &request)?;
         let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
             if !field.required {
@@ -1713,15 +1889,34 @@ fn prompt_list(
     secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
-    let hint = match crate::render::resolve_default_help_text(field, session.redacted) {
+    let default_shown = crate::render::resolve_default_help_text(field, session.redacted);
+    let hint = match default_shown.as_deref() {
         Some(_) if secret => " (comma-separated) [default set]".to_owned(),
         Some(shown) => format!(" (comma-separated) [default: {shown}]"),
         None if !field.required => " (comma-separated, optional)".to_owned(),
         None => " (comma-separated)".to_owned(),
     };
+    let choice_names: Vec<&str> = match elem_ty.unwrap_wrappers() {
+        TypeSpec::Enum(variants) => variants.iter().map(|v| v.name).collect(),
+        _ => Vec::new(),
+    };
     let prompt = format!("{label}{hint}: ");
+    let request = PromptRequest {
+        prompt: &prompt,
+        path,
+        label,
+        kind: PromptKind::List,
+        choices: &choice_names,
+        default: if secret {
+            None
+        } else {
+            default_shown.as_deref()
+        },
+        required: field.required || field.constraints.contains(&Constraint::NonEmpty),
+        secret,
+    };
     loop {
-        let raw = read_line_or_cancel(session.prompter, &prompt, secret)?;
+        let raw = read_prompt_or_cancel(session.prompter, &request)?;
         let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
             if !field.required && !field.constraints.contains(&Constraint::NonEmpty) {
@@ -1805,15 +2000,34 @@ fn prompt_scalar(
     secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
-    let suffix = match crate::render::resolve_default_help_text(field, session.redacted) {
+    let default_shown = crate::render::resolve_default_help_text(field, session.redacted);
+    let suffix = match default_shown.as_deref() {
         Some(_) if secret => " [default set]".to_owned(),
         Some(shown) => format!(" [default: {shown}]"),
         None if !field.required => " (optional)".to_owned(),
         None => String::new(),
     };
     let prompt = format!("{label}{suffix}: ");
+    let request = PromptRequest {
+        prompt: &prompt,
+        path,
+        label,
+        kind: if secret {
+            PromptKind::Secret
+        } else {
+            PromptKind::Text
+        },
+        choices: &[],
+        default: if secret {
+            None
+        } else {
+            default_shown.as_deref()
+        },
+        required: field.required,
+        secret,
+    };
     loop {
-        let raw = read_line_or_cancel(session.prompter, &prompt, secret)?;
+        let raw = read_prompt_or_cancel(session.prompter, &request)?;
         let trimmed = if secret {
             raw.as_str()
         } else {
@@ -1985,18 +2199,15 @@ fn validate_scalar_text(
     }
 }
 
-fn read_line_or_cancel(
+fn read_prompt_or_cancel(
     prompter: &mut dyn Prompter,
-    prompt: &str,
-    secret: bool,
+    request: &PromptRequest<'_>,
 ) -> Result<PromptLine, Error> {
-    let result = if secret {
-        prompter.prompt_secret(prompt)
-    } else {
-        prompter.prompt_line(prompt)
-    };
-    match result {
-        Ok(Some(raw)) => Ok(PromptLine { raw, secret }),
+    match prompter.prompt(request) {
+        Ok(Some(raw)) => Ok(PromptLine {
+            raw,
+            secret: request.is_secret(),
+        }),
         Ok(None) => Err(Error::from_issue(Issue::new(
             ErrorKind::Cancelled,
             "interactive prompt cancelled",
