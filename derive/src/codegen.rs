@@ -8,9 +8,9 @@ use proc_macro::{Delimiter, Group, Span, TokenStream, TokenTree};
 
 use crate::kebab::to_kebab_case;
 use crate::parse::{
-    BoundNum, DefaultAttr, DeriveError, EnumItem, EnvPrefixAttr, FieldDef, FieldEnvAttr,
-    FieldPromptAttr, LeafParserAttr, MetaAttrs, MetaFlagAttr, OverrideSyntaxAttr, RemapAttr,
-    RemapSegAttr, StructBody, StructItem, VariantDef, VariantKind, strip_raw_ident,
+    BoundNum, DefaultAttr, DeriveError, EnumItem, EnvPrefixAttr, FieldAttrs, FieldDef,
+    FieldEnvAttr, FieldPromptAttr, LeafParserAttr, MetaAttrs, MetaFlagAttr, OverrideSyntaxAttr,
+    RemapAttr, RemapSegAttr, StructBody, StructItem, VariantDef, VariantKind, strip_raw_ident,
 };
 
 const SPLICE_PREFIX: &str = "__clic_derive_splice_";
@@ -362,12 +362,20 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
     emit_validate_fields_body(
         &mut out,
         "S",
+        "__FIELDS",
         fields,
         &item.attrs.validators,
         true,
         "            ",
     );
     writeln!(out, "        }}").unwrap();
+    if subcommand.is_none() {
+        writeln!(
+            out,
+            "        fn field_active(&self, __path: &str) -> bool {{\n            <Self as ::clic::Flatten>::flattened_field_active(self, __path).unwrap_or(false)\n        }}"
+        )
+        .unwrap();
+    }
     writeln!(
         out,
         "        fn to_node(&self) -> ::core::option::Option<::clic::tree::Node> {{"
@@ -533,15 +541,14 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
     {
         return Err(DeriveError::new(
             inner.span,
-            "newtype inner field only supports `min`, `max`, `non_empty`, `from_str`, `parse`, and `validate`",
+            "newtype inner field only supports `min`, `max`, `gt`, `lt`, `non_empty`, `min_len`, `max_len`, `unique`, `from_str`, `parse`, and `validate`",
         ));
     }
 
     let ident = &item.ident;
     let is_adapter = inner.attrs.leaf_parser.is_some();
     let unwrap = if is_adapter { ".map(|__w| __w.0)" } else { "" };
-    let has_constraints =
-        inner.attrs.min.is_some() || inner.attrs.max.is_some() || inner.attrs.non_empty;
+    let has_constraints = field_has_constraints(&inner.attrs);
     let constraints_expr = constraints_slice_expr(inner);
     let has_any_check =
         has_constraints || !inner.attrs.validate.is_empty() || !item.attrs.validators.is_empty();
@@ -650,6 +657,13 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
             )
             .unwrap();
         }
+        if inner.attrs.unique {
+            writeln!(
+                out,
+                "            let _ = __ctx.check_value_unique(&__self.0);"
+            )
+            .unwrap();
+        }
         for validate_path in &inner.attrs.validate {
             out.with_span(validate_path[0].span(), |out| {
                 let vpath = out.splice(validate_path);
@@ -694,6 +708,13 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
         writeln!(
             out,
             "            if !__ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| ::clic::CheckConstraints::check_constraints(&__inner, __entry, {constraints_expr}, __c)) {{ __ok = false; }}"
+        )
+        .unwrap();
+    }
+    if inner.attrs.unique {
+        writeln!(
+            out,
+            "            if !__ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| ::clic::CheckUnique::check_unique(&__inner, __entry, __c)) {{ __ok = false; }}"
         )
         .unwrap();
     }
@@ -745,6 +766,13 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
             )
             .unwrap();
         }
+        if inner.attrs.unique {
+            writeln!(
+                out,
+                "            if !__ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| __c.check_value_unique(&__inner)) {{ __ok = false; }}"
+            )
+            .unwrap();
+        }
         for validate_path in &inner.attrs.validate {
             emit_container_validator_check(
                 &mut out,
@@ -790,6 +818,13 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
         )
         .unwrap();
     }
+    if inner.attrs.unique {
+        writeln!(
+            out,
+            "                let _ = __c.check_value_unique(&self.0);"
+        )
+        .unwrap();
+    }
     for validate_path in &inner.attrs.validate {
         out.with_span(validate_path[0].span(), |out| {
             let vpath = out.splice(validate_path);
@@ -822,7 +857,7 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
     writeln!(out, "            }});").unwrap();
     writeln!(out, "        }}").unwrap();
 
-    // `is_active`
+    // `is_active` and `field_active`
     writeln!(out, "        fn is_active(&self) -> bool {{").unwrap();
     if is_adapter {
         let adapter = leaf_adapter_name("N", 0);
@@ -835,6 +870,13 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
         .unwrap();
     }
     writeln!(out, "        }}").unwrap();
+    if !is_adapter {
+        writeln!(
+            out,
+            "        fn field_active(&self, __path: &str) -> bool {{\n            <{val_ty} as ::clic::Value>::field_active(&self.0, __path)\n        }}"
+        )
+        .unwrap();
+    }
 
     // `to_node`
     writeln!(
@@ -1787,8 +1829,7 @@ fn emit_constraint_checks(out: &mut CodeBuf, scope_tag: &str, fields: &[FieldDef
                 .unwrap();
             });
         }
-        let has_constraints =
-            field.attrs.min.is_some() || field.attrs.max.is_some() || field.attrs.non_empty;
+        let has_constraints = field_has_constraints(&field.attrs);
         if !has_constraints {
             continue;
         }
@@ -2096,8 +2137,7 @@ fn emit_field_spec(
             ),
             FieldPromptAttr::Never => "::clic::__private::schema::PromptMode::Never".to_owned(),
         };
-        let has_constraints =
-            field.attrs.min.is_some() || field.attrs.max.is_some() || field.attrs.non_empty;
+        let has_constraints = field_has_constraints(&field.attrs);
         let constraints_expr = constraints_slice_expr(field);
         let conflicts_expr = str_slice_expr(&field.attrs.conflicts_with);
         let requires_expr = str_slice_expr(&field.attrs.requires);
@@ -2408,6 +2448,13 @@ fn emit_field_validator_expr(
             )
             .unwrap();
         }
+        if field.attrs.unique {
+            writeln!(
+                out,
+                "                        let _ = ::clic::CheckUnique::check_unique(__v, __entry, &mut __ctx);"
+            )
+            .unwrap();
+        }
         for validate_path in &field.attrs.validate {
             out.with_span(validate_path[0].span(), |out| {
                 let vpath = out.splice(validate_path);
@@ -2547,8 +2594,7 @@ fn emit_read_fields_body(
             let unwrap = if is_adapter { ".map(|__w| __w.0)" } else { "" };
             let key_lit = rust_str(&f.key);
             let source_expr = source_rule_expr(f.attrs.resolved_source_flags());
-            let has_constraints =
-                f.attrs.min.is_some() || f.attrs.max.is_some() || f.attrs.non_empty;
+            let has_constraints = field_has_constraints(&f.attrs);
             let constraints_expr = constraints_slice_expr(f);
 
             writeln!(out, "            __ctx.push({key_lit});").unwrap();
@@ -2609,6 +2655,13 @@ fn emit_read_fields_body(
                 writeln!(
                     out,
                     "                            if !__ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| ::clic::CheckConstraints::check_constraints(&__v, __entry, {constraints_expr}, __c)) {{ __field_ok = false; }}"
+                )
+                .unwrap();
+            }
+            if f.attrs.unique {
+                writeln!(
+                    out,
+                    "                            if !__ctx.with_secret(<{val_ty} as ::clic::Value>::IS_SECRET, |__c| ::clic::CheckUnique::check_unique(&__v, __entry, __c)) {{ __field_ok = false; }}"
                 )
                 .unwrap();
             }
@@ -2762,6 +2815,13 @@ fn emit_default_validate(
         )
         .unwrap();
     }
+    if f.attrs.unique {
+        writeln!(
+            out,
+            "                    if !__ctx.check_default_unique(&__v) {{ __def_ok = false; }}"
+        )
+        .unwrap();
+    }
     for validate_path in &f.attrs.validate {
         out.with_span(validate_path[0].span(), |out| {
             let vpath = out.splice(validate_path);
@@ -2799,14 +2859,34 @@ fn emit_flattened_field_active(out: &mut CodeBuf, scope_tag: &str, fields: &[Fie
         return;
     }
     if !regular.is_empty() {
-        writeln!(out, "            match __name {{").unwrap();
+        writeln!(out, "            if let ::core::option::Option::Some((__head, __tail)) = __name.split_once('.') {{").unwrap();
+        writeln!(out, "                match __head {{").unwrap();
+        for &(_idx, f) in &regular {
+            if f.attrs.leaf_parser.is_some() {
+                continue;
+            }
+            out.with_span(f.span, |out| {
+                let ty_s = out.splice(&f.ty);
+                writeln!(
+                    out,
+                    "                    {} => return ::core::option::Option::Some(<{ty_s} as ::clic::Value>::field_active(&self.{}, __tail)),",
+                    rust_str(&f.key),
+                    f.ident
+                )
+                .unwrap();
+            });
+        }
+        writeln!(out, "                    _ => {{}}").unwrap();
+        writeln!(out, "                }}").unwrap();
+        writeln!(out, "            }} else {{").unwrap();
+        writeln!(out, "                match __name {{").unwrap();
         for &(idx, f) in &regular {
             out.with_span(f.span, |out| {
                 let ty_s = out.splice(&f.ty);
                 if f.attrs.count {
                     writeln!(
                         out,
-                        "                {} => return ::core::option::Option::Some(self.{} != ::core::default::Default::default()),",
+                        "                    {} => return ::core::option::Option::Some(self.{} != ::core::default::Default::default()),",
                         rust_str(&f.key),
                         f.ident
                     )
@@ -2815,7 +2895,7 @@ fn emit_flattened_field_active(out: &mut CodeBuf, scope_tag: &str, fields: &[Fie
                     let adapter = leaf_adapter_name(scope_tag, idx);
                     writeln!(
                         out,
-                        "                {} => return ::core::option::Option::Some({adapter}::__is_active(&self.{})),",
+                        "                    {} => return ::core::option::Option::Some({adapter}::__is_active(&self.{})),",
                         rust_str(&f.key),
                         f.ident
                     )
@@ -2823,7 +2903,7 @@ fn emit_flattened_field_active(out: &mut CodeBuf, scope_tag: &str, fields: &[Fie
                 } else {
                     writeln!(
                         out,
-                        "                {} => return ::core::option::Option::Some(<{ty_s} as ::clic::Value>::is_active(&self.{})),",
+                        "                    {} => return ::core::option::Option::Some(<{ty_s} as ::clic::Value>::is_active(&self.{})),",
                         rust_str(&f.key),
                         f.ident
                     )
@@ -2831,7 +2911,8 @@ fn emit_flattened_field_active(out: &mut CodeBuf, scope_tag: &str, fields: &[Fie
                 }
             });
         }
-        writeln!(out, "                _ => {{}}").unwrap();
+        writeln!(out, "                    _ => {{}}").unwrap();
+        writeln!(out, "                }}").unwrap();
         writeln!(out, "            }}").unwrap();
     }
     for f in &flattened {
@@ -2852,6 +2933,7 @@ fn emit_flattened_field_active(out: &mut CodeBuf, scope_tag: &str, fields: &[Fie
 fn emit_validate_fields_body(
     out: &mut CodeBuf,
     scope_tag: &str,
+    fields_const: &str,
     fields: &[FieldDef],
     validators: &[Vec<TokenTree>],
     use_self: bool,
@@ -2887,7 +2969,31 @@ fn emit_validate_fields_body(
 
         writeln!(out, "{indent}let __is_active = |__name: &str| -> bool {{").unwrap();
         if !regular.is_empty() {
-            writeln!(out, "{indent}    match __name {{").unwrap();
+            writeln!(
+                out,
+                "{indent}    if let ::core::option::Option::Some((__head, __tail)) = __name.split_once('.') {{"
+            )
+            .unwrap();
+            writeln!(out, "{indent}        match __head {{").unwrap();
+            for &(i, f) in &regular {
+                if f.attrs.leaf_parser.is_some() {
+                    continue;
+                }
+                out.with_span(f.span, |out| {
+                    let ty_s = out.splice(&f.ty);
+                    let r = ref_expr(i, f);
+                    writeln!(
+                        out,
+                        "{indent}            {} => return <{ty_s} as ::clic::Value>::field_active({r}, __tail),",
+                        rust_str(&f.key)
+                    )
+                    .unwrap();
+                });
+            }
+            writeln!(out, "{indent}            _ => {{}}").unwrap();
+            writeln!(out, "{indent}        }}").unwrap();
+            writeln!(out, "{indent}    }} else {{").unwrap();
+            writeln!(out, "{indent}        match __name {{").unwrap();
             for &(i, f) in &regular {
                 out.with_span(f.span, |out| {
                     let ty_s = out.splice(&f.ty);
@@ -2895,7 +3001,7 @@ fn emit_validate_fields_body(
                     if f.attrs.count {
                         writeln!(
                             out,
-                            "{indent}        {} => return *{r} != ::core::default::Default::default(),",
+                            "{indent}            {} => return *{r} != ::core::default::Default::default(),",
                             rust_str(&f.key)
                         )
                         .unwrap();
@@ -2903,21 +3009,22 @@ fn emit_validate_fields_body(
                         let adapter = leaf_adapter_name(scope_tag, i);
                         writeln!(
                             out,
-                            "{indent}        {} => return {adapter}::__is_active({r}),",
+                            "{indent}            {} => return {adapter}::__is_active({r}),",
                             rust_str(&f.key)
                         )
                         .unwrap();
                     } else {
                         writeln!(
                             out,
-                            "{indent}        {} => return <{ty_s} as ::clic::Value>::is_active({r}),",
+                            "{indent}            {} => return <{ty_s} as ::clic::Value>::is_active({r}),",
                             rust_str(&f.key)
                         )
                         .unwrap();
                     }
                 });
             }
-            writeln!(out, "{indent}        _ => {{}}").unwrap();
+            writeln!(out, "{indent}            _ => {{}}").unwrap();
+            writeln!(out, "{indent}        }}").unwrap();
             writeln!(out, "{indent}    }}").unwrap();
         }
         for &(i, f) in &flattened {
@@ -2938,7 +3045,7 @@ fn emit_validate_fields_body(
             if !f.attrs.conflicts_with.is_empty() || !f.attrs.requires.is_empty() {
                 writeln!(
                     out,
-                    "{indent}__ctx.check_value_relations({}, {}, {}, __is_active);",
+                    "{indent}__ctx.check_value_relations_in_scope({fields_const}, {}, {}, {}, __is_active);",
                     rust_str(&f.key),
                     str_slice_expr(&f.attrs.conflicts_with),
                     str_slice_expr(&f.attrs.requires),
@@ -2977,8 +3084,7 @@ fn emit_validate_fields_body(
             let val_ty = field_value_ty(out, scope_tag, i, f);
             let is_adapter = f.attrs.leaf_parser.is_some();
             let key_lit = rust_str(&f.key);
-            let has_constraints =
-                f.attrs.min.is_some() || f.attrs.max.is_some() || f.attrs.non_empty;
+            let has_constraints = field_has_constraints(&f.attrs);
             let constraints_expr = constraints_slice_expr(f);
 
             writeln!(out, "{indent}__ctx.push({key_lit});").unwrap();
@@ -2991,6 +3097,13 @@ fn emit_validate_fields_body(
                 writeln!(
                     out,
                     "{indent}    let _ = __c.check_value_constraints({r}, {constraints_expr});"
+                )
+                .unwrap();
+            }
+            if f.attrs.unique {
+                writeln!(
+                    out,
+                    "{indent}    let _ = __c.check_value_unique({r});"
                 )
                 .unwrap();
             }
@@ -3156,6 +3269,7 @@ fn emit_enum_validate_body(
                         emit_validate_fields_body(
                             out,
                             &format!("V{vi}"),
+                            &format!("__V{vi}_FIELDS"),
                             fields,
                             &v.validators,
                             false,
@@ -3414,12 +3528,26 @@ fn source_rule_expr(flags: (bool, bool, bool, bool)) -> String {
     }
 }
 
+fn field_has_constraints(attrs: &FieldAttrs) -> bool {
+    attrs.min.is_some()
+        || attrs.max.is_some()
+        || attrs.gt.is_some()
+        || attrs.lt.is_some()
+        || attrs.non_empty
+        || attrs.min_len.is_some()
+        || attrs.max_len.is_some()
+        || attrs.unique
+}
+
 fn constraints_slice_expr(field: &FieldDef) -> String {
     let mut parts = Vec::new();
     if let Some(min) = &field.attrs.min {
         match min {
             BoundNum::Int(v) => parts.push(format!(
                 "::clic::__private::schema::Constraint::MinI128({v}i128)"
+            )),
+            BoundNum::Uint(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::MinU128({v}u128)"
             )),
             BoundNum::Float(v) => parts.push(format!(
                 "::clic::__private::schema::Constraint::MinF64({v:?}f64)"
@@ -3431,13 +3559,55 @@ fn constraints_slice_expr(field: &FieldDef) -> String {
             BoundNum::Int(v) => parts.push(format!(
                 "::clic::__private::schema::Constraint::MaxI128({v}i128)"
             )),
+            BoundNum::Uint(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::MaxU128({v}u128)"
+            )),
             BoundNum::Float(v) => parts.push(format!(
                 "::clic::__private::schema::Constraint::MaxF64({v:?}f64)"
             )),
         }
     }
+    if let Some(gt) = &field.attrs.gt {
+        match gt {
+            BoundNum::Int(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::GtI128({v}i128)"
+            )),
+            BoundNum::Uint(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::GtU128({v}u128)"
+            )),
+            BoundNum::Float(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::GtF64({v:?}f64)"
+            )),
+        }
+    }
+    if let Some(lt) = &field.attrs.lt {
+        match lt {
+            BoundNum::Int(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::LtI128({v}i128)"
+            )),
+            BoundNum::Uint(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::LtU128({v}u128)"
+            )),
+            BoundNum::Float(v) => parts.push(format!(
+                "::clic::__private::schema::Constraint::LtF64({v:?}f64)"
+            )),
+        }
+    }
     if field.attrs.non_empty {
         parts.push("::clic::__private::schema::Constraint::NonEmpty".to_owned());
+    }
+    if let Some(min_len) = field.attrs.min_len {
+        parts.push(format!(
+            "::clic::__private::schema::Constraint::MinLen({min_len}usize)"
+        ));
+    }
+    if let Some(max_len) = field.attrs.max_len {
+        parts.push(format!(
+            "::clic::__private::schema::Constraint::MaxLen({max_len}usize)"
+        ));
+    }
+    if field.attrs.unique {
+        parts.push("::clic::__private::schema::Constraint::Unique".to_owned());
     }
     format!("&[{}]", parts.join(", "))
 }

@@ -247,6 +247,7 @@ pub enum FieldPromptAttr {
 
 pub enum BoundNum {
     Int(i128),
+    Uint(u128),
     Float(f64),
 }
 
@@ -276,7 +277,12 @@ pub struct FieldAttrs {
     pub allow_cli: bool,
     pub min: Option<BoundNum>,
     pub max: Option<BoundNum>,
+    pub gt: Option<BoundNum>,
+    pub lt: Option<BoundNum>,
     pub non_empty: bool,
+    pub min_len: Option<usize>,
+    pub max_len: Option<usize>,
+    pub unique: bool,
     pub validate: Vec<Vec<TokenTree>>,
     pub leaf_parser: Option<LeafParserAttr>,
     pub conflicts_with: Vec<String>,
@@ -309,7 +315,12 @@ impl Default for FieldAttrs {
             allow_cli: false,
             min: None,
             max: None,
+            gt: None,
+            lt: None,
             non_empty: false,
+            min_len: None,
+            max_len: None,
+            unique: false,
             validate: Vec::new(),
             leaf_parser: None,
             conflicts_with: Vec::new(),
@@ -1398,7 +1409,12 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
             "allow_cli" => attrs.allow_cli = true,
             "min" => attrs.min = Some(expect_eq_number(&mut cur, key.span(), "min")?),
             "max" => attrs.max = Some(expect_eq_number(&mut cur, key.span(), "max")?),
+            "gt" => attrs.gt = Some(expect_eq_number(&mut cur, key.span(), "gt")?),
+            "lt" => attrs.lt = Some(expect_eq_number(&mut cur, key.span(), "lt")?),
             "non_empty" => attrs.non_empty = true,
+            "min_len" => attrs.min_len = Some(expect_eq_usize(&mut cur, key.span(), "min_len")?),
+            "max_len" => attrs.max_len = Some(expect_eq_usize(&mut cur, key.span(), "max_len")?),
+            "unique" => attrs.unique = true,
             "validate" => {
                 if !cur.eat_punct('=') {
                     return Err(DeriveError::new(
@@ -2010,12 +2026,44 @@ fn expect_eq_number(cur: &mut Cursor, span: Span, name: &str) -> Result<BoundNum
             ));
         }
         Ok(BoundNum::Float(value))
+    } else if let Ok(v) = signed.parse::<i128>() {
+        Ok(BoundNum::Int(v))
+    } else if !negative && let Ok(v) = signed.parse::<u128>() {
+        Ok(BoundNum::Uint(v))
     } else {
-        signed
-            .parse::<i128>()
-            .map(BoundNum::Int)
-            .map_err(|_| DeriveError::new(lit.span(), format!("invalid integer bound `{signed}`")))
+        Err(DeriveError::new(
+            lit.span(),
+            format!("invalid integer bound `{signed}`"),
+        ))
     }
+}
+
+fn expect_eq_usize(cur: &mut Cursor, span: Span, name: &str) -> Result<usize, DeriveError> {
+    if !cur.eat_punct('=') {
+        return Err(DeriveError::new(
+            span,
+            format!("expected `{name} = <non-negative integer>`"),
+        ));
+    }
+    if cur.eat_punct('-') {
+        return Err(DeriveError::new(
+            span,
+            format!("`{name}` must be a non-negative integer"),
+        ));
+    }
+    let Some(TokenTree::Literal(lit)) = cur.next() else {
+        return Err(DeriveError::new(
+            span,
+            format!("expected non-negative integer literal for `{name}`"),
+        ));
+    };
+    let raw = lit.to_string().replace('_', "");
+    raw.parse::<usize>().map_err(|_| {
+        DeriveError::new(
+            lit.span(),
+            format!("invalid non-negative integer `{raw}` for `{name}`"),
+        )
+    })
 }
 
 pub fn parse_string_lit(lit: &Literal) -> Result<String, DeriveError> {
