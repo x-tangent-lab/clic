@@ -35,6 +35,7 @@ from .types import (
     ParseOptions,
     Parsed,
     Prompter,
+    PromptRequest,
     Remap,
     Run,
     Warning,
@@ -412,9 +413,27 @@ def _make_prompter_handler(
         op = req["op"]
         if op == "is_interactive":
             return {"ok": bool(prompter.is_interactive())}
-        if op == "prompt_line":
-            return {"ok": prompter.prompt_line(req["prompt"])}
-        if op == "prompt_secret":
+        if op in ("prompt_line", "prompt_secret"):
+            structured = getattr(prompter, "prompt", None)
+            raw_req = req.get("request")
+            if callable(structured) and isinstance(raw_req, dict):
+                prompt_req = PromptRequest(
+                    prompt=str(raw_req.get("prompt", req["prompt"])),
+                    path=tuple(str(seg) for seg in raw_req.get("path", ())),
+                    label=str(raw_req.get("label", "")),
+                    kind=str(raw_req.get("kind", "text")),
+                    choices=tuple(str(c) for c in raw_req.get("choices", ())),
+                    default=(
+                        None
+                        if raw_req.get("default") is None
+                        else str(raw_req["default"])
+                    ),
+                    required=bool(raw_req.get("required", False)),
+                    secret=bool(raw_req.get("secret", op == "prompt_secret")),
+                )
+                return {"ok": structured(prompt_req)}
+            if op == "prompt_line":
+                return {"ok": prompter.prompt_line(req["prompt"])}
             fn = getattr(prompter, "prompt_secret", None)
             if fn is None:
                 return {
@@ -445,10 +464,24 @@ def _make_format_handler(
     for i, fmt in enumerate(formats):
         fid = f"fmt{i}"
         by_id[fid] = fmt
-        descs.append({"id": fid, "extensions": [str(e) for e in fmt.extensions()]})
+        desc: dict[str, Any] = {
+            "id": fid,
+            "extensions": [str(e) for e in fmt.extensions()],
+        }
+        if callable(getattr(fmt, "serialize", None)):
+            desc["can_serialize"] = True
+        descs.append(desc)
 
     def _handle(req: dict[str, Any]) -> dict[str, Any]:
         fmt = by_id[req["id"]]
+        if req.get("op") == "serialize":
+            ser_fn = getattr(fmt, "serialize", None)
+            if not callable(ser_fn):
+                return {"err": "custom format does not support serialize()"}
+            rendered = ser_fn(req.get("table", {}))
+            if not isinstance(rendered, str):
+                return {"err": "custom format serialize() must return a str"}
+            return {"ok": rendered}
         parsed = fmt.parse(req["text"], name=req.get("name", ""))
         if not isinstance(parsed, dict):
             return {"err": "custom format parse() must return a dict"}

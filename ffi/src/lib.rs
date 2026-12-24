@@ -677,12 +677,14 @@ fn run_with_compiled(
                     "custom_format requires at least one extension",
                 ));
             }
+            let can_serialize = schema::opt_bool(obj, "can_serialize")?.unwrap_or(false);
             let mut ext_arena = schema::SchemaArena::new();
             let ext_refs: Vec<&'static str> = exts.iter().map(|s| ext_arena.alloc_str(s)).collect();
             let extensions = ext_arena.alloc_slice(ext_refs);
             options = options.with_format(FfiFormat {
                 id,
                 extensions,
+                can_serialize,
                 cb: format_cb,
                 user_data,
                 _arena: ext_arena,
@@ -721,7 +723,7 @@ fn run_with_compiled(
     } else if schema::opt_bool(req, "interactive_tty")?.unwrap_or(false) {
         #[cfg(feature = "interactive")]
         {
-            options = options.with_prompter(clic::TerminalPrompter);
+            options = options.with_prompter(clic::TerminalPrompter::new());
         }
     }
 
@@ -1055,11 +1057,60 @@ struct FfiPrompter {
 
 #[cfg(feature = "json")]
 impl FfiPrompter {
-    fn call_line(&mut self, op: &str, prompt: &str) -> io::Result<Option<String>> {
-        let req = JsonVal::Object(vec![
+    fn call_line(
+        &mut self,
+        op: &str,
+        prompt: &str,
+        request: Option<&clic::PromptRequest<'_>>,
+    ) -> io::Result<Option<String>> {
+        let mut fields = vec![
             ("op".to_owned(), JsonVal::String(op.to_owned())),
             ("prompt".to_owned(), JsonVal::String(prompt.to_owned())),
-        ]);
+        ];
+        if let Some(req) = request {
+            fields.push((
+                "request".to_owned(),
+                JsonVal::Object(vec![
+                    (
+                        "prompt".to_owned(),
+                        JsonVal::String(req.prompt().to_owned()),
+                    ),
+                    (
+                        "path".to_owned(),
+                        JsonVal::Array(
+                            req.path()
+                                .iter()
+                                .map(|s| JsonVal::String(s.clone()))
+                                .collect(),
+                        ),
+                    ),
+                    ("label".to_owned(), JsonVal::String(req.label().to_owned())),
+                    (
+                        "kind".to_owned(),
+                        JsonVal::String(req.kind().as_str().to_owned()),
+                    ),
+                    (
+                        "choices".to_owned(),
+                        JsonVal::Array(
+                            req.choices()
+                                .iter()
+                                .map(|s| JsonVal::String((*s).to_owned()))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "default".to_owned(),
+                        match req.default() {
+                            Some(d) => JsonVal::String(d.to_owned()),
+                            None => JsonVal::Null,
+                        },
+                    ),
+                    ("required".to_owned(), JsonVal::Bool(req.is_required())),
+                    ("secret".to_owned(), JsonVal::Bool(req.is_secret())),
+                ]),
+            ));
+        }
+        let req = JsonVal::Object(fields);
         let raw = invoke_callback(self.cb, self.user_data, &req);
         if raw.is_empty() {
             return Ok(None);
@@ -1102,12 +1153,21 @@ impl Prompter for FfiPrompter {
             .unwrap_or(false)
     }
 
+    fn prompt(&mut self, request: &clic::PromptRequest<'_>) -> io::Result<Option<String>> {
+        let op = if request.is_secret() {
+            "prompt_secret"
+        } else {
+            "prompt_line"
+        };
+        self.call_line(op, request.prompt(), Some(request))
+    }
+
     fn prompt_line(&mut self, prompt: &str) -> io::Result<Option<String>> {
-        self.call_line("prompt_line", prompt)
+        self.call_line("prompt_line", prompt, None)
     }
 
     fn prompt_secret(&mut self, prompt: &str) -> io::Result<Option<String>> {
-        self.call_line("prompt_secret", prompt)
+        self.call_line("prompt_secret", prompt, None)
     }
 
     fn report_error(&mut self, message: &str) {
@@ -1123,6 +1183,7 @@ impl Prompter for FfiPrompter {
 struct FfiFormat {
     id: String,
     extensions: &'static [&'static str],
+    can_serialize: bool,
     cb: ClicCallback,
     user_data: *mut c_void,
     // Must stay last so `extensions` is never accessed after `_arena` drops.
@@ -1145,6 +1206,7 @@ impl ConfigFormat for FfiFormat {
     fn parse(&self, origin: &Rc<Origin>, text: &str) -> Result<Table, Error> {
         let req = JsonVal::Object(vec![
             ("id".to_owned(), JsonVal::String(self.id.clone())),
+            ("op".to_owned(), JsonVal::String("parse".to_owned())),
             ("name".to_owned(), JsonVal::String(origin.name().to_owned())),
             ("text".to_owned(), JsonVal::String(text.to_owned())),
         ]);
@@ -1187,6 +1249,57 @@ impl ConfigFormat for FfiFormat {
                 )
                 .with_origin(origin.name().to_owned()),
             )),
+        }
+    }
+
+    fn serialize(&self, table: &Table) -> Option<Result<String, Error>> {
+        if !self.can_serialize {
+            return None;
+        }
+        let req = JsonVal::Object(vec![
+            ("id".to_owned(), JsonVal::String(self.id.clone())),
+            ("op".to_owned(), JsonVal::String("serialize".to_owned())),
+            (
+                "table".to_owned(),
+                schema::node_to_json(&Node::Table(table.clone())),
+            ),
+        ]);
+        let raw = invoke_callback(self.cb, self.user_data, &req);
+        let origin = Origin::file("", PathBuf::new(), String::new());
+        let resp = match JsonFormat.parse(&origin, &raw) {
+            Ok(t) => t,
+            Err(e) => {
+                return Some(Err(Error::new(
+                    ErrorKind::Operation,
+                    format!(
+                        "custom format `{}` serialize returned invalid JSON: {e}",
+                        self.id
+                    ),
+                )));
+            }
+        };
+        match schema::opt_str(&resp, "err") {
+            Ok(Some(err)) => return Some(Err(Error::new(ErrorKind::Operation, err))),
+            Err(e) => return Some(Err(e)),
+            Ok(None) => {}
+        }
+        match resp.get("ok").map(|e| &e.node) {
+            Some(Node::Scalar(Scalar::String(s))) => Some(Ok(s.clone())),
+            Some(other) => Some(Err(Error::new(
+                ErrorKind::Operation,
+                format!(
+                    "custom format `{}` serialize must return a string, got {}",
+                    self.id,
+                    other.type_name()
+                ),
+            ))),
+            None => Some(Err(Error::new(
+                ErrorKind::Operation,
+                format!(
+                    "custom format `{}` serialize response missing `ok` or `err`",
+                    self.id
+                ),
+            ))),
         }
     }
 }

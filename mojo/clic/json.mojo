@@ -126,6 +126,36 @@ struct JsonDoc(Copyable, Defaultable, Deinitable):
                 return self.nodes[idx].children[i]
         raise Error("missing JSON key `" + key + "`")
 
+    def to_json(self, idx: Int) -> String:
+        ref node = self.nodes[idx]
+        if node.kind == 0:
+            return "null"
+        if node.kind == 1:
+            return "true" if node.bool_val else "false"
+        if node.kind == 2:
+            return String(node.int_val)
+        if node.kind == 7:
+            return String(node.uint_val)
+        if node.kind == 3:
+            return String(node.float_val)
+        if node.kind == 4:
+            return json_quote(node.str_val)
+        if node.kind == 5:
+            var out = String("[")
+            for i in range(len(node.children)):
+                if i > 0:
+                    out += ","
+                out += self.to_json(node.children[i])
+            return out + "]"
+        var out = String("{")
+        for i in range(len(node.obj_keys)):
+            if i > 0:
+                out += ","
+            out += json_quote(node.obj_keys[i]) + ":" + self.to_json(
+                node.children[i]
+            )
+        return out + "}"
+
 
 def json_quote(text: String) -> String:
     """Encodes `text` as a double-quoted RFC 8259 JSON string."""

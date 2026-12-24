@@ -34,6 +34,7 @@ from .types import (
     Flatten,
     Format,
     FormatParseFn,
+    FormatSerializeFn,
     FormatSpec,
     Issue,
     LogLevel,
@@ -50,6 +51,8 @@ from .types import (
     PromptIsInteractiveFn,
     PromptLineFn,
     PromptReportErrorFn,
+    PromptRequest,
+    PromptRequestFn,
     Remap,
     Secret,
     Seq,
@@ -161,13 +164,42 @@ def _format_trampoline(
         var r = doc.root
         var id_str = doc.as_string(doc.get(r, "id"))
         var idx = Int(atol(String(id_str[byte=3:])))
-        var text = doc.as_string(doc.get(r, "text"))
-        var name = doc.as_string(doc.get(r, "name"))
-        var parsed_json = fmts[][idx].invoke(text, name)
-        resp = '{"ok":' + parsed_json + "}"
+        var op = doc.as_string(doc.get(r, "op")) if doc.has_key(r, "op") else "parse"
+        if op == "serialize":
+            var table_json = doc.to_json(doc.get(r, "table"))
+            var rendered = fmts[][idx].invoke_serialize(table_json)
+            resp = '{"ok":' + json_quote(rendered) + "}"
+        else:
+            var text = doc.as_string(doc.get(r, "text"))
+            var name = doc.as_string(doc.get(r, "name"))
+            var parsed_json = fmts[][idx].invoke(text, name)
+            resp = '{"ok":' + parsed_json + "}"
     except e:
         resp = '{"err":' + json_quote(String(e)) + "}"
     write_callback_json(write_res, rust_ctx, resp)
+
+
+def _decode_prompt_request(doc: JsonDoc, req_idx: Int) raises -> PromptRequest:
+    var prompt = doc.as_string(doc.get(req_idx, "prompt"))
+    var label = doc.as_string(doc.get(req_idx, "label"))
+    var kind = doc.as_string(doc.get(req_idx, "kind"))
+    var path = List[String]()
+    var pidx = doc.get(req_idx, "path")
+    for i in range(doc.arr_len(pidx)):
+        path.append(doc.as_string(doc.arr_at(pidx, i)))
+    var choices = List[String]()
+    var cidx = doc.get(req_idx, "choices")
+    for i in range(doc.arr_len(cidx)):
+        choices.append(doc.as_string(doc.arr_at(cidx, i)))
+    var default_val: Optional[String] = None
+    var didx = doc.get(req_idx, "default")
+    if not doc.is_null(didx):
+        default_val = Optional[String](doc.as_string(didx))
+    var required = doc.as_bool(doc.get(req_idx, "required"))
+    var secret = doc.as_bool(doc.get(req_idx, "secret"))
+    return PromptRequest(
+        prompt^, path^, label^, kind^, choices^, default_val^, required, secret
+    )
 
 
 def _prompt_trampoline(
@@ -190,18 +222,19 @@ def _prompt_trampoline(
         if op == "is_interactive":
             var ok = pspec[].call_is_interactive()
             resp = '{"ok":' + ("true" if ok else "false") + "}"
-        elif op == "prompt_line":
-            var ans = pspec[].call_prompt_line(
-                doc.as_string(doc.get(r, "prompt"))
-            )
-            if ans:
-                resp = '{"ok":' + json_quote(ans.value()) + "}"
+        elif op == "prompt_line" or op == "prompt_secret":
+            var ans: Optional[String]
+            if pspec[].has_structured_prompt() and doc.has_key(r, "request"):
+                var preq = _decode_prompt_request(doc, doc.get(r, "request"))
+                ans = pspec[].call_prompt(preq)
+            elif op == "prompt_line":
+                ans = pspec[].call_prompt_line(
+                    doc.as_string(doc.get(r, "prompt"))
+                )
             else:
-                resp = '{"ok":null}'
-        elif op == "prompt_secret":
-            var ans = pspec[].call_prompt_secret(
-                doc.as_string(doc.get(r, "prompt"))
-            )
+                ans = pspec[].call_prompt_secret(
+                    doc.as_string(doc.get(r, "prompt"))
+                )
             if ans:
                 resp = '{"ok":' + json_quote(ans.value()) + "}"
             else:
@@ -434,13 +467,12 @@ def _run_internal[
             var exts = List[String]()
             for j in range(len(formats[i].extensions)):
                 exts.append(json_quote(formats[i].extensions[j]))
-            fmt_descs.append(
-                '{"id":"fmt'
-                + String(i)
-                + '","extensions":['
-                + _join(exts, ",")
-                + "]}"
-            )
+            var desc_parts = List[String]()
+            desc_parts.append('"id":"fmt' + String(i) + '"')
+            desc_parts.append('"extensions":[' + _join(exts, ",") + "]")
+            if formats[i].can_serialize():
+                desc_parts.append('"can_serialize":true')
+            fmt_descs.append("{" + _join(desc_parts, ",") + "}")
         req_parts.append('"custom_formats":[' + _join(fmt_descs, ",") + "]")
 
     var has_prompter = Bool(opts.prompter)

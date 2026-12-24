@@ -34,7 +34,7 @@ C-ABI bridge exposing `clic`'s unified CLI, environment variable, multi-format c
   "interactive_tty": false,
   "custom_prompter": false,
   "mock_prompts": ["answer1", null],
-  "custom_formats": [{ "id": "fmt0", "extensions": ["kv"] }]
+  "custom_formats": [{ "id": "fmt0", "extensions": ["kv"], "can_serialize": true }]
 }
 ```
 
@@ -94,11 +94,12 @@ Every callback receives NUL-terminated UTF-8 JSON and writes its UTF-8 JSON resp
 
 - **`prompt_cb`:**
   - `{ "op": "is_interactive" }` -> `{ "ok": true }`
-  - `{ "op": "prompt_line", "prompt": "..." }` -> `{ "ok": "answer" }` or `{ "ok": null }` (EOF) or `{ "err": "..." }`
-  - `{ "op": "prompt_secret", "prompt": "..." }` -> `{ "ok": "secret" }` or `{ "ok": null }` or `{ "err": "..." }` (must fail closed if echo cannot be disabled)
+  - `{ "op": "prompt_line", "prompt": "...", "request": { "prompt", "path", "label", "kind", "choices", "default", "required", "secret" } }` -> `{ "ok": "answer" }` or `{ "ok": null }` (EOF) or `{ "err": "..." }`
+  - `{ "op": "prompt_secret", "prompt": "...", "request": { ... } }` -> `{ "ok": "secret" }` or `{ "ok": null }` or `{ "err": "..." }` (must fail closed if echo cannot be disabled)
   - `{ "op": "report_error", "message": "..." }` -> `{}`
 - **`format_cb`:**
-  - `{ "id": "fmt0", "name": "app.kv", "text": "..." }` -> `{ "ok": { ... } }` or `{ "err": "..." }`
+  - Parse: `{ "id": "fmt0", "op": "parse", "name": "app.kv", "text": "..." }` -> `{ "ok": { ... } }` or `{ "err": "..." }`
+  - Serialize (only invoked when descriptor sets `"can_serialize": true`): `{ "id": "fmt0", "op": "serialize", "table": { ... } }` -> `{ "ok": "..." }` or `{ "err": "..." }`
 - **`validate_cb`:**
   - `{ "id": "v0", "value": ... }` -> `{ "ok": true }` or `{ "err": "..." }` (fails closed if a schema declares a `"validator"` / `"validators"` without `validate_cb`).
   - Supported on fields (`"validator"` or `"validators"`), root commands, nested structs, subcommands, value enums, and enum variants (`"validators": ["v0", ...]`; scope validators may also use `{ "id": "v0", "fields": ["a", "b"] }` for flattened sub-structs so they still run when unrelated sibling fields fail).
