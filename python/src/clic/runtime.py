@@ -7,7 +7,15 @@ import inspect
 import os
 import pathlib
 import sys
-from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
+from typing import (
+    Any,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+    TypeVar,
+    dataclass_transform,
+)
 
 from .ffi import (
     CompiledSchema,
@@ -42,6 +50,7 @@ from .types import (
 )
 
 C = TypeVar("C", bound=type[Any])
+T = TypeVar("T")
 
 
 def _normalize_validators(
@@ -54,6 +63,7 @@ def _normalize_validators(
     return tuple(validate)
 
 
+@dataclass_transform()
 def subcommand(
     *,
     name: str | None = None,
@@ -78,6 +88,9 @@ def subcommand(
     def decorator(cls: C) -> C:
         if not is_dataclass(cls):
             cls = dataclass(cls)
+        frame = inspect.currentframe()
+        if frame is not None and frame.f_back is not None:
+            setattr(cls, "__clic_localns__", dict(frame.f_back.f_locals))
         if name is not None:
             setattr(cls, "__clic_subcommand_name__", name)
         if aliases:
@@ -113,6 +126,7 @@ def subcommand(
     return decorator
 
 
+@dataclass_transform()
 def variant(
     *,
     name: str | None = None,
@@ -126,6 +140,9 @@ def variant(
     def decorator(cls: C) -> C:
         if not is_dataclass(cls):
             cls = dataclass(cls)
+        frame = inspect.currentframe()
+        if frame is not None and frame.f_back is not None:
+            setattr(cls, "__clic_localns__", dict(frame.f_back.f_locals))
         if name is not None:
             setattr(cls, "__clic_variant_name__", name)
         if newtype:
@@ -141,6 +158,7 @@ def variant(
     return decorator
 
 
+@dataclass_transform(kw_only_default=True)
 def command(
     *,
     name: str | None = None,
@@ -279,20 +297,20 @@ def command(
     return decorator
 
 
-def parse(cls: type[Any], *, options: ParseOptions | None = None) -> Any:
+def parse(cls: type[T], *, options: ParseOptions | None = None) -> T:
     """Process entrypoint equivalent to `cls.parse(options=options)`."""
-    return cls.parse(options=options)
+    return cls.parse(options=options)  # type: ignore[attr-defined,no-any-return]
 
 
 def parse_details(
-    cls: type[Any], *, options: ParseOptions | None = None
-) -> Parsed[Any]:
+    cls: type[T], *, options: ParseOptions | None = None
+) -> Parsed[T]:
     """Process entrypoint equivalent to `cls.parse_details(options=options)`."""
-    return cls.parse_details(options=options)
+    return cls.parse_details(options=options)  # type: ignore[attr-defined,no-any-return]
 
 
 def parse_from(
-    cls: type[Any],
+    cls: type[T],
     args: Sequence[str],
     env: Mapping[str, str] | Iterable[tuple[str, str]] = (),
     *,
@@ -302,9 +320,9 @@ def parse_from(
     formats: Sequence[ConfigFormat] | None = None,
     prompter: Prompter | None = None,
     mock_prompts: Sequence[str | None] | None = None,
-) -> Outcome[Any]:
+) -> Outcome[T]:
     """Pure, non-exiting parse equivalent to `cls.parse_from(...)`."""
-    return cls.parse_from(
+    return cls.parse_from(  # type: ignore[attr-defined,no-any-return]
         args,
         env,
         options=options,
@@ -553,6 +571,8 @@ def _run_pure(
         req["default_format"] = options.default_format
     if options.stdin is not None:
         req["stdin"] = options.stdin
+    if options.help_width is not None:
+        req["help_width"] = options.help_width
     if options.config_layers:
         req["config_layers"] = [layer.to_request() for layer in options.config_layers]
     if fmt_descs:
