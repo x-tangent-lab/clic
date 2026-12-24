@@ -13,13 +13,12 @@ Define **one typed schema** and gather configuration from **config files** (TOML
 ## Install
 
 ```toml
-# Cargo.toml — aliased so `use clic::Clic;` stays clean
 [dependencies]
 clic = { package = "x-tangent-lab-clic", version = "0.1.0" }
 ```
 
 ```bash
-pip install x-tangent-lab-clic  # bundles libclic_ffi; imported as `import clic`
+pip install x-tangent-lab-clic
 ```
 
 ## Quick Start
@@ -67,7 +66,7 @@ struct Cli {
     #[clic(flatten)]
     verbosity: Verbosity, // built-in `-v`/`-q`/`--verbosity` option pack
     #[clic(env = "API_TOKEN")]
-    token: Secret<String>, // redacted in Debug/--print-config; no-echo TTY prompt
+    token: Secret<String>, // redacted secret; no-echo TTY prompt
     #[clic(no_cli, default = "prod")] // env/config-only field
     region: String,
     #[clic(subcommand)]
@@ -75,14 +74,12 @@ struct Cli {
 }
 
 fn main() {
-    // Merges config files, `SVC_*` env vars, CLI flags, and TTY prompts; handles
-    // `--help`, `--version`, `--clic-print-config`, `--clic-print-schema`, and completions.
     let cli = Cli::parse();
     println!("{cli:?}");
 }
 ```
 
-Given a `prod.toml` containing `region = "eu-west"` and `[serve] port = 7000`, running `svc` merges every layer and gives you provenance, redaction, typo hints, and multi-error collection out of the box:
+With `prod.toml` setting `region = "eu-west"` and `[serve] port = 7000`:
 
 ```text
 $ API_TOKEN=secret svc -c prod.toml -vv --clic-print-config serve \
