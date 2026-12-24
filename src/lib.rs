@@ -8,7 +8,7 @@
 )]
 #![cfg_attr(
     not(all(feature = "derive", feature = "toml", feature = "json")),
-    doc = "Unified CLI, environment variable, multi-format config file, and interactive prompt framework."
+    doc = "Unified CLI, environment variable, multi-format config file, and interactive prompt library."
 )]
 #![warn(missing_docs)]
 
