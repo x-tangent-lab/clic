@@ -147,8 +147,10 @@ For full runnable programs, see [`crates/clic/examples/demo.rs`](crates/clic/exa
 
 ## Documentation
 
-- **Specification & layer order:** [`SPEC.md`](SPEC.md), [`crates/clic/src/run.rs`](crates/clic/src/run.rs)
-- **Full Rust API & attribute reference:** `cargo doc --all-features --no-deps --open`
+- **Documentation index & guide:** [`docs/README.md`](docs/README.md), [`docs/guide.md`](docs/guide.md)
+- **Specification & architecture decisions:** [`docs/spec.md`](docs/spec.md), [`docs/adr/`](docs/adr/)
+- **Reference manuals:** [`docs/reference/attributes.md`](docs/reference/attributes.md), [`docs/reference/cli-and-env.md`](docs/reference/cli-and-env.md), [`docs/reference/introspection.md`](docs/reference/introspection.md)
+- **Rust API docs:** `cargo doc --all-features --no-deps --open`
 - **Agent-readable documentation:** [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt)
 - **Changelog & security:** [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md)
 

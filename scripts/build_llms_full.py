@@ -12,7 +12,27 @@ OUTPUT = ROOT / "llms-full.txt"
 
 SOURCES: tuple[tuple[str, str], ...] = (
     ("README.md", "Core Rust Library & Overview"),
-    ("SPEC.md", "Architectural Specification & Invariants"),
+    ("docs/spec.md", "Normative Specification & Invariants"),
+    ("docs/guide.md", "User Guide & Recipes"),
+    ("docs/reference/attributes.md", "Schema & Attribute Reference"),
+    ("docs/reference/cli-and-env.md", "CLI, Environment & Config Discovery Reference"),
+    ("docs/reference/introspection.md", "Introspection, Diagnostics & Exit Codes Reference"),
+    (
+        "docs/adr/0001-format-agnostic-tree-and-no-list-of-tables.md",
+        "ADR 0001: Format-Agnostic Tree & No Lists of Tables",
+    ),
+    (
+        "docs/adr/0002-zero-dependency-derive-and-syntax-crate.md",
+        "ADR 0002: Zero-Dependency Derive & Syntax Crate",
+    ),
+    (
+        "docs/adr/0003-json-c-abi-and-bounded-schema-arena.md",
+        "ADR 0003: JSON C ABI & Bounded Schema Arena",
+    ),
+    (
+        "docs/adr/0004-fail-closed-secrets-and-unix-tty-prompting.md",
+        "ADR 0004: Fail-Closed Secrets & Unix TTY Prompting",
+    ),
     ("bindings/python/README.md", "Python Bindings"),
     ("bindings/mojo/README.md", "Mojo Bindings"),
     ("crates/clic-ffi/README.md", "C-ABI Bridge (clic-ffi)"),

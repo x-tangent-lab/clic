@@ -4,9 +4,21 @@
 
 ## Core Documentation
 
-- [README.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/README.md): Scope, install snippets, architecture diagram, feature flags, and runnable Rust examples.
-- [SPEC.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/SPEC.md): Architectural invariants, tree/shape rules, compile-time and runtime schema validation contracts, secret redaction, and workspace layout.
+- [README.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/README.md): Scope, install snippets, architecture diagram, feature flags, and runnable Rust quick start.
+- [docs/README.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/README.md): Documentation index across specification, user guide, references, and ADRs.
+- [docs/spec.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/spec.md): Normative specification covering data model, layer precedence, schema validation contract, secrets and TTY safety, diagnostics, and C-ABI parity.
+- [docs/guide.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/guide.md): Task-oriented recipes for layered config, subcommands, named maps, secrets, collision avoidance, custom extensions, option packs, and deterministic testing.
+- [docs/reference/attributes.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/reference/attributes.md): Cross-language container, variant, and field attribute tables, supported types, and `ParseOptions` / `ConfigLayer` APIs.
+- [docs/reference/cli-and-env.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/reference/cli-and-env.md): CLI token grammar, `overrides`, `remap(...)`, `meta(...)`, environment variable mapping, config formats, and auto-discovery rules.
+- [docs/reference/introspection.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/reference/introspection.md): `--help`, `--version`, `--print-config*`, `--print-default-config`, `--print-schema`, `--completions`, offline renderers, JSON/ANSI diagnostics, and exit codes.
 - [llms-full.txt](https://raw.githubusercontent.com/x-tangent-lab/clic/main/llms-full.txt): Single-file concatenated documentation bundle.
+
+## Architecture Decision Records
+
+- [docs/adr/0001-format-agnostic-tree-and-no-list-of-tables.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/adr/0001-format-agnostic-tree-and-no-list-of-tables.md): Format-agnostic origin-tracked tree and prohibition of lists of tables.
+- [docs/adr/0002-zero-dependency-derive-and-syntax-crate.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/adr/0002-zero-dependency-derive-and-syntax-crate.md): Zero-dependency `clic-derive` proc-macro and shared `clic-syntax` crate.
+- [docs/adr/0003-json-c-abi-and-bounded-schema-arena.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/adr/0003-json-c-abi-and-bounded-schema-arena.md): Panic-safe JSON C ABI v3 and arena-owned bounded schema cache.
+- [docs/adr/0004-fail-closed-secrets-and-unix-tty-prompting.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/adr/0004-fail-closed-secrets-and-unix-tty-prompting.md): Fail-closed secret redaction and direct Unix `termios` / `sigaction` no-echo prompting.
 
 ## Language Bindings & C ABI
 

@@ -16,7 +16,7 @@ The package imports as `import clic` and bundles `libclic_ffi` inside platform w
 - **Typed & packaged:** ships PEP 561 `py.typed`, `@dataclass_transform` metadata, optional `ClicCommand` typed base mixin, `ErrorKind` / `WarningKind` `StrEnum`s, standalone `sdist` builds, and editable installs (`pip install -e`).
 - **Shared core engine:** uses `libclic_ffi` for layering, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), collision-checked CLI argument remapping (`Remap`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
 
-For the layer precedence order and discovered config file locations, see [`crates/clic/src/run.rs`](../../crates/clic/src/run.rs).
+For the full specification, layer precedence order, and config discovery rules, see [`docs/spec.md`](../../docs/spec.md) and [`docs/reference/cli-and-env.md`](../../docs/reference/cli-and-env.md).
 
 ## Examples
 
