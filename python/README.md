@@ -142,6 +142,6 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 ## Build & test
 
 ```bash
-cargo build -p clic-ffi --all-features
+cargo build -p x-tangent-lab-clic-ffi --all-features
 cd python && uv run --frozen pytest -v
 ```

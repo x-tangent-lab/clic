@@ -19,8 +19,8 @@ except ImportError:  # pragma: no cover - setuptools < 70.1 fallback
     from wheel.bdist_wheel import bdist_wheel as _bdist_wheel  # type: ignore[no-redef]
 
 
-_RUST_SDIST_FILES = ("Cargo.toml", "Cargo.lock", "README.md")
-_RUST_SDIST_DIRS = ("src", "derive", "ffi", "examples")
+_RUST_SDIST_FILES = ("Cargo.toml", "Cargo.lock", "README.md", "LICENSE-MIT", "LICENSE-APACHE")
+_RUST_SDIST_DIRS = ("src", "syntax", "derive", "ffi", "examples")
 _RUST_IGNORE = shutil.ignore_patterns(
     "target", ".git", "__pycache__", "*.pyc", "*.so", "*.dylib", "*.a"
 )
@@ -68,7 +68,7 @@ def _resolve_or_build_ffi() -> pathlib.Path:
             cargo,
             "build",
             "-p",
-            "clic-ffi",
+            "x-tangent-lab-clic-ffi",
             "--release",
             "--locked",
             "--all-features",

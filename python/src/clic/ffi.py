@@ -55,7 +55,7 @@ def _find_library() -> pathlib.Path:
 
     raise FileNotFoundError(
         "could not find `libclic_ffi` beside the `clic` package; install a built wheel "
-        "or build it with `cargo build -p clic-ffi` and set `CLIC_FFI_LIB`"
+        "or build it with `cargo build -p x-tangent-lab-clic-ffi` and set `CLIC_FFI_LIB`"
     )
 
 

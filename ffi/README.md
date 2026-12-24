@@ -127,6 +127,6 @@ Every callback receives NUL-terminated UTF-8 JSON and writes its UTF-8 JSON resp
 ## Build & Test
 
 ```bash
-cargo build -p clic-ffi --all-features
-cargo test -p clic-ffi --all-features
+cargo build -p x-tangent-lab-clic-ffi --all-features
+cargo test -p x-tangent-lab-clic-ffi --all-features
 ```
