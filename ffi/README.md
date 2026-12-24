@@ -91,7 +91,8 @@ C-ABI bridge exposing `clic`'s unified CLI, environment variable, multi-format c
 ### Special Value Encodings
 
 - **Non-finite floats:** RFC 8259 JSON has no `NaN`/`Infinity` literals; finite floats travel as JSON numbers while non-finite floats travel as `"NaN"`, `"Infinity"`, or `"-Infinity"` in both directions.
-- **Payload value enums:** Unit variants travel as `"variant-name"`; payload variants travel as `{ "variant": "name", "value": ... }`.
+- **Payload value enums:** Unit variants travel as `"variant-name"`; payload variants travel as `{ "variant": "name", "value": ... }`. Payload variants may also declare `"constraints": [...]` validated on both parse and `clic_validate*`.
+- **Literal vs resolved paths:** `{ "kind": "path" }` resolves relative to the config file or working directory (matching `clic::Path`); `{ "kind": "path", "resolve": false }` preserves the literal path string (matching `std::path::PathBuf`) while keeping `<path>` help placeholders and file completions.
 - **`Written` fields:** Travel as `{ "text": "...", "folder": "/dir" | null }` (and accept plain strings on input).
 
 ### Synchronous Host Callback Protocol (`ClicHooks`)

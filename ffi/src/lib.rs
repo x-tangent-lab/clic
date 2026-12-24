@@ -662,6 +662,9 @@ fn run_with_compiled(
     if let Some(stdin_text) = schema::opt_str(req, "stdin")? {
         options = options.with_stdin(stdin_text);
     }
+    if let Some(width) = schema::opt_usize(req, "help_width")? {
+        options = options.with_help_width(width);
+    }
     if let Some(layers_entry) = req.get("config_layers")
         && !matches!(layers_entry.node, Node::Scalar(Scalar::Null))
     {

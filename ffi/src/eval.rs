@@ -14,7 +14,9 @@ use clic::value::{
 };
 
 use crate::json_out::JsonVal;
-use crate::schema::{FloatKind, IntKind, PackKind, ScopeItem, ScopePlan, TypePlan, node_to_json};
+use crate::schema::{
+    FloatKind, IntKind, PackKind, ScopeItem, ScopePlan, TypePlan, int_fits_kind, node_to_json,
+};
 
 /// Callback invoked for custom host-language field validators (`"validator": "<id>"`).
 pub type ValidatorFn<'a> = dyn FnMut(&str, &JsonVal) -> Result<(), String> + 'a;
@@ -454,6 +456,9 @@ fn read_type(
         TypePlan::String => String::read(entry, ctx).map(JsonVal::String),
         TypePlan::Path => Path::read(entry, ctx)
             .map(|p| JsonVal::String(p.into_inner().to_string_lossy().into_owned())),
+        TypePlan::PathBuf => {
+            PathBuf::read(entry, ctx).map(|p| JsonVal::String(p.to_string_lossy().into_owned()))
+        }
         TypePlan::Written => Written::read(entry, ctx).map(|w| {
             JsonVal::Object(vec![
                 ("text".to_owned(), JsonVal::String(w.text)),
@@ -686,6 +691,12 @@ fn read_type(
                         None
                     };
                     let out = val.and_then(|v| {
+                        let mut v_ok = true;
+                        if !plan.constraints.is_empty()
+                            && !check_json_constraints(&v, payload_ty, p, plan.constraints, ctx)
+                        {
+                            v_ok = false;
+                        }
                         let wrapped = JsonVal::Object(vec![
                             (
                                 "variant".to_owned(),
@@ -693,7 +704,6 @@ fn read_type(
                             ),
                             ("value".to_owned(), v),
                         ]);
-                        let mut v_ok = true;
                         for &vid in &plan.validators {
                             if let Err(msg) = validator(vid, &wrapped) {
                                 ctx.error(p, ErrorKind::Validation, msg);
@@ -762,6 +772,12 @@ fn check_json_constraints(
     }
     match val {
         JsonVal::Null => true,
+        JsonVal::Int(v) if matches!(unwrap_type(ty), TypePlan::Float(_)) => {
+            ctx.check_float_constraints(entry, *v as f64, constraints)
+        }
+        JsonVal::Uint(v) if matches!(unwrap_type(ty), TypePlan::Float(_)) => {
+            ctx.check_float_constraints(entry, *v as f64, constraints)
+        }
         JsonVal::Int(v) => ctx.check_int_constraints(entry, *v, constraints),
         JsonVal::Uint(v) => v.check_constraints(entry, constraints, ctx),
         JsonVal::Float(v) => ctx.check_float_constraints(entry, *v, constraints),
@@ -773,7 +789,7 @@ fn check_json_constraints(
             }
         }
         JsonVal::String(s) => {
-            let len = if matches!(unwrap_type(ty), TypePlan::Path) {
+            let len = if matches!(unwrap_type(ty), TypePlan::Path | TypePlan::PathBuf) {
                 s.len()
             } else {
                 s.chars().count()
@@ -921,14 +937,34 @@ pub fn validate_scope(
         ctx.pop();
     }
 
-    if let Some((head, tail)) = active_subcommands.split_first()
-        && let Some(sub) = scope.subcommands.iter().find(|s| s.config_key == head)
-        && let Some(sub_entry) = values.get(sub.config_key)
-        && let Node::Table(sub_table) = &sub_entry.node
-    {
-        ctx.push(sub.config_key);
-        validate_scope(&sub.scope, sub_table, tail, ctx, validator);
-        ctx.pop();
+    if let Some((head, tail)) = active_subcommands.split_first() {
+        if let Some(sub) = scope.subcommands.iter().find(|s| s.config_key == head) {
+            if let Some(sub_entry) = values.get(sub.config_key)
+                && let Node::Table(sub_table) = &sub_entry.node
+            {
+                ctx.push(sub.config_key);
+                validate_scope(&sub.scope, sub_table, tail, ctx, validator);
+                ctx.pop();
+            } else {
+                ctx.error(
+                    &untracked,
+                    ErrorKind::Validation,
+                    format!("missing subcommand values for `{head}`"),
+                );
+            }
+        } else {
+            ctx.error(
+                &untracked,
+                ErrorKind::Validation,
+                format!("unknown subcommand `{head}`"),
+            );
+        }
+    } else if scope.subcommand_required {
+        ctx.error(
+            &untracked,
+            ErrorKind::Validation,
+            "missing required subcommand",
+        );
     }
 
     if !scope.validators.is_empty() {
@@ -948,6 +984,44 @@ pub fn validate_scope(
 
 fn validate_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx, validator: &mut ValidatorFn<'_>) {
     match ty {
+        TypePlan::Int(kind) => {
+            let jv = node_to_json(&entry.node);
+            if !int_fits_kind(*kind, &jv) {
+                let msg = if ctx.in_secret() {
+                    format!("integer is out of range for {}", kind.label())
+                } else {
+                    match jv {
+                        JsonVal::Int(v) => {
+                            format!("integer {v} is out of range for {}", kind.label())
+                        }
+                        JsonVal::Uint(v) => {
+                            format!("integer {v} is out of range for {}", kind.label())
+                        }
+                        _ => format!("expected {}", kind.label()),
+                    }
+                };
+                ctx.error(entry, ErrorKind::Validation, msg);
+            }
+        }
+        TypePlan::Float(FloatKind::F32) => {
+            let fval = match &entry.node {
+                Node::Scalar(Scalar::Float(v)) => Some(*v),
+                Node::Scalar(Scalar::Int(v)) => Some(*v as f64),
+                Node::Scalar(Scalar::Uint(v)) => Some(*v as f64),
+                _ => None,
+            };
+            if let Some(v) = fval
+                && v.is_finite()
+                && !(f64::from(f32::MIN)..=f64::from(f32::MAX)).contains(&v)
+            {
+                let msg = if ctx.in_secret() {
+                    "float is out of range for f32".to_owned()
+                } else {
+                    format!("float {v} is out of range for f32")
+                };
+                ctx.error(entry, ErrorKind::Validation, msg);
+            }
+        }
         TypePlan::Optional(inner) => {
             if !matches!(entry.node, Node::Scalar(Scalar::Null)) {
                 validate_type(inner, entry, ctx, validator);
@@ -1022,6 +1096,16 @@ fn validate_type(ty: &TypePlan, entry: &Entry, ctx: &mut ReadCtx, validator: &mu
                             if let Some(payload_ty) = &plan.payload
                                 && let Some(val_entry) = table.get("value")
                             {
+                                if !plan.constraints.is_empty() {
+                                    let pjv = node_to_json(&val_entry.node);
+                                    let _ = check_json_constraints(
+                                        &pjv,
+                                        payload_ty,
+                                        entry,
+                                        plan.constraints,
+                                        ctx,
+                                    );
+                                }
                                 validate_type(payload_ty, val_entry, ctx, validator);
                             }
                             for &vid in &plan.validators {
