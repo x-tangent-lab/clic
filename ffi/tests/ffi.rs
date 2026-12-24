@@ -2502,3 +2502,202 @@ fn ffi_secret_file_redacted_reprompt_payload_enum_tuple_and_prompt_confirm() {
     unsafe { clic_free_schema(handle) };
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ffi_literal_paths_variant_constraints_help_width_and_validate_completeness() {
+    let dir = temp_dir("pr43");
+    let nested = dir.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let cfg_path = nested.join("cfg.json");
+    fs::write(
+        &cfg_path,
+        r#"{"resolved":"data/in.txt","literal":"data/in.txt","target":{"port":8080},"ratio":1.5,"run":{"port":9000}}"#,
+    )
+    .unwrap();
+
+    // Unit variant with `constraints` must be rejected at schema compile time.
+    let bad_schema = CString::new(
+        r#"{
+            "name": "badunit",
+            "fields": [
+                {
+                    "name": "t",
+                    "type": {
+                        "kind": "enum",
+                        "variants": [{ "name": "off", "payload": null, "constraints": [{ "kind": "non_empty" }] }]
+                    }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let mut bad_handle: *mut ClicSchema = std::ptr::null_mut();
+    let bad_ptr = unsafe { clic_compile_schema(bad_schema.as_ptr(), &mut bad_handle) };
+    let bad_resp = unsafe { CStr::from_ptr(bad_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(bad_ptr) };
+    assert!(bad_handle.is_null(), "{bad_resp}");
+    assert!(bad_resp.contains("constraints"), "{bad_resp}");
+
+    let schema = CString::new(
+        r#"{
+            "name": "ffipr43",
+            "fields": [
+                {
+                    "name": "resolved",
+                    "type": { "kind": "path" },
+                    "doc": "Resolved config-relative path with a deliberately long description for help wrapping verification"
+                },
+                {
+                    "name": "literal",
+                    "type": { "kind": "path", "resolve": false },
+                    "constraints": [{ "kind": "non_empty" }],
+                    "doc": "Literal non-resolved path preserving the user input without joining the config directory"
+                },
+                {
+                    "name": "target",
+                    "type": {
+                        "kind": "enum",
+                        "variants": [
+                            { "name": "off", "payload": null },
+                            {
+                                "name": "port",
+                                "payload": { "kind": "int", "bits": "u16" },
+                                "constraints": [{ "kind": "min_int", "value": 1 }, { "kind": "max_int", "value": 65535 }]
+                            }
+                        ]
+                    }
+                },
+                {
+                    "name": "ratio",
+                    "type": { "kind": "float", "bits": "f32" },
+                    "constraints": [{ "kind": "min_float", "value": 0.0 }]
+                }
+            ],
+            "subcommands": [
+                {
+                    "name": "run",
+                    "fields": [
+                        { "name": "port", "type": { "kind": "int", "bits": "u16" } }
+                    ]
+                }
+            ],
+            "subcommand_required": true
+        }"#,
+    )
+    .unwrap();
+
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let cp = unsafe { clic_compile_schema(schema.as_ptr(), &mut handle) };
+    let cs = unsafe { CStr::from_ptr(cp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(cp) };
+    assert!(!handle.is_null(), "{cs}");
+
+    // 1. Config-relative `resolved` vs literal `path` (`resolve: false`).
+    let cfg_req = CString::new(format!(
+        r#"{{"args":["--config","{}","run"],"env":[]}}"#,
+        cfg_path.display()
+    ))
+    .unwrap();
+    let cfg_ptr = unsafe { clic_run_compiled(handle, cfg_req.as_ptr(), std::ptr::null()) };
+    let cfg_resp = unsafe { CStr::from_ptr(cfg_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(cfg_ptr) };
+    let cfg_doc = parse_json(&cfg_resp);
+    assert_eq!(str_field(&cfg_doc, "status"), "run", "{cfg_resp}");
+    let Node::Table(vals) = &cfg_doc["values"].node else {
+        panic!("expected values table: {cfg_resp}");
+    };
+    assert_eq!(
+        PathBuf::from(str_field(vals, "resolved")),
+        nested.join("data/in.txt")
+    );
+    assert_eq!(str_field(vals, "literal"), "data/in.txt");
+
+    // 2. Payload variant constraints reject out-of-range value during parse.
+    let bad_var_req = CString::new(
+        r#"{"args":["--resolved","a","--literal","b","--target.port","0","--ratio","1.0","run","--port","80"],"env":[]}"#,
+    )
+    .unwrap();
+    let bv_ptr = unsafe { clic_run_compiled(handle, bad_var_req.as_ptr(), std::ptr::null()) };
+    let bv_resp = unsafe { CStr::from_ptr(bv_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(bv_ptr) };
+    assert!(bv_resp.contains(r#""status":"error""#), "{bv_resp}");
+    assert!(bv_resp.contains("at least 1"), "{bv_resp}");
+
+    // 3. `help_width` wraps help output cleanly and preserves `<path>` placeholder.
+    let narrow_req = CString::new(r#"{"args":["--help"],"env":[],"help_width":45}"#).unwrap();
+    let wide_req = CString::new(r#"{"args":["--help"],"env":[],"help_width":140}"#).unwrap();
+    let np = unsafe { clic_run_compiled(handle, narrow_req.as_ptr(), std::ptr::null()) };
+    let wp = unsafe { clic_run_compiled(handle, wide_req.as_ptr(), std::ptr::null()) };
+    let narrow_doc = parse_json(unsafe { CStr::from_ptr(np) }.to_str().unwrap());
+    let wide_doc = parse_json(unsafe { CStr::from_ptr(wp) }.to_str().unwrap());
+    unsafe {
+        clic_free(np);
+        clic_free(wp);
+    }
+    let narrow_help = str_field(&narrow_doc, "stdout");
+    let wide_help = str_field(&wide_doc, "stdout");
+    assert!(narrow_help.contains("--literal <path>"), "{narrow_help}");
+    assert!(
+        narrow_help.lines().count() > wide_help.lines().count(),
+        "expected narrow help to wrap onto more lines:\n{narrow_help}\n---\n{wide_help}"
+    );
+
+    // 4. `clic_validate_compiled` checks variant constraints, int/f32 ranges, and subcommands.
+    let validate_cases = [
+        (
+            r#"{"values":{"resolved":"a","literal":"b","target":{"variant":"port","value":0},"ratio":1.0,"run":{"port":80}},"subcommands":["run"]}"#,
+            "at least 1",
+        ),
+        (
+            r#"{"values":{"resolved":"a","literal":"b","target":"off","ratio":1.0,"run":{"port":70000}},"subcommands":["run"]}"#,
+            "u16",
+        ),
+        (
+            r#"{"values":{"resolved":"a","literal":"b","target":"off","ratio":1e40,"run":{"port":80}},"subcommands":["run"]}"#,
+            "f32",
+        ),
+        (
+            r#"{"values":{"resolved":"a","literal":"b","target":"off","ratio":"NaN","run":{"port":80}},"subcommands":["run"]}"#,
+            "NaN",
+        ),
+        (
+            r#"{"values":{"resolved":"a","literal":"b","target":"off","ratio":1.0},"subcommands":[]}"#,
+            "missing required subcommand",
+        ),
+        (
+            r#"{"values":{"resolved":"a","literal":"b","target":"off","ratio":1.0},"subcommands":["bogus"]}"#,
+            "unknown subcommand",
+        ),
+    ];
+    for (req_str, needle) in validate_cases {
+        let req = CString::new(req_str).unwrap();
+        let vp = unsafe { clic_validate_compiled(handle, req.as_ptr(), std::ptr::null()) };
+        let vresp = unsafe { CStr::from_ptr(vp) }.to_str().unwrap().to_owned();
+        unsafe { clic_free(vp) };
+        assert!(
+            vresp.contains(r#""status":"error""#) && vresp.contains(needle),
+            "expected error containing `{needle}` for {req_str}, got {vresp}"
+        );
+    }
+
+    let ok_val = CString::new(
+        r#"{"values":{"resolved":"a","literal":"b","target":{"variant":"port","value":443},"ratio":1.5,"run":{"port":8080}},"subcommands":["run"]}"#,
+    )
+    .unwrap();
+    let ovp = unsafe { clic_validate_compiled(handle, ok_val.as_ptr(), std::ptr::null()) };
+    let oresp = unsafe { CStr::from_ptr(ovp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(ovp) };
+    assert!(oresp.contains(r#""status":"ok""#), "{oresp}");
+
+    unsafe { clic_free_schema(handle) };
+    let _ = fs::remove_dir_all(&dir);
+}
