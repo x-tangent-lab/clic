@@ -1746,8 +1746,8 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
             },
         ),
         (
-            "invalid conflicts_with targeting defaulted non-optional field",
-            false,
+            "valid conflicts_with targeting defaulted non-optional field",
+            true,
             CommandSpec {
                 fields: &[
                     FieldSpec {
@@ -1989,8 +1989,8 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
             },
         ),
         (
-            "invalid conflicts_with placed on defaulted field",
-            false,
+            "valid conflicts_with placed on defaulted field",
+            true,
             CommandSpec {
                 fields: &[
                     FieldSpec {
@@ -2042,8 +2042,8 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
             },
         ),
         (
-            "invalid requires targeting defaulted field",
-            false,
+            "valid requires targeting defaulted field",
+            true,
             CommandSpec {
                 fields: &[
                     FieldSpec {
@@ -3182,6 +3182,141 @@ fn const_and_runtime_schema_validators_agree_across_spec_matrix() {
                 ..base
             },
         ),
+        (
+            "valid gt/lt/u128/min_len/max_len/unique and dotted sibling relations",
+            true,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "big",
+                        long: "big",
+                        type_spec: TypeSpec::Integer("u128"),
+                        constraints: &[
+                            Constraint::GtU128(i128::MAX as u128 + 10),
+                            Constraint::LtU128(u128::MAX),
+                        ],
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "tags",
+                        long: "tags",
+                        type_spec: TypeSpec::List(&TypeSpec::String),
+                        constraints: &[
+                            Constraint::MinLen(1),
+                            Constraint::MaxLen(5),
+                            Constraint::Unique,
+                        ],
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: OTHER_OK_STRUCT,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "plain",
+                        long: "plain",
+                        type_spec: TypeSpec::Bool,
+                        conflicts_with: &["other.host"],
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
+        (
+            "invalid gt >= lt on integer",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "n",
+                    long: "n",
+                    type_spec: TypeSpec::Integer("u16"),
+                    constraints: &[Constraint::GtI128(5), Constraint::LtI128(5)],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid min_len > max_len",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "s",
+                    long: "s",
+                    type_spec: TypeSpec::String,
+                    constraints: &[Constraint::MinLen(4), Constraint::MaxLen(2)],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid unique on non-list String",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "s",
+                    long: "s",
+                    type_spec: TypeSpec::String,
+                    constraints: &[Constraint::Unique],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid u128 bound above i128::MAX on u64",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "n",
+                    long: "n",
+                    type_spec: TypeSpec::Integer("u64"),
+                    constraints: &[Constraint::MaxU128(i128::MAX as u128 + 1)],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid self-referencing conflicts_with",
+            false,
+            CommandSpec {
+                fields: &[FieldSpec {
+                    name: "a",
+                    long: "a",
+                    type_spec: TypeSpec::Bool,
+                    conflicts_with: &["a"],
+                    ..FieldSpec::PLACEHOLDER
+                }],
+                ..base
+            },
+        ),
+        (
+            "invalid dotted requires pointing to unknown nested field",
+            false,
+            CommandSpec {
+                fields: &[
+                    FieldSpec {
+                        name: "other",
+                        long: "other",
+                        type_spec: OTHER_OK_STRUCT,
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                    FieldSpec {
+                        name: "a",
+                        long: "a",
+                        type_spec: TypeSpec::Bool,
+                        requires: &["other.missing"],
+                        ..FieldSpec::PLACEHOLDER
+                    },
+                ],
+                ..base
+            },
+        ),
     ];
 
     for (label, expected_valid, spec) in cases {
@@ -3699,5 +3834,80 @@ fn std_collections_arc_cow_and_map_keys() {
     assert!(
         !sec_err.to_string().contains("SECRET_KEY_CANARY"),
         "{sec_err}"
+    );
+}
+
+#[test]
+fn error_issue_warning_json_and_ansi_diagnostics() {
+    use clic::{Error, ErrorKind, Issue, Warning, WarningKind};
+
+    assert_eq!(ErrorKind::Validation.as_str(), "validation");
+    assert_eq!(ErrorKind::Usage.as_str(), "usage");
+
+    let issue = Issue::new(ErrorKind::Validation, "bad \"quoted\"\nval\t\x01")
+        .with_origin("app.toml:4")
+        .with_path(vec!["server".into(), "port".into()])
+        .with_line("4 | port = 0");
+    let err = Error::from_issue(issue.clone());
+    let warn = Warning::typed(WarningKind::Deprecated, "use `listen`")
+        .with_origin("app.toml:2")
+        .with_path(vec!["bind".into()])
+        .with_line("2 | bind = \":80\"");
+
+    let err_json = err.to_json();
+    let issue_json = issue.to_json();
+    let warn_json = warn.to_json();
+
+    assert!(err_json.contains("\"kind\":\"validation\""), "{err_json}");
+    assert!(err_json.contains("\"exit_code\":1"), "{err_json}");
+    assert!(
+        err_json.contains("\\\"quoted\\\"\\nval\\t\\u0001"),
+        "{err_json}"
+    );
+    assert!(
+        issue_json.contains("\"origin\":\"app.toml:4\""),
+        "{issue_json}"
+    );
+    assert!(warn_json.contains("\"kind\":\"deprecated\""), "{warn_json}");
+    assert!(warn_json.contains("\"formatted\":"), "{warn_json}");
+
+    #[cfg(feature = "json")]
+    {
+        use clic::format::ConfigFormat;
+        use clic::format::json::JsonFormat;
+        use clic::tree::Origin;
+
+        for (label, raw) in [
+            ("err", &err_json),
+            ("issue", &issue_json),
+            ("warn", &warn_json),
+        ] {
+            let o = Origin::file(label, PathBuf::new(), raw.clone());
+            let parsed = JsonFormat
+                .parse(&o, raw)
+                .unwrap_or_else(|e| panic!("invalid JSON for {label}: {e}\n{raw}"));
+            assert!(parsed.contains_key("kind"), "{label}: {raw}");
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    {
+        fn assert_serialize<T: serde::Serialize>(_: &T) {}
+        assert_serialize(&err);
+        assert_serialize(&issue);
+        assert_serialize(&warn);
+        assert_serialize(&ErrorKind::Validation);
+        assert_serialize(&WarningKind::Deprecated);
+    }
+
+    // ANSI colored diagnostics contain escape sequences and preserve text.
+    let c_err = err.display_colored();
+    let c_warn = warn.display_colored();
+    assert!(c_err.contains("\x1b[1;31merror:\x1b[0m"), "{c_err}");
+    assert!(c_err.contains("\x1b[36mapp.toml:4\x1b[0m"), "{c_err}");
+    assert!(c_warn.contains("\x1b[1;33mwarning:\x1b[0m"), "{c_warn}");
+    assert!(
+        c_warn.contains("\x1b[2m2 | bind = \":80\"\x1b[0m"),
+        "{c_warn}"
     );
 }

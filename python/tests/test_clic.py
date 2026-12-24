@@ -1937,3 +1937,81 @@ def test_config_layers_stdin_discovery_and_env_fallbacks(
     )
     assert isinstance(res3, Run)
     assert res3.value.port == 9191
+
+
+def test_constraints_len_gt_lt_unique_and_dotted_defaulted_relations() -> None:
+    @dataclass
+    class Tls:
+        cert: str | None = None
+        key: str | None = None
+
+    @clic.command(name="pypr33")
+    @dataclass
+    class PyPr33:
+        workers: Annotated[int, clic.opt(gt=0, lt=64)] = 4
+        ratio: Annotated[float, clic.opt(gt=0.0, lt=1.0)] = 0.5
+        big: Annotated[
+            int,
+            clic.opt(
+                bits="u128",
+                min=200_000_000_000_000_000_000_000_000_000_000_000_000,
+                max=300_000_000_000_000_000_000_000_000_000_000_000_000,
+            ),
+        ] = 250_000_000_000_000_000_000_000_000_000_000_000_000
+        label: Annotated[str, clic.opt(min_len=2, max_len=4)] = "ok"
+        tags: Annotated[list[str], clic.opt(min_len=1, max_len=3, unique=True)] = field(
+            default_factory=lambda: ["a"]
+        )
+        port: Annotated[int, clic.opt(requires="tls.key")] = 8080
+        unix_socket: Annotated[
+            str | None, clic.opt(conflicts_with=("port", "tls.cert"))
+        ] = None
+        tls: Tls = field(default_factory=Tls)
+
+    r_ok = PyPr33.parse_from(["--unix-socket", "/tmp/s", "--label", "éé"])
+    assert isinstance(r_ok, Run)
+    assert r_ok.value.label == "éé"
+    r_ok.value.validate()
+
+    with pytest.raises(ClicError) as exc:
+        PyPr33.parse_from(
+            [
+                "--workers",
+                "0",
+                "--ratio",
+                "1.0",
+                "--label",
+                "é",
+                "--tags",
+                "x",
+                "--tags",
+                "x",
+                "--port",
+                "9090",
+                "--unix-socket",
+                "/tmp/s",
+                "--tls.cert",
+                "c.pem",
+            ]
+        )
+    msg = exc.value.message
+    assert "greater than 0" in msg
+    assert "less than 1" in msg
+    assert "length 1 must be at least 2" in msg
+    assert "duplicate item in list" in msg
+    assert "requires `tls.key`" in msg
+    assert "cannot be used together with `port`" in msg
+    assert "cannot be used together with `tls.cert`" in msg
+
+    # Direct `.validate()` checks dotted conflicts & unique, skipping defaulted `port`.
+    with pytest.raises(ClicError) as val_exc:
+        PyPr33(tags=["dup", "dup"], unix_socket="/tmp/s", tls=Tls(cert="c.pem")).validate()
+    assert "duplicate item in list" in val_exc.value.message
+    assert "cannot be used together with `tls.cert`" in val_exc.value.message
+    assert "cannot be used together with `port`" not in val_exc.value.message
+
+    h = PyPr33.parse_from(["--help"])
+    assert isinstance(h, Exit)
+    assert "requires: --tls.key" in h.stdout
+    assert "conflicts with: --port, --tls.cert" in h.stdout
+    assert "unique" in h.stdout

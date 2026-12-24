@@ -2310,21 +2310,19 @@ fn main() {}
             "`min` must not exceed `max`",
         ),
         (
-            "bad_conflicts_with_defaulted",
+            "bad_conflicts_with_self",
             r#"use clic::Clic;
 #[derive(Clic)]
 #[clic(name = "app")]
 struct App {
-    #[clic(conflicts_with = "b")]
+    #[clic(conflicts_with = "a")]
     a: Option<String>,
-    #[clic(default = "x")]
-    b: String,
 }
 fn main() {}
 "#,
             0,
             2,
-            "`conflicts_with` cannot target a field with an active default",
+            "`conflicts_with` cannot reference the declaring field itself",
         ),
         (
             "bad_duplicate_env",
@@ -2343,21 +2341,32 @@ fn main() {}
             "duplicate environment variable binding",
         ),
         (
-            "bad_requires_defaulted",
+            "bad_gt_ge_lt",
             r#"use clic::Clic;
 #[derive(Clic)]
-#[clic(name = "app")]
 struct App {
-    #[clic(requires = "b")]
-    a: Option<String>,
-    #[clic(default = "x")]
-    b: String,
+    #[clic(gt = 5, lt = 5)]
+    n: u16,
 }
 fn main() {}
 "#,
-            0,
             2,
-            "`requires` cannot target a field with an active default",
+            5,
+            "`gt` must be less than `lt`",
+        ),
+        (
+            "bad_unique_on_string",
+            r#"use clic::Clic;
+#[derive(Clic)]
+struct App {
+    #[clic(unique)]
+    s: String,
+}
+fn main() {}
+"#,
+            2,
+            5,
+            "`unique` is only valid on list, set, or array fields",
         ),
         (
             "bad_generic_struct",
@@ -4349,4 +4358,204 @@ fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn derive_constraints_relations_and_json_ansi_diagnostics() {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Tag(String);
+
+    impl std::str::FromStr for Tag {
+        type Err = &'static str;
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            Ok(Self(s.to_owned()))
+        }
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct Tls {
+        cert: Option<String>,
+        key: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "pr33")]
+    struct App {
+        #[clic(gt = 0, lt = 100, default = 10)]
+        workers: u16,
+        #[clic(gt = 0.0, lt = 1.0, default = 0.5)]
+        ratio: f64,
+        #[clic(
+            min = 200_000_000_000_000_000_000_000_000_000_000_000_000,
+            max = 300_000_000_000_000_000_000_000_000_000_000_000_000,
+            default = 250_000_000_000_000_000_000_000_000_000_000_000_000u128
+        )]
+        huge_id: u128,
+        #[clic(min_len = 2, max_len = 4, default = "ok")]
+        label: String,
+        #[clic(min_len = 4, allow_cli, default = Secret::new("abcd".into()))]
+        secret_pin: Secret<String>,
+        #[clic(min_len = 1, max_len = 3, unique, default = vec!["a".into()])]
+        tags: Vec<String>,
+        #[clic(from_str, unique, default)]
+        custom_tags: Vec<Tag>,
+        #[clic(unique, allow_cli, default)]
+        secret_tags: Vec<Secret<String>>,
+        #[clic(default = 8080, requires = "tls.key")]
+        port: u16,
+        #[clic(conflicts_with = "port", conflicts_with = "tls.cert")]
+        unix_socket: Option<String>,
+        tls: Tls,
+    }
+
+    // 1. Defaults pass cleanly: defaulted `port` does NOT trigger `requires = "tls.key"`
+    //    or conflict with `--unix-socket` when omitted!
+    let Outcome::Run(ok) =
+        App::parse_from(["--unix-socket", "/tmp/a.sock"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(ok.value.port, 8080);
+    assert_eq!(ok.value.unix_socket.as_deref(), Some("/tmp/a.sock"));
+    assert!(ok.value.validate().is_ok());
+
+    // 2. Explicitly providing defaulted `port` DOES enforce `requires = "tls.key"`
+    //    and `conflicts_with` against `--unix-socket`.
+    let req_err = App::parse_from(["--port", "9090"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(req_err.kind(), ErrorKind::Validation);
+    assert!(
+        req_err.to_string().contains("requires `tls.key`"),
+        "{req_err}"
+    );
+
+    let conf_err = App::parse_from(
+        [
+            "--port",
+            "9090",
+            "--tls.key",
+            "k.pem",
+            "--unix-socket",
+            "/tmp/a.sock",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(conf_err.kind(), ErrorKind::Validation);
+    assert!(
+        conf_err
+            .to_string()
+            .contains("cannot be used together with `port`"),
+        "{conf_err}"
+    );
+
+    // Dotted `conflicts_with = "tls.cert"` triggers in BOTH `parse_from` and direct `.validate()`.
+    let dot_err = App::parse_from(
+        ["--unix-socket", "/tmp/a.sock", "--tls.cert", "c.pem"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(dot_err.kind(), ErrorKind::Validation);
+    assert!(
+        dot_err
+            .to_string()
+            .contains("cannot be used together with `tls.cert`"),
+        "{dot_err}"
+    );
+    let direct_dot_err = App {
+        unix_socket: Some("/tmp/a.sock".into()),
+        tls: Tls {
+            cert: Some("c.pem".into()),
+            key: None,
+        },
+        ..ok.value
+    }
+    .validate()
+    .unwrap_err();
+    assert!(
+        direct_dot_err
+            .to_string()
+            .contains("cannot be used together with `tls.cert`"),
+        "{direct_dot_err}"
+    );
+
+    // 3. Exclusive `gt`/`lt`, `u128` > `i128::MAX`, Unicode `min_len`/`max_len`,
+    //    secret length redaction, and `unique` (including `from_str` & secret lists).
+    let Outcome::Run(unicode_ok) = App::parse_from(
+        [
+            "--label",
+            "éé",
+            "--huge-id",
+            "200000000000000000000000000000000000000",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(unicode_ok.value.label, "éé");
+    assert_eq!(
+        unicode_ok.value.huge_id,
+        200_000_000_000_000_000_000_000_000_000_000_000_000u128
+    );
+
+    let multi_err = App::parse_from(
+        [
+            "--workers",
+            "0",
+            "--ratio",
+            "1.0",
+            "--huge-id",
+            "199999999999999999999999999999999999999",
+            "--label",
+            "é",
+            "--secret-pin",
+            "ab",
+            "--tags",
+            "x",
+            "--tags",
+            "x",
+            "--custom-tags",
+            "k",
+            "--custom-tags",
+            "k",
+            "--secret-tags",
+            "SEC_DUP_CANARY",
+            "--secret-tags",
+            "SEC_DUP_CANARY",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(multi_err.kind(), ErrorKind::Validation);
+    let msg = multi_err.to_string();
+    assert!(msg.contains("greater than 0"), "{msg}");
+    assert!(msg.contains("less than 1"), "{msg}");
+    assert!(
+        msg.contains("at least 200000000000000000000000000000000000000"),
+        "{msg}"
+    );
+    assert!(msg.contains("length 1 must be at least 2"), "{msg}");
+    // Secret length error must NOT leak exact secret length `2` or canary text.
+    assert!(msg.contains("length must be at least 4"), "{msg}");
+    assert!(!msg.contains("length 2 must be at least 4"), "{msg}");
+    assert!(!msg.contains("SEC_DUP_CANARY"), "{msg}");
+    assert!(msg.contains("duplicate item in list"), "{msg}");
+    assert!(multi_err.issues().len() >= 8, "{msg}");
+
+    // 4. `--help` renders new constraints and cross-field relations.
+    let Outcome::Exit { stdout: help, .. } =
+        App::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help");
+    };
+    assert!(help.contains("> 0; < 100"), "{help}");
+    assert!(
+        help.contains("min length: 1; max length: 3; unique"),
+        "{help}"
+    );
+    assert!(help.contains("requires: --tls.key"), "{help}");
+    assert!(
+        help.contains("conflicts with: --port, --tls.cert"),
+        "{help}"
+    );
 }

@@ -2132,3 +2132,121 @@ fn ffi_config_layers_stdin_discovery_and_env_fallbacks() {
     unsafe { clic_free_schema(handle) };
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn ffi_constraints_unique_u128_and_dotted_defaulted_relations() {
+    let schema = CString::new(
+        r#"{
+            "name": "ffipr33",
+            "fields": [
+                {
+                    "name": "workers",
+                    "type": { "kind": "int", "bits": "u16" },
+                    "has_default": true,
+                    "default_value": 4,
+                    "constraints": [
+                        { "kind": "gt_int", "value": 0 },
+                        { "kind": "lt_int", "value": 64 }
+                    ]
+                },
+                {
+                    "name": "big",
+                    "type": { "kind": "int", "bits": "u128" },
+                    "has_default": true,
+                    "default_value": 250000000000000000000000000000000000000,
+                    "constraints": [
+                        { "kind": "min_int", "value": 200000000000000000000000000000000000000 },
+                        { "kind": "max_int", "value": 300000000000000000000000000000000000000 }
+                    ]
+                },
+                {
+                    "name": "tags",
+                    "type": { "kind": "list", "inner": { "kind": "string" } },
+                    "has_default": true,
+                    "default_value": ["a"],
+                    "constraints": [
+                        { "kind": "min_len", "value": 1 },
+                        { "kind": "max_len", "value": 3 },
+                        { "kind": "unique" }
+                    ]
+                },
+                {
+                    "name": "port",
+                    "type": { "kind": "int", "bits": "u16" },
+                    "has_default": true,
+                    "default_value": 8080,
+                    "requires": ["tls.key"]
+                },
+                {
+                    "name": "unix_socket",
+                    "type": { "kind": "optional", "inner": { "kind": "string" } },
+                    "conflicts_with": ["port", "tls.cert"]
+                },
+                {
+                    "name": "tls",
+                    "type": {
+                        "kind": "struct",
+                        "fields": [
+                            { "name": "cert", "type": { "kind": "optional", "inner": { "kind": "string" } } },
+                            { "name": "key", "type": { "kind": "optional", "inner": { "kind": "string" } } }
+                        ]
+                    }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let cp = unsafe { clic_compile_schema(schema.as_ptr(), &mut handle) };
+    let cs = unsafe { CStr::from_ptr(cp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(cp) };
+    assert!(!handle.is_null(), "{cs}");
+
+    // Omitted defaulted `port` does not conflict with `--unix-socket`.
+    let req_ok = CString::new(r#"{"args":["--unix-socket","/tmp/s"],"env":[]}"#).unwrap();
+    let p_ok = unsafe { clic_run_compiled(handle, req_ok.as_ptr(), std::ptr::null()) };
+    let s_ok = unsafe { CStr::from_ptr(p_ok) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p_ok) };
+    assert!(s_ok.contains(r#""status":"run""#), "{s_ok}");
+
+    // Violations: gt/lt, u128 min, unique, explicit defaulted `port` missing `tls.key`, dotted conflict.
+    let req_bad = CString::new(
+        r#"{"args":["--workers","0","--big","199999999999999999999999999999999999999","--tags","x","--tags","x","--port","9090","--unix-socket","/tmp/s","--tls.cert","c.pem"],"env":[]}"#,
+    )
+    .unwrap();
+    let p_bad = unsafe { clic_run_compiled(handle, req_bad.as_ptr(), std::ptr::null()) };
+    let s_bad = unsafe { CStr::from_ptr(p_bad) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(p_bad) };
+    assert!(s_bad.contains(r#""status":"error""#), "{s_bad}");
+    assert!(s_bad.contains("greater than 0"), "{s_bad}");
+    assert!(
+        s_bad.contains("at least 200000000000000000000000000000000000000"),
+        "{s_bad}"
+    );
+    assert!(s_bad.contains("duplicate item in list"), "{s_bad}");
+    assert!(s_bad.contains("requires `tls.key`"), "{s_bad}");
+    assert!(
+        s_bad.contains("cannot be used together with `tls.cert`"),
+        "{s_bad}"
+    );
+
+    // Direct `clic_validate_compiled` catches dotted conflict and `unique`, while ignoring defaulted `port`.
+    let val_req = CString::new(
+        r#"{"values":{"workers":4,"big":250000000000000000000000000000000000000,"tags":["a","a"],"port":8080,"unix_socket":"/tmp/s","tls":{"cert":"c.pem","key":null}},"subcommands":[]}"#,
+    )
+    .unwrap();
+    let pv = unsafe { clic_validate_compiled(handle, val_req.as_ptr(), std::ptr::null()) };
+    let sv = unsafe { CStr::from_ptr(pv) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(pv) };
+    assert!(sv.contains("duplicate item in list"), "{sv}");
+    assert!(
+        sv.contains("cannot be used together with `tls.cert`"),
+        "{sv}"
+    );
+    assert!(!sv.contains("cannot be used together with `port`"), "{sv}");
+
+    unsafe { clic_free_schema(handle) };
+}
