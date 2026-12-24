@@ -12,10 +12,12 @@
 //!    `stderr`), the `CI` environment variable is unset/empty, and
 //!    `--no-interactive` was not passed.
 //!
-//! Prompts write to `stderr` and read from `stdin`, keeping `stdout` clean for
-//! pipelines such as `tool --interactive --print-config > config.toml`. Invalid
-//! answers re-prompt immediately; EOF and Ctrl-C (`SIGINT`) restore terminal
-//! state and return [`ErrorKind::Cancelled`].
+//! Prompts write to `stderr` and read from `stdin` (or `/dev/tty` when `stdin`
+//! is redirected while `stderr` is attached to a controlling terminal), keeping
+//! `stdout` clean for pipelines such as
+//! `tool --interactive --print-config > config.toml`. Invalid answers re-prompt
+//! immediately; EOF and Ctrl-C (`SIGINT`) restore terminal state and return
+//! [`ErrorKind::Cancelled`].
 //!
 //! # Example terminal session
 //!
@@ -239,7 +241,8 @@ impl Prompter for NoPrompt {
 }
 
 /// Line-oriented terminal prompter writing prompts to `stderr` and reading
-/// answers from `stdin`, gated strictly on `std::io::IsTerminal`.
+/// answers from `stdin` (falling back to `/dev/tty` when `stdin` is piped while
+/// `stderr` is attached to a controlling terminal).
 #[cfg(feature = "interactive")]
 #[derive(Debug, Default)]
 pub struct TerminalPrompter {
@@ -255,10 +258,15 @@ impl TerminalPrompter {
 }
 
 #[cfg(feature = "interactive")]
+fn open_controlling_tty() -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).open("/dev/tty")
+}
+
+#[cfg(feature = "interactive")]
 impl Prompter for TerminalPrompter {
     fn is_interactive(&self) -> bool {
         use std::io::IsTerminal;
-        io::stdin().is_terminal() && io::stderr().is_terminal()
+        io::stderr().is_terminal() && (io::stdin().is_terminal() || open_controlling_tty().is_ok())
     }
 
     fn prompt_line(&mut self, prompt: &str) -> io::Result<Option<String>> {
@@ -275,7 +283,7 @@ impl Prompter for TerminalPrompter {
     }
 }
 
-fn wipe_vec(buf: &mut Vec<u8>) {
+pub(crate) fn wipe_vec(buf: &mut Vec<u8>) {
     let cap = buf.capacity();
     let ptr = buf.as_mut_ptr();
     // SAFETY: `0..cap` is within the owned allocation of `buf`; volatile writes
@@ -289,7 +297,7 @@ fn wipe_vec(buf: &mut Vec<u8>) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-fn wipe_string(s: &mut String) {
+pub(crate) fn wipe_string(s: &mut String) {
     // SAFETY: Clearing after volatile-zeroing the owned allocation leaves `s`
     // as a valid empty UTF-8 `String`.
     unsafe {
@@ -384,14 +392,15 @@ mod terminal {
     mod native {
         use std::cell::UnsafeCell;
         use std::ffi::{c_int, c_short, c_void};
-        use std::io::{self, Write};
+        use std::io::{self, IsTerminal, Write};
         use std::mem::{self, MaybeUninit};
+        use std::os::fd::AsRawFd;
         use std::ptr;
         use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
         use std::sync::{Mutex, MutexGuard};
 
         use super::trim_line_end_in_place;
-        use crate::prompt::wipe_vec;
+        use crate::prompt::{open_controlling_tty, wipe_vec};
 
         const STDIN_FILENO: c_int = 0;
         const TCSANOW: c_int = 0;
@@ -506,6 +515,7 @@ mod terminal {
         static HAS_OLD_SIGTERM: AtomicBool = AtomicBool::new(false);
         static HAS_OLD_SIGHUP: AtomicBool = AtomicBool::new(false);
         static SIGINT_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+        static SAVED_TTY_FD: AtomicI32 = AtomicI32::new(STDIN_FILENO);
         static SAVED_TERMIOS: SyncCell<MaybeUninit<Termios>> =
             SyncCell(UnsafeCell::new(MaybeUninit::uninit()));
         static OLD_SIGTERM: SyncCell<MaybeUninit<SigAction>> =
@@ -515,13 +525,14 @@ mod terminal {
 
         fn restore_saved_termios_signal_safe() {
             if HAS_SAVED_TERMIOS.load(Ordering::Acquire) {
-                // SAFETY: `SAVED_TERMIOS` was initialized before
-                // `HAS_SAVED_TERMIOS` became `true` with `Release` ordering and
-                // remains immutable until after signal handlers are restored.
-                // `tcsetattr` is POSIX async-signal-safe.
+                // SAFETY: `SAVED_TERMIOS` and `SAVED_TTY_FD` were initialized
+                // before `HAS_SAVED_TERMIOS` became `true` with `Release`
+                // ordering and remain immutable until after signal handlers are
+                // restored. `tcsetattr` is POSIX async-signal-safe.
                 unsafe {
+                    let fd = SAVED_TTY_FD.load(Ordering::Acquire);
                     let ptr = (*SAVED_TERMIOS.0.get()).as_ptr();
-                    let _ = tcsetattr(STDIN_FILENO, TCSANOW, ptr);
+                    let _ = tcsetattr(fd, TCSANOW, ptr);
                 }
             }
         }
@@ -620,6 +631,7 @@ mod terminal {
 
         struct PromptGuard<'a> {
             _lock: MutexGuard<'a, ()>,
+            tty_fd: c_int,
             old_sigint: Option<SigAction>,
             old_sigtstp: Option<SigAction>,
             old_sigcont: Option<SigAction>,
@@ -630,7 +642,7 @@ mod terminal {
         }
 
         impl<'a> PromptGuard<'a> {
-            fn enter(secret: bool) -> io::Result<Self> {
+            fn enter(tty_fd: c_int, secret: bool) -> io::Result<Self> {
                 let lock = PROMPT_LOCK
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -640,11 +652,12 @@ mod terminal {
                 HAS_OLD_SIGTERM.store(false, Ordering::SeqCst);
                 HAS_OLD_SIGHUP.store(false, Ordering::SeqCst);
                 SIGINT_WAKE_FD.store(-1, Ordering::SeqCst);
+                SAVED_TTY_FD.store(tty_fd, Ordering::SeqCst);
 
                 let orig_termios = if secret {
                     let mut orig = MaybeUninit::<Termios>::uninit();
                     // SAFETY: `orig` is a valid aligned pointer to `Termios`.
-                    let rc = unsafe { tcgetattr(STDIN_FILENO, orig.as_mut_ptr()) };
+                    let rc = unsafe { tcgetattr(tty_fd, orig.as_mut_ptr()) };
                     if rc != 0 {
                         let err = io::Error::last_os_error();
                         return Err(io::Error::new(
@@ -691,6 +704,7 @@ mod terminal {
 
                 let mut guard = Self {
                     _lock: lock,
+                    tty_fd,
                     old_sigint,
                     old_sigtstp: None,
                     old_sigcont: None,
@@ -732,7 +746,7 @@ mod terminal {
                     let mut no_echo = orig;
                     no_echo.c_lflag &= !ECHO;
                     // SAFETY: `no_echo` is a valid initialized `Termios`.
-                    let rc = unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &no_echo) };
+                    let rc = unsafe { tcsetattr(tty_fd, TCSANOW, &no_echo) };
                     if rc != 0 {
                         let err = io::Error::last_os_error();
                         HAS_SAVED_TERMIOS.store(false, Ordering::Release);
@@ -762,7 +776,7 @@ mod terminal {
                     let mut no_echo = *orig;
                     no_echo.c_lflag &= !ECHO;
                     // SAFETY: `no_echo` is a valid initialized `Termios`.
-                    let rc = unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &no_echo) };
+                    let rc = unsafe { tcsetattr(self.tty_fd, TCSANOW, &no_echo) };
                     if rc != 0 {
                         let err = io::Error::last_os_error();
                         return Err(io::Error::new(
@@ -789,7 +803,7 @@ mod terminal {
                     // disabling echo; restoring it is idempotent even if a
                     // signal handler already restored it.
                     unsafe {
-                        let _ = tcsetattr(STDIN_FILENO, TCSANOW, orig);
+                        let _ = tcsetattr(self.tty_fd, TCSANOW, orig);
                     }
                 }
                 if let Some(old) = &self.old_sigcont {
@@ -818,6 +832,7 @@ mod terminal {
                     }
                 }
                 HAS_SAVED_TERMIOS.store(false, Ordering::Release);
+                SAVED_TTY_FD.store(STDIN_FILENO, Ordering::Release);
                 HAS_OLD_SIGTERM.store(false, Ordering::Release);
                 HAS_OLD_SIGHUP.store(false, Ordering::Release);
                 GOT_SIGTSTP.store(false, Ordering::Release);
@@ -845,7 +860,15 @@ mod terminal {
         }
 
         pub fn read_line(prompt: &str, secret: bool) -> io::Result<Option<String>> {
-            let guard = PromptGuard::enter(secret)?;
+            // Keep `tty_file` declared before `guard` so `PromptGuard::drop`
+            // restores terminal attributes before the `/dev/tty` descriptor closes.
+            let tty_file = if io::stdin().is_terminal() {
+                None
+            } else {
+                Some(open_controlling_tty()?)
+            };
+            let input_fd = tty_file.as_ref().map_or(STDIN_FILENO, |f| f.as_raw_fd());
+            let guard = PromptGuard::enter(input_fd, secret)?;
             if GOT_SIGINT.load(Ordering::SeqCst) {
                 drop(guard);
                 let _ = writeln!(io::stderr());
@@ -879,7 +902,7 @@ mod terminal {
                 if let Some(rfd) = wake_r {
                     let mut pfds = [
                         PollFd {
-                            fd: STDIN_FILENO,
+                            fd: input_fd,
                             events: POLLIN,
                             revents: 0,
                         },
@@ -946,7 +969,7 @@ mod terminal {
 
                 let mut byte = 0u8;
                 // SAFETY: `&mut byte` points to 1 writable byte.
-                let n = unsafe { read(STDIN_FILENO, (&mut byte as *mut u8).cast::<c_void>(), 1) };
+                let n = unsafe { read(input_fd, (&mut byte as *mut u8).cast::<c_void>(), 1) };
                 if n > 0 {
                     push_byte(&mut buf, byte, secret);
                     if byte == b'\n' {
@@ -1043,17 +1066,34 @@ mod terminal {
         ))
     ))]
     pub(super) fn read_line(prompt: &str, secret: bool) -> std::io::Result<Option<String>> {
-        use crate::prompt::wipe_string;
-        use std::io::{self, Write};
+        use crate::prompt::{open_controlling_tty, wipe_string};
+        use std::io::{self, BufRead, IsTerminal, Write};
+        let tty_file = if io::stdin().is_terminal() {
+            None
+        } else {
+            Some(open_controlling_tty()?)
+        };
+        let stty_stdin = |tty: &Option<std::fs::File>| -> io::Result<std::process::Stdio> {
+            match tty {
+                Some(f) => Ok(std::process::Stdio::from(f.try_clone()?)),
+                None => Ok(std::process::Stdio::inherit()),
+            }
+        };
         struct SttyGuard {
             saved_state: Option<String>,
+            tty: Option<std::fs::File>,
         }
         impl Drop for SttyGuard {
             fn drop(&mut self) {
                 let restore_arg = self.saved_state.as_deref().unwrap_or("echo");
+                let stdin = self
+                    .tty
+                    .as_ref()
+                    .and_then(|f| f.try_clone().ok())
+                    .map_or_else(std::process::Stdio::inherit, std::process::Stdio::from);
                 let _ = std::process::Command::new("stty")
                     .arg(restore_arg)
-                    .stdin(std::process::Stdio::inherit())
+                    .stdin(stdin)
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status();
@@ -1063,7 +1103,7 @@ mod terminal {
         let _guard = if secret {
             let saved_state = std::process::Command::new("stty")
                 .arg("-g")
-                .stdin(std::process::Stdio::inherit())
+                .stdin(stty_stdin(&tty_file)?)
                 .stderr(std::process::Stdio::null())
                 .output()
                 .ok()
@@ -1074,7 +1114,7 @@ mod terminal {
 
             let status = std::process::Command::new("stty")
                 .arg("-echo")
-                .stdin(std::process::Stdio::inherit())
+                .stdin(stty_stdin(&tty_file)?)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
@@ -1093,7 +1133,10 @@ mod terminal {
                      supply this value via environment variable or config file",
                 ));
             }
-            Some(SttyGuard { saved_state })
+            Some(SttyGuard {
+                saved_state,
+                tty: tty_file.as_ref().and_then(|f| f.try_clone().ok()),
+            })
         } else {
             None
         };
@@ -1104,14 +1147,25 @@ mod terminal {
         drop(stderr);
 
         let mut line = String::with_capacity(if secret { 256 } else { 64 });
-        let bytes = match io::stdin().read_line(&mut line) {
-            Ok(n) => n,
-            Err(err) => {
-                if secret {
-                    wipe_string(&mut line);
+        let bytes = match &tty_file {
+            Some(tty) => match io::BufReader::new(tty).read_line(&mut line) {
+                Ok(n) => n,
+                Err(err) => {
+                    if secret {
+                        wipe_string(&mut line);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+            },
+            None => match io::stdin().read_line(&mut line) {
+                Ok(n) => n,
+                Err(err) => {
+                    if secret {
+                        wipe_string(&mut line);
+                    }
+                    return Err(err);
+                }
+            },
         };
         drop(_guard);
         if secret {
@@ -1187,7 +1241,8 @@ where
     let global_active = forced || spec.interactive;
 
     // Fail before issuing any prompt when an active scope is already missing a
-    // required field that cannot be prompted interactively.
+    // required field (or holds a redacted placeholder) that cannot be prompted
+    // interactively.
     if should_precheck_scope(
         spec,
         active_subcommands,
@@ -1205,6 +1260,7 @@ where
             global_active,
             false,
             run.printing_config,
+            spec.redacted,
             &mut path,
             &mut issues,
         );
@@ -1217,6 +1273,7 @@ where
             forced,
             global_active,
             run.printing_config,
+            spec.redacted,
             &mut path,
             &mut issues,
         );
@@ -1236,7 +1293,15 @@ where
         validate_field,
     };
 
-    prompt_fields(spec.fields, tree, forced, global_active, &mut session)?;
+    prompt_fields_into(
+        spec.fields,
+        tree,
+        0,
+        forced,
+        global_active,
+        false,
+        &mut session,
+    )?;
 
     prompt_subcommand_chain(
         spec.subcommands,
@@ -1250,10 +1315,34 @@ where
 }
 
 fn type_is_promptable(ty: &TypeSpec) -> bool {
+    type_is_promptable_inner(ty, 0)
+}
+
+fn type_is_promptable_inner(ty: &TypeSpec, depth: usize) -> bool {
+    if depth > crate::tree::MAX_TREE_DEPTH {
+        return false;
+    }
     match ty.unwrap_wrappers() {
-        TypeSpec::Map(_) | TypeSpec::Tuple(_) | TypeSpec::Struct(_) => false,
+        TypeSpec::Map(_) => false,
+        TypeSpec::Struct(fields) => fields.iter().all(|f| {
+            !f.required
+                || (f.prompt != PromptMode::Never
+                    && f.source.allows(SourceKind::Prompt)
+                    && type_is_promptable_inner(&f.type_spec, depth + 1))
+        }),
+        TypeSpec::Tuple(elems) => {
+            !elems.is_empty()
+                && elems.iter().all(|e| {
+                    !matches!(e.unwrap_wrappers(), TypeSpec::Struct(_) | TypeSpec::Map(_))
+                        && type_is_promptable_inner(e, depth + 1)
+                })
+        }
         TypeSpec::Enum(variants) => {
-            !variants.is_empty() && variants.iter().all(|v| v.payload.is_none())
+            !variants.is_empty()
+                && variants.iter().all(|v| match v.payload {
+                    None => true,
+                    Some(payload) => type_is_promptable_inner(payload, depth + 1),
+                })
         }
         TypeSpec::List(elem) => match elem.unwrap_wrappers() {
             TypeSpec::Struct(_) | TypeSpec::Map(_) | TypeSpec::List(_) | TypeSpec::Tuple(_) => {
@@ -1268,7 +1357,12 @@ fn type_is_promptable(ty: &TypeSpec) -> bool {
     }
 }
 
-fn field_will_prompt(field: &FieldSpec, forced: bool, global_active: bool) -> bool {
+fn field_will_prompt(
+    field: &FieldSpec,
+    forced: bool,
+    global_active: bool,
+    is_redacted: bool,
+) -> bool {
     if field.prompt == PromptMode::Never || !field.source.allows(SourceKind::Prompt) {
         return false;
     }
@@ -1282,18 +1376,20 @@ fn field_will_prompt(field: &FieldSpec, forced: bool, global_active: bool) -> bo
             if field.hidden {
                 false
             } else {
-                forced || (global_active && field.required)
+                forced || (global_active && (field.required || is_redacted))
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fields_have_pending_prompt(
     fields: &[FieldSpec],
     tree: &Table,
     forced: bool,
     global_active: bool,
     printing_config: bool,
+    redacted: &str,
     path: &mut Vec<String>,
 ) -> bool {
     for field in fields {
@@ -1318,6 +1414,7 @@ fn fields_have_pending_prompt(
                     child_forced,
                     global_active || child_forced,
                     printing_config,
+                    redacted,
                     path,
                 )
             {
@@ -1327,7 +1424,10 @@ fn fields_have_pending_prompt(
             path.pop();
             continue;
         }
-        if !path_present(tree, path) && field_will_prompt(field, forced, global_active) {
+        let is_redacted = entry_is_redacted_placeholder(tree, path, field, redacted);
+        if (!path_present(tree, path) || is_redacted)
+            && field_will_prompt(field, forced, global_active, is_redacted)
+        {
             path.pop();
             return true;
         }
@@ -1351,6 +1451,7 @@ fn should_precheck_scope(
         forced,
         global_active,
         printing_config,
+        spec.redacted,
         &mut path,
     ) {
         return true;
@@ -1364,6 +1465,7 @@ fn should_precheck_scope(
         forced,
         global_active,
         printing_config,
+        spec.redacted,
         &mut path,
     )
 }
@@ -1378,6 +1480,7 @@ fn subs_have_pending_prompt(
     forced: bool,
     global_active: bool,
     printing_config: bool,
+    redacted: &str,
     path: &mut Vec<String>,
 ) -> bool {
     if subcommands.is_empty() {
@@ -1396,6 +1499,7 @@ fn subs_have_pending_prompt(
         forced,
         global_active,
         printing_config,
+        redacted,
         path,
     ) || subs_have_pending_prompt(
         sub.subcommands,
@@ -1406,6 +1510,7 @@ fn subs_have_pending_prompt(
         forced,
         global_active,
         printing_config,
+        redacted,
         path,
     );
     path.pop();
@@ -1420,6 +1525,7 @@ fn collect_unpromptable_missing_fields(
     global_active: bool,
     blocked_by_parent: bool,
     printing_config: bool,
+    redacted: &str,
     path: &mut Vec<String>,
     issues: &mut Vec<Issue>,
 ) {
@@ -1449,6 +1555,7 @@ fn collect_unpromptable_missing_fields(
                     child_global,
                     child_blocked,
                     printing_config,
+                    redacted,
                     path,
                     issues,
                 );
@@ -1457,11 +1564,17 @@ fn collect_unpromptable_missing_fields(
             continue;
         }
 
-        if field.required
-            && !path_present(tree, path)
-            && (blocked_by_parent || !field_will_prompt(field, forced, global_active))
+        let is_redacted = entry_is_redacted_placeholder(tree, path, field, redacted);
+        let needs_value = (field.required && !path_present(tree, path)) || is_redacted;
+        if needs_value
+            && (blocked_by_parent || !field_will_prompt(field, forced, global_active, is_redacted))
         {
-            let msg = if !type_is_promptable(&field.type_spec) {
+            let msg = if is_redacted {
+                format!(
+                    "secret field `{}` contains the redaction placeholder `{redacted}` and cannot be prompted interactively",
+                    field.name
+                )
+            } else if !type_is_promptable(&field.type_spec) {
                 format!(
                     "missing field `{}` (cannot be prompted interactively)",
                     field.name
@@ -1469,7 +1582,17 @@ fn collect_unpromptable_missing_fields(
             } else {
                 format!("missing field `{}`", field.name)
             };
-            issues.push(Issue::new(ErrorKind::Deserialize, msg).with_path(path.clone()));
+            issues.push(
+                Issue::new(
+                    if is_redacted {
+                        ErrorKind::Operation
+                    } else {
+                        ErrorKind::Deserialize
+                    },
+                    msg,
+                )
+                .with_path(path.clone()),
+            );
         }
         path.pop();
     }
@@ -1485,6 +1608,7 @@ fn collect_unpromptable_active_subs(
     forced: bool,
     global_active: bool,
     printing_config: bool,
+    redacted: &str,
     path: &mut Vec<String>,
     issues: &mut Vec<Issue>,
 ) {
@@ -1510,6 +1634,7 @@ fn collect_unpromptable_active_subs(
         global_active,
         false,
         printing_config,
+        redacted,
         path,
         issues,
     );
@@ -1522,6 +1647,7 @@ fn collect_unpromptable_active_subs(
         forced,
         global_active,
         printing_config,
+        redacted,
         path,
         issues,
     );
@@ -1582,6 +1708,7 @@ where
                 session.forced,
                 session.global_active,
                 session.printing_config,
+                session.redacted,
                 &mut session.path,
             )
         {
@@ -1593,6 +1720,7 @@ where
                 session.global_active,
                 false,
                 session.printing_config,
+                session.redacted,
                 &mut session.path,
                 &mut issues,
             );
@@ -1601,11 +1729,13 @@ where
                 return Err(err);
             }
         }
-        prompt_fields(
+        prompt_fields_into(
             sub.fields,
             tree,
+            0,
             session.forced,
             session.global_active,
+            false,
             session,
         )?;
         prompt_subcommand_chain(
@@ -1692,11 +1822,13 @@ fn prompt_subcommand_choice<'a>(
     }
 }
 
-fn prompt_fields(
+fn prompt_fields_into(
     fields: &[FieldSpec],
     tree: &mut Table,
+    tree_rel_start: usize,
     forced: bool,
     global_active: bool,
+    parent_secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<(), Error> {
     for field in fields {
@@ -1713,22 +1845,26 @@ fn prompt_fields(
         }
 
         session.path.push(field.name.to_owned());
+        let rel_path = session.path[tree_rel_start..].to_vec();
+        let field_secret = parent_secret || field.secret || field.type_spec.contains_secret();
 
         // Recurse into nested structs when applicable; skip absent `Option<Struct>`
         // unless explicitly marked `PromptMode::Always` or partially populated.
         if let TypeSpec::Struct(nested) = field.type_spec.unwrap_wrappers() {
             let child_forced = forced || matches!(field.prompt, PromptMode::Always(_));
             let should_descend = if field.type_spec.is_optional() {
-                path_present(tree, &session.path) || matches!(field.prompt, PromptMode::Always(_))
+                path_present(tree, &rel_path) || matches!(field.prompt, PromptMode::Always(_))
             } else {
                 true
             };
             if should_descend {
-                prompt_fields(
+                prompt_fields_into(
                     nested,
                     tree,
+                    tree_rel_start,
                     child_forced,
                     global_active || child_forced,
+                    field_secret,
                     session,
                 )?;
             }
@@ -1736,17 +1872,24 @@ fn prompt_fields(
             continue;
         }
 
-        if path_present(tree, &session.path) {
+        let is_redacted = entry_is_redacted_placeholder(tree, &rel_path, field, session.redacted);
+        if path_present(tree, &rel_path) && !is_redacted {
             session.path.pop();
             continue;
         }
 
-        if field_will_prompt(field, forced, global_active)
-            && let Some(node) = prompt_single_field(field, session)?
-        {
-            let origin = Origin::prompt(session.cwd.to_path_buf());
-            set_at(tree, &session.path, Entry::new(node, origin, None))
-                .map_err(Error::from_issue)?;
+        if field_will_prompt(field, forced, global_active, is_redacted) {
+            match prompt_single_field(field, field_secret, session)? {
+                Some(node) => {
+                    let origin = Origin::prompt(session.cwd.to_path_buf());
+                    set_at(tree, &rel_path, Entry::new(node, origin, None))
+                        .map_err(Error::from_issue)?;
+                }
+                None if is_redacted => {
+                    remove_at(tree, &rel_path);
+                }
+                None => {}
+            }
         }
 
         session.path.pop();
@@ -1754,95 +1897,189 @@ fn prompt_fields(
     Ok(())
 }
 
+/// Compile-time field validator callback stored on [`FieldSpec::validator`].
+type StaticValidator = fn(&Entry) -> Result<(), String>;
+
+/// Unified descriptor for prompting either a top-level/struct [`FieldSpec`] or
+/// an inner tuple element / enum variant payload.
+struct PromptTarget<'a> {
+    path: &'a [String],
+    label: &'a str,
+    ty: &'a TypeSpec,
+    constraints: &'a [Constraint],
+    validator: Option<StaticValidator>,
+    validate_host: bool,
+    default_shown: Option<String>,
+    default_bool: Option<bool>,
+    required: bool,
+    secret: bool,
+    confirm: bool,
+}
+
 fn prompt_single_field(
     field: &FieldSpec,
+    secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
     if !type_is_promptable(&field.type_spec) {
         return Ok(None);
     }
     let label = field_prompt_label(field);
-    let secret = field.secret || field.type_spec.contains_secret();
-    let ty = field.type_spec.unwrap_wrappers();
     let path = session.path.clone();
+    let default_bool = if field.type_spec.is_bool() {
+        Some(
+            field
+                .default_value
+                .and_then(|eval| eval())
+                .map_or(field.default_display == Some("true"), |node| {
+                    matches!(node, Node::Scalar(Scalar::Bool(true)))
+                }),
+        )
+    } else {
+        None
+    };
+    let target = PromptTarget {
+        path: &path,
+        label: &label,
+        ty: &field.type_spec,
+        constraints: field.constraints,
+        validator: field.validator,
+        validate_host: true,
+        default_shown: crate::render::resolve_default_help_text(field, session.redacted),
+        default_bool,
+        required: field.required,
+        secret,
+        confirm: field.prompt_confirm,
+    };
+    prompt_target(&target, session)
+}
 
-    match ty {
-        TypeSpec::Bool => prompt_bool(&path, &label, field, secret, session),
-        TypeSpec::Enum(variants) => prompt_enum(&path, &label, field, variants, secret, session),
-        TypeSpec::List(elem) => prompt_list(&path, &label, field, elem, secret, session),
-        TypeSpec::Tuple(_) | TypeSpec::Map(_) | TypeSpec::Struct(_) => Ok(None),
-        _ => prompt_scalar(&path, &label, field, ty, secret, session),
+fn prompt_target(
+    target: &PromptTarget<'_>,
+    session: &mut PromptSession<'_>,
+) -> Result<Option<Node>, Error> {
+    match target.ty.unwrap_wrappers() {
+        TypeSpec::Bool => prompt_bool(target, session),
+        TypeSpec::Enum(variants) => prompt_enum(target, variants, session),
+        TypeSpec::List(elem) => prompt_list(target, elem, session),
+        TypeSpec::Tuple(elems) => prompt_tuple(target, elems, session),
+        TypeSpec::Map(_) | TypeSpec::Struct(_) => Ok(None),
+        scalar_ty => prompt_scalar(target, scalar_ty, session),
+    }
+}
+
+fn parse_bool_answer(trimmed: &str) -> Option<bool> {
+    match trimmed.to_ascii_lowercase().as_str() {
+        "y" | "yes" | "true" | "1" => Some(true),
+        "n" | "no" | "false" | "0" => Some(false),
+        _ => None,
     }
 }
 
 fn prompt_bool(
-    path: &[String],
-    label: &str,
-    field: &FieldSpec,
-    secret: bool,
+    target: &PromptTarget<'_>,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
-    let default_true = field
-        .default_value
-        .and_then(|eval| eval())
-        .map_or(field.default_display == Some("true"), |node| {
-            matches!(node, Node::Scalar(Scalar::Bool(true)))
-        });
-    let hint = if secret {
+    let default_true = target.default_bool.unwrap_or(false);
+    let hint = if target.secret {
         "[y/n]"
+    } else if target.default_bool.is_none() {
+        if target.required {
+            "[y/n]"
+        } else {
+            "[y/n, optional]"
+        }
     } else if default_true {
         "[Y/n]"
     } else {
         "[y/N]"
     };
-    let prompt = format!("{label} {hint}: ");
-    let default_str = if secret {
+    let prompt = format!("{} {hint}: ", target.label);
+    let default_str = if target.secret {
         None
-    } else if default_true {
-        Some("true")
     } else {
-        Some("false")
+        target
+            .default_bool
+            .map(|b| if b { "true" } else { "false" })
     };
     let request = PromptRequest {
         prompt: &prompt,
-        path,
-        label,
+        path: target.path,
+        label: target.label,
         kind: PromptKind::Bool,
         choices: &[],
         default: default_str,
-        required: field.required,
-        secret,
+        required: target.required,
+        secret: target.secret,
     };
     loop {
         let raw = read_prompt_or_cancel(session.prompter, &request)?;
         let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
-            return Ok(None);
+            if !target.required {
+                return Ok(None);
+            }
+            session.prompter.report_error("a value is required");
+            continue;
         }
-        let parsed = match trimmed.to_ascii_lowercase().as_str() {
-            "y" | "yes" | "true" | "1" => Some(Node::Scalar(Scalar::Bool(true))),
-            "n" | "no" | "false" | "0" => Some(Node::Scalar(Scalar::Bool(false))),
-            _ => None,
-        };
-        let Some(node) = parsed else {
+        let Some(val) = parse_bool_answer(trimmed) else {
             session.prompter.report_error("enter `y` or `n`");
             continue;
         };
+        let node = Node::Scalar(Scalar::Bool(val));
         let entry = Entry::new(node, Origin::prompt(session.cwd.to_path_buf()), None);
-        if let Err(msg) = (session.validate_field)(path, &entry) {
+        if let Some(validator) = target.validator
+            && let Err(msg) = validator(&entry)
+        {
             session.prompter.report_error(&msg);
             continue;
+        }
+        if target.validate_host
+            && let Err(msg) = (session.validate_field)(target.path, &entry)
+        {
+            session.prompter.report_error(&msg);
+            continue;
+        }
+        if target.confirm {
+            let confirm_label = format!("Confirm {}", target.label);
+            let confirm_prompt = format!("{confirm_label} [y/n]: ");
+            let confirm_req = PromptRequest {
+                prompt: &confirm_prompt,
+                path: target.path,
+                label: &confirm_label,
+                kind: PromptKind::Bool,
+                choices: &[],
+                default: None,
+                required: true,
+                secret: target.secret,
+            };
+            let confirm_raw = read_prompt_or_cancel(session.prompter, &confirm_req)?;
+            let confirm_val = parse_bool_answer(confirm_raw.as_str().trim());
+            if confirm_val != Some(val) {
+                session
+                    .prompter
+                    .report_error("values do not match; please try again");
+                continue;
+            }
         }
         return Ok(Some(entry.node));
     }
 }
 
+fn match_enum_variant<'a>(trimmed: &str, variants: &'a [VariantSpec]) -> Option<&'a VariantSpec> {
+    if let Ok(num) = trimmed.parse::<usize>()
+        && (1..=variants.len()).contains(&num)
+    {
+        return Some(&variants[num - 1]);
+    }
+    variants
+        .iter()
+        .find(|v| v.name.eq_ignore_ascii_case(trimmed))
+}
+
 fn prompt_enum(
-    path: &[String],
-    label: &str,
-    field: &FieldSpec,
+    target: &PromptTarget<'_>,
     variants: &[VariantSpec],
-    secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
     let choices: Vec<String> = variants
@@ -1851,96 +2088,241 @@ fn prompt_enum(
         .map(|(i, v)| format!("{}) {}", i + 1, v.name))
         .collect();
     let choice_names: Vec<&str> = variants.iter().map(|v| v.name).collect();
-    let default_shown = crate::render::resolve_default_help_text(field, session.redacted);
-    let def = default_shown
+    let def = target
+        .default_shown
         .as_deref()
         .map(|shown| {
-            if secret {
+            if target.secret {
                 " [default set]".to_owned()
             } else {
                 format!(" [default: {shown}]")
             }
         })
         .unwrap_or_default();
-    let prompt = format!("{label} ({}){def}: ", choices.join(", "));
+    let prompt = format!("{} ({}){def}: ", target.label, choices.join(", "));
     let request = PromptRequest {
         prompt: &prompt,
-        path,
-        label,
+        path: target.path,
+        label: target.label,
         kind: PromptKind::Choice,
         choices: &choice_names,
-        default: if secret {
+        default: if target.secret {
             None
         } else {
-            default_shown.as_deref()
+            target.default_shown.as_deref()
         },
-        required: field.required,
-        secret,
+        required: target.required,
+        secret: target.secret,
     };
     loop {
         let raw = read_prompt_or_cancel(session.prompter, &request)?;
         let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
-            if !field.required {
+            if !target.required {
                 return Ok(None);
             }
             session.prompter.report_error("a value is required");
             continue;
         }
-        if secret && trimmed == session.redacted {
+        if target.secret && trimmed == session.redacted {
             session.prompter.report_error(&format!(
                 "secret value cannot be the redaction placeholder `{}`",
                 session.redacted
             ));
             continue;
         }
-        let chosen = if let Ok(num) = trimmed.parse::<usize>()
-            && (1..=variants.len()).contains(&num)
-        {
-            Some(variants[num - 1].name)
-        } else {
-            variants
-                .iter()
-                .find(|v| v.name.eq_ignore_ascii_case(trimmed))
-                .map(|v| v.name)
-        };
-        let Some(name) = chosen else {
-            if secret {
+        let Some(chosen) = match_enum_variant(trimmed, variants) else {
+            if target.secret {
                 session.prompter.report_error(&format!(
                     "invalid choice; pick 1..={} or one of: {}",
                     variants.len(),
-                    variants
-                        .iter()
-                        .map(|v| v.name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    choice_names.join(", ")
                 ));
             } else {
                 session.prompter.report_error(&format!(
                     "invalid choice `{trimmed}`; pick 1..={} or one of: {}",
                     variants.len(),
-                    variants
-                        .iter()
-                        .map(|v| v.name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    choice_names.join(", ")
                 ));
             }
             continue;
         };
-        let node = Node::typed(name);
-        let mut entry = Entry::new(node, Origin::prompt(session.cwd.to_path_buf()), None);
-        if let Some(validator) = field.validator
+
+        let variant_secret = target.secret || chosen.payload.is_some_and(TypeSpec::contains_secret);
+        let origin = Origin::prompt(session.cwd.to_path_buf());
+        let node = match chosen.payload {
+            None => {
+                if target.confirm {
+                    let confirm_label = format!("Confirm {}", target.label);
+                    let confirm_prompt = format!("{confirm_label} ({}): ", choices.join(", "));
+                    let confirm_req = PromptRequest {
+                        prompt: &confirm_prompt,
+                        path: target.path,
+                        label: &confirm_label,
+                        kind: PromptKind::Choice,
+                        choices: &choice_names,
+                        default: None,
+                        required: true,
+                        secret: target.secret,
+                    };
+                    let confirm_raw = read_prompt_or_cancel(session.prompter, &confirm_req)?;
+                    let confirm_chosen = match_enum_variant(confirm_raw.as_str().trim(), variants);
+                    if confirm_chosen.map(|v| v.name) != Some(chosen.name) {
+                        session
+                            .prompter
+                            .report_error("values do not match; please try again");
+                        continue;
+                    }
+                }
+                Node::typed(chosen.name)
+            }
+            Some(payload_ty) => {
+                let mut variant_path = target.path.to_vec();
+                variant_path.push(chosen.name.to_owned());
+                let payload_node = match payload_ty.unwrap_wrappers() {
+                    TypeSpec::Struct(vfields) => {
+                        let saved_path = std::mem::replace(&mut session.path, variant_path);
+                        let rel_start = session.path.len();
+                        let mut vtable = Table::new();
+                        let res = prompt_fields_into(
+                            vfields,
+                            &mut vtable,
+                            rel_start,
+                            session.forced,
+                            true,
+                            variant_secret,
+                            session,
+                        );
+                        session.path = saved_path;
+                        match res {
+                            Ok(()) => Node::Table(vtable),
+                            Err(err) => {
+                                if variant_secret {
+                                    let mut n = Node::Table(vtable);
+                                    wipe_secret_node(&mut n);
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                    _ => {
+                        let variant_label = format!("{} ({})", target.label, chosen.name);
+                        let sub_target = PromptTarget {
+                            path: &variant_path,
+                            label: &variant_label,
+                            ty: payload_ty,
+                            constraints: &[],
+                            validator: None,
+                            validate_host: false,
+                            default_shown: None,
+                            default_bool: None,
+                            required: !payload_ty.is_optional(),
+                            secret: variant_secret,
+                            confirm: target.confirm
+                                && !matches!(payload_ty.unwrap_wrappers(), TypeSpec::Tuple(_)),
+                        };
+                        match prompt_target(&sub_target, session)? {
+                            Some(n) => n,
+                            None => Node::Scalar(Scalar::Null),
+                        }
+                    }
+                };
+                let mut tagged = Table::new();
+                tagged.insert(
+                    chosen.name.to_owned(),
+                    Entry::new(payload_node, origin.clone(), None),
+                );
+                Node::Table(tagged)
+            }
+        };
+
+        let mut entry = Entry::new(node, origin, None);
+        if let Some(validator) = target.validator
             && let Err(msg) = validator(&entry)
         {
-            if secret {
+            if variant_secret {
                 wipe_secret_node(&mut entry.node);
             }
             session.prompter.report_error(&msg);
             continue;
         }
-        if let Err(msg) = (session.validate_field)(path, &entry) {
-            if secret {
+        if target.validate_host
+            && let Err(msg) = (session.validate_field)(target.path, &entry)
+        {
+            if variant_secret {
+                wipe_secret_node(&mut entry.node);
+            }
+            session.prompter.report_error(&msg);
+            continue;
+        }
+        return Ok(Some(entry.node));
+    }
+}
+
+fn prompt_tuple(
+    target: &PromptTarget<'_>,
+    elems: &[TypeSpec],
+    session: &mut PromptSession<'_>,
+) -> Result<Option<Node>, Error> {
+    let total = elems.len();
+    loop {
+        let origin = Origin::prompt(session.cwd.to_path_buf());
+        let mut entries = Vec::with_capacity(total);
+        let mut skipped_whole = false;
+        for (i, elem_ty) in elems.iter().enumerate() {
+            let mut elem_path = target.path.to_vec();
+            elem_path.push(i.to_string());
+            let elem_label = format!("{} [{}/{}]", target.label, i + 1, total);
+            let elem_secret = target.secret || elem_ty.contains_secret();
+            let elem_default = if i == 0 {
+                target.default_shown.clone()
+            } else {
+                None
+            };
+            let elem_required = if i == 0 {
+                target.required
+            } else {
+                !elem_ty.is_optional()
+            };
+            let sub_target = PromptTarget {
+                path: &elem_path,
+                label: &elem_label,
+                ty: elem_ty,
+                constraints: &[],
+                validator: None,
+                validate_host: false,
+                default_shown: elem_default,
+                default_bool: None,
+                required: elem_required,
+                secret: elem_secret,
+                confirm: false,
+            };
+            match prompt_target(&sub_target, session)? {
+                Some(node) => entries.push(Entry::new(node, origin.clone(), None)),
+                None if i == 0 && !target.required => {
+                    skipped_whole = true;
+                    break;
+                }
+                None => entries.push(Entry::new(Node::Scalar(Scalar::Null), origin.clone(), None)),
+            }
+        }
+        if skipped_whole {
+            return Ok(None);
+        }
+        let mut entry = Entry::new(Node::List(entries), origin, None);
+        if let Some(validator) = target.validator
+            && let Err(msg) = validator(&entry)
+        {
+            if target.secret {
+                wipe_secret_node(&mut entry.node);
+            }
+            session.prompter.report_error(&msg);
+            continue;
+        }
+        if target.validate_host
+            && let Err(msg) = (session.validate_field)(target.path, &entry)
+        {
+            if target.secret {
                 wipe_secret_node(&mut entry.node);
             }
             session.prompter.report_error(&msg);
@@ -1951,44 +2333,41 @@ fn prompt_enum(
 }
 
 fn prompt_list(
-    path: &[String],
-    label: &str,
-    field: &FieldSpec,
+    target: &PromptTarget<'_>,
     elem_ty: &TypeSpec,
-    secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
-    let default_shown = crate::render::resolve_default_help_text(field, session.redacted);
-    let hint = match default_shown.as_deref() {
-        Some(_) if secret => " (comma-separated) [default set]".to_owned(),
+    let hint = match target.default_shown.as_deref() {
+        Some(_) if target.secret => " (comma-separated) [default set]".to_owned(),
         Some(shown) => format!(" (comma-separated) [default: {shown}]"),
-        None if !field.required => " (comma-separated, optional)".to_owned(),
+        None if !target.required => " (comma-separated, optional)".to_owned(),
         None => " (comma-separated)".to_owned(),
     };
     let choice_names: Vec<&str> = match elem_ty.unwrap_wrappers() {
         TypeSpec::Enum(variants) => variants.iter().map(|v| v.name).collect(),
         _ => Vec::new(),
     };
-    let prompt = format!("{label}{hint}: ");
+    let prompt = format!("{}{hint}: ", target.label);
+    let non_empty_required = target.constraints.contains(&Constraint::NonEmpty);
     let request = PromptRequest {
         prompt: &prompt,
-        path,
-        label,
+        path: target.path,
+        label: target.label,
         kind: PromptKind::List,
         choices: &choice_names,
-        default: if secret {
+        default: if target.secret {
             None
         } else {
-            default_shown.as_deref()
+            target.default_shown.as_deref()
         },
-        required: field.required || field.constraints.contains(&Constraint::NonEmpty),
-        secret,
+        required: target.required || non_empty_required,
+        secret: target.secret,
     };
     loop {
         let raw = read_prompt_or_cancel(session.prompter, &request)?;
         let trimmed = raw.as_str().trim();
         if trimmed.is_empty() {
-            if !field.required && !field.constraints.contains(&Constraint::NonEmpty) {
+            if !target.required && !non_empty_required {
                 return Ok(None);
             }
             session
@@ -2001,11 +2380,11 @@ fn prompt_list(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        if parts.is_empty() && field.constraints.contains(&Constraint::NonEmpty) {
+        if parts.is_empty() && non_empty_required {
             session.prompter.report_error("value must not be empty");
             continue;
         }
-        if secret && parts.contains(&session.redacted) {
+        if target.secret && parts.contains(&session.redacted) {
             session.prompter.report_error(&format!(
                 "secret value cannot be the redaction placeholder `{}`",
                 session.redacted
@@ -2019,97 +2398,153 @@ fn prompt_list(
             .collect();
         let node = Node::List(entries);
         let mut list_entry = Entry::new(node, origin, None);
-        if let Some(validator) = field.validator {
+        if let Some(validator) = target.validator {
             if let Err(msg) = validator(&list_entry) {
-                if secret {
+                if target.secret {
                     wipe_secret_node(&mut list_entry.node);
                 }
                 session.prompter.report_error(&msg);
                 continue;
             }
-            if let Err(msg) = (session.validate_field)(path, &list_entry) {
-                if secret {
+        } else {
+            if let Err(msg) = validate_list_constraints(&parts, target.constraints) {
+                if target.secret {
                     wipe_secret_node(&mut list_entry.node);
                 }
                 session.prompter.report_error(&msg);
                 continue;
             }
-            return Ok(Some(list_entry.node));
-        }
-        let mut invalid: Option<String> = None;
-        for item in &parts {
-            if let Err(msg) = validate_scalar_text(item, elem_ty.unwrap_wrappers(), &[], secret) {
-                invalid = Some(msg);
-                break;
+            let mut invalid: Option<String> = None;
+            for item in &parts {
+                if let Err(msg) =
+                    validate_scalar_text(item, elem_ty.unwrap_wrappers(), &[], target.secret)
+                {
+                    invalid = Some(msg);
+                    break;
+                }
+            }
+            if let Some(msg) = invalid {
+                if target.secret {
+                    wipe_secret_node(&mut list_entry.node);
+                }
+                session.prompter.report_error(&msg);
+                continue;
             }
         }
-        if let Some(msg) = invalid {
-            if secret {
+        if target.validate_host
+            && let Err(msg) = (session.validate_field)(target.path, &list_entry)
+        {
+            if target.secret {
                 wipe_secret_node(&mut list_entry.node);
             }
             session.prompter.report_error(&msg);
             continue;
         }
-        if let Err(msg) = (session.validate_field)(path, &list_entry) {
-            if secret {
-                wipe_secret_node(&mut list_entry.node);
+        if target.confirm {
+            let confirm_label = format!("Confirm {}", target.label);
+            let confirm_prompt = format!("{confirm_label} (comma-separated): ");
+            let confirm_req = PromptRequest {
+                prompt: &confirm_prompt,
+                path: target.path,
+                label: &confirm_label,
+                kind: PromptKind::List,
+                choices: &choice_names,
+                default: None,
+                required: true,
+                secret: target.secret,
+            };
+            let confirm_raw = read_prompt_or_cancel(session.prompter, &confirm_req)?;
+            let confirm_parts: Vec<&str> = confirm_raw
+                .as_str()
+                .trim()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if confirm_parts != parts {
+                if target.secret {
+                    wipe_secret_node(&mut list_entry.node);
+                }
+                session
+                    .prompter
+                    .report_error("values do not match; please try again");
+                continue;
             }
-            session.prompter.report_error(&msg);
-            continue;
         }
         return Ok(Some(list_entry.node));
     }
 }
 
+fn validate_list_constraints(parts: &[&str], constraints: &[Constraint]) -> Result<(), String> {
+    for c in constraints {
+        match *c {
+            Constraint::NonEmpty if parts.is_empty() => {
+                return Err("value must not be empty".to_owned());
+            }
+            Constraint::MinLen(min) if parts.len() < min => {
+                return Err(format!("must contain at least {min} item(s)"));
+            }
+            Constraint::MaxLen(max) if parts.len() > max => {
+                return Err(format!("must contain at most {max} item(s)"));
+            }
+            Constraint::Unique => {
+                for (i, item) in parts.iter().enumerate() {
+                    if parts[..i].contains(item) {
+                        return Err("list items must be unique".to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn prompt_scalar(
-    path: &[String],
-    label: &str,
-    field: &FieldSpec,
+    target: &PromptTarget<'_>,
     ty: &TypeSpec,
-    secret: bool,
     session: &mut PromptSession<'_>,
 ) -> Result<Option<Node>, Error> {
-    let default_shown = crate::render::resolve_default_help_text(field, session.redacted);
-    let suffix = match default_shown.as_deref() {
-        Some(_) if secret => " [default set]".to_owned(),
+    let suffix = match target.default_shown.as_deref() {
+        Some(_) if target.secret => " [default set]".to_owned(),
         Some(shown) => format!(" [default: {shown}]"),
-        None if !field.required => " (optional)".to_owned(),
+        None if !target.required => " (optional)".to_owned(),
         None => String::new(),
     };
-    let prompt = format!("{label}{suffix}: ");
+    let prompt = format!("{}{suffix}: ", target.label);
     let request = PromptRequest {
         prompt: &prompt,
-        path,
-        label,
-        kind: if secret {
+        path: target.path,
+        label: target.label,
+        kind: if target.secret {
             PromptKind::Secret
         } else {
             PromptKind::Text
         },
         choices: &[],
-        default: if secret {
+        default: if target.secret {
             None
         } else {
-            default_shown.as_deref()
+            target.default_shown.as_deref()
         },
-        required: field.required,
-        secret,
+        required: target.required,
+        secret: target.secret,
     };
     loop {
         let raw = read_prompt_or_cancel(session.prompter, &request)?;
-        let trimmed = if secret {
+        let trimmed = if target.secret {
             raw.as_str()
         } else {
             raw.as_str().trim()
         };
         if trimmed.is_empty() {
-            if !field.required {
+            if !target.required {
                 return Ok(None);
             }
             session.prompter.report_error("a value is required");
             continue;
         }
-        if secret && trimmed == session.redacted {
+        if target.secret && trimmed == session.redacted {
             session.prompter.report_error(&format!(
                 "secret value cannot be the redaction placeholder `{}`",
                 session.redacted
@@ -2118,36 +2553,60 @@ fn prompt_scalar(
         }
         let node = Node::typed(trimmed);
         let mut entry = Entry::new(node, Origin::prompt(session.cwd.to_path_buf()), None);
-        if let Some(validator) = field.validator {
+        if let Some(validator) = target.validator {
             if let Err(msg) = validator(&entry) {
-                if secret {
+                if target.secret {
                     wipe_secret_node(&mut entry.node);
                 }
                 session.prompter.report_error(&msg);
                 continue;
             }
-            if let Err(msg) = (session.validate_field)(path, &entry) {
-                if secret {
+        } else if let Err(msg) =
+            validate_scalar_text(trimmed, ty, target.constraints, target.secret)
+        {
+            if target.secret {
+                wipe_secret_node(&mut entry.node);
+            }
+            session.prompter.report_error(&msg);
+            continue;
+        }
+        if target.validate_host
+            && let Err(msg) = (session.validate_field)(target.path, &entry)
+        {
+            if target.secret {
+                wipe_secret_node(&mut entry.node);
+            }
+            session.prompter.report_error(&msg);
+            continue;
+        }
+        if target.confirm {
+            let confirm_label = format!("Confirm {}", target.label);
+            let confirm_prompt = format!("{confirm_label}: ");
+            let confirm_req = PromptRequest {
+                prompt: &confirm_prompt,
+                path: target.path,
+                label: &confirm_label,
+                kind: request.kind,
+                choices: &[],
+                default: None,
+                required: true,
+                secret: target.secret,
+            };
+            let confirm_raw = read_prompt_or_cancel(session.prompter, &confirm_req)?;
+            let confirm_trimmed = if target.secret {
+                confirm_raw.as_str()
+            } else {
+                confirm_raw.as_str().trim()
+            };
+            if confirm_trimmed != trimmed {
+                if target.secret {
                     wipe_secret_node(&mut entry.node);
                 }
-                session.prompter.report_error(&msg);
+                session
+                    .prompter
+                    .report_error("values do not match; please try again");
                 continue;
             }
-            return Ok(Some(entry.node));
-        }
-        if let Err(msg) = validate_scalar_text(trimmed, ty, field.constraints, secret) {
-            if secret {
-                wipe_secret_node(&mut entry.node);
-            }
-            session.prompter.report_error(&msg);
-            continue;
-        }
-        if let Err(msg) = (session.validate_field)(path, &entry) {
-            if secret {
-                wipe_secret_node(&mut entry.node);
-            }
-            session.prompter.report_error(&msg);
-            continue;
         }
         return Ok(Some(entry.node));
     }
@@ -2163,6 +2622,21 @@ fn validate_scalar_text(
         return Err("value must not be empty".to_owned());
     }
     match ty {
+        TypeSpec::String | TypeSpec::Path | TypeSpec::Written | TypeSpec::Custom(_) => {
+            let len = text.chars().count();
+            for c in constraints {
+                match *c {
+                    Constraint::MinLen(min) if len < min => {
+                        return Err(format!("length must be at least {min}"));
+                    }
+                    Constraint::MaxLen(max) if len > max => {
+                        return Err(format!("length must be at most {max}"));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
         TypeSpec::Integer(kind) => {
             if let Ok(v) = text.parse::<i128>() {
                 for c in constraints {
@@ -2179,6 +2653,48 @@ fn validate_scalar_text(
                                 format!("value must be at most {max}")
                             } else {
                                 format!("value {v} must be at most {max}")
+                            });
+                        }
+                        Constraint::GtI128(gt) if v <= gt => {
+                            return Err(if secret {
+                                format!("value must be greater than {gt}")
+                            } else {
+                                format!("value {v} must be greater than {gt}")
+                            });
+                        }
+                        Constraint::LtI128(lt) if v >= lt => {
+                            return Err(if secret {
+                                format!("value must be less than {lt}")
+                            } else {
+                                format!("value {v} must be less than {lt}")
+                            });
+                        }
+                        Constraint::MinU128(min) if v < 0 || (v as u128) < min => {
+                            return Err(if secret {
+                                format!("value must be at least {min}")
+                            } else {
+                                format!("value {v} must be at least {min}")
+                            });
+                        }
+                        Constraint::MaxU128(max) if v >= 0 && (v as u128) > max => {
+                            return Err(if secret {
+                                format!("value must be at most {max}")
+                            } else {
+                                format!("value {v} must be at most {max}")
+                            });
+                        }
+                        Constraint::GtU128(gt) if v < 0 || (v as u128) <= gt => {
+                            return Err(if secret {
+                                format!("value must be greater than {gt}")
+                            } else {
+                                format!("value {v} must be greater than {gt}")
+                            });
+                        }
+                        Constraint::LtU128(lt) if v >= 0 && (v as u128) >= lt => {
+                            return Err(if secret {
+                                format!("value must be less than {lt}")
+                            } else {
+                                format!("value {v} must be less than {lt}")
                             });
                         }
                         _ => {}
@@ -2203,6 +2719,48 @@ fn validate_scalar_text(
                                 format!("value must be at most {max}")
                             } else {
                                 format!("value {v} must be at most {max}")
+                            });
+                        }
+                        Constraint::GtI128(gt) if gt >= 0 && v <= gt as u128 => {
+                            return Err(if secret {
+                                format!("value must be greater than {gt}")
+                            } else {
+                                format!("value {v} must be greater than {gt}")
+                            });
+                        }
+                        Constraint::LtI128(lt) if lt <= 0 || v >= lt as u128 => {
+                            return Err(if secret {
+                                format!("value must be less than {lt}")
+                            } else {
+                                format!("value {v} must be less than {lt}")
+                            });
+                        }
+                        Constraint::MinU128(min) if v < min => {
+                            return Err(if secret {
+                                format!("value must be at least {min}")
+                            } else {
+                                format!("value {v} must be at least {min}")
+                            });
+                        }
+                        Constraint::MaxU128(max) if v > max => {
+                            return Err(if secret {
+                                format!("value must be at most {max}")
+                            } else {
+                                format!("value {v} must be at most {max}")
+                            });
+                        }
+                        Constraint::GtU128(gt) if v <= gt => {
+                            return Err(if secret {
+                                format!("value must be greater than {gt}")
+                            } else {
+                                format!("value {v} must be greater than {gt}")
+                            });
+                        }
+                        Constraint::LtU128(lt) if v >= lt => {
+                            return Err(if secret {
+                                format!("value must be less than {lt}")
+                            } else {
+                                format!("value {v} must be less than {lt}")
                             });
                         }
                         _ => {}
@@ -2233,11 +2791,23 @@ fn validate_scalar_text(
                     Constraint::MaxF64(max) if v.is_nan() || v > max => {
                         return Err(format!("value must be at most {max}"));
                     }
+                    Constraint::GtF64(gt) if v.is_nan() || v <= gt => {
+                        return Err(format!("value must be greater than {gt}"));
+                    }
+                    Constraint::LtF64(lt) if v.is_nan() || v >= lt => {
+                        return Err(format!("value must be less than {lt}"));
+                    }
                     Constraint::MinI128(min) if v.is_nan() || v < min as f64 => {
                         return Err(format!("value must be at least {min}"));
                     }
                     Constraint::MaxI128(max) if v.is_nan() || v > max as f64 => {
                         return Err(format!("value must be at most {max}"));
+                    }
+                    Constraint::GtI128(gt) if v.is_nan() || v <= gt as f64 => {
+                        return Err(format!("value must be greater than {gt}"));
+                    }
+                    Constraint::LtI128(lt) if v.is_nan() || v >= lt as f64 => {
+                        return Err(format!("value must be less than {lt}"));
                     }
                     _ => {}
                 }
@@ -2263,6 +2833,21 @@ fn validate_scalar_text(
                 }
             })?;
             Ok(())
+        }
+        TypeSpec::Enum(variants) => {
+            if variants.iter().any(|v| v.name.eq_ignore_ascii_case(text)) {
+                Ok(())
+            } else {
+                let names: Vec<&str> = variants.iter().map(|v| v.name).collect();
+                Err(if secret {
+                    format!("invalid choice; expected one of: {}", names.join(", "))
+                } else {
+                    format!(
+                        "invalid choice `{text}`; expected one of: {}",
+                        names.join(", ")
+                    )
+                })
+            }
         }
         _ => Ok(()),
     }
@@ -2300,19 +2885,58 @@ fn field_prompt_label(field: &FieldSpec) -> String {
     }
 }
 
-fn path_present(tree: &Table, path: &[String]) -> bool {
-    let Some((last, around)) = path.split_last() else {
+fn entry_at<'a>(tree: &'a Table, path: &[String]) -> Option<&'a Entry> {
+    let (last, around) = path.split_last()?;
+    let mut table = tree;
+    for seg in around {
+        match &table.get(seg)?.node {
+            Node::Table(next) => table = next,
+            _ => return None,
+        }
+    }
+    table.get(last)
+}
+
+fn node_is_redacted_placeholder(node: &Node, redacted: &str) -> bool {
+    match node {
+        Node::Scalar(Scalar::String(s)) | Node::Typed { value: s, .. } => s == redacted,
+        Node::Scalar(Scalar::OsString(s)) => s.to_str() == Some(redacted),
+        Node::List(items) => items
+            .iter()
+            .any(|e| node_is_redacted_placeholder(&e.node, redacted)),
+        Node::Table(map) => map
+            .values()
+            .any(|e| node_is_redacted_placeholder(&e.node, redacted)),
+        _ => false,
+    }
+}
+
+fn entry_is_redacted_placeholder(
+    tree: &Table,
+    path: &[String],
+    field: &FieldSpec,
+    redacted: &str,
+) -> bool {
+    if !(field.secret || field.type_spec.contains_secret()) {
         return false;
+    }
+    entry_at(tree, path).is_some_and(|e| node_is_redacted_placeholder(&e.node, redacted))
+}
+
+fn remove_at(tree: &mut Table, path: &[String]) {
+    let Some((last, around)) = path.split_last() else {
+        return;
     };
     let mut table = tree;
     for seg in around {
-        let Some(entry) = table.get(seg) else {
-            return false;
-        };
-        match &entry.node {
-            Node::Table(next) => table = next,
-            _ => return false,
+        match table.get_mut(seg).map(|e| &mut e.node) {
+            Some(Node::Table(next)) => table = next,
+            _ => return,
         }
     }
-    table.contains_key(last)
+    table.remove(last);
+}
+
+fn path_present(tree: &Table, path: &[String]) -> bool {
+    entry_at(tree, path).is_some()
 }
