@@ -69,6 +69,13 @@ struct JsonDoc(Copyable, Defaultable, Deinitable):
             return Float64(self.nodes[idx].int_val)
         if self.nodes[idx].kind == 7:
             return Float64(self.nodes[idx].uint_val)
+        if self.nodes[idx].kind == 4:
+            if self.nodes[idx].str_val == "NaN":
+                return Float64(0.0) / Float64(0.0)
+            if self.nodes[idx].str_val == "Infinity":
+                return Float64(1.0) / Float64(0.0)
+            if self.nodes[idx].str_val == "-Infinity":
+                return Float64(-1.0) / Float64(0.0)
         raise Error("expected JSON float")
 
     def as_string(self, idx: Int) raises -> String:

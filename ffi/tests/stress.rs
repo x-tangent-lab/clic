@@ -206,6 +206,7 @@ fn ffi_arena_eviction_and_mutated_request_fuzz_stress() {
                 prompt_cb: Some(hostile_callback),
                 format_cb: Some(hostile_callback),
                 validate_cb: Some(hostile_callback),
+                ..ClicHooks::new()
             };
             let ptr = unsafe { clic_run_with_hooks(cstr.as_ptr(), &hooks) };
             assert!(!ptr.is_null());

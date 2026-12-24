@@ -161,6 +161,7 @@ impl ResolvedHelpScope {
                 env_prefix: scope_env_prefix,
                 scope_no_cli: self.active_no_cli,
                 scope_no_env: self.active_no_env,
+                parent_defaults: None,
             },
             self.fields,
             &mut visible_opts,
@@ -185,6 +186,7 @@ impl ResolvedHelpScope {
                     env_prefix: root_env_prefix.as_deref(),
                     scope_no_cli: spec.no_cli,
                     scope_no_env: spec.root_no_env(),
+                    parent_defaults: None,
                 },
                 spec.fields,
                 &mut globals,
@@ -214,6 +216,7 @@ impl ResolvedHelpScope {
                         env_prefix: pfx.as_deref(),
                         scope_no_cli: parent_no_cli,
                         scope_no_env: parent_no_env,
+                        parent_defaults: None,
                     },
                     sub.fields,
                     &mut globals,
@@ -349,6 +352,7 @@ pub fn render_help(spec: &CommandSpec, subcommand_path: &[String]) -> String {
                 scope_no_env: active_no_env,
                 remaps_target: None,
                 single_alias: None,
+                parent_default: None,
             };
             render_field_help_line(&mut out, &row, field, spec.overrides, spec.redacted);
         }
@@ -414,6 +418,7 @@ struct HelpOptionRow<'a> {
     scope_no_env: bool,
     remaps_target: Option<String>,
     single_alias: Option<&'static str>,
+    parent_default: Option<String>,
 }
 
 fn render_help_row(
@@ -450,6 +455,7 @@ struct HelpWalk<'a> {
     env_prefix: Option<&'a str>,
     scope_no_cli: bool,
     scope_no_env: bool,
+    parent_defaults: Option<&'a Table>,
 }
 
 fn collect_help_options<'a>(
@@ -490,6 +496,17 @@ fn collect_help_options<'a>(
                 .env_prefix
                 .map(|p| format!("{p}{}__", field.name.to_ascii_uppercase()));
             let child_no_env = !field.binds_default_env_in(walk.scope_no_env);
+            let owned_default = eval_field_default_node(field);
+            let child_defaults = match owned_default.as_ref() {
+                Some(Node::Table(t)) => Some(t),
+                _ => walk.parent_defaults.and_then(|t| match t.get(field.name) {
+                    Some(Entry {
+                        node: Node::Table(t),
+                        ..
+                    }) => Some(t),
+                    _ => None,
+                }),
+            };
             collect_help_options(
                 &HelpWalk {
                     spec,
@@ -498,6 +515,7 @@ fn collect_help_options<'a>(
                     env_prefix: next_env.as_deref(),
                     scope_no_cli: !exposes,
                     scope_no_env: child_no_env,
+                    parent_defaults: child_defaults,
                 },
                 nested,
                 out,
@@ -512,6 +530,16 @@ fn collect_help_options<'a>(
         } else {
             format!("    {}{} <secret>", walk.long_prefix, field.name)
         };
+        let parent_default = walk
+            .parent_defaults
+            .and_then(|t| t.get(field.name))
+            .map(|entry| {
+                if field.secret || field.type_spec.is_secret() {
+                    spec.redacted.to_owned()
+                } else {
+                    format_node_for_help(&entry.node, Some(&field.type_spec), spec.redacted)
+                }
+            });
         out.push(HelpOptionRow {
             label,
             long_prefix: walk.long_prefix.to_owned(),
@@ -522,6 +550,7 @@ fn collect_help_options<'a>(
             scope_no_env: walk.scope_no_env,
             remaps_target: None,
             single_alias: None,
+            parent_default,
         });
     }
 }
@@ -579,6 +608,7 @@ fn collect_remap_help_options<'a>(
             scope_no_env: true,
             remaps_target: Some(canon_disp),
             single_alias,
+            parent_default: None,
         });
     }
 }
@@ -624,6 +654,7 @@ fn collect_remap_struct_leaves<'a>(
             scope_no_env: true,
             remaps_target: Some(child_canon),
             single_alias: None,
+            parent_default: None,
         });
     }
 }
@@ -704,7 +735,9 @@ fn render_field_help_line(
     if let Some(target) = remaps_target {
         meta_tags.push(format!("remaps {target}"));
     }
-    if let Some(shown) = resolve_default_help_text(field, redacted) {
+    if let Some(shown) =
+        resolve_default_help_text(field, redacted).or_else(|| row.parent_default.clone())
+    {
         meta_tags.push(format!("default: {shown}"));
     } else if field.required {
         meta_tags.push("required".to_owned());
@@ -904,6 +937,8 @@ pub fn render_print_default_config(
                     scope_no_env: spec.root_no_env(),
                     commented_out: false,
                     redacted: spec.redacted,
+                    parent_defaults: None,
+                    parent_secret: false,
                 },
             );
             Ok(out)
@@ -914,6 +949,8 @@ pub fn render_print_default_config(
                 spec.subcommands,
                 spec.no_config,
                 spec.redacted,
+                None,
+                false,
             );
             let mut out = String::new();
             emit_json_table(&mut out, &table, 0)?;
@@ -1282,6 +1319,23 @@ fn entry_to_rendered_value(
     }
 }
 
+fn eval_field_default_node(field: &FieldSpec) -> Option<Node> {
+    if let Some(eval) = field.default_value {
+        return eval();
+    }
+    #[cfg(feature = "json")]
+    if let Some(raw_json) = field.default_json {
+        let origin = crate::tree::Origin::default_origin();
+        if let Ok(node) = crate::format::json::parse_value(raw_json, &origin) {
+            if matches!(node, Node::Scalar(Scalar::Null)) && field.type_spec.is_optional() {
+                return None;
+            }
+            return Some(node);
+        }
+    }
+    None
+}
+
 fn resolve_default_entry(field: &FieldSpec, redacted: &'static str) -> Option<RenderedEntry> {
     if field.secret || field.type_spec.is_secret() {
         return field
@@ -1292,8 +1346,8 @@ fn resolve_default_entry(field: &FieldSpec, redacted: &'static str) -> Option<Re
                 provenance: "default".into(),
             });
     }
-    if let Some(eval) = field.default_value {
-        if let Some(node) = eval() {
+    if field.default_value.is_some() || field.default_json.is_some() {
+        if let Some(node) = eval_field_default_node(field) {
             if matches!(field.type_spec.unwrap_wrappers(), TypeSpec::Map(_))
                 && matches!(&node, Node::Table(t) if t.is_empty())
             {
@@ -1339,8 +1393,8 @@ pub(crate) fn resolve_default_help_text(field: &FieldSpec, redacted: &str) -> Op
             .filter(|def| !(field.type_spec.is_optional() && matches!(*def, "default" | "None")))
             .map(|_| redacted.to_owned());
     }
-    if let Some(eval) = field.default_value {
-        if let Some(node) = eval() {
+    if field.default_value.is_some() || field.default_json.is_some() {
+        if let Some(node) = eval_field_default_node(field) {
             return Some(format_node_for_help(
                 &node,
                 Some(&field.type_spec),
@@ -1573,6 +1627,43 @@ fn emit_toml_table(out: &mut String, path: &[String], entries: &[(String, Render
     }
 }
 
+fn resolve_default_entry_with_parent(
+    field: &FieldSpec,
+    parent_defaults: Option<&Table>,
+    parent_secret: bool,
+    redacted: &'static str,
+) -> Option<RenderedEntry> {
+    if parent_secret {
+        let has_def = field.default_display.is_some()
+            || field.default_value.is_some()
+            || field.default_json.is_some()
+            || parent_defaults.is_some_and(|t| t.contains_key(field.name));
+        return has_def.then(|| RenderedEntry {
+            node: RenderedNode::Value(RenderedValue::String(redacted.to_owned())),
+            provenance: "default".into(),
+        });
+    }
+    if let Some(entry) = resolve_default_entry(field, redacted) {
+        return Some(entry);
+    }
+    let parent_entry = parent_defaults?.get(field.name)?;
+    if field.secret || field.type_spec.is_secret() {
+        return Some(RenderedEntry {
+            node: RenderedNode::Value(RenderedValue::String(redacted.to_owned())),
+            provenance: "default".into(),
+        });
+    }
+    if matches!(field.type_spec.unwrap_wrappers(), TypeSpec::Map(_))
+        && matches!(&parent_entry.node, Node::Table(t) if t.is_empty())
+    {
+        return Some(RenderedEntry {
+            node: RenderedNode::Value(RenderedValue::EmptyTable),
+            provenance: "default".into(),
+        });
+    }
+    render_entry_in_scope(parent_entry, Some(&field.type_spec), false, false, redacted)
+}
+
 #[derive(Clone, Copy)]
 struct DefaultTomlOpts<'a> {
     env_prefix: Option<&'a str>,
@@ -1580,6 +1671,8 @@ struct DefaultTomlOpts<'a> {
     scope_no_env: bool,
     commented_out: bool,
     redacted: &'static str,
+    parent_defaults: Option<&'a Table>,
+    parent_secret: bool,
 }
 
 fn emit_default_toml_scope(
@@ -1618,7 +1711,12 @@ fn emit_default_toml_scope(
         }
         let k = format_toml_key(field.name);
         let env_hint = default_env_hint(field, opts.env_prefix, opts.scope_no_env);
-        if let Some(rendered_entry) = resolve_default_entry(field, opts.redacted) {
+        if let Some(rendered_entry) = resolve_default_entry_with_parent(
+            field,
+            opts.parent_defaults,
+            opts.parent_secret,
+            opts.redacted,
+        ) {
             let rendered = match &rendered_entry.node {
                 RenderedNode::Value(val) => format_toml_value(val),
                 RenderedNode::List(items) => format_toml_list(items),
@@ -1685,6 +1783,26 @@ fn emit_default_toml_scope(
         let next_env = opts
             .env_prefix
             .map(|p| format!("{p}{}__", field.name.to_ascii_uppercase()));
+        let child_secret = opts.parent_secret || field.secret || field.type_spec.is_secret();
+        let owned_default = if child_secret {
+            None
+        } else {
+            eval_field_default_node(field)
+        };
+        let child_defaults = if child_secret {
+            None
+        } else {
+            match owned_default.as_ref() {
+                Some(Node::Table(t)) => Some(t),
+                _ => opts.parent_defaults.and_then(|t| match t.get(field.name) {
+                    Some(Entry {
+                        node: Node::Table(t),
+                        ..
+                    }) => Some(t),
+                    _ => None,
+                }),
+            }
+        };
         emit_default_toml_scope(
             out,
             &next,
@@ -1696,6 +1814,8 @@ fn emit_default_toml_scope(
                 scope_no_env: child_no_env,
                 commented_out: child_commented,
                 redacted: opts.redacted,
+                parent_defaults: child_defaults,
+                parent_secret: child_secret,
             },
         );
     }
@@ -1729,6 +1849,8 @@ fn emit_default_toml_scope(
                 scope_no_env: sub_no_env,
                 commented_out: opts.commented_out,
                 redacted: opts.redacted,
+                parent_defaults: None,
+                parent_secret: false,
             },
         );
     }
@@ -1749,6 +1871,8 @@ fn build_default_json_scope(
     subcommands: &[SubcommandSpec],
     scope_no_config: bool,
     redacted: &'static str,
+    parent_defaults: Option<&Table>,
+    parent_secret: bool,
 ) -> Vec<(String, RenderedEntry)> {
     let mut items = Vec::new();
     for field in fields {
@@ -1760,7 +1884,34 @@ fn build_default_json_scope(
             if field.type_spec.is_optional() {
                 continue;
             }
-            let children = build_default_json_scope(inner, &[], !allows, redacted);
+            let child_secret = parent_secret || field.secret || field.type_spec.is_secret();
+            let owned_default = if child_secret {
+                None
+            } else {
+                eval_field_default_node(field)
+            };
+            let child_defaults = if child_secret {
+                None
+            } else {
+                match owned_default.as_ref() {
+                    Some(Node::Table(t)) => Some(t),
+                    _ => parent_defaults.and_then(|t| match t.get(field.name) {
+                        Some(Entry {
+                            node: Node::Table(t),
+                            ..
+                        }) => Some(t),
+                        _ => None,
+                    }),
+                }
+            };
+            let children = build_default_json_scope(
+                inner,
+                &[],
+                !allows,
+                redacted,
+                child_defaults,
+                child_secret,
+            );
             if !allows && children.is_empty() {
                 continue;
             }
@@ -1771,7 +1922,10 @@ fn build_default_json_scope(
                     provenance: "default".into(),
                 },
             ));
-        } else if allows && let Some(rendered) = resolve_default_entry(field, redacted) {
+        } else if allows
+            && let Some(rendered) =
+                resolve_default_entry_with_parent(field, parent_defaults, parent_secret, redacted)
+        {
             items.push((field.name.to_owned(), rendered));
         }
     }
@@ -1780,8 +1934,14 @@ fn build_default_json_scope(
         if sub_no_config && !sub_has_any_config_field(sub, sub_no_config) {
             continue;
         }
-        let children =
-            build_default_json_scope(sub.fields, sub.subcommands, sub_no_config, redacted);
+        let children = build_default_json_scope(
+            sub.fields,
+            sub.subcommands,
+            sub_no_config,
+            redacted,
+            None,
+            false,
+        );
         items.push((
             sub.config_key.to_owned(),
             RenderedEntry {

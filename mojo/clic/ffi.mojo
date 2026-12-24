@@ -7,10 +7,11 @@ from std.memory import Pointer
 from std.os import getenv
 from std.os.path import dirname, exists
 from std.reflection import source_location
+from std.sys.info import size_of
 
 from .json import JsonDoc, parse_json
 
-comptime EXPECTED_ABI_VERSION: UInt32 = 1
+comptime EXPECTED_ABI_VERSION: UInt32 = 2
 
 comptime WriteResultFn = def(Int, Int, UInt) thin -> None
 comptime CallbackFn = def(
@@ -21,6 +22,7 @@ comptime CallbackFn = def(
 struct ClicHooks(Copyable, Deinitable, ImplicitlyCopyable):
     """C-ABI compatible host callback table matching `clic_ffi::ClicHooks`."""
 
+    var struct_size: UInt
     var user_data: Int
     var prompt_cb: Int
     var format_cb: Int
@@ -33,6 +35,7 @@ struct ClicHooks(Copyable, Deinitable, ImplicitlyCopyable):
         format_cb: Int = 0,
         validate_cb: Int = 0,
     ):
+        self.struct_size = UInt(size_of[Self]())
         self.user_data = user_data
         self.prompt_cb = prompt_cb
         self.format_cb = format_cb
@@ -102,6 +105,78 @@ def _call_ffi[
     var out_str = String(unsafe_from_utf8_ptr=out_ptr)
     lib.call["clic_free", NoneType](out_ptr)
     return parse_json(out_str)
+
+
+def _call_ffi_compiled[
+    fn_name: StringLiteral
+](schema_json: String, request_json: String, hooks: ClicHooks) raises -> JsonDoc:
+    var path = _find_lib_path()
+    var lib = OwnedDLHandle(path)
+    var ver = lib.call["clic_abi_version", UInt32]()
+    if ver != EXPECTED_ABI_VERSION:
+        raise Error(
+            "incompatible libclic_ffi ABI version "
+            + String(ver)
+            + " (expected "
+            + String(EXPECTED_ABI_VERSION)
+            + ")"
+        )
+    var sch = schema_json
+    var handle: Int = 0
+    var comp_ptr = lib.call[
+        "clic_compile_schema", Pointer[c_char, MutAnyOrigin]
+    ](
+        sch.as_c_string_span().ptr(),
+        Pointer(to=handle),
+    )
+    keep(sch)
+    if Int(comp_ptr) == 0:
+        raise Error("clic_compile_schema returned null pointer")
+    var comp_str = String(unsafe_from_utf8_ptr=comp_ptr)
+    lib.call["clic_free", NoneType](comp_ptr)
+    var comp_doc = parse_json(comp_str)
+    if handle == 0:
+        return comp_doc^
+
+    var req = request_json
+    var local_hooks = hooks
+    var out_ptr = lib.call[fn_name, Pointer[c_char, MutAnyOrigin]](
+        handle,
+        req.as_c_string_span().ptr(),
+        Pointer(to=local_hooks),
+    )
+    keep(req)
+    keep(local_hooks)
+    lib.call["clic_free_schema", NoneType](handle)
+    if Int(out_ptr) == 0:
+        raise Error("libclic_ffi returned null pointer")
+    var out_str = String(unsafe_from_utf8_ptr=out_ptr)
+    lib.call["clic_free", NoneType](out_ptr)
+    return parse_json(out_str)
+
+
+def ffi_run_compiled(
+    schema_json: String,
+    request_json: String,
+    hooks: ClicHooks = ClicHooks(),
+) raises -> JsonDoc:
+    """Compiles `schema_json` via `clic_compile_schema`, executes
+    `clic_run_compiled`, and frees the handle."""
+    return _call_ffi_compiled["clic_run_compiled"](
+        schema_json, request_json, hooks
+    )
+
+
+def ffi_validate_compiled(
+    schema_json: String,
+    request_json: String,
+    hooks: ClicHooks = ClicHooks(),
+) raises -> JsonDoc:
+    """Compiles `schema_json` via `clic_compile_schema`, executes
+    `clic_validate_compiled`, and frees the handle."""
+    return _call_ffi_compiled["clic_validate_compiled"](
+        schema_json, request_json, hooks
+    )
 
 
 def ffi_run(

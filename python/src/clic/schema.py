@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 from enum import Enum
 import inspect
+import math
 import pathlib
 import types
 from typing import Annotated, Any, Callable, Sequence, Union, get_args, get_origin, get_type_hints
@@ -1068,7 +1069,12 @@ def serialize_value(plan: TypePlan, value: Any) -> Any:
     if plan.kind == "float":
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             raise TypeError(f"expected `float`, got {type(value).__name__}")
-        return float(value)
+        fval = float(value)
+        if math.isnan(fval):
+            return "NaN"
+        if math.isinf(fval):
+            return "Infinity" if fval > 0 else "-Infinity"
+        return fval
     if plan.kind == "string":
         if not isinstance(value, str):
             raise TypeError(f"expected `str`, got {type(value).__name__}")

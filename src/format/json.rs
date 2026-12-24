@@ -37,6 +37,18 @@ impl ConfigFormat for JsonFormat {
     }
 }
 
+/// Parses any RFC 8259 JSON value (scalar, array, or object).
+pub(crate) fn parse_value(text: &str, origin: &Rc<Origin>) -> Result<Node, Error> {
+    let mut parser = Parser::new(text, origin, false);
+    parser.skip_ws();
+    let node = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos < parser.bytes.len() {
+        return Err(parser.syntax_at(parser.pos, "unexpected trailing characters"));
+    }
+    Ok(node)
+}
+
 /// Parses an inline JSON value when the `toml` feature is disabled.
 #[cfg(not(feature = "toml"))]
 pub(crate) fn parse_inline_value(value: &str, origin: &Rc<Origin>) -> Result<Node, Error> {

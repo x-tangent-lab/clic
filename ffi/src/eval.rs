@@ -32,13 +32,8 @@ pub fn validate_prompted_field(
     let Some(field) = root.find_field(path) else {
         return Ok(());
     };
-    let Some(vid) = field.validator_id else {
-        return Ok(());
-    };
     let mut ctx = ReadCtx::new().with_redacted_marker(redacted);
-    let parsed = ctx.with_secret(field.secret, |c| {
-        read_type(&field.ty, entry, c, &mut |_, _| Ok(()))
-    });
+    let parsed = ctx.with_secret(field.secret, |c| read_type(&field.ty, entry, c, validator));
     if let Some(val) = parsed {
         let _ = ctx.with_secret(field.secret, |c| {
             check_json_constraints(&val, &field.ty, entry, field.constraints, c)
@@ -46,7 +41,10 @@ pub fn validate_prompted_field(
         if let Err(err) = ctx.finish() {
             return Err(err.to_string());
         }
-        return validator(vid, &val);
+        if let Some(vid) = field.validator_id {
+            return validator(vid, &val);
+        }
+        return Ok(());
     }
     match ctx.finish() {
         Ok(()) => Ok(()),
@@ -104,6 +102,7 @@ fn materialize_scope_inner(
                 kind,
                 source,
                 opt_in_config,
+                default_no_config,
                 default_value,
             } => {
                 let pack_absent = match kind {
@@ -129,6 +128,10 @@ fn materialize_scope_inner(
                 };
                 let val = if *opt_in_config {
                     ctx.with_scope_no_config(false, |ctx| {
+                        ctx.with_source_rule(*source, |ctx| read_pack(ctx))
+                    })
+                } else if *default_no_config {
+                    ctx.with_scope_no_config(true, |ctx| {
                         ctx.with_source_rule(*source, |ctx| read_pack(ctx))
                     })
                 } else {
@@ -203,6 +206,8 @@ fn materialize_scope_inner(
                         };
                         if f.opt_in_config {
                             ctx.with_scope_no_config(false, read_present)
+                        } else if f.default_no_config {
+                            ctx.with_scope_no_config(true, read_present)
                         } else {
                             read_present(ctx)
                         }
@@ -588,6 +593,13 @@ fn check_json_constraints(
         JsonVal::Int(v) => ctx.check_int_constraints(entry, *v, constraints),
         JsonVal::Uint(v) => v.check_constraints(entry, constraints, ctx),
         JsonVal::Float(v) => ctx.check_float_constraints(entry, *v, constraints),
+        JsonVal::String(s) if matches!(unwrap_type(ty), TypePlan::Float(_)) => {
+            if let Some(v) = crate::schema::parse_non_finite_float_str(s) {
+                ctx.check_float_constraints(entry, v, constraints)
+            } else {
+                true
+            }
+        }
         JsonVal::String(s) => ctx.check_non_empty(entry, s.is_empty(), constraints),
         JsonVal::Array(items) => ctx.check_non_empty(entry, items.is_empty(), constraints),
         JsonVal::Object(entries) => {

@@ -10,6 +10,7 @@ mod json_out;
 mod schema;
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[cfg(feature = "json")]
 use std::collections::VecDeque;
@@ -19,6 +20,8 @@ use std::io;
 use std::path::PathBuf;
 #[cfg(feature = "json")]
 use std::rc::Rc;
+#[cfg(feature = "json")]
+use std::sync::Arc;
 
 #[cfg(feature = "json")]
 use clic::error::{Error, ErrorKind};
@@ -41,7 +44,15 @@ use clic::{Outcome, ParseOptions};
 use crate::json_out::JsonVal;
 
 /// Current C-ABI protocol version exported by [`clic_abi_version`].
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
+
+/// Opaque compiled schema handle returned by [`clic_compile_schema`] and freed
+/// by [`clic_free_schema`]. Safe to share across calls on any thread once
+/// created.
+pub struct ClicSchema {
+    #[cfg(feature = "json")]
+    compiled: Arc<schema::CompiledCommand>,
+}
 
 /// Result-writer callback passed by Rust into host-language callbacks so
 /// callers (Python, Mojo, C) can return UTF-8 JSON bytes synchronously without
@@ -61,15 +72,40 @@ pub type ClicCallback = unsafe extern "C" fn(
     rust_ctx: *mut c_void,
 );
 
-/// Optional host-language callback table passed to [`clic_run_with_hooks`] and
-/// [`clic_validate_with_hooks`]. Any callback field may be `None` / null.
+/// Optional host-language callback table passed to [`clic_run_with_hooks`],
+/// [`clic_run_compiled`], [`clic_validate_with_hooks`], and
+/// [`clic_validate_compiled`].
+///
+/// Callers must initialize `struct_size` to `std::mem::size_of::<ClicHooks>()`
+/// (`sizeof(ClicHooks)` in C). Any callback field may be `None` / null.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ClicHooks {
+    pub struct_size: usize,
     pub user_data: *mut c_void,
     pub prompt_cb: Option<ClicCallback>,
     pub format_cb: Option<ClicCallback>,
     pub validate_cb: Option<ClicCallback>,
+}
+
+impl ClicHooks {
+    /// Creates an empty hook table with `struct_size` initialized for the
+    /// current ABI.
+    pub const fn new() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>(),
+            user_data: std::ptr::null_mut(),
+            prompt_cb: None,
+            format_cb: None,
+            validate_cb: None,
+        }
+    }
+}
+
+impl Default for ClicHooks {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Returns the C-ABI protocol version ([`ABI_VERSION`]) so language bindings
@@ -77,6 +113,86 @@ pub struct ClicHooks {
 #[unsafe(no_mangle)]
 pub extern "C" fn clic_abi_version() -> u32 {
     ABI_VERSION
+}
+
+/// Compiles and validates a JSON command schema once into an opaque
+/// [`ClicSchema`] handle for reuse with [`clic_run_compiled`] and
+/// [`clic_validate_compiled`].
+///
+/// Always returns a NUL-terminated JSON string (`{"status":"ok"}` on success,
+/// or a structured error object on failure) that must be freed with
+/// [`clic_free`]. On success, `*out_handle` is populated with a non-null handle
+/// that must later be freed with [`clic_free_schema`]. On failure,
+/// `*out_handle` is set to null.
+///
+/// # Safety
+/// `schema_json` must be a valid NUL-terminated UTF-8 C string pointer.
+/// `out_handle` must be a valid writable pointer to a `*mut ClicSchema`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clic_compile_schema(
+    schema_json: *const c_char,
+    out_handle: *mut *mut ClicSchema,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if out_handle.is_null() {
+            return error_json_raw("usage", clic::exit::USAGE, "null out_handle pointer");
+        }
+        unsafe {
+            *out_handle = std::ptr::null_mut();
+        }
+        let text = match unsafe { read_c_str(schema_json) } {
+            Ok(t) => t,
+            Err(msg) => return error_json_raw("usage", clic::exit::USAGE, msg),
+        };
+        #[cfg(not(feature = "json"))]
+        {
+            let _ = text;
+            error_json_raw(
+                "usage",
+                clic::exit::USAGE,
+                "clic-ffi requires the `json` feature to be enabled",
+            )
+        }
+        #[cfg(feature = "json")]
+        match compile_schema_json(text) {
+            Ok(handle) => {
+                unsafe {
+                    *out_handle = Box::into_raw(Box::new(handle));
+                }
+                "{\"status\":\"ok\"}".to_owned()
+            }
+            Err(err) => error_to_json(&err).to_json_string(),
+        }
+    }));
+    match result {
+        Ok(resp) => into_c_string(resp),
+        Err(_) => {
+            if !out_handle.is_null() {
+                unsafe {
+                    *out_handle = std::ptr::null_mut();
+                }
+            }
+            into_c_string(error_json_raw(
+                "operation",
+                clic::exit::ERROR,
+                "internal panic in clic_compile_schema",
+            ))
+        }
+    }
+}
+
+/// Frees a [`ClicSchema`] handle returned by [`clic_compile_schema`].
+///
+/// # Safety
+/// `handle` must be null or a pointer returned by [`clic_compile_schema`] that
+/// has not already been freed and is not concurrently in use.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clic_free_schema(handle: *mut ClicSchema) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    }));
 }
 
 /// Executes `clic`'s full parsing pipeline against a JSON request describing
@@ -144,23 +260,85 @@ pub unsafe extern "C" fn clic_run(request_json: *const c_char) -> *mut c_char {
 ///
 /// # Safety
 /// `request_json` must be a valid NUL-terminated UTF-8 C string pointer.
-/// `hooks` must be null or point to a valid [`ClicHooks`] struct whose
-/// callbacks remain valid for the duration of this synchronous call.
+/// `hooks` must be null or point to a valid [`ClicHooks`] struct initialized
+/// with `struct_size == sizeof(ClicHooks)` whose callbacks remain valid for the
+/// duration of this synchronous call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clic_run_with_hooks(
     request_json: *const c_char,
     hooks: *const ClicHooks,
 ) -> *mut c_char {
-    let hooks_opt = if hooks.is_null() {
-        None
-    } else {
-        Some(unsafe { *hooks })
-    };
-    let response = match unsafe { read_c_str(request_json) } {
-        Ok(text) => run_json_with_hooks(text, hooks_opt),
-        Err(msg) => error_json_raw("usage", clic::exit::USAGE, msg),
-    };
-    into_c_string(response)
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let hooks_opt = match unsafe { read_hooks(hooks) } {
+            Ok(h) => h,
+            Err(msg) => return error_json_raw("usage", clic::exit::USAGE, &msg),
+        };
+        match unsafe { read_c_str(request_json) } {
+            Ok(text) => run_json_with_hooks(text, hooks_opt),
+            Err(msg) => error_json_raw("usage", clic::exit::USAGE, msg),
+        }
+    }));
+    into_c_string(result.unwrap_or_else(|_| {
+        error_json_raw(
+            "operation",
+            clic::exit::ERROR,
+            "internal panic in clic_run_with_hooks",
+        )
+    }))
+}
+
+/// C-ABI entrypoint running `clic`'s parsing pipeline against a precompiled
+/// [`ClicSchema`] handle without re-parsing or re-hashing the schema JSON.
+/// The returned NUL-terminated UTF-8 JSON string must be freed with [`clic_free`].
+///
+/// # Safety
+/// `handle` must be a valid non-null pointer returned by [`clic_compile_schema`].
+/// `request_json` must be a valid NUL-terminated UTF-8 C string pointer.
+/// `hooks` must be null or point to a valid [`ClicHooks`] struct initialized
+/// with `struct_size == sizeof(ClicHooks)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clic_run_compiled(
+    handle: *const ClicSchema,
+    request_json: *const c_char,
+    hooks: *const ClicHooks,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return error_json_raw("usage", clic::exit::USAGE, "null schema handle");
+        }
+        let hooks_opt = match unsafe { read_hooks(hooks) } {
+            Ok(h) => h,
+            Err(msg) => return error_json_raw("usage", clic::exit::USAGE, &msg),
+        };
+        let text = match unsafe { read_c_str(request_json) } {
+            Ok(t) => t,
+            Err(msg) => return error_json_raw("usage", clic::exit::USAGE, msg),
+        };
+        #[cfg(not(feature = "json"))]
+        {
+            let _ = (text, hooks_opt);
+            error_json_raw(
+                "usage",
+                clic::exit::USAGE,
+                "clic-ffi requires the `json` feature to be enabled",
+            )
+        }
+        #[cfg(feature = "json")]
+        {
+            let compiled = unsafe { &(*handle).compiled };
+            match run_compiled_inner(compiled, text, hooks_opt) {
+                Ok(val) => val.to_json_string(),
+                Err(err) => error_to_json(&err).to_json_string(),
+            }
+        }
+    }));
+    into_c_string(result.unwrap_or_else(|_| {
+        error_json_raw(
+            "operation",
+            clic::exit::ERROR,
+            "internal panic in clic_run_compiled",
+        )
+    }))
 }
 
 /// C-ABI entrypoint wrapping [`validate_json`]. The returned NUL-terminated
@@ -178,36 +356,115 @@ pub unsafe extern "C" fn clic_validate(request_json: *const c_char) -> *mut c_ch
 ///
 /// # Safety
 /// `request_json` must be a valid NUL-terminated UTF-8 C string pointer.
-/// `hooks` must be null or point to a valid [`ClicHooks`] struct whose
-/// callbacks remain valid for the duration of this synchronous call.
+/// `hooks` must be null or point to a valid [`ClicHooks`] struct initialized
+/// with `struct_size == sizeof(ClicHooks)` whose callbacks remain valid for the
+/// duration of this synchronous call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clic_validate_with_hooks(
     request_json: *const c_char,
     hooks: *const ClicHooks,
 ) -> *mut c_char {
-    let hooks_opt = if hooks.is_null() {
-        None
-    } else {
-        Some(unsafe { *hooks })
-    };
-    let response = match unsafe { read_c_str(request_json) } {
-        Ok(text) => validate_json_with_hooks(text, hooks_opt),
-        Err(msg) => error_json_raw("usage", clic::exit::USAGE, msg),
-    };
-    into_c_string(response)
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let hooks_opt = match unsafe { read_hooks(hooks) } {
+            Ok(h) => h,
+            Err(msg) => return error_json_raw("usage", clic::exit::USAGE, &msg),
+        };
+        match unsafe { read_c_str(request_json) } {
+            Ok(text) => validate_json_with_hooks(text, hooks_opt),
+            Err(msg) => error_json_raw("usage", clic::exit::USAGE, msg),
+        }
+    }));
+    into_c_string(result.unwrap_or_else(|_| {
+        error_json_raw(
+            "operation",
+            clic::exit::ERROR,
+            "internal panic in clic_validate_with_hooks",
+        )
+    }))
 }
 
-/// Frees a C string previously returned by [`clic_run`], [`clic_run_with_hooks`],
-/// [`clic_validate`], or [`clic_validate_with_hooks`].
+/// C-ABI entrypoint validating directly constructed values against a precompiled
+/// [`ClicSchema`] handle. The returned NUL-terminated UTF-8 JSON string must be
+/// freed with [`clic_free`].
+///
+/// # Safety
+/// `handle` must be a valid non-null pointer returned by [`clic_compile_schema`].
+/// `request_json` must be a valid NUL-terminated UTF-8 C string pointer.
+/// `hooks` must be null or point to a valid [`ClicHooks`] struct initialized
+/// with `struct_size == sizeof(ClicHooks)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn clic_validate_compiled(
+    handle: *const ClicSchema,
+    request_json: *const c_char,
+    hooks: *const ClicHooks,
+) -> *mut c_char {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return error_json_raw("usage", clic::exit::USAGE, "null schema handle");
+        }
+        let hooks_opt = match unsafe { read_hooks(hooks) } {
+            Ok(h) => h,
+            Err(msg) => return error_json_raw("usage", clic::exit::USAGE, &msg),
+        };
+        let text = match unsafe { read_c_str(request_json) } {
+            Ok(t) => t,
+            Err(msg) => return error_json_raw("usage", clic::exit::USAGE, msg),
+        };
+        #[cfg(not(feature = "json"))]
+        {
+            let _ = (text, hooks_opt);
+            error_json_raw(
+                "usage",
+                clic::exit::USAGE,
+                "clic-ffi requires the `json` feature to be enabled",
+            )
+        }
+        #[cfg(feature = "json")]
+        {
+            let compiled = unsafe { &(*handle).compiled };
+            match validate_compiled_inner(compiled, text, hooks_opt) {
+                Ok(val) => val.to_json_string(),
+                Err(err) => error_to_json(&err).to_json_string(),
+            }
+        }
+    }));
+    into_c_string(result.unwrap_or_else(|_| {
+        error_json_raw(
+            "operation",
+            clic::exit::ERROR,
+            "internal panic in clic_validate_compiled",
+        )
+    }))
+}
+
+/// Frees a C string previously returned by `clic_*` entrypoints.
 ///
 /// # Safety
 /// `ptr` must be null or a pointer returned by one of the `clic_*` functions
 /// that has not already been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn clic_free(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        drop(unsafe { CString::from_raw(ptr) });
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() {
+            drop(unsafe { CString::from_raw(ptr) });
+        }
+    }));
+}
+
+unsafe fn read_hooks(hooks: *const ClicHooks) -> Result<Option<ClicHooks>, String> {
+    if hooks.is_null() {
+        return Ok(None);
     }
+    let expected = std::mem::size_of::<ClicHooks>();
+    // SAFETY: Caller passes a pointer to a `ClicHooks` whose first field is `struct_size`.
+    let got = unsafe { *(hooks as *const usize) };
+    if got != expected {
+        return Err(format!(
+            "invalid ClicHooks.struct_size {got} (expected {expected})"
+        ));
+    }
+    // SAFETY: `got == expected` confirms the full `ClicHooks` struct is valid to read.
+    Ok(Some(unsafe { *hooks }))
 }
 
 unsafe fn read_c_str<'a>(ptr: *const c_char) -> Result<&'a str, &'static str> {
@@ -236,13 +493,15 @@ fn error_json_raw(kind: &str, exit_code: u8, message: &str) -> String {
 
 #[cfg(feature = "json")]
 unsafe extern "C" fn write_result_buf(rust_ctx: *mut c_void, ptr: *const c_char, len: usize) {
-    if rust_ctx.is_null() || ptr.is_null() || len == 0 {
-        return;
-    }
-    let out = unsafe { &mut *(rust_ctx as *mut String) };
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-    out.clear();
-    out.push_str(&String::from_utf8_lossy(bytes));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if rust_ctx.is_null() || ptr.is_null() || len == 0 {
+            return;
+        }
+        let out = unsafe { &mut *(rust_ctx as *mut String) };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+        out.clear();
+        out.push_str(&String::from_utf8_lossy(bytes));
+    }));
 }
 
 #[cfg(feature = "json")]
@@ -267,10 +526,14 @@ fn invoke_callback(cb: ClicCallback, user_data: *mut c_void, req: &JsonVal) -> S
 #[cfg(feature = "json")]
 fn call_host_validator(hooks: Option<ClicHooks>, id: &str, val: &JsonVal) -> Result<(), String> {
     let Some(h) = hooks else {
-        return Ok(());
+        return Err(format!(
+            "field validator `{id}` cannot run because no `ClicHooks` were provided"
+        ));
     };
     let Some(cb) = h.validate_cb else {
-        return Ok(());
+        return Err(format!(
+            "field validator `{id}` cannot run because `ClicHooks.validate_cb` is null"
+        ));
     };
     let req = JsonVal::Object(vec![
         ("id".to_owned(), JsonVal::String(id.to_owned())),
@@ -291,6 +554,16 @@ fn call_host_validator(hooks: Option<ClicHooks>, id: &str, val: &JsonVal) -> Res
 }
 
 #[cfg(feature = "json")]
+fn compile_schema_json(schema_json: &str) -> Result<ClicSchema, Error> {
+    let origin = Origin::file("", PathBuf::new(), String::new());
+    let table = JsonFormat.parse(&origin, schema_json)?;
+    let compiled = schema::compile_validated(&table)?;
+    Ok(ClicSchema {
+        compiled: Arc::new(compiled),
+    })
+}
+
+#[cfg(feature = "json")]
 fn run_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<JsonVal, Error> {
     let origin = Origin::file("", PathBuf::new(), String::new());
     let req = JsonFormat.parse(&origin, request_json)?;
@@ -300,10 +573,29 @@ fn run_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<JsonVa
         .ok_or_else(|| schema::schema_err("request missing `schema` object"))?;
     let schema_table = schema::expect_object(schema_entry, "schema")?;
     let compiled = schema::compile_cached(schema_table)?;
+    run_with_compiled(&compiled, &req, hooks)
+}
 
+#[cfg(feature = "json")]
+fn run_compiled_inner(
+    compiled: &schema::CompiledCommand,
+    request_json: &str,
+    hooks: Option<ClicHooks>,
+) -> Result<JsonVal, Error> {
+    let origin = Origin::file("", PathBuf::new(), String::new());
+    let req = JsonFormat.parse(&origin, request_json)?;
+    run_with_compiled(compiled, &req, hooks)
+}
+
+#[cfg(feature = "json")]
+fn run_with_compiled(
+    compiled: &schema::CompiledCommand,
+    req: &Table,
+    hooks: Option<ClicHooks>,
+) -> Result<JsonVal, Error> {
     let args = parse_string_array(req.get("args"), "args")?;
     let env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
-        if schema::opt_bool(&req, "use_process_env")?.unwrap_or(false) {
+        if schema::opt_bool(req, "use_process_env")?.unwrap_or(false) {
             std::env::vars_os().collect()
         } else {
             parse_env_pairs(req.get("env"))?
@@ -313,10 +605,10 @@ fn run_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<JsonVa
         };
 
     let mut options = ParseOptions::new();
-    if let Some(cwd) = schema::opt_str(&req, "cwd")? {
+    if let Some(cwd) = schema::opt_str(req, "cwd")? {
         options = options.with_cwd(PathBuf::from(cwd));
     }
-    if let Some(sys_dir) = schema::opt_str(&req, "system_config_dir")? {
+    if let Some(sys_dir) = schema::opt_str(req, "system_config_dir")? {
         options = options.with_system_config_dir(PathBuf::from(sys_dir));
     }
 
@@ -353,7 +645,7 @@ fn run_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<JsonVa
         }
     }
 
-    if schema::opt_bool(&req, "custom_prompter")?.unwrap_or(false) {
+    if schema::opt_bool(req, "custom_prompter")?.unwrap_or(false) {
         let Some(prompt_cb) = hooks.and_then(|h| h.prompt_cb) else {
             return Err(schema::schema_err(
                 "`custom_prompter` requires `ClicHooks.prompt_cb`",
@@ -381,7 +673,7 @@ fn run_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<JsonVa
             }
         }
         options = options.with_prompter(MockPrompter { answers });
-    } else if schema::opt_bool(&req, "interactive_tty")?.unwrap_or(false) {
+    } else if schema::opt_bool(req, "interactive_tty")?.unwrap_or(false) {
         #[cfg(feature = "interactive")]
         {
             options = options.with_prompter(clic::TerminalPrompter);
@@ -461,7 +753,26 @@ fn validate_json_inner(request_json: &str, hooks: Option<ClicHooks>) -> Result<J
         .ok_or_else(|| schema::schema_err("request missing `schema` object"))?;
     let schema_table = schema::expect_object(schema_entry, "schema")?;
     let compiled = schema::compile_cached(schema_table)?;
+    validate_with_compiled(&compiled, &req, hooks)
+}
 
+#[cfg(feature = "json")]
+fn validate_compiled_inner(
+    compiled: &schema::CompiledCommand,
+    request_json: &str,
+    hooks: Option<ClicHooks>,
+) -> Result<JsonVal, Error> {
+    let origin = Origin::file("", PathBuf::new(), String::new());
+    let req = JsonFormat.parse(&origin, request_json)?;
+    validate_with_compiled(compiled, &req, hooks)
+}
+
+#[cfg(feature = "json")]
+fn validate_with_compiled(
+    compiled: &schema::CompiledCommand,
+    req: &Table,
+    hooks: Option<ClicHooks>,
+) -> Result<JsonVal, Error> {
     let values_entry = req
         .get("values")
         .ok_or_else(|| schema::schema_err("request missing `values` object"))?;

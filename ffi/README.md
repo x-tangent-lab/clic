@@ -1,0 +1,110 @@
+# clic-ffi
+
+C-ABI bridge exposing `clic`'s unified CLI, environment variable, multi-format configuration file, and interactive prompt engine to non-Rust language bindings (such as Python, Mojo, or C/C++ consumers).
+
+## Scope
+
+- Exports a panic-safe C ABI ([`include/clic_ffi.h`](include/clic_ffi.h)) checked at load time via `clic_abi_version()` (currently `2`).
+- Compiles and validates JSON command schemas once into reusable opaque `ClicSchema` handles (`clic_compile_schema` / `clic_free_schema`) or runs one-shot requests (`clic_run` / `clic_validate`).
+- Supports synchronous host callbacks via versioned `ClicHooks` (`struct_size == sizeof(ClicHooks)`) for custom config formats, custom prompters, and live custom field validators.
+- All strings returned by `clic_*` entrypoints are heap-allocated NUL-terminated UTF-8 JSON and must be freed with `clic_free`.
+
+## C ABI Entrypoints
+
+- `uint32_t clic_abi_version(void)` — returns `CLIC_ABI_VERSION` (`2`).
+- `char *clic_compile_schema(const char *schema_json, ClicSchema **out_handle)` — compiles and validates `schema_json`; writes the opaque handle to `*out_handle` on success (or `NULL` on error) and returns `{"status":"ok"}` or a structured error object.
+- `void clic_free_schema(ClicSchema *handle)` — releases a compiled schema handle (no-op on `NULL`).
+- `char *clic_run_compiled(const ClicSchema *handle, const char *request_json, const ClicHooks *hooks)` — executes the full CLI/env/config/prompt pipeline against a compiled schema.
+- `char *clic_validate_compiled(const ClicSchema *handle, const char *request_json, const ClicHooks *hooks)` — runs declarative bounds, enum, relation, and custom validator checks against directly constructed values.
+- `clic_run`, `clic_run_with_hooks`, `clic_validate`, `clic_validate_with_hooks` — one-shot equivalents reading an inline `"schema"` object from `request_json` with bounded internal caching.
+- `void clic_free(char *ptr)` — frees a JSON string returned by any entrypoint (no-op on `NULL`).
+
+## JSON Wire Protocol
+
+### Run Request (`clic_run_compiled` / `clic_run_with_hooks`)
+
+```json
+{
+  "schema": { "...": "required only for clic_run / clic_run_with_hooks" },
+  "args": ["--port", "9000", "serve"],
+  "env": [["APP_HOST", "0.0.0.0"]],
+  "use_process_env": false,
+  "cwd": "/path/to/cwd",
+  "system_config_dir": "/etc",
+  "interactive_tty": false,
+  "custom_prompter": false,
+  "mock_prompts": ["answer1", null],
+  "custom_formats": [{ "id": "fmt0", "extensions": ["kv"] }]
+}
+```
+
+### Run Responses
+
+- **Run:**
+  ```json
+  {
+    "status": "run",
+    "values": { "port": 9000 },
+    "subcommands": ["serve"],
+    "files": ["/etc/app/config.toml"],
+    "warnings": [
+      {
+        "kind": "unknown_env",
+        "origin": "env APP_PROT",
+        "path": [],
+        "line": null,
+        "message": "unknown environment variable `APP_PROT`; did you mean `APP_PORT`?",
+        "formatted": "warning: env APP_PROT: unknown environment variable `APP_PROT`; did you mean `APP_PORT`?"
+      }
+    ]
+  }
+  ```
+- **Exit (meta-action such as `--help`, `--version`, `--print-config`, `--completions`):**
+  ```json
+  { "status": "exit", "stdout": "...", "code": 0 }
+  ```
+- **Error:**
+  ```json
+  {
+    "status": "error",
+    "kind": "usage",
+    "exit_code": 2,
+    "message": "...",
+    "issues": [
+      { "kind": "usage", "origin": "`--prot`", "path": [], "line": null, "message": "..." }
+    ],
+    "help": "Usage: app [OPTIONS]\n..."
+  }
+  ```
+
+### Validate Request & Response
+
+- **Request:** `{ "values": { ... }, "subcommands": ["serve"] }` (plus `"schema"` for `clic_validate*`).
+- **Response:** `{ "status": "ok" }` or the standard `"error"` object.
+
+### Special Value Encodings
+
+- **Non-finite floats:** RFC 8259 JSON has no `NaN`/`Infinity` literals; finite floats travel as JSON numbers while non-finite floats travel as `"NaN"`, `"Infinity"`, or `"-Infinity"` in both directions.
+- **Payload value enums:** Unit variants travel as `"variant-name"`; payload variants travel as `{ "variant": "name", "value": ... }`.
+- **`Written` fields:** Travel as `{ "text": "...", "folder": "/dir" | null }` (and accept plain strings on input).
+
+### Synchronous Host Callback Protocol (`ClicHooks`)
+
+Every callback receives NUL-terminated UTF-8 JSON and writes its UTF-8 JSON response via `write_result(rust_ctx, ptr, len)`:
+
+- **`prompt_cb`:**
+  - `{ "op": "is_interactive" }` -> `{ "ok": true }`
+  - `{ "op": "prompt_line", "prompt": "..." }` -> `{ "ok": "answer" }` or `{ "ok": null }` (EOF) or `{ "err": "..." }`
+  - `{ "op": "prompt_secret", "prompt": "..." }` -> `{ "ok": "secret" }` or `{ "ok": null }` or `{ "err": "..." }` (must fail closed if echo cannot be disabled)
+  - `{ "op": "report_error", "message": "..." }` -> `{}`
+- **`format_cb`:**
+  - `{ "id": "fmt0", "name": "app.kv", "text": "..." }` -> `{ "ok": { ... } }` or `{ "err": "..." }`
+- **`validate_cb`:**
+  - `{ "id": "v0", "value": ... }` -> `{ "ok": true }` or `{ "err": "..." }` (fails closed if a schema declares a `"validator"` without `validate_cb`).
+
+## Build & Test
+
+```bash
+cargo build -p clic-ffi --all-features
+cargo test -p clic-ffi --all-features
+```

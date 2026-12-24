@@ -1045,6 +1045,9 @@ pub struct FieldSpec {
     pub default_display: Option<&'static str>,
     /// Optional lazy evaluator producing the typed default value as a [`Node`](crate::tree::Node).
     pub default_value: Option<DefaultValueFn>,
+    /// Optional RFC 8259 JSON encoding of a structured default value supplied
+    /// by dynamic FFI schemas when [`Self::default_value`] is `None`.
+    pub default_json: Option<&'static str>,
     pub positional: bool,
     pub variadic: bool,
     pub countable: bool,
@@ -1127,6 +1130,7 @@ impl FieldSpec {
         required: false,
         default_display: None,
         default_value: None,
+        default_json: None,
         positional: false,
         variadic: false,
         countable: false,

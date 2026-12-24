@@ -2554,6 +2554,17 @@ def decode_struct[
                 )
 
 
+def _encode_float64(v: Float64) -> String:
+    if v != v:
+        return '"NaN"'
+    var pos_inf = Float64(1.0) / Float64(0.0)
+    if v == pos_inf:
+        return '"Infinity"'
+    if v == -pos_inf:
+        return '"-Infinity"'
+    return String(v)
+
+
 def encode_value[T: AnyType](ref val: T) -> String:
     var p = Pointer(to=val)
     comptime if T == Bool:
@@ -2577,9 +2588,9 @@ def encode_value[T: AnyType](ref val: T) -> String:
     elif T == UInt64:
         return String(p.unsafe_bitcast[UInt64]()[])
     elif T == Float32:
-        return String(p.unsafe_bitcast[Float32]()[])
+        return _encode_float64(Float64(p.unsafe_bitcast[Float32]()[]))
     elif T == Float64:
-        return String(p.unsafe_bitcast[Float64]()[])
+        return _encode_float64(p.unsafe_bitcast[Float64]()[])
     elif T == String:
         return json_quote(p.unsafe_bitcast[String]()[])
     elif T == Optional[String]:
@@ -2596,7 +2607,7 @@ def encode_value[T: AnyType](ref val: T) -> String:
         return String(opt.value()) if opt else "null"
     elif T == Optional[Float64]:
         ref opt = p.unsafe_bitcast[Optional[Float64]]()[]
-        return String(opt.value()) if opt else "null"
+        return _encode_float64(opt.value()) if opt else "null"
     elif T == Optional[Bool]:
         ref opt = p.unsafe_bitcast[Optional[Bool]]()[]
         if not opt:
@@ -2644,7 +2655,7 @@ def encode_value[T: AnyType](ref val: T) -> String:
         ref items = p.unsafe_bitcast[List[Float64]]()[]
         var parts = List[String]()
         for i in range(len(items)):
-            parts.append(String(items[i]))
+            parts.append(_encode_float64(items[i]))
         return "[" + _join(parts, ",") + "]"
     elif T == List[Bool]:
         ref items = p.unsafe_bitcast[List[Bool]]()[]
@@ -2668,7 +2679,7 @@ def encode_value[T: AnyType](ref val: T) -> String:
         ref d = p.unsafe_bitcast[Dict[String, Float64]]()[]
         var parts = List[String]()
         for e in d.items():
-            parts.append(json_quote(e.key) + ":" + String(e.value))
+            parts.append(json_quote(e.key) + ":" + _encode_float64(e.value))
         return "{" + _join(parts, ",") + "}"
     elif T == Dict[String, Bool]:
         ref d = p.unsafe_bitcast[Dict[String, Bool]]()[]

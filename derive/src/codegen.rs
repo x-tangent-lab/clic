@@ -1321,6 +1321,7 @@ fn emit_field_spec(
         write!(out, "{indent}    default_value: ").unwrap();
         emit_field_default_value_expr(out, &ty_s, field);
         writeln!(out, ",").unwrap();
+        writeln!(out, "{indent}    default_json: ::core::option::Option::None,").unwrap();
         writeln!(out, "{indent}    positional: {},", field.attrs.positional).unwrap();
         writeln!(out, "{indent}    variadic: {variadic_expr},").unwrap();
         writeln!(out, "{indent}    countable: {},", field.attrs.count).unwrap();

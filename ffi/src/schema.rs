@@ -180,6 +180,7 @@ pub enum ScopeItem {
         kind: PackKind,
         source: SourceRule,
         opt_in_config: bool,
+        default_no_config: bool,
         default_value: Option<String>,
     },
 }
@@ -208,6 +209,7 @@ pub struct FieldPlan {
     pub countable: bool,
     pub source: SourceRule,
     pub opt_in_config: bool,
+    pub default_no_config: bool,
     pub has_config_descendant: bool,
     pub secret: bool,
     pub allow_cli: bool,
@@ -368,6 +370,14 @@ impl BoundedSchemaCache {
     }
 }
 
+/// Compiles and validates `schema_table` directly without using the global
+/// cache (used by [`crate::clic_compile_schema`]).
+pub fn compile_validated(schema_table: &Table) -> Result<CompiledCommand, Error> {
+    let compiled = compile_command(schema_table)?;
+    validate_command_spec(&compiled.spec)?;
+    Ok(compiled)
+}
+
 /// Compiles `schema_table` into a validated [`CompiledCommand`] stored in a
 /// bounded cache, freeing all arena allocations immediately on rejection or
 /// cache eviction.
@@ -380,8 +390,7 @@ pub fn compile_cached(schema_table: &Table) -> Result<Arc<CompiledCommand>, Erro
         return Ok(compiled);
     }
 
-    let compiled = compile_command(schema_table)?;
-    validate_command_spec(&compiled.spec)?;
+    let compiled = compile_validated(schema_table)?;
     let shared = Arc::new(compiled);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(cache_key, Arc::clone(&shared));
@@ -529,6 +538,8 @@ fn parse_scope(
                     kind,
                     source,
                     opt_in_config,
+                    default_no_config: (scope_no_config || field_default_no_config)
+                        && !opt_in_config,
                     default_value,
                 });
             } else {
@@ -706,6 +717,16 @@ fn parse_field(
     let default_no_env = (scope_no_env || field_default_no_env) && !opt_in_env;
     let has_config_descendant = type_has_config_opt_in(&type_spec);
 
+    let default_json = if has_default && !contains_secret {
+        default_value
+            .as_ref()
+            .filter(|v| !matches!(v, JsonVal::Null))
+            .and_then(|val| default_val_for_tree(&ty, val))
+            .map(|norm| arena.alloc_str(&norm.to_json_string()))
+    } else {
+        None
+    };
+
     let spec = FieldSpec {
         name,
         long,
@@ -715,6 +736,7 @@ fn parse_field(
         required,
         default_display,
         default_value: None,
+        default_json,
         positional,
         variadic,
         countable,
@@ -745,6 +767,7 @@ fn parse_field(
         countable,
         source,
         opt_in_config,
+        default_no_config,
         has_config_descendant,
         secret,
         allow_cli,
@@ -1551,8 +1574,9 @@ fn validate_json_default(field_name: &str, ty: &TypePlan, val: &JsonVal) -> Resu
         TypePlan::Float(_) => match val {
             JsonVal::Float(v) if v.is_finite() => Ok(()),
             JsonVal::Int(_) | JsonVal::Uint(_) => Ok(()),
+            JsonVal::String(s) if parse_non_finite_float_str(s).is_some() => Ok(()),
             _ => Err(schema_err(format!(
-                "invalid default value for `{field_name}`: expected finite number"
+                "invalid default value for `{field_name}`: expected number or NaN/Infinity/-Infinity"
             ))),
         },
         TypePlan::Char => match val {
@@ -1682,6 +1706,118 @@ fn validate_json_default(field_name: &str, ty: &TypePlan, val: &JsonVal) -> Resu
                 "invalid default value for struct field `{field_name}`: expected object"
             ))),
         },
+    }
+}
+
+/// Parses the RFC-8259-safe string encoding for non-finite IEEE 754 floats
+/// exchanged across `clic-ffi` (`"NaN"`, `"Infinity"`, `"-Infinity"`).
+pub fn parse_non_finite_float_str(raw: &str) -> Option<f64> {
+    match raw {
+        "NaN" => Some(f64::NAN),
+        "Infinity" => Some(f64::INFINITY),
+        "-Infinity" => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+
+/// Normalizes an FFI JSON default value into `clic`'s canonical tree shape
+/// (converting `{"variant": k, "value": v}` enums into `{k: v}` and `Written`
+/// objects into their raw text), returning `None` if the value contains
+/// secrets, non-finite floats, or `null` at the root.
+fn default_val_for_tree(ty: &TypePlan, val: &JsonVal) -> Option<JsonVal> {
+    match ty {
+        TypePlan::Optional(inner) => {
+            if matches!(val, JsonVal::Null) {
+                None
+            } else {
+                default_val_for_tree(inner, val)
+            }
+        }
+        TypePlan::Secret(_) => None,
+        TypePlan::Float(_) => match val {
+            JsonVal::Float(v) if v.is_finite() => Some(JsonVal::Float(*v)),
+            JsonVal::Int(v) => Some(JsonVal::Int(*v)),
+            JsonVal::Uint(v) => Some(JsonVal::Uint(*v)),
+            _ => None,
+        },
+        TypePlan::Written => match val {
+            JsonVal::String(s) => Some(JsonVal::String(s.clone())),
+            JsonVal::Object(entries) => entries.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                ("text", JsonVal::String(s)) => Some(JsonVal::String(s.clone())),
+                _ => None,
+            }),
+            _ => None,
+        },
+        TypePlan::List(inner) => match val {
+            JsonVal::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(default_val_for_tree(inner, item)?);
+                }
+                Some(JsonVal::Array(out))
+            }
+            _ => None,
+        },
+        TypePlan::Map { inner, .. } => match val {
+            JsonVal::Object(entries) => {
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    out.push((k.clone(), default_val_for_tree(inner, v)?));
+                }
+                Some(JsonVal::Object(out))
+            }
+            _ => None,
+        },
+        TypePlan::Tuple(elems) => match val {
+            JsonVal::Array(items) if items.len() == elems.len() => {
+                let mut out = Vec::with_capacity(items.len());
+                for (elem_ty, item) in elems.iter().zip(items.iter()) {
+                    out.push(default_val_for_tree(elem_ty, item)?);
+                }
+                Some(JsonVal::Array(out))
+            }
+            _ => None,
+        },
+        TypePlan::Enum { variants, .. } => match val {
+            JsonVal::String(s) => Some(JsonVal::String(s.clone())),
+            JsonVal::Object(entries) => {
+                let vname = entries.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                    ("variant", JsonVal::String(s)) => Some(s.as_str()),
+                    _ => None,
+                })?;
+                let vval = entries
+                    .iter()
+                    .find_map(|(k, v)| (k == "value").then_some(v))?;
+                let variant = variants.iter().find(|v| v.name == vname)?;
+                let payload_ty = variant.payload.as_ref()?;
+                let normalized = default_val_for_tree(payload_ty, vval)?;
+                Some(JsonVal::Object(vec![(vname.to_owned(), normalized)]))
+            }
+            _ => None,
+        },
+        TypePlan::Struct(scope) => match val {
+            JsonVal::Object(entries) => {
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    for item in &scope.items {
+                        match item {
+                            ScopeItem::Field(f) if f.name == k => {
+                                if let Some(norm) = default_val_for_tree(&f.ty, v) {
+                                    out.push((k.clone(), norm));
+                                }
+                            }
+                            ScopeItem::Pack { field_name, .. } if field_name == k => {
+                                out.push((k.clone(), v.clone()));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(JsonVal::Object(out))
+            }
+            _ => None,
+        },
+        _ => Some(val.clone()),
     }
 }
 
