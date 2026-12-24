@@ -115,6 +115,31 @@ def _validate_trampoline(
     write_callback_json(write_res, rust_ctx, resp)
 
 
+def _parse_trampoline(
+    user_data: Int,
+    req_ptr: Pointer[c_char, ImmutAnyOrigin],
+    write_res: WriteResultFn,
+    rust_ctx: Int,
+):
+    var resp = String()
+    try:
+        var hctx = Pointer[Int, ImmutAnyOrigin](
+            unsafe_from_address=user_data
+        ).unsafe_bitcast[_HookContext]()
+        var reg = Pointer[Int, ImmutAnyOrigin](
+            unsafe_from_address=hctx[].validators_addr
+        ).unsafe_bitcast[_ValidatorRegistry]()
+        var doc = parse_json(String(unsafe_from_utf8_ptr=req_ptr))
+        var r = doc.root
+        var pid = doc.as_string(doc.get(r, "id"))
+        var raw = doc.as_string(doc.get(r, "value"))
+        reg[].invoke_parser(pid, raw)
+        resp = '{"ok":' + json_quote(raw) + "}"
+    except e:
+        resp = '{"err":' + json_quote(String(e)) + "}"
+    write_callback_json(write_res, rust_ctx, resp)
+
+
 def _format_trampoline(
     user_data: Int,
     req_ptr: Pointer[c_char, ImmutAnyOrigin],
@@ -433,6 +458,8 @@ def _run_internal[
         prompt_cb=fn_ptr_addr(_prompt_trampoline) if has_prompter else 0,
         format_cb=fn_ptr_addr(_format_trampoline) if len(formats) > 0 else 0,
         validate_cb=fn_ptr_addr(_validate_trampoline) if len(validators.fns)
+        > 0 else 0,
+        parse_cb=fn_ptr_addr(_parse_trampoline) if len(validators.parse_fns)
         > 0 else 0,
     )
 

@@ -10,7 +10,7 @@ import sys
 from typing import Any, Callable
 import weakref
 
-EXPECTED_ABI_VERSION = 2
+EXPECTED_ABI_VERSION = 3
 
 _LIB: ctypes.CDLL | None = None
 
@@ -29,6 +29,7 @@ class _ClicHooks(ctypes.Structure):
         ("prompt_cb", _CLIC_CB),
         ("format_cb", _CLIC_CB),
         ("validate_cb", _CLIC_CB),
+        ("parse_cb", _CLIC_CB),
     ]
 
 
@@ -174,23 +175,31 @@ def _call_with_hooks(
     prompt_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     format_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     validate_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    parse_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     lib = _load_lib()
     fn = getattr(lib, fn_name)
     raw_in = json.dumps(payload, allow_nan=False).encode("utf-8")
     pending_exc: list[BaseException] = []
-    if prompt_handler is None and format_handler is None and validate_handler is None:
+    if (
+        prompt_handler is None
+        and format_handler is None
+        and validate_handler is None
+        and parse_handler is None
+    ):
         hooks_arg = None
     else:
         p_cb = _wrap_callback(prompt_handler, pending_exc)
         f_cb = _wrap_callback(format_handler, pending_exc)
         v_cb = _wrap_callback(validate_handler, pending_exc)
+        pa_cb = _wrap_callback(parse_handler, pending_exc)
         hooks = _ClicHooks(
             struct_size=ctypes.sizeof(_ClicHooks),
             user_data=None,
             prompt_cb=p_cb,
             format_cb=f_cb,
             validate_cb=v_cb,
+            parse_cb=pa_cb,
         )
         hooks_arg = ctypes.byref(hooks)
     if compiled is not None:
@@ -218,6 +227,7 @@ def ffi_run(
     prompt_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     format_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     validate_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    parse_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return _call_with_hooks(
         "clic_run_with_hooks",
@@ -225,6 +235,7 @@ def ffi_run(
         prompt_handler=prompt_handler,
         format_handler=format_handler,
         validate_handler=validate_handler,
+        parse_handler=parse_handler,
     )
 
 
@@ -235,6 +246,7 @@ def ffi_run_compiled(
     prompt_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     format_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     validate_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    parse_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return _call_with_hooks(
         "clic_run_compiled",
@@ -243,6 +255,7 @@ def ffi_run_compiled(
         prompt_handler=prompt_handler,
         format_handler=format_handler,
         validate_handler=validate_handler,
+        parse_handler=parse_handler,
     )
 
 
