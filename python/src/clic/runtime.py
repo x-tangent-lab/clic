@@ -61,6 +61,9 @@ def subcommand(
     hidden_aliases: Sequence[str] = (),
     default: bool = False,
     external: bool = False,
+    hidden: bool = False,
+    before_help: str | None = None,
+    after_help: str | None = None,
     no_cli: bool = False,
     no_config: bool = False,
     no_env: bool = False,
@@ -69,8 +72,8 @@ def subcommand(
     validate: Callable[[Any], Any] | Sequence[Callable[[Any], Any]] | None = None,
 ) -> Callable[[C], C]:
     """Optional decorator configuring a subcommand (or nested section) dataclass's
-    CLI name, aliases, default/external flags, source disables, remaps,
-    deprecation notice, and container validators."""
+    CLI name, aliases, default/external/hidden flags, help text, source disables,
+    remaps, deprecation notice, and container validators."""
 
     def decorator(cls: C) -> C:
         if not is_dataclass(cls):
@@ -85,6 +88,12 @@ def subcommand(
             setattr(cls, "__clic_subcommand_default__", True)
         if external:
             setattr(cls, "__clic_subcommand_external__", True)
+        if hidden:
+            setattr(cls, "__clic_subcommand_hidden__", True)
+        if before_help is not None:
+            setattr(cls, "__clic_before_help__", before_help)
+        if after_help is not None:
+            setattr(cls, "__clic_after_help__", after_help)
         if no_cli:
             setattr(cls, "__clic_no_cli__", True)
         if no_config:
@@ -137,6 +146,8 @@ def command(
     name: str | None = None,
     version: str | None = None,
     about: str | None = None,
+    before_help: str | None = None,
+    after_help: str | None = None,
     env_prefix: str | None = None,
     no_env: bool = False,
     no_cli: bool = False,
@@ -168,6 +179,8 @@ def command(
             name=name,
             version=version,
             about=about,
+            before_help=before_help,
+            after_help=after_help,
             env_prefix=env_prefix,
             no_env=no_env,
             no_cli=no_cli,

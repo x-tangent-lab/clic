@@ -617,6 +617,9 @@ struct SubcommandInfo(Copyable, Deinitable):
 
     var name: String
     var about: String
+    var before_help: String
+    var after_help: String
+    var hidden: Bool
     var aliases: List[String]
     var hidden_aliases: List[String]
     var default: Bool
@@ -633,6 +636,9 @@ struct SubcommandInfo(Copyable, Deinitable):
         *,
         name: String = "",
         about: String = "",
+        before_help: String = "",
+        after_help: String = "",
+        hidden: Bool = False,
         aliases: List[String] = List[String](),
         hidden_aliases: List[String] = List[String](),
         default: Bool = False,
@@ -646,6 +652,9 @@ struct SubcommandInfo(Copyable, Deinitable):
     ):
         self.name = name
         self.about = about
+        self.before_help = before_help
+        self.after_help = after_help
+        self.hidden = hidden
         self.aliases = aliases.copy()
         self.hidden_aliases = hidden_aliases.copy()
         self.default = default
@@ -778,8 +787,11 @@ struct Meta(Copyable, Deinitable):
     var interactive: MetaFlag
     var no_interactive: MetaFlag
     var print_config: MetaFlag
+    var print_config_diff: MetaFlag
     var print_default_config: MetaFlag
+    var print_schema: MetaFlag
     var completions: MetaFlag
+    var help_subcommand: MetaFlag
 
     def __init__(
         out self,
@@ -796,8 +808,11 @@ struct Meta(Copyable, Deinitable):
         interactive: MetaFlag = MetaFlag.default(),
         no_interactive: MetaFlag = MetaFlag.default(),
         print_config: MetaFlag = MetaFlag.default(),
+        print_config_diff: MetaFlag = MetaFlag.default(),
         print_default_config: MetaFlag = MetaFlag.default(),
+        print_schema: MetaFlag = MetaFlag.default(),
         completions: MetaFlag = MetaFlag.default(),
+        help_subcommand: MetaFlag = MetaFlag.default(),
     ):
         self.prefix = prefix
         self.help = help
@@ -811,8 +826,11 @@ struct Meta(Copyable, Deinitable):
         self.interactive = interactive.copy()
         self.no_interactive = no_interactive.copy()
         self.print_config = print_config.copy()
+        self.print_config_diff = print_config_diff.copy()
         self.print_default_config = print_default_config.copy()
+        self.print_schema = print_schema.copy()
         self.completions = completions.copy()
+        self.help_subcommand = help_subcommand.copy()
 
     def to_json(self) -> String:
         var parts = List[String]()
@@ -835,10 +853,13 @@ struct Meta(Copyable, Deinitable):
         _push_meta_flag(parts, "interactive", self.interactive)
         _push_meta_flag(parts, "no_interactive", self.no_interactive)
         _push_meta_flag(parts, "print_config", self.print_config)
+        _push_meta_flag(parts, "print_config_diff", self.print_config_diff)
         _push_meta_flag(
             parts, "print_default_config", self.print_default_config
         )
+        _push_meta_flag(parts, "print_schema", self.print_schema)
         _push_meta_flag(parts, "completions", self.completions)
+        _push_meta_flag(parts, "help_subcommand", self.help_subcommand)
         return "{" + _join(parts, ",") + "}"
 
 
@@ -856,6 +877,8 @@ struct Command(Copyable, Deinitable):
     var name: String
     var version: String
     var about: String
+    var before_help: String
+    var after_help: String
     var env_prefix: String
     var no_env: Bool
     var no_cli: Bool
@@ -876,6 +899,8 @@ struct Command(Copyable, Deinitable):
         name: String = "",
         version: String = "",
         about: String = "",
+        before_help: String = "",
+        after_help: String = "",
         env_prefix: String = "",
         no_env: Bool = False,
         no_cli: Bool = False,
@@ -893,6 +918,8 @@ struct Command(Copyable, Deinitable):
         self.name = name
         self.version = version
         self.about = about
+        self.before_help = before_help
+        self.after_help = after_help
         self.env_prefix = env_prefix
         self.no_env = no_env
         self.no_cli = no_cli
@@ -2225,6 +2252,9 @@ struct Opt[
     short: String = "",
     long: String = "",
     doc: String = "",
+    help_heading: String = "",
+    value_name: String = "",
+    value_hint: String = "",
     positional: Bool = False,
     trailing: Bool = False,
     last: Bool = False,
@@ -2338,6 +2368,12 @@ struct Opt[
             parts.append('"long":' + json_quote(Self.long))
         comptime if Self.doc.byte_length() > 0:
             parts.append('"doc":' + json_quote(Self.doc))
+        comptime if Self.help_heading.byte_length() > 0:
+            parts.append('"help_heading":' + json_quote(Self.help_heading))
+        comptime if Self.value_name.byte_length() > 0:
+            parts.append('"value_name":' + json_quote(Self.value_name))
+        comptime if Self.value_hint.byte_length() > 0:
+            parts.append('"value_hint":' + json_quote(Self.value_hint))
         comptime if Self.positional:
             parts.append('"positional":true')
         comptime if Self.trailing:
@@ -2874,6 +2910,12 @@ def _subcommand_entry_json[
             parts.append('"default":true')
         if info.external:
             parts.append('"external":true')
+        if info.hidden:
+            parts.append('"hidden":true')
+        if info.before_help.byte_length() > 0:
+            parts.append('"before_help":' + json_quote(info.before_help))
+        if info.after_help.byte_length() > 0:
+            parts.append('"after_help":' + json_quote(info.after_help))
         if info.deprecated.byte_length() > 0:
             parts.append('"deprecated":' + json_quote(info.deprecated))
         elif info.is_deprecated:

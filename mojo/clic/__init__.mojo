@@ -275,6 +275,10 @@ def _build_command_schema[
         parts.append('"version":' + json_quote(cmd.version))
     if cmd.about.byte_length() > 0:
         parts.append('"about":' + json_quote(cmd.about))
+    if cmd.before_help.byte_length() > 0:
+        parts.append('"before_help":' + json_quote(cmd.before_help))
+    if cmd.after_help.byte_length() > 0:
+        parts.append('"after_help":' + json_quote(cmd.after_help))
     if cmd.env_prefix.byte_length() > 0:
         parts.append(
             '"env_prefix":{"mode":"custom","value":'

@@ -450,8 +450,11 @@ class Meta:
     interactive: str | bool | None = None
     no_interactive: str | bool | None = None
     print_config: str | bool | None = None
+    print_config_diff: str | bool | None = None
     print_default_config: str | bool | None = None
+    print_schema: str | bool | None = None
     completions: str | bool | None = None
+    help_subcommand: str | bool | None = None
 
     def to_schema(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -469,8 +472,11 @@ class Meta:
             "interactive",
             "no_interactive",
             "print_config",
+            "print_config_diff",
             "print_default_config",
+            "print_schema",
             "completions",
+            "help_subcommand",
         ):
             val = getattr(self, key)
             if val is not None:
@@ -511,6 +517,9 @@ class Opt:
     short: str | None = None
     long: str | None = None
     doc: str = ""
+    help_heading: str | None = None
+    value_name: str | None = None
+    value_hint: str | None = None
     positional: bool = False
     trailing: bool = False
     last: bool = False
@@ -554,6 +563,9 @@ def opt(
     short: str | None = None,
     long: str | None = None,
     doc: str = "",
+    help_heading: str | None = None,
+    value_name: str | None = None,
+    value_hint: str | None = None,
     positional: bool = False,
     trailing: bool = False,
     last: bool = False,
@@ -614,6 +626,9 @@ def opt(
         short=short,
         long=long,
         doc=doc,
+        help_heading=help_heading,
+        value_name=value_name,
+        value_hint=value_hint,
         positional=positional,
         trailing=trailing,
         last=last,

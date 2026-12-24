@@ -8,7 +8,7 @@ use clic::__private::remap::{OwnedRemapSeg, parse_remap_pattern_owned};
 use clic::__private::schema::{
     CommandSpec, Constraint, DEFAULT_REDACTED, Discover, EnvBinding, EnvPrefix, FieldSpec,
     MetaConfig, OverrideSyntax, PromptMode, RemapSegment, RemapSpec, SourceRule, SubcommandSpec,
-    TypeSpec, VariantSpec, finalize_spec, type_has_config_opt_in, validate_command_spec,
+    TypeSpec, ValueHint, VariantSpec, finalize_spec, type_has_config_opt_in, validate_command_spec,
 };
 use clic::error::{Error, ErrorKind, Issue};
 use clic::packs::{Color, Format, LogLevel, Verbosity};
@@ -216,6 +216,7 @@ pub struct FieldPlan {
     pub ty: TypePlan,
     pub has_default: bool,
     pub default_value: Option<JsonVal>,
+    pub positional: bool,
     pub countable: bool,
     pub source: SourceRule,
     pub opt_in_config: bool,
@@ -424,6 +425,8 @@ fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
     }
     let version = opt_str(table, "version")?.map(|s| arena.alloc_str(s));
     let about = arena.alloc_str(opt_str(table, "about")?.unwrap_or(""));
+    let before_help = arena.alloc_str(opt_str(table, "before_help")?.unwrap_or(""));
+    let after_help = arena.alloc_str(opt_str(table, "after_help")?.unwrap_or(""));
     let env_prefix = parse_env_prefix(table.get("env_prefix"), &mut arena)?;
     let strict_env = opt_bool(table, "strict_env")?.unwrap_or(false);
     let discover = parse_discover(table.get("discover"), &mut arena)?;
@@ -440,6 +443,8 @@ fn compile_command(table: &Table) -> Result<CompiledCommand, Error> {
         name: arena.alloc_str(name),
         version,
         about,
+        before_help,
+        after_help,
         env_prefix,
         strict_env,
         discover,
@@ -596,6 +601,9 @@ fn parse_scope(
                     .as_str(),
             );
             let about = arena.alloc_str(opt_str(stable, "about")?.unwrap_or(""));
+            let before_help = arena.alloc_str(opt_str(stable, "before_help")?.unwrap_or(""));
+            let after_help = arena.alloc_str(opt_str(stable, "after_help")?.unwrap_or(""));
+            let hidden = opt_bool(stable, "hidden")?.unwrap_or(false);
             let aliases_vec = parse_str_list(stable.get("aliases"), arena)?;
             let aliases = arena.alloc_slice(aliases_vec);
             let hidden_aliases_vec = parse_str_list(stable.get("hidden_aliases"), arena)?;
@@ -621,6 +629,7 @@ fn parse_scope(
                         ty: TypePlan::List(Box::new(TypePlan::String)),
                         has_default: true,
                         default_value: Some(JsonVal::Array(Vec::new())),
+                        positional: true,
                         countable: false,
                         source: SourceRule::CliOnly,
                         opt_in_config: false,
@@ -659,6 +668,9 @@ fn parse_scope(
                 hidden_aliases,
                 config_key,
                 about,
+                before_help,
+                after_help,
+                hidden,
                 deprecated,
                 is_default,
                 is_external,
@@ -728,6 +740,20 @@ fn parse_field(
         None => None,
     };
     let doc = arena.alloc_str(opt_str(table, "doc")?.unwrap_or(""));
+    let help_heading = opt_str(table, "help_heading")?.map(|s| arena.alloc_str(s));
+    let value_name = opt_str(table, "value_name")?.map(|s| arena.alloc_str(s));
+    let value_hint = match opt_str(table, "value_hint")? {
+        None | Some("") | Some("none") => ValueHint::None,
+        Some("path") => ValueHint::Path,
+        Some("dir") => ValueHint::Dir,
+        Some("command") => ValueHint::Command,
+        Some("hostname") => ValueHint::Hostname,
+        Some(other) => {
+            return Err(schema_err(format!(
+                "unknown `value_hint` `{other}` on `{name}` (expected `path`, `dir`, `command`, or `hostname`)"
+            )));
+        }
+    };
 
     let ty_entry = table
         .get("type")
@@ -843,6 +869,9 @@ fn parse_field(
         long,
         short,
         doc,
+        help_heading,
+        value_name,
+        value_hint,
         type_spec,
         required,
         default_display,
@@ -880,6 +909,7 @@ fn parse_field(
         ty,
         has_default,
         default_value,
+        positional,
         countable,
         source,
         opt_in_config,
@@ -1335,11 +1365,22 @@ fn parse_meta(
     };
 
     let print_config_spec = parse_meta_flag(table, "print_config")?;
+    let print_config_diff_spec = parse_meta_flag(table, "print_config_diff")?;
     let print_default_spec = parse_meta_flag(table, "print_default_config")?;
+    let print_schema_spec = parse_meta_flag(table, "print_schema")?;
+    let help_sub_spec = parse_meta_flag(table, "help_subcommand")?;
     let print_config = match &print_config_spec {
         MetaFlagSpec::Disabled => None,
         MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(s)),
         MetaFlagSpec::Default => Some(prefixed("print-config", arena)),
+    };
+    let print_config_diff = match &print_config_diff_spec {
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(s)),
+        MetaFlagSpec::Default => match &print_config_spec {
+            MetaFlagSpec::Disabled => None,
+            _ => Some(prefixed("print-config-diff", arena)),
+        },
     };
     let print_default_config = match &print_default_spec {
         MetaFlagSpec::Disabled => None,
@@ -1348,6 +1389,16 @@ fn parse_meta(
             MetaFlagSpec::Disabled => None,
             _ => Some(prefixed("print-default-config", arena)),
         },
+    };
+    let print_schema = match &print_schema_spec {
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(s)),
+        MetaFlagSpec::Default => Some(prefixed("print-schema", arena)),
+    };
+    let help_subcommand = match &help_sub_spec {
+        MetaFlagSpec::Disabled => None,
+        MetaFlagSpec::Renamed(s) => Some(arena.alloc_str(s)),
+        MetaFlagSpec::Default => Some("help"),
     };
 
     let completions = match parse_meta_flag(table, "completions")? {
@@ -1370,8 +1421,11 @@ fn parse_meta(
         interactive,
         no_interactive,
         print_config,
+        print_config_diff,
         print_default_config,
+        print_schema,
         completions,
+        help_subcommand,
     })
 }
 

@@ -147,6 +147,8 @@ def build_command_schema(
     name: str | None,
     version: str | None,
     about: str | None,
+    before_help: str | None = None,
+    after_help: str | None = None,
     env_prefix: str | None,
     no_env: bool,
     no_cli: bool = False,
@@ -202,6 +204,10 @@ def build_command_schema(
     }
     if no_cli:
         schema["no_cli"] = True
+    if before_help is not None:
+        schema["before_help"] = before_help
+    if after_help is not None:
+        schema["after_help"] = after_help
     if no_config:
         schema["no_config"] = True
     if no_env:
@@ -360,6 +366,14 @@ def _build_scope(
                     sub_entry["default"] = True
                 if getattr(sub_cls, "__clic_subcommand_external__", False):
                     sub_entry["external"] = True
+                if getattr(sub_cls, "__clic_subcommand_hidden__", False):
+                    sub_entry["hidden"] = True
+                sub_before = getattr(sub_cls, "__clic_before_help__", None)
+                if sub_before is not None:
+                    sub_entry["before_help"] = sub_before
+                sub_after = getattr(sub_cls, "__clic_after_help__", None)
+                if sub_after is not None:
+                    sub_entry["after_help"] = sub_after
                 sub_deprecated = getattr(sub_cls, "__clic_deprecated__", False)
                 if sub_deprecated is not False:
                     sub_entry["deprecated"] = sub_deprecated
@@ -537,6 +551,12 @@ def _build_scope(
             f_schema["short"] = opt_meta.short
         if opt_meta.long is not None:
             f_schema["long"] = opt_meta.long
+        if opt_meta.help_heading is not None:
+            f_schema["help_heading"] = opt_meta.help_heading
+        if opt_meta.value_name is not None:
+            f_schema["value_name"] = opt_meta.value_name
+        if opt_meta.value_hint is not None:
+            f_schema["value_hint"] = opt_meta.value_hint
 
         has_default = f.default is not MISSING or f.default_factory is not MISSING
         if has_default:
