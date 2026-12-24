@@ -77,7 +77,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
-use crate::cli::{MetaAction, apply_cli_ops, check_inactive_subcommand_cli_entries, parse_args};
+use crate::cli::{
+    MetaAction, apply_cli_ops, check_inactive_subcommand_cli_entries, parse_args_with_formats,
+};
 use crate::env::parse_env;
 use crate::error::{
     Error, ErrorKind, Issue, Warning, WarningKind, exit, format_deprecated_message,
@@ -85,8 +87,8 @@ use crate::error::{
 use crate::format::{ConfigFormat, FormatRegistry, discover_files_in};
 use crate::prompt::{NoPrompt, PromptRun, Prompter, prompt_missing_with_hook};
 use crate::render::{
-    render_completions, render_help, render_print_config, render_print_default_config,
-    render_usage_hint, render_version,
+    render_completions, render_help, render_print_config_with_formats,
+    render_print_default_config_with_formats, render_usage_hint, render_version,
 };
 use crate::schema::{CommandSpec, FieldSpec, SubcommandSpec, TypeSpec};
 use crate::tree::{
@@ -250,7 +252,7 @@ pub trait Clic: Value + crate::__private::Sealed {
         let vars: Vec<(OsString, OsString)> = env::vars_os().collect();
         #[cfg(feature = "interactive")]
         let options = if options.prompter.is_none() {
-            options.with_prompter(crate::prompt::TerminalPrompter)
+            options.with_prompter(crate::prompt::TerminalPrompter::new())
         } else {
             options
         };
@@ -387,7 +389,8 @@ where
         .unwrap_or_else(|| PathBuf::from("/etc"));
 
     let mut prompter = options.prompter.unwrap_or_else(|| Box::new(NoPrompt));
-    let cli = parse_args(spec, &args_vec, &cwd)?;
+    let format_exts = options.formats.extensions();
+    let cli = parse_args_with_formats(spec, &args_vec, &cwd, &format_exts)?;
 
     // Early meta-actions that do not depend on merged config values.
     if let Some(meta) = &cli.meta {
@@ -406,8 +409,12 @@ where
             }
             MetaAction::PrintDefaultConfig { format } => {
                 return Ok(Outcome::Exit {
-                    stdout: render_print_default_config(spec, format.as_deref())
-                        .map_err(|err| attach_usage_hint(err, spec, &cli.subcommand_cli_names))?,
+                    stdout: render_print_default_config_with_formats(
+                        spec,
+                        format.as_deref(),
+                        Some(&options.formats),
+                    )
+                    .map_err(|err| attach_usage_hint(err, spec, &cli.subcommand_cli_names))?,
                     code: exit::OK,
                 });
             }
@@ -517,12 +524,13 @@ where
 
     if let Some(MetaAction::PrintConfig { format }) = cli.meta {
         return Ok(Outcome::Exit {
-            stdout: render_print_config(
+            stdout: render_print_config_with_formats(
                 spec,
                 &active_subcommands,
                 &tree,
                 &loaded_files,
                 format.as_deref(),
+                Some(&options.formats),
             )
             .map_err(|err| attach_usage_hint(err, spec, &active_subcommands))?,
             code: exit::OK,

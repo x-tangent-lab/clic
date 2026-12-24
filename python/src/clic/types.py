@@ -12,7 +12,8 @@ T = TypeVar("T")
 
 
 class ConfigFormat(Protocol):
-    """Pluggable configuration file format parser registered via [`ParseOptions`]."""
+    """Pluggable configuration file format parser (and optional serializer)
+    registered via [`ParseOptions`]."""
 
     def extensions(self) -> Sequence[str]:
         """Lowercase file extensions handled by this format (without leading dots)."""
@@ -22,12 +23,39 @@ class ConfigFormat(Protocol):
         """Parses file contents `text` into a JSON-compatible nested dictionary."""
         ...
 
+    def serialize(self, data: dict[str, Any]) -> str:
+        """Optional: serializes a configuration dictionary for `--print-config <ext>`."""
+        ...
+
+
+@dataclass(frozen=True)
+class PromptRequest:
+    """Structured prompt metadata passed to `Prompter.prompt(request)`."""
+
+    prompt: str
+    path: tuple[str, ...]
+    label: str
+    kind: str
+    choices: tuple[str, ...] = ()
+    default: str | None = None
+    required: bool = False
+    secret: bool = False
+
 
 class Prompter(Protocol):
-    """Pluggable interactive prompter registered via [`ParseOptions`]."""
+    """Pluggable interactive prompter registered via [`ParseOptions`].
+
+    Implement either `prompt(request)` (to inspect structured `PromptRequest`
+    metadata) or `prompt_line(prompt)` (plus `prompt_secret(prompt)` for
+    non-echoing secret entry).
+    """
 
     def is_interactive(self) -> bool:
         """Whether this prompter is connected to an interactive session."""
+        ...
+
+    def prompt(self, request: PromptRequest) -> str | None:
+        """Optional: displays structured `request` and returns input, or `None` on EOF."""
         ...
 
     def prompt_line(self, prompt: str) -> str | None:

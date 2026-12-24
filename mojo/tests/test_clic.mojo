@@ -1654,6 +1654,135 @@ def test_mojo_container_validators_deprecations_and_hidden_remaps() raises:
     assert_true("unlucky worker count" in cerr.value().message)
 
 
+struct Pr23Serve(Copyable, Defaultable, Deinitable):
+    var port: clic.Opt[UInt16, default = Optional[UInt16](8080)]
+
+    def __init__(out self):
+        self.port = clic.Opt[UInt16, default = Optional[UInt16](8080)]()
+
+
+struct Pr23App(clic.ClicCommand, Copyable, Defaultable, Deinitable):
+    var name: clic.Opt[String, default = Optional[String]("demo")]
+    var token: clic.Opt[clic.Secret[String], prompt=True, prompt_label="API Token"]
+    var cmd: clic.Subcommand[Pr23Serve, required=True]
+
+    def __init__(out self):
+        self.name = clic.Opt[String, default = Optional[String]("demo")]()
+        self.token = clic.Opt[
+            clic.Secret[String], prompt=True, prompt_label="API Token"
+        ]()
+        self.cmd = clic.Subcommand[Pr23Serve, required=True]()
+
+    @staticmethod
+    def clic_command() -> clic.Command:
+        return clic.Command(name="mojopr23", interactive=True)
+
+
+def _pr23_structured_prompt(
+    user_data: Int, req: clic.PromptRequest
+) raises -> Optional[String]:
+    var log = Pointer[Int, MutAnyOrigin](
+        unsafe_from_address=user_data
+    ).unsafe_bitcast[List[String]]()
+    var path_str = String()
+    for i in range(len(req.path)):
+        if i > 0:
+            path_str += "."
+        path_str += req.path[i]
+    log[].append(
+        path_str
+        + "|"
+        + req.label
+        + "|"
+        + req.kind
+        + "|"
+        + ("1" if req.secret else "0")
+        + "|"
+        + String(len(req.choices))
+    )
+    if path_str == "token":
+        return Optional[String]("mojo-secret-ans")
+    if path_str == "":
+        return Optional[String]("pr23-serve")
+    return Optional[String]("")
+
+
+def _pr23_kv_parse(text: String, name: String) raises -> String:
+    return '{"name":"from-kv"}'
+
+
+def _pr23_kv_serialize(table_json: String) raises -> String:
+    return "serialized=" + table_json + "\n"
+
+
+def test_mojo_structured_prompter_yaml_render_and_custom_format_serialize() raises:
+    # 1. Structured `PromptRequest` flows to `PrompterSpec(prompt=...)`.
+    var seen = List[String]()
+    var pspec = clic.PrompterSpec(
+        user_data=Int(Pointer(to=seen)),
+        prompt=_pr23_structured_prompt,
+    )
+    var res = clic.parse_from[Pr23App](
+        List[String](),
+        options=clic.ParseOptions().with_prompter(pspec^),
+    )
+    assert_true(res.is_run())
+    assert_equal(res.value.token.value.expose(), "mojo-secret-ans")
+    assert_true(res.value.cmd.is_a[Pr23Serve]())
+    assert_equal(len(seen), 2)
+    assert_equal(seen[0], "token|API Token|secret|1|0")
+    assert_equal(seen[1], "|Command|choice|0|1")
+
+    # 2. Custom `FormatSpec` with `serialize_fn` works on `--print-config kv` and `--print-default-config=kv`.
+    var kv_exts: List[String] = ["kv"]
+    var kv_fmt = clic.FormatSpec(kv_exts^, _pr23_kv_parse, _pr23_kv_serialize)
+    var ro_exts: List[String] = ["ro"]
+    var ro_fmt = clic.FormatSpec(ro_exts^, _pr23_kv_parse)
+
+    var env = Dict[String, String]()
+    env["MOJOPR23_TOKEN"] = "MOJO_SER_CANARY"
+    var kv_args: List[String] = ["--print-config", "kv", "pr23-serve"]
+    var kv_out = clic.parse_from[Pr23App](
+        kv_args,
+        env,
+        options=clic.ParseOptions().with_format(kv_fmt^),
+    )
+    assert_true(kv_out.is_exit())
+    assert_true("serialized=" in kv_out.stdout)
+    assert_true("<redacted>" in kv_out.stdout)
+    assert_false("MOJO_SER_CANARY" in kv_out.stdout)
+
+    var ro_args: List[String] = ["--print-default-config=ro"]
+    var ro_out = clic.parse_from[Pr23App](
+        ro_args,
+        options=clic.ParseOptions().with_format(ro_fmt^),
+    )
+    assert_true(ro_out.is_err())
+    assert_true("does not support serialization" in ro_out.err.message)
+
+    # 3. YAML `--print-config` & `--print-default-config`.
+    var y_args: List[String] = [
+        "--name",
+        "yes",
+        "--print-config",
+        "yaml",
+        "pr23-serve",
+        "--port",
+        "9090",
+    ]
+    var y_out = clic.parse_from[Pr23App](y_args, env)
+    assert_true(y_out.is_exit())
+    assert_true('name: "yes"' in y_out.stdout)
+    assert_true('token: "<redacted>"' in y_out.stdout)
+    assert_false("MOJO_SER_CANARY" in y_out.stdout)
+    assert_true("port: 9090" in y_out.stdout)
+
+    var yd_args: List[String] = ["--print-default-config=yml"]
+    var yd_out = clic.parse_from[Pr23App](yd_args)
+    assert_true(yd_out.is_exit())
+    assert_true("# Default configuration template for mojopr23" in yd_out.stdout)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -1670,4 +1799,5 @@ def main() raises:
     test_mojo_abi_v2_floats_no_config_and_prompting()
     test_mojo_custom_leaf_parser()
     test_mojo_container_validators_deprecations_and_hidden_remaps()
-    print("all 15 full-parity mojo clic test suites passed")
+    test_mojo_structured_prompter_yaml_render_and_custom_format_serialize()
+    print("all 16 full-parity mojo clic test suites passed")

@@ -855,6 +855,16 @@ fn derive_meta_renames_prefix_precedence_and_help_completions() {
     else {
         panic!("expected help Exit");
     };
+    let dump_help = if cfg!(feature = "yaml") {
+        "--dump [toml|json|yaml]"
+    } else {
+        "--dump [toml|json]"
+    };
+    let init_help = if cfg!(feature = "yaml") {
+        "--init [toml|json|yaml]"
+    } else {
+        "--init [toml|json]"
+    };
     for expected in [
         "-h, --usage",
         "-V, --ver",
@@ -863,8 +873,8 @@ fn derive_meta_renames_prefix_precedence_and_help_completions() {
         "--clear <path>",
         "--ask",
         "--no-ask",
-        "--dump [toml|json]",
-        "--init [toml|json]",
+        dump_help,
+        init_help,
     ] {
         assert!(help.contains(expected), "missing `{expected}` in:\n{help}");
     }

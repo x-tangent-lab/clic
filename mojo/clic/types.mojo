@@ -883,9 +883,44 @@ struct Command(Copyable, Deinitable):
         self.redacted = redacted.copy()
 
 
+struct PromptRequest(Copyable, Deinitable):
+    """Structured prompt metadata passed to structured `PrompterSpec` handlers."""
+
+    var prompt: String
+    var path: List[String]
+    var label: String
+    var kind: String
+    var choices: List[String]
+    var default: Optional[String]
+    var required: Bool
+    var secret: Bool
+
+    def __init__(
+        out self,
+        var prompt: String,
+        var path: List[String],
+        var label: String,
+        var kind: String,
+        var choices: List[String],
+        var default: Optional[String],
+        required: Bool,
+        secret: Bool,
+    ):
+        self.prompt = prompt^
+        self.path = path^
+        self.label = label^
+        self.kind = kind^
+        self.choices = choices^
+        self.default = default^
+        self.required = required
+        self.secret = secret
+
+
 comptime FormatParseFn = def(String, String) raises thin -> String
+comptime FormatSerializeFn = def(String) raises thin -> String
 comptime PromptIsInteractiveFn = def(Int) thin -> Bool
 comptime PromptLineFn = def(Int, String) raises thin -> Optional[String]
+comptime PromptRequestFn = def(Int, PromptRequest) raises thin -> Optional[String]
 comptime PromptReportErrorFn = def(Int, String) thin -> None
 
 
@@ -901,23 +936,44 @@ struct FormatSpec(Copyable, Deinitable):
     """Pluggable configuration file format registered on [`ParseOptions`].
 
     `parse_fn(text, name)` returns a JSON object string representing the parsed
-    configuration table, or raises an `Error` on syntax errors.
+    configuration table, or raises an `Error` on syntax errors. Optional
+    `serialize_fn(table_json)` serializes a JSON object string back to text for
+    `--print-config <ext>` and `--print-default-config <ext>`.
     """
 
     var extensions: List[String]
     var _parse_addr: Int
+    var _serialize_addr: Int
 
     def __init__(
-        out self, var extensions: List[String], parse_fn: FormatParseFn
+        out self,
+        var extensions: List[String],
+        parse_fn: FormatParseFn,
+        serialize_fn: Optional[FormatSerializeFn] = None,
     ):
         self.extensions = extensions^
         var copy = parse_fn
         self._parse_addr = Pointer(to=copy).unsafe_bitcast[Int]()[]
+        if serialize_fn:
+            var scopy = serialize_fn.value()
+            self._serialize_addr = Pointer(to=scopy).unsafe_bitcast[Int]()[]
+        else:
+            self._serialize_addr = 0
+
+    def can_serialize(self) -> Bool:
+        return self._serialize_addr != 0
 
     def invoke(self, text: String, name: String) raises -> String:
         var addr = self._parse_addr
         var fn_ptr = Pointer(to=addr).unsafe_bitcast[FormatParseFn]()[]
         return fn_ptr(text, name)
+
+    def invoke_serialize(self, table_json: String) raises -> String:
+        var addr = self._serialize_addr
+        if addr == 0:
+            raise Error("custom format does not support serialization")
+        var fn_ptr = Pointer(to=addr).unsafe_bitcast[FormatSerializeFn]()[]
+        return fn_ptr(table_json)
 
 
 struct PrompterSpec(Copyable, Deinitable):
@@ -925,6 +981,7 @@ struct PrompterSpec(Copyable, Deinitable):
 
     var user_data: Int
     var _is_interactive_addr: Int
+    var _prompt_addr: Int
     var _prompt_line_addr: Int
     var _prompt_secret_addr: Int
     var _report_error_addr: Int
@@ -933,7 +990,8 @@ struct PrompterSpec(Copyable, Deinitable):
         out self,
         *,
         user_data: Int = 0,
-        prompt_line: PromptLineFn,
+        prompt: Optional[PromptRequestFn] = None,
+        prompt_line: Optional[PromptLineFn] = None,
         prompt_secret: Optional[PromptLineFn] = None,
         is_interactive: PromptIsInteractiveFn = _default_is_interactive,
         report_error: PromptReportErrorFn = _default_report_error,
@@ -941,8 +999,16 @@ struct PrompterSpec(Copyable, Deinitable):
         self.user_data = user_data
         var f_int = is_interactive
         self._is_interactive_addr = Pointer(to=f_int).unsafe_bitcast[Int]()[]
-        var f_line = prompt_line
-        self._prompt_line_addr = Pointer(to=f_line).unsafe_bitcast[Int]()[]
+        if prompt:
+            var f_req = prompt.value()
+            self._prompt_addr = Pointer(to=f_req).unsafe_bitcast[Int]()[]
+        else:
+            self._prompt_addr = 0
+        if prompt_line:
+            var f_line = prompt_line.value()
+            self._prompt_line_addr = Pointer(to=f_line).unsafe_bitcast[Int]()[]
+        else:
+            self._prompt_line_addr = 0
         if prompt_secret:
             var f_sec = prompt_secret.value()
             self._prompt_secret_addr = Pointer(to=f_sec).unsafe_bitcast[Int]()[]
@@ -951,13 +1017,25 @@ struct PrompterSpec(Copyable, Deinitable):
         var f_err = report_error
         self._report_error_addr = Pointer(to=f_err).unsafe_bitcast[Int]()[]
 
+    def has_structured_prompt(self) -> Bool:
+        return self._prompt_addr != 0
+
     def call_is_interactive(self) -> Bool:
         var addr = self._is_interactive_addr
         var fn_ptr = Pointer(to=addr).unsafe_bitcast[PromptIsInteractiveFn]()[]
         return fn_ptr(self.user_data)
 
+    def call_prompt(self, req: PromptRequest) raises -> Optional[String]:
+        var addr = self._prompt_addr
+        if addr == 0:
+            raise Error("structured prompt callback is not configured")
+        var fn_ptr = Pointer(to=addr).unsafe_bitcast[PromptRequestFn]()[]
+        return fn_ptr(self.user_data, req)
+
     def call_prompt_line(self, prompt: String) raises -> Optional[String]:
         var addr = self._prompt_line_addr
+        if addr == 0:
+            raise Error("line prompt callback is not configured")
         var fn_ptr = Pointer(to=addr).unsafe_bitcast[PromptLineFn]()[]
         return fn_ptr(self.user_data, prompt)
 

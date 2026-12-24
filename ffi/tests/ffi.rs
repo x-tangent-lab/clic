@@ -1705,3 +1705,208 @@ fn ffi_container_validators_deprecations_and_hidden_remaps() {
     let _ = std::fs::remove_dir_all(&dir);
     unsafe { clic_free_schema(handle) };
 }
+
+#[test]
+fn ffi_structured_prompter_custom_serialize_and_yaml_render() {
+    use std::sync::Mutex;
+
+    type SeenPrompt = (String, String, String, bool, Option<String>);
+
+    struct State {
+        seen_kinds: Mutex<Vec<SeenPrompt>>,
+    }
+
+    extern "C" fn prompt_cb(
+        user_data: *mut c_void,
+        req_json: *const c_char,
+        write_result: ClicWriteResult,
+        rust_ctx: *mut c_void,
+    ) {
+        let state = unsafe { &*(user_data as *const State) };
+        let raw = unsafe { CStr::from_ptr(req_json) }.to_str().unwrap();
+        let doc = parse_json(raw);
+        let op = str_field(&doc, "op");
+        let resp = match op {
+            "is_interactive" => r#"{"ok":true}"#.to_owned(),
+            "prompt_line" | "prompt_secret" => {
+                let Node::Table(req) = &doc["request"].node else {
+                    panic!("expected structured `request` in prompt_cb: {raw}");
+                };
+                let kind = str_field(req, "kind").to_owned();
+                let label = str_field(req, "label").to_owned();
+                let secret = matches!(req["secret"].node, Node::Scalar(Scalar::Bool(true)));
+                let def = match &req["default"].node {
+                    Node::Scalar(Scalar::String(s)) => Some(s.clone()),
+                    Node::Scalar(Scalar::Null) => None,
+                    other => panic!("unexpected default node: {other:?}"),
+                };
+                let path = match &req["path"].node {
+                    Node::List(items) => items
+                        .iter()
+                        .map(|e| match &e.node {
+                            Node::Scalar(Scalar::String(s)) => s.as_str(),
+                            _ => "",
+                        })
+                        .collect::<Vec<_>>()
+                        .join("."),
+                    _ => String::new(),
+                };
+                state
+                    .seen_kinds
+                    .lock()
+                    .unwrap()
+                    .push((path.clone(), label, kind, secret, def));
+                let ans = match path.as_str() {
+                    "token" => "ffi-secret-val",
+                    "mode" => "safe",
+                    "" => "serve",
+                    _ => "",
+                };
+                format!(r#"{{"ok":"{ans}"}}"#)
+            }
+            _ => "{}".to_owned(),
+        };
+        unsafe { write_result(rust_ctx, resp.as_ptr().cast(), resp.len()) };
+    }
+
+    extern "C" fn format_cb(
+        _user_data: *mut c_void,
+        req_json: *const c_char,
+        write_result: ClicWriteResult,
+        rust_ctx: *mut c_void,
+    ) {
+        let raw = unsafe { CStr::from_ptr(req_json) }.to_str().unwrap();
+        let doc = parse_json(raw);
+        let op = str_field(&doc, "op");
+        let resp = if op == "serialize" {
+            let Node::Table(table) = &doc["table"].node else {
+                panic!("expected table object: {raw}");
+            };
+            let mut lines = Vec::new();
+            for (k, v) in table {
+                match &v.node {
+                    Node::Scalar(Scalar::String(s)) => lines.push(format!("{k}={s}")),
+                    Node::Scalar(Scalar::Int(n)) => lines.push(format!("{k}={n}")),
+                    _ => {}
+                }
+            }
+            let body = lines.join("\\n");
+            format!(r#"{{"ok":"{body}\n"}}"#)
+        } else {
+            r#"{"ok":{"name":"from-kv"}}"#.to_owned()
+        };
+        unsafe { write_result(rust_ctx, resp.as_ptr().cast(), resp.len()) };
+    }
+
+    let schema = CString::new(
+        r#"{
+            "name": "ffipr23",
+            "interactive": true,
+            "fields": [
+                { "name": "name", "type": { "kind": "string" }, "has_default": true, "default_value": "demo", "doc": "App name" },
+                { "name": "token", "type": { "kind": "secret", "inner": { "kind": "string" } }, "has_default": true, "default_value": "hidden-def", "prompt": { "mode": "always", "label": "API Token" } },
+                { "name": "mode", "type": { "kind": "enum", "variants": [{ "name": "fast" }, { "name": "safe" }] }, "prompt": { "mode": "always" } }
+            ],
+            "subcommands": [
+                { "name": "serve", "fields": [{ "name": "port", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": 8080 }] }
+            ],
+            "subcommand_required": true
+        }"#,
+    )
+    .unwrap();
+
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let compile_ptr = unsafe { clic_compile_schema(schema.as_ptr(), &mut handle) };
+    let compile_str = unsafe { CStr::from_ptr(compile_ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(compile_ptr) };
+    assert!(!handle.is_null(), "{compile_str}");
+
+    let state = State {
+        seen_kinds: Mutex::new(Vec::new()),
+    };
+    let hooks = ClicHooks {
+        user_data: (&state as *const State).cast_mut().cast(),
+        prompt_cb: Some(prompt_cb),
+        format_cb: Some(format_cb),
+        ..ClicHooks::default()
+    };
+
+    // 1. Structured prompt metadata flows cleanly through `prompt_cb`.
+    let req_prompt = CString::new(r#"{"args":[],"env":[],"custom_prompter":true}"#).unwrap();
+    let p_run = unsafe { clic_run_compiled(handle, req_prompt.as_ptr(), &hooks) };
+    let s_run = unsafe { CStr::from_ptr(p_run) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { clic_free(p_run) };
+    let r_run = parse_json(&s_run);
+    assert_eq!(str_field(&r_run, "status"), "run", "{s_run}");
+    let seen = state.seen_kinds.lock().unwrap();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(
+        seen[0],
+        (
+            "token".into(),
+            "API Token".into(),
+            "secret".into(),
+            true,
+            None
+        )
+    );
+    assert_eq!(
+        seen[1],
+        ("mode".into(), "mode".into(), "choice".into(), false, None)
+    );
+    assert_eq!(
+        seen[2],
+        ("".into(), "Command".into(), "choice".into(), false, None)
+    );
+
+    // 2. Custom format with `can_serialize: true` handles `--print-config kv` & `--print-default-config=kv`.
+    let req_kv = CString::new(
+        r#"{"args":["--mode","fast","--print-config","kv","serve"],"env":[["FFIPR23_TOKEN","FFI_SER_SECRET"]],"custom_formats":[{"id":"fmt0","extensions":["kv"],"can_serialize":true},{"id":"fmt1","extensions":["ro"]}]}"#,
+    )
+    .unwrap();
+    let p_kv = unsafe { clic_run_compiled(handle, req_kv.as_ptr(), &hooks) };
+    let s_kv = unsafe { CStr::from_ptr(p_kv) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p_kv) };
+    let r_kv = parse_json(&s_kv);
+    assert_eq!(str_field(&r_kv, "status"), "exit", "{s_kv}");
+    let kv_out = str_field(&r_kv, "stdout");
+    assert!(kv_out.contains("name=demo"), "{kv_out}");
+    assert!(kv_out.contains("token=<redacted>"), "{kv_out}");
+    assert!(!kv_out.contains("FFI_SER_SECRET"), "{kv_out}");
+
+    // Read-only custom format fails cleanly with usage error.
+    let req_ro = CString::new(
+        r#"{"args":["--print-default-config=ro"],"env":[],"custom_formats":[{"id":"fmt1","extensions":["ro"]}]}"#,
+    )
+    .unwrap();
+    let p_ro = unsafe { clic_run_compiled(handle, req_ro.as_ptr(), &hooks) };
+    let s_ro = unsafe { CStr::from_ptr(p_ro) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p_ro) };
+    assert!(s_ro.contains("does not support serialization"), "{s_ro}");
+
+    // 3. YAML `--print-config` & `--print-default-config` when `yaml` feature is enabled.
+    #[cfg(feature = "yaml")]
+    {
+        let req_yaml = CString::new(
+            r#"{"args":["--mode","safe","--print-config","yaml","serve"],"env":[["FFIPR23_TOKEN","FFI_YAML_SECRET"]]}"#,
+        )
+        .unwrap();
+        let p_y = unsafe { clic_run_compiled(handle, req_yaml.as_ptr(), &hooks) };
+        let s_y = unsafe { CStr::from_ptr(p_y) }.to_str().unwrap().to_owned();
+        unsafe { clic_free(p_y) };
+        let r_y = parse_json(&s_y);
+        assert_eq!(str_field(&r_y, "status"), "exit", "{s_y}");
+        let y_out = str_field(&r_y, "stdout");
+        assert!(y_out.contains("token: \"<redacted>\""), "{y_out}");
+        assert!(!y_out.contains("FFI_YAML_SECRET"), "{y_out}");
+        assert!(y_out.contains("port: 8080"), "{y_out}");
+    }
+
+    unsafe { clic_free_schema(handle) };
+}

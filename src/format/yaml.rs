@@ -56,6 +56,10 @@ impl ConfigFormat for YamlFormat {
             )),
         }
     }
+
+    fn serialize(&self, table: &Table) -> Option<Result<String, Error>> {
+        Some(crate::render::serialize_table_yaml(table))
+    }
 }
 
 fn convert_yaml(yaml: &MarkedYaml<'_>, origin: &Rc<Origin>, depth: usize) -> Result<Node, Error> {
