@@ -407,7 +407,8 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
         }
         EnvPrefixAttr::Disabled => "::clic::__private::schema::EnvPrefix::Disabled".to_owned(),
     };
-    let config_name_expr = opt_str(item.attrs.config_name.as_deref());
+    let config_names_expr = str_slice_expr(&item.attrs.config_names);
+    let stop_at_expr = str_slice_expr(&item.attrs.discover.stop_at);
     let overrides_expr = match item.attrs.overrides {
         OverrideSyntaxAttr::Flag => "::clic::__private::schema::OverrideSyntax::Flag",
         OverrideSyntaxAttr::Bare => "::clic::__private::schema::OverrideSyntax::Bare",
@@ -442,14 +443,14 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
     .unwrap();
     writeln!(
         out,
-        "                discover: ::clic::__private::schema::Discover {{ system: {}, user: {}, walk_up: {}, local: {} }},",
+        "                discover: ::clic::__private::schema::Discover {{ system: {}, user: {}, walk_up: {}, local: {}, stop_at: {stop_at_expr} }},",
         item.attrs.discover.system,
         item.attrs.discover.user,
         item.attrs.discover.walk_up,
         item.attrs.discover.local
     )
     .unwrap();
-    writeln!(out, "                config_name: {config_name_expr},").unwrap();
+    writeln!(out, "                config_names: {config_names_expr},").unwrap();
     writeln!(
         out,
         "                interactive: {},",
@@ -2068,10 +2069,16 @@ fn emit_field_spec(
         };
         let env_expr = match &field.attrs.env {
             FieldEnvAttr::Default => "::clic::__private::schema::EnvBinding::Default".to_owned(),
-            FieldEnvAttr::Custom(name) => {
+            FieldEnvAttr::Custom(names) if names.len() == 1 => {
                 format!(
                     "::clic::__private::schema::EnvBinding::Custom({})",
-                    rust_str(name)
+                    rust_str(&names[0])
+                )
+            }
+            FieldEnvAttr::Custom(names) => {
+                format!(
+                    "::clic::__private::schema::EnvBinding::CustomList({})",
+                    str_slice_expr(names)
                 )
             }
             FieldEnvAttr::Disabled => "::clic::__private::schema::EnvBinding::Disabled".to_owned(),
