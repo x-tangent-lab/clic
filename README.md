@@ -82,10 +82,40 @@ fn main() {
 }
 ```
 
-```bash
-API_TOKEN=secret svc -c prod.toml -vv serve -p 9000 -t 10.0.0.1:80 --route.to.api 10.0.0.2:8080
-svc --clic-print-config serve            # effective config with file:line / env / cli provenance
-svc --clic-print-default-config > svc.toml
+Given a `prod.toml` containing `region = "eu-west"` and `[serve] port = 7000`, running `svc` merges every layer and gives you provenance, redaction, typo hints, and multi-error collection out of the box:
+
+```text
+$ API_TOKEN=secret svc -c prod.toml -vv --clic-print-config serve \
+    -t 10.0.0.1:80 --route.to.api 10.0.0.2:8080
+# Config files loaded (lowest -> highest precedence):
+#   - prod.toml
+# Active subcommand: serve
+quiet = false  # default
+verbosity = "debug"  # from cli -v
+token = "<redacted>"  # from env API_TOKEN
+region = "eu-west"  # from prod.toml:1
+
+[serve]
+port = 7000  # from prod.toml:3
+workers = 4  # default
+
+[serve.routes.api]
+to = "10.0.0.2:8080"  # from cli --route.to.api 10.0.0.2:8080
+
+[serve.routes.web]
+to = "10.0.0.1:80"  # from cli -t 10.0.0.1:80
+```
+
+```text
+$ svc serve --prot 9000
+error: `--prot`: unknown option `--prot`; did you mean `--port`?
+# exit code: 2
+
+$ CI=true svc serve --workers 3 --host 127.0.0.1 --unix-socket /tmp/svc.sock
+error: `token`: missing field `token`
+`--host 127.0.0.1`: `serve.host`: `host` cannot be used together with `unix_socket`
+`--workers 3`: `serve.workers`: 3 must be even
+# exit code: 1
 ```
 
 For full runnable programs, see [`examples/demo.rs`](examples/demo.rs), [`examples/custom_format.rs`](examples/custom_format.rs), [`python/README.md`](python/README.md), and [`mojo/README.md`](mojo/README.md).
