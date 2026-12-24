@@ -26,7 +26,7 @@ dependencies = []
 [project.urls]
 Homepage = "https://github.com/x-tangent-lab/clic"
 Repository = "https://github.com/x-tangent-lab/clic"
-Documentation = "https://github.com/x-tangent-lab/clic/blob/main/python/README.md"
+Documentation = "https://github.com/x-tangent-lab/clic/blob/main/bindings/python/README.md"
 Changelog = "https://github.com/x-tangent-lab/clic/blob/main/CHANGELOG.md"
 Issues = "https://github.com/x-tangent-lab/clic/issues"
 

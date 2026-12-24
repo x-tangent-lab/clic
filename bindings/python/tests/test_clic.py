@@ -707,7 +707,7 @@ def test_source_controls_and_remaps(tmp_path: pathlib.Path) -> None:
 def test_kebab_case_matches_shared_corpus() -> None:
     from clic.schema import to_kebab_case
 
-    corpus = pathlib.Path(__file__).resolve().parents[2] / "tests" / "kebab_cases.tsv"
+    corpus = pathlib.Path(__file__).resolve().parents[3] / "crates" / "clic" / "tests" / "kebab_cases.tsv"
     count = 0
     for line in corpus.read_text(encoding="utf-8").splitlines():
         if "\t" not in line:

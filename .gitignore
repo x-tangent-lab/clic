@@ -1,9 +1,9 @@
 /target
-/python/build/
+/bindings/python/build/
 .venv/
 __pycache__/
 *.pyc
 .pytest_cache/
 *.egg-info/
 *.mojopkg
-/python/src/clic/libclic_ffi.*
+/bindings/python/src/clic/libclic_ffi.*

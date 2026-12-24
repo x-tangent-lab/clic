@@ -9,7 +9,7 @@ These are the owner's rules. They come before any preference of yours.
 
 ## A library with a scope
 
-- The repository holds one core Rust library (`x-tangent-lab-clic`, library name `clic`), its internal shared syntax crate (`syntax/` -> `x-tangent-lab-clic-syntax`) and proc-macro companion crate (`derive/` -> `x-tangent-lab-clic-derive`) re-exported through `clic`, and its language bindings (`ffi/` -> `x-tangent-lab-clic-ffi`, `python/` -> `x-tangent-lab-clic`, `mojo/` -> `x-tangent-lab-clic-mojo`) driven by `clic`. It holds no logic that belongs to another scope.
+- The repository uses a virtual Cargo workspace: all Rust crates live under `crates/` (`crates/clic/` -> `x-tangent-lab-clic`, library name `clic`; `crates/clic-syntax/` -> `x-tangent-lab-clic-syntax`; `crates/clic-derive/` -> `x-tangent-lab-clic-derive`; `crates/clic-ffi/` -> `x-tangent-lab-clic-ffi`), and non-Rust language bindings live under `bindings/` (`bindings/python/` -> `x-tangent-lab-clic`, `bindings/mojo/` -> `x-tangent-lab-clic-mojo`). It holds no logic that belongs to another scope.
 - It knows nothing of the projects that use it, and names none: not in its code, its comments, its messages, its README or its examples.
 - Each file states its scope at its top, and holds nothing that belongs to another file's scope.
 - It is a generic solution to its problem. Do not assume it has one user: when it can offer everything its mechanism allows, it does.

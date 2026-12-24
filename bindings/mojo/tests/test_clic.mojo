@@ -720,7 +720,7 @@ def test_process_entrypoint_and_readme_example() raises:
         )
         var bin = tmp / "echo_cli"
         _ = sh_run(
-            "mojo build -I mojo '"
+            "mojo build -I bindings/mojo '"
             + String(script)
             + "' -o '"
             + String(bin)
@@ -767,7 +767,7 @@ def test_process_entrypoint_and_readme_example() raises:
         assert_true(not no_cwd.startswith("0:"))
         assert_true("could not find `libclic_ffi`" in no_cwd)
 
-        var readme = OsPath("mojo/README.md").read_text()
+        var readme = OsPath("bindings/mojo/README.md").read_text()
         var marker = String("```mojo\n")
         var start_idx = readme.find(marker)
         assert_true(start_idx >= 0)
@@ -780,7 +780,7 @@ def test_process_entrypoint_and_readme_example() raises:
         var example = tmp / "svc.mojo"
         example.write_text(code)
         var ex_out = sh_run(
-            "API_TOKEN=secret mojo -I mojo '"
+            "API_TOKEN=secret mojo -I bindings/mojo '"
             + String(example)
             + "' -vv serve -p 9000 --mode safe --routes.web.target=127.0.0.1:80"
         )
@@ -807,7 +807,7 @@ def test_process_entrypoint_and_readme_example() raises:
         )
         var example2 = tmp / "job.mojo"
         example2.write_text(code2)
-        var ex2_out = sh_run("mojo -I mojo '" + String(example2) + "'")
+        var ex2_out = sh_run("mojo -I bindings/mojo '" + String(example2) + "'")
         assert_equal(ex2_out, "box")
     finally:
         _cleanup(tmp)
@@ -970,7 +970,7 @@ def test_source_controls_and_remaps() raises:
     assert_true("redacted" in bad_red.err.message)
 
 def test_kebab_case_matches_shared_corpus() raises:
-    var corpus = OsPath("tests/kebab_cases.tsv").read_text()
+    var corpus = OsPath("crates/clic/tests/kebab_cases.tsv").read_text()
     var count = 0
     for line_slice in corpus.split("\n"):
         var line = String(line_slice)
@@ -2643,7 +2643,7 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
         )
         var built_bin = dist_bin_dir / "standalone"
         var _ = sh_run(
-            "mojo build -I mojo '"
+            "mojo build -I bindings/mojo '"
             + String(app_src)
             + "' -o '"
             + String(built_bin)
@@ -2669,7 +2669,7 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
             var bad_file = tmp / ("bad_" + String(i) + ".mojo")
             bad_file.write_text(bad_snippets[i])
             var check_rc = sh_run(
-                "mojo -I mojo '"
+                "mojo -I bindings/mojo '"
                 + String(bad_file)
                 + "' >/dev/null 2>&1; echo $?"
             )

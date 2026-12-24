@@ -13,9 +13,9 @@ OUTPUT = ROOT / "llms-full.txt"
 SOURCES: tuple[tuple[str, str], ...] = (
     ("README.md", "Core Rust Library & Overview"),
     ("SPEC.md", "Architectural Specification & Invariants"),
-    ("python/README.md", "Python Bindings"),
-    ("mojo/README.md", "Mojo Bindings"),
-    ("ffi/README.md", "C-ABI Bridge (clic-ffi)"),
+    ("bindings/python/README.md", "Python Bindings"),
+    ("bindings/mojo/README.md", "Mojo Bindings"),
+    ("crates/clic-ffi/README.md", "C-ABI Bridge (clic-ffi)"),
     ("CONTRIBUTING.md", "Contribution Policy"),
     ("SECURITY.md", "Security Policy"),
 )

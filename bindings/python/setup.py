@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - setuptools < 70.1 fallback
 
 
 _RUST_SDIST_FILES = ("Cargo.toml", "Cargo.lock", "README.md", "LICENSE-MIT", "LICENSE-APACHE")
-_RUST_SDIST_DIRS = ("src", "syntax", "derive", "ffi", "examples")
+_RUST_SDIST_DIRS = ("crates",)
 _RUST_IGNORE = shutil.ignore_patterns(
     "target", ".git", "__pycache__", "*.pyc", "*.so", "*.dylib", "*.a"
 )
@@ -34,7 +34,7 @@ def _find_rust_manifest() -> pathlib.Path | None:
     pkg_root = pathlib.Path(__file__).resolve().parent
     for candidate in (
         pkg_root / "_rust_src" / "Cargo.toml",
-        pkg_root.parent / "Cargo.toml",
+        pkg_root.parent.parent / "Cargo.toml",
     ):
         if candidate.is_file():
             return candidate

@@ -5,9 +5,9 @@ Architectural invariants, scope boundaries, and cross-cutting contracts for `cli
 Detailed references:
 
 - User overview, feature flags, and runnable examples: [`README.md`](README.md)
-- `#[derive(Clic)]` naming and attribute reference: [`src/lib.rs`](src/lib.rs)
-- Layer precedence and auto-discovery order: [`src/run.rs`](src/run.rs)
-- Formats, CLI grammar, env mapping, option packs, prompting, and exit codes: module headers in [`src/format/mod.rs`](src/format/mod.rs), [`src/cli.rs`](src/cli.rs), [`src/env.rs`](src/env.rs), [`src/packs.rs`](src/packs.rs), [`src/prompt.rs`](src/prompt.rs), and [`src/error.rs`](src/error.rs)
+- `#[derive(Clic)]` naming and attribute reference: [`crates/clic/src/lib.rs`](crates/clic/src/lib.rs)
+- Layer precedence and auto-discovery order: [`crates/clic/src/run.rs`](crates/clic/src/run.rs)
+- Formats, CLI grammar, env mapping, option packs, prompting, and exit codes: module headers in [`crates/clic/src/format/mod.rs`](crates/clic/src/format/mod.rs), [`crates/clic/src/cli.rs`](crates/clic/src/cli.rs), [`crates/clic/src/env.rs`](crates/clic/src/env.rs), [`crates/clic/src/packs.rs`](crates/clic/src/packs.rs), [`crates/clic/src/prompt.rs`](crates/clic/src/prompt.rs), and [`crates/clic/src/error.rs`](crates/clic/src/error.rs)
 
 ## 1. Core Invariants
 
@@ -58,6 +58,6 @@ Detailed references:
 
 ### Workspace & language bindings contract
 
-- Workspace crates: `x-tangent-lab-clic` (`clic` core library), `syntax/` (`x-tangent-lab-clic-syntax`, internal shared kebab/remap helpers), `derive/` (`x-tangent-lab-clic-derive`, internal proc-macro re-exported by `clic`), and `ffi/` (`x-tangent-lab-clic-ffi`, C-ABI bridge).
+- Workspace crates: `crates/clic/` (`x-tangent-lab-clic`, core library), `crates/clic-syntax/` (`x-tangent-lab-clic-syntax`, internal shared kebab/remap helpers), `crates/clic-derive/` (`x-tangent-lab-clic-derive`, internal proc-macro re-exported by `clic`), and `crates/clic-ffi/` (`x-tangent-lab-clic-ffi`, C-ABI bridge).
 - `clic-ffi` compiles schemas into an arena-owned `CompiledCommand` inside a bounded cache (freeing all allocations on rejection or eviction) and fails closed if a host validator callback returns no response.
-- Native single-struct bindings (`python/` and `mojo/`) delegate parsing, discovery, layering, validation, help, templates, completions, and prompting to `clic-ffi`, load `libclic_ffi` exclusively from `CLIC_FFI_LIB` or beside their own package directory, and keep their package manifests and lockfiles version-synced with `Cargo.toml`.
+- Native single-struct bindings (`bindings/python/` and `bindings/mojo/`) delegate parsing, discovery, layering, validation, help, templates, completions, and prompting to `clic-ffi`, load `libclic_ffi` exclusively from `CLIC_FFI_LIB` or beside their own package directory, and keep their package manifests and lockfiles version-synced with `Cargo.toml`.
