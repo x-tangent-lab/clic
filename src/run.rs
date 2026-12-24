@@ -663,7 +663,6 @@ where
     let format_exts = options.formats.extensions();
     let cli = parse_args_with_formats(spec, &args_vec, &cwd, &format_exts)?;
 
-    // Early meta-actions that do not depend on merged config values.
     if let Some(meta) = &cli.meta {
         match meta {
             MetaAction::Version => {
@@ -714,7 +713,6 @@ where
         }
     }
 
-    // Parse environment variables against active subcommands.
     let mut active_subcommands = cli.subcommands;
     let env_parsed = parse_env(spec, &active_subcommands, &env_vec, &cwd)?;
 
@@ -755,7 +753,6 @@ where
     let mut env_warnings = env_parsed.warnings;
     let cli_warnings = cli.warnings;
 
-    // Layer config sources, environment, and CLI operations into one tree.
     let mut tree = Table::new();
     let mut loaded_files = Vec::new();
     let has_secrets = spec.has_secrets();
@@ -763,7 +760,6 @@ where
     let mut stdin_consumed = false;
 
     if spec.accepts_config() {
-        // 1. Base programmatic layers (before auto-discovered files).
         for layer in options.config_layers.iter().filter(|l| l.before_discovered) {
             apply_config_layer(
                 layer,
@@ -776,7 +772,6 @@ where
             )?;
         }
 
-        // 2. Auto-discovered files.
         for path in discovered_paths {
             let file_table = match options.formats.parse_file_with_options(&path, None, &cwd) {
                 Ok(t) => t,
@@ -791,7 +786,6 @@ where
             loaded_files.push(path);
         }
 
-        // 3. Overlay programmatic layers (after discovered, before explicit env/CLI files).
         for layer in options
             .config_layers
             .iter()
@@ -808,7 +802,6 @@ where
             )?;
         }
 
-        // 4. Explicit `<PREFIX>_CONFIG` and `-c`/`--config` files and stdin (`-`).
         for (explicit_format, target) in explicit_specs {
             let file_table = if target.as_os_str() == "-" {
                 let text = read_stdin_once(&mut stdin_buf, &mut stdin_consumed)?;
@@ -872,7 +865,6 @@ where
     check_inactive_subcommand_cli_entries(spec.subcommands, &tree, &active_subcommands)
         .map_err(|err| attach_usage_hint(err, spec, &active_subcommands))?;
 
-    // Materialize the typed value and collect all issues in one pass.
     let mut ctx = ReadCtx::new()
         .with_redacted_marker(spec.redacted)
         .with_printing_config(printing_config);

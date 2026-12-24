@@ -164,7 +164,6 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
     )
     .unwrap();
 
-    // Subcommand metadata constants.
     if let Some(sub) = subcommand {
         out.with_span(sub.span, |out| {
             let sub_ty = out.splice(&sub.ty);
@@ -196,7 +195,6 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
 
     writeln!(out, "    impl ::clic::__private::Sealed for {ident} {{}}").unwrap();
 
-    // `impl Flatten` for structs without a subcommand field.
     if subcommand.is_none() {
         writeln!(out, "    impl ::clic::Flatten for {ident} {{").unwrap();
         writeln!(
@@ -250,7 +248,6 @@ pub fn expand_struct(item: &StructItem) -> Result<TokenStream, DeriveError> {
         writeln!(out, "    const __ALL_DEFAULTED: bool = false;").unwrap();
     }
 
-    // `impl Value` for every struct (both nested tables and subcommand scopes).
     writeln!(out, "    impl ::clic::Value for {ident} {{").unwrap();
     writeln!(
         out,
@@ -641,7 +638,6 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
         .unwrap();
     });
 
-    // `implicit_default`
     writeln!(
         out,
         "        fn implicit_default() -> ::core::option::Option<Self> {{"
@@ -707,7 +703,6 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
     }
     writeln!(out, "        }}").unwrap();
 
-    // `read`
     writeln!(
         out,
         "        fn read(\n            __entry: &::clic::tree::Entry,\n            __ctx: &mut ::clic::value::ReadCtx,\n        ) -> ::core::option::Option<Self> {{"
@@ -761,7 +756,6 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
     .unwrap();
     writeln!(out, "        }}").unwrap();
 
-    // `read_scope` (when wrapping a `#[derive(Clic)]` scope struct)
     if !is_adapter {
         writeln!(
             out,
@@ -815,7 +809,6 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
         writeln!(out, "        }}").unwrap();
     }
 
-    // `validate_into`
     writeln!(
         out,
         "        fn validate_into(&self, __ctx: &mut ::clic::value::ReadCtx) {{"
@@ -872,7 +865,6 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
     writeln!(out, "            }});").unwrap();
     writeln!(out, "        }}").unwrap();
 
-    // `is_active` and `field_active`
     writeln!(out, "        fn is_active(&self) -> bool {{").unwrap();
     if is_adapter {
         let adapter = leaf_adapter_name("N", 0);
@@ -893,7 +885,6 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
         .unwrap();
     }
 
-    // `to_node`
     writeln!(
         out,
         "        fn to_node(&self) -> ::core::option::Option<::clic::tree::Node> {{"
@@ -914,7 +905,7 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
     // Forward `CheckConstraints` via zero-cost inherent-vs-trait dispatch so
     // `#[clic(min = ...)]` / `#[clic(non_empty)]` on fields of type `Self` work
     // whenever the inner type implements `CheckConstraints` while still
-    // compiling cleanly when wrapping a struct/enum/custom type.
+    // compiling when wrapping a struct/enum/custom type.
     writeln!(
         out,
         "    struct __ClicConstraintRef<'a, T>(&'a T);\n    impl<T: ::clic::CheckConstraints> __ClicConstraintRef<'_, T> {{\n        #[allow(dead_code)]\n        fn __check(\n            &self,\n            __entry: &::clic::tree::Entry,\n            __constraints: &[::clic::__private::schema::Constraint],\n            __ctx: &mut ::clic::value::ReadCtx,\n        ) -> bool {{\n            ::clic::CheckConstraints::check_constraints(self.0, __entry, __constraints, __ctx)\n        }}\n    }}\n    trait __ClicConstraintFallback {{\n        #[allow(dead_code)]\n        fn __check(\n            &self,\n            _entry: &::clic::tree::Entry,\n            _constraints: &[::clic::__private::schema::Constraint],\n            _ctx: &mut ::clic::value::ReadCtx,\n        ) -> bool {{\n            true\n        }}\n    }}\n    impl<T> __ClicConstraintFallback for __ClicConstraintRef<'_, T> {{}}\n    impl ::clic::CheckConstraints for {ident} {{\n        fn check_constraints(\n            &self,\n            __entry: &::clic::tree::Entry,\n            __constraints: &[::clic::__private::schema::Constraint],\n            __ctx: &mut ::clic::value::ReadCtx,\n        ) -> bool {{\n            __ClicConstraintRef(&self.0).__check(__entry, __constraints, __ctx)\n        }}\n    }}"
@@ -926,7 +917,6 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
 }
 
 pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
-    // Check duplicate CLI / config variant names and validate struct-variant fields.
     let mut seen_cli = BTreeSet::new();
     let mut seen_keys = BTreeSet::new();
     for v in &item.variants {
@@ -952,7 +942,6 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
     let mut out = CodeBuf::new();
     writeln!(out, "const _: () = {{").unwrap();
 
-    // Per-variant field / subcommand / remap metadata constants.
     for (i, v) in item.variants.iter().enumerate() {
         match &v.kind {
             VariantKind::Unit => {
@@ -1061,7 +1050,6 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
         }
     }
 
-    // `VariantSpec` slice for value-enum usage.
     writeln!(
         out,
         "    const __VARIANTS: &'static [::clic::__private::schema::VariantSpec] = &["
@@ -1094,7 +1082,6 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
     }
     writeln!(out, "    ];").unwrap();
 
-    // `SubcommandSpec` slice for subcommand usage.
     for (i, v) in item.variants.iter().enumerate() {
         if v.is_external
             && let VariantKind::Newtype(ty) = &v.kind
@@ -1227,7 +1214,6 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
 
     writeln!(out, "    impl ::clic::__private::Sealed for {ident} {{}}").unwrap();
 
-    // `impl Value` for the enum.
     writeln!(out, "    impl ::clic::Value for {ident} {{").unwrap();
     writeln!(
         out,
@@ -1289,7 +1275,6 @@ pub fn expand_enum(item: &EnumItem) -> Result<TokenStream, DeriveError> {
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
-    // `impl Subcommand` for the enum.
     writeln!(out, "    impl ::clic::Subcommand for {ident} {{").unwrap();
     writeln!(
         out,
@@ -2576,7 +2561,6 @@ fn emit_read_fields_body(
 
     writeln!(out, "            let mut __ok = true;").unwrap();
 
-    // Cross-field relations (`conflicts_with`, `requires`).
     for f in fields {
         if !f.attrs.conflicts_with.is_empty() || !f.attrs.requires.is_empty() {
             writeln!(
@@ -3902,7 +3886,6 @@ fn leaf_type_label(tokens: &[TokenTree]) -> String {
 }
 
 fn parse_leaf_shape(tokens: &[TokenTree]) -> LeafShape {
-    // Check fixed-size array `[T; N]`.
     if let [TokenTree::Group(g)] = tokens
         && g.delimiter() == Delimiter::Bracket
     {
@@ -3930,7 +3913,6 @@ fn parse_leaf_shape(tokens: &[TokenTree]) -> LeafShape {
         }
     }
 
-    // Check `path::to::Container<Arg1, ...>`.
     let mut pos = 0usize;
     let mut last_ident: Option<String> = None;
     while pos < tokens.len() {
