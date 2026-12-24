@@ -1,0 +1,21 @@
+# clic
+
+> Unified CLI, environment variable, multi-format config file (TOML, JSON, YAML, custom), and TTY-safe interactive prompt library driven by a single typed schema across Rust (`x-tangent-lab-clic` -> `use clic`), Python (`x-tangent-lab-clic` -> `import clic`), Mojo (`x-tangent-lab-clic-mojo`), and C ABI (`x-tangent-lab-clic-ffi`).
+
+## Core Documentation
+
+- [README.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/README.md): Scope, install snippets, architecture diagram, feature flags, and runnable Rust examples.
+- [SPEC.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/SPEC.md): Architectural invariants, tree/shape rules, compile-time and runtime schema validation contracts, secret redaction, and workspace layout.
+- [llms-full.txt](https://raw.githubusercontent.com/x-tangent-lab/clic/main/llms-full.txt): Single-file concatenated documentation bundle generated deterministically from the canonical Markdown files.
+
+## Language Bindings & C ABI
+
+- [python/README.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/python/README.md): Python `@clic.command` dataclass API, field annotations, custom formats, prompters, and validation.
+- [mojo/README.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/mojo/README.md): Mojo compile-time reflected `struct` API, `Opt[T, ...]`, `ValueEnum`, `Subcommand`, and binary library resolution.
+- [ffi/README.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/ffi/README.md): Panic-safe C ABI (`clic_ffi.h`, ABI v3), JSON wire protocol, and synchronous `ClicHooks` callback specification.
+
+## Project Policies & Releases
+
+- [CHANGELOG.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/CHANGELOG.md): Version history following Keep a Changelog and SemVer.
+- [CONTRIBUTING.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/CONTRIBUTING.md): Issues-only contribution policy (bug reports and feature requests welcome; external pull requests closed).
+- [SECURITY.md](https://raw.githubusercontent.com/x-tangent-lab/clic/main/SECURITY.md): Supported versions and private vulnerability reporting process.

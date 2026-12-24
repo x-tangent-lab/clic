@@ -2,6 +2,14 @@
 
 Zero-dependency Python bindings for `clic` backed by `libclic_ffi`: declare CLI arguments, environment variables, multi-format config files (TOML, JSON, YAML, or custom formats), and TTY-safe interactive prompts in one Python `@dataclass`.
 
+## Install
+
+```bash
+pip install x-tangent-lab-clic
+```
+
+The package imports as `import clic` and bundles `libclic_ffi` inside platform wheels (and compiles it automatically from the standalone `sdist` when a Rust toolchain is available).
+
 ## Scope
 
 - **One schema (`@clic.command`):** root options, nested dataclasses, `dict[str, T]` named collections, `set[T]` / `frozenset[T]`, fixed-length and variadic `tuple[T, ...]`, string `Literal[...]`, PEP 695 `type` aliases, built-in stdlib leaf types (`UUID`, `Decimal`, `ipaddress.*`, `datetime.*` including duration strings for `timedelta`), unit and payload value enums, positionals, arbitrarily nested subcommands, defaults, declarative constraints, custom validators, and docstrings live in one dataclass.

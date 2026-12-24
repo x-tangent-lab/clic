@@ -30,9 +30,20 @@ files:
     ./mojo/pyproject.toml,
     ./mojo/uv.lock,
   ]
+  docs-bundle = [
+    ./README.md,
+    ./SPEC.md,
+    ./python/README.md,
+    ./mojo/README.md,
+    ./ffi/README.md,
+    ./CONTRIBUTING.md,
+    ./SECURITY.md,
+    ./llms-full.txt,
+    ./scripts/build_llms_full.py,
+  ]
 
 groups:
-  quick = [version-sync, fmt-rust, fmt-cimple, rustdoc]
+  quick = [version-sync, llms-full-check, fmt-rust, fmt-cimple, rustdoc]
   rust = [clippy, test-rust, test-examples, test-feature-subsets, test-ffi-no-default, test-musl]
   bindings = [build-ffi, test-python, test-python-wheel, test-mojo]
   stress = [test-stress-core, test-stress-ffi, test-release, test-python-versions]
@@ -61,6 +72,9 @@ step version-sync [manifests]:
         f"version mismatch: Cargo.toml={ws}, python={py}/{py_lock}, mojo={mojo}/{mojo_lock}"
     )
     '
+
+step llms-full-check [docs-bundle]:
+  $ python3 scripts/build_llms_full.py --check
 
 step fmt-rust [rust-all]:
   $ cargo fmt --check

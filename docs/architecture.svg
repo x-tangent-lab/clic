@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 432" width="960" height="432" role="img" aria-labelledby="title desc">
+  <title id="title">clic Architecture and Data Flow</title>
+  <desc id="desc">One typed schema in Rust, Python, or Mojo drives layered config files, environment variables, CLI flags, and TTY prompts into an origin-tracked merge and single-pass validator, producing typed values and built-in help, config, schema, and completion outputs.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#6366f1"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <style>
+      .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 11.5px; fill: #475569; }
+      .sec-label { font-size: 10.5px; font-weight: 700; letter-spacing: 0.05em; }
+      .box-title { font-size: 11.5px; font-weight: 700; fill: #0f172a; }
+      .box-sub { font-size: 10px; fill: #475569; }
+      .pill-title { font-size: 10.5px; font-weight: 600; fill: #1e293b; }
+      .pill-sub { font-size: 9.5px; fill: #475569; }
+    </style>
+  </defs>
+
+  <!-- Outer card (readable on both light and dark pages) -->
+  <rect x="1" y="1" width="958" height="430" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="24" y="29" class="sans title">clic — Single-Schema CLI, Config, Env &amp; Prompt Engine</text>
+  <text x="24" y="46" class="sans subtitle">One typed schema drives every layer, merge, validation pass, introspection command, and language binding.</text>
+
+  <!-- Tier 1: One Typed Schema -->
+  <rect x="24" y="60" width="912" height="54" rx="8" fill="#eef2ff" stroke="#818cf8" stroke-width="1.4"/>
+  <text x="40" y="83" class="sans sec-label" fill="#3730a3">ONE SCHEMA</text>
+  <text x="40" y="99" class="sans box-sub" fill="#4338ca">CommandSpec</text>
+
+  <rect x="152" y="69" width="224" height="36" rx="6" fill="#ffffff" stroke="#a5b4fc"/>
+  <text x="164" y="84" class="sans pill-title">Rust Core</text>
+  <text x="164" y="98" class="mono pill-sub">#[derive(Clic)] · const-checked</text>
+
+  <rect x="390" y="69" width="224" height="36" rx="6" fill="#ffffff" stroke="#a5b4fc"/>
+  <text x="402" y="84" class="sans pill-title">Python Binding</text>
+  <text x="402" y="98" class="mono pill-sub">@clic.command dataclass</text>
+
+  <rect x="628" y="69" width="224" height="36" rx="6" fill="#ffffff" stroke="#a5b4fc"/>
+  <text x="640" y="84" class="sans pill-title">Mojo Binding</text>
+  <text x="640" y="98" class="mono pill-sub">compile-time reflected struct</text>
+
+  <text x="894" y="84" text-anchor="middle" class="sans box-sub" fill="#3730a3" font-weight="600">Zero</text>
+  <text x="894" y="97" text-anchor="middle" class="sans box-sub" fill="#3730a3" font-weight="600">duplication</text>
+
+  <!-- Schema-to-Pipeline connectors -->
+  <line x1="154" y1="114" x2="154" y2="138" stroke="#6366f1" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-indigo)"/>
+  <line x1="472" y1="114" x2="472" y2="138" stroke="#6366f1" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-indigo)"/>
+  <line x1="796" y1="114" x2="796" y2="138" stroke="#6366f1" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-indigo)"/>
+
+  <!-- Stage 1: Layered Sources -->
+  <rect x="24" y="142" width="260" height="192" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="38" y="162" class="sans sec-label" fill="#334155">1. LAYERED SOURCES (LOW → HIGH)</text>
+
+  <rect x="36" y="172" width="236" height="33" rx="5" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="46" y="186" class="sans pill-title">Defaults &amp; Discovered Files</text>
+  <text x="46" y="199" class="mono pill-sub">TOML · JSON · YAML · walk_up</text>
+
+  <rect x="36" y="211" width="236" height="33" rx="5" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="46" y="225" class="sans pill-title">Explicit Config Layers</text>
+  <text x="46" y="238" class="mono pill-sub">-c · *_CONFIG · stdin · custom</text>
+
+  <rect x="36" y="250" width="236" height="33" rx="5" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="46" y="264" class="sans pill-title">Environment Variables</text>
+  <text x="46" y="277" class="mono pill-sub">PREFIX_* · *_FILE · typo check</text>
+
+  <rect x="36" y="289" width="236" height="33" rx="5" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="46" y="303" class="sans pill-title">CLI Arguments &amp; TTY Prompts</text>
+  <text x="46" y="316" class="mono pill-sub">flags · remaps · --unset · no-echo</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="284" y1="238" x2="310" y2="238" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
+
+  <!-- Stage 2: Core Engine -->
+  <rect x="314" y="142" width="316" height="192" rx="8" fill="#ffffff" stroke="#0d9488" stroke-width="1.5"/>
+  <text x="328" y="162" class="sans sec-label" fill="#0f766e">2. CORE ENGINE (clic)</text>
+
+  <rect x="326" y="172" width="292" height="62" rx="6" fill="#f0fdfa" stroke="#5eead4"/>
+  <text x="338" y="189" class="sans box-title">Origin-Tracked Tree Merge</text>
+  <text x="338" y="205" class="mono box-sub">Origin: file:line · env · cli · prompt</text>
+  <text x="338" y="220" class="sans box-sub">Null &amp; --unset removal · depth cap 128</text>
+
+  <line x1="472" y1="234" x2="472" y2="250" stroke="#0d9488" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
+
+  <rect x="326" y="254" width="292" height="68" rx="6" fill="#f0fdfa" stroke="#5eead4"/>
+  <text x="338" y="271" class="sans box-title">Materialize &amp; Validate Once</text>
+  <text x="338" y="287" class="sans box-sub">Types, bounds, relations &amp; custom validators</text>
+  <text x="338" y="301" class="sans box-sub">Collects all errors · redacts Secret&lt;T&gt;</text>
+  <text x="338" y="315" class="mono box-sub">.validate() reuses the same checks</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="630" y1="238" x2="656" y2="238" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
+
+  <!-- Stage 3: Outputs & Built-ins -->
+  <rect x="660" y="142" width="276" height="192" rx="8" fill="#ffffff" stroke="#d97706" stroke-width="1.4"/>
+  <text x="674" y="162" class="sans sec-label" fill="#b45309">3. OUTPUTS &amp; BUILT-INS</text>
+
+  <rect x="672" y="172" width="252" height="62" rx="6" fill="#fffbeb" stroke="#fcd34d"/>
+  <text x="684" y="189" class="sans box-title">Typed Value &amp; Diagnostics</text>
+  <text x="684" y="205" class="mono box-sub">Parsed&lt;T&gt; · files · warnings</text>
+  <text x="684" y="220" class="sans box-sub">clic::exit codes &amp; JSON diagnostics</text>
+
+  <rect x="672" y="254" width="252" height="68" rx="6" fill="#fffbeb" stroke="#fcd34d"/>
+  <text x="684" y="271" class="sans box-title">Built-In &amp; Offline Introspection</text>
+  <text x="684" y="287" class="mono pill-sub">--help · --version · --completions</text>
+  <text x="684" y="301" class="mono pill-sub">--print-config · --print-config-diff</text>
+  <text x="684" y="315" class="mono pill-sub">--print-default-config · --print-schema</text>
+
+  <!-- Tier 3: Packages & C-ABI Bindings -->
+  <line x1="472" y1="358" x2="472" y2="337" stroke="#0d9488" stroke-width="1.4" marker-end="url(#arrow-teal)"/>
+  <text x="480" y="351" class="mono pill-sub" fill="#0f766e">C ABI v3 (ClicHooks)</text>
+
+  <rect x="24" y="360" width="912" height="54" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.3"/>
+  <text x="40" y="384" class="sans sec-label" fill="#334155">PACKAGES</text>
+  <text x="40" y="400" class="sans box-sub">Shared engine</text>
+
+  <rect x="152" y="369" width="186" height="36" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="162" y="384" class="mono pill-title">x-tangent-lab-clic</text>
+  <text x="162" y="398" class="mono pill-sub">crates.io · use clic</text>
+
+  <rect x="348" y="369" width="186" height="36" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="358" y="384" class="mono pill-title">x-tangent-lab-clic-ffi</text>
+  <text x="358" y="398" class="mono pill-sub">libclic_ffi · panic-safe</text>
+
+  <rect x="544" y="369" width="186" height="36" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="554" y="384" class="mono pill-title">x-tangent-lab-clic</text>
+  <text x="554" y="398" class="mono pill-sub">PyPI · import clic</text>
+
+  <rect x="740" y="369" width="186" height="36" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+  <text x="750" y="384" class="mono pill-title">x-tangent-lab-clic-mojo</text>
+  <text x="750" y="398" class="mono pill-sub">Mojo · import clic</text>
+</svg>
