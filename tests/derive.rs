@@ -4111,3 +4111,242 @@ fn derive_subcommand_aliases_default_external_trailing_last_missing_val_map_and_
     };
     assert!(lhelp.contains("[FILES]... [-- [EXTRA]...]"), "{lhelp}");
 }
+
+#[test]
+fn derive_config_layers_stdin_discovery_and_env_fallbacks() {
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(
+        name = "pr32",
+        discover(system, walk_up, local, stop_at = [".git"]),
+        config_name = [".pr32rc", "pr32"]
+    )]
+    struct App {
+        #[clic(default = "def-host")]
+        host: String,
+        #[clic(default = 8080)]
+        port: u16,
+        #[clic(default = "def-layer")]
+        layer: String,
+        #[clic(default)]
+        data_dir: Option<clic::Path>,
+        #[clic(env = ["PRIMARY_TOK", "LEGACY_TOK", "PR32_OLD_TOK"], default = "none")]
+        token: String,
+        #[clic(default)]
+        tags: Vec<String>,
+    }
+
+    // 1. Ordered fallback env var list: first present wins, lower-priority names
+    //    do NOT emit unknown-env warnings even when prefixed with `PR32_`, and
+    //    `--help` lists all bound names.
+    let Outcome::Run(env_first) = App::parse_from(
+        Vec::<&str>::new(),
+        [
+            ("PRIMARY_TOK", "p1"),
+            ("LEGACY_TOK", "p2"),
+            ("PR32_OLD_TOK", "p3"),
+        ],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(env_first.value.token, "p1");
+    assert!(env_first.warnings.is_empty(), "{:?}", env_first.warnings);
+
+    let Outcome::Run(env_second) = App::parse_from(
+        Vec::<&str>::new(),
+        [("LEGACY_TOK", "p2"), ("PR32_OLD_TOK", "p3")],
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(env_second.value.token, "p2");
+    assert!(env_second.warnings.is_empty(), "{:?}", env_second.warnings);
+
+    let Outcome::Run(env_third) =
+        App::parse_from(Vec::<&str>::new(), [("PR32_OLD_TOK", "p3")]).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(env_third.value.token, "p3");
+    assert!(env_third.warnings.is_empty(), "{:?}", env_third.warnings);
+
+    let Outcome::Exit { stdout: help, .. } =
+        App::parse_from(["--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected help");
+    };
+    assert!(
+        help.contains("env: PRIMARY_TOK, LEGACY_TOK, PR32_OLD_TOK"),
+        "{help}"
+    );
+
+    // 2. YAML-only env list parsing (`cargo test --no-default-features --features derive,yaml`).
+    #[cfg(all(feature = "yaml", not(feature = "toml"), not(feature = "json")))]
+    {
+        let Outcome::Run(yaml_env) =
+            App::parse_from(Vec::<&str>::new(), [("PR32_TAGS", "[\"a,b\", c]")]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(yaml_env.value.tags, ["a,b", "c"]);
+    }
+
+    // 3. Full precedence across base layer -> discovered ($XDG_CONFIG_DIRS, stop_at .git,
+    //    multi-stem) -> overlay layer -> optional file -> <PREFIX>_CONFIG format hint ->
+    //    stdin `-c -` / `json:-` -> extensionless file -> CLI.
+    #[cfg(all(feature = "toml", feature = "json"))]
+    {
+        use clic::{ConfigLayer, ParseOptions};
+
+        let dir = temp_dir("pr32_layers");
+        let sys = dir.join("etc");
+        let xdg_hi = dir.join("xdg_hi");
+        let xdg_lo = dir.join("xdg_lo");
+        let outer = dir.join("outer");
+        let repo = outer.join("repo");
+        let sub = repo.join("sub");
+        let base_assets = dir.join("assets");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(sys.join("pr32")).unwrap();
+        fs::create_dir_all(xdg_lo.join("pr32")).unwrap();
+        fs::create_dir_all(xdg_hi.join("pr32")).unwrap();
+        fs::create_dir_all(&base_assets).unwrap();
+
+        // Outer ancestor above `.git` must be ignored because of `stop_at = [".git"]`.
+        fs::write(outer.join(".pr32rc.toml"), "host = 'outer-ignored'\n").unwrap();
+        fs::write(sys.join("pr32/config.toml"), "layer = 'etc'\n").unwrap();
+        fs::write(xdg_lo.join("pr32/config.toml"), "layer = 'xdg_lo'\n").unwrap();
+        fs::write(xdg_hi.join("pr32/config.json"), "{\"layer\": \"xdg_hi\"}").unwrap();
+        fs::write(
+            repo.join(".pr32rc.toml"),
+            "host = 'repo-host'\nport = 7001\n",
+        )
+        .unwrap();
+
+        // Base programmatic layer sits below discovered files; overlay sits above discovered.
+        let opts = ParseOptions::new()
+            .with_cwd(&sub)
+            .with_system_config_dir(&sys)
+            .with_config_layer(
+                ConfigLayer::str("toml", "host = 'base-host'\ndata_dir = 'sub/data'\n")
+                    .before_discovered()
+                    .with_name("builtin-preset")
+                    .with_base_dir(&base_assets),
+            )
+            .with_optional_config_file(sub.join("does-not-exist.toml"))
+            .with_config_str("json", "{\"port\": 7002}");
+
+        let xdg_val = format!("{}:{}", xdg_hi.display(), xdg_lo.display());
+        let Outcome::Run(r) = App::parse_with(
+            Vec::<&str>::new(),
+            [("XDG_CONFIG_DIRS", xdg_val.as_str())],
+            opts,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(r.value.host, "repo-host"); // discovered repo overrode base preset; outer ignored
+        assert_eq!(r.value.port, 7002); // overlay overrode discovered repo
+        assert_eq!(r.value.layer, "xdg_hi"); // xdg_hi overrode xdg_lo and etc
+        assert_eq!(
+            r.value.data_dir.as_deref(),
+            Some(base_assets.join("sub/data").as_path())
+        );
+
+        // Optional existing file with invalid syntax still fails loudly!
+        let bad_opt = sub.join("broken.toml");
+        fs::write(&bad_opt, "port = [unclosed").unwrap();
+        let bad_err = App::parse_with(
+            Vec::<&str>::new(),
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new()
+                .with_cwd(&sub)
+                .with_optional_config_file(&bad_opt),
+        )
+        .unwrap_err();
+        assert_eq!(bad_err.kind(), ErrorKind::Syntax);
+
+        // Extensionless file + format hint (`json:./.customrc`) + stdin (`-c -` & `json:-`)
+        // + `<PREFIX>_CONFIG` with format hints (`json:<file>:toml:-`).
+        let extless = sub.join(".customrc");
+        fs::write(&extless, "{\"host\": \"extless-json\", \"port\": 7010}").unwrap();
+
+        let Outcome::Run(r_hint) = App::parse_with(
+            ["-c", &format!("json:{}", extless.display()), "-c", "toml:-"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new()
+                .with_cwd(&sub)
+                .with_stdin("port = 7020\ndata_dir = 'from-stdin'\n"),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(r_hint.value.host, "extless-json");
+        assert_eq!(r_hint.value.port, 7020);
+        assert_eq!(
+            r_hint.value.data_dir.as_deref(),
+            Some(sub.join("from-stdin").as_path())
+        );
+
+        // Bare `-c -` and bare extensionless file honor `with_default_format("json")`.
+        let Outcome::Run(r_def) = App::parse_with(
+            ["-c", extless.to_str().unwrap(), "-c", "-"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new()
+                .with_cwd(&sub)
+                .with_default_format("json")
+                .with_stdin("{\"layer\": \"stdin-json\"}"),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(r_def.value.host, "extless-json");
+        assert_eq!(r_def.value.layer, "stdin-json");
+
+        // `<PREFIX>_CONFIG` supports `<fmt>:<path>` hints alongside `:`-separated entries.
+        let env_cfg = format!("json:{}:toml:-", extless.display());
+        let Outcome::Run(r_env_cfg) = App::parse_with(
+            Vec::<&str>::new(),
+            [("PR32_CONFIG", env_cfg.as_str())],
+            ParseOptions::new()
+                .with_cwd(&sub)
+                .with_stdin("layer = 'env-stdin'\n"),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(r_env_cfg.value.host, "extless-json");
+        assert_eq!(r_env_cfg.value.layer, "env-stdin");
+
+        // Duplicate stdin `-c - -c -` fails cleanly with Usage error.
+        let dup_stdin = App::parse_with(
+            ["-c", "-", "-c", "-"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new()
+                .with_cwd(&sub)
+                .with_stdin("port = 7000\n"),
+        )
+        .unwrap_err();
+        assert_eq!(dup_stdin.kind(), ErrorKind::Usage);
+        assert!(
+            dup_stdin.to_string().contains("more than once"),
+            "{dup_stdin}"
+        );
+
+        // Literal file whose name starts with `toml:` on disk is NOT misread as a format hint.
+        let colon_file = sub.join("toml:literal.json");
+        fs::write(&colon_file, "{\"host\": \"literal-colon\"}").unwrap();
+        let Outcome::Run(r_colon) = App::parse_with(
+            ["-c", "toml:literal.json"],
+            Vec::<(&str, &str)>::new(),
+            ParseOptions::new().with_cwd(&sub),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(r_colon.value.host, "literal-colon");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

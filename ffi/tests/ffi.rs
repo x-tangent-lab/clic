@@ -2033,3 +2033,102 @@ fn ffi_subcommand_aliases_default_external_and_cli_grammar_extensions() {
 
     unsafe { clic_free_schema(handle) };
 }
+
+#[test]
+fn ffi_config_layers_stdin_discovery_and_env_fallbacks() {
+    let tmp = temp_dir("ffi_pr32");
+    let outer = tmp.join("outer");
+    let repo = outer.join("repo");
+    let sub = repo.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(outer.join(".ffipr32rc.json"), r#"{"host":"outer-ignored"}"#).unwrap();
+    fs::write(
+        repo.join(".ffipr32rc.json"),
+        r#"{"host":"repo-host","port":7001}"#,
+    )
+    .unwrap();
+    let extless = sub.join(".extless");
+    fs::write(&extless, r#"{"layer":"from-extless"}"#).unwrap();
+
+    let schema = CString::new(
+        r#"{
+            "name": "ffipr32",
+            "discover": { "walk_up": true, "local": true, "stop_at": [".git"] },
+            "config_names": [".ffipr32rc", "ffipr32"],
+            "fields": [
+                { "name": "host", "type": { "kind": "string" }, "has_default": true, "default_value": "def" },
+                { "name": "port", "type": { "kind": "int", "bits": "u16" }, "has_default": true, "default_value": 8080 },
+                { "name": "layer", "type": { "kind": "string" }, "has_default": true, "default_value": "def" },
+                {
+                    "name": "token",
+                    "type": { "kind": "string" },
+                    "env": { "mode": "custom", "value": ["FFI_NEW_TOK", "FFI_OLD_TOK"] },
+                    "has_default": true,
+                    "default_value": "none"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let cp = unsafe { clic_compile_schema(schema.as_ptr(), &mut handle) };
+    let cs = unsafe { CStr::from_ptr(cp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(cp) };
+    assert!(!handle.is_null(), "{cs}");
+
+    // Base str layer < discovered (.ffipr32rc.json beside .git, outer ignored) <
+    // optional missing file < overlay str layer < stdin (`-c -`) + ordered fallback env.
+    let req_json = format!(
+        r#"{{
+            "args": ["-c", "{}", "-c", "-"],
+            "env": [["FFI_OLD_TOK", "legacy-ok"]],
+            "cwd": "{}",
+            "default_format": "json",
+            "stdin": "{{\"port\": 7777}}",
+            "config_layers": [
+                {{ "kind": "str", "format": "json", "text": "{{\"host\":\"base-preset\"}}", "before_discovered": true }},
+                {{ "kind": "optional_file", "path": "missing-opt.json" }},
+                {{ "kind": "str", "format": "json", "text": "{{\"port\": 7002}}" }}
+            ]
+        }}"#,
+        extless.display(),
+        sub.display()
+    );
+    let req = CString::new(req_json).unwrap();
+    let p = unsafe { clic_run_compiled(handle, req.as_ptr(), std::ptr::null()) };
+    let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p) };
+    let parsed = parse_json(&s);
+    assert_eq!(str_field(&parsed, "status"), "run", "{s}");
+    assert!(s.contains(r#""host":"repo-host""#), "{s}");
+    assert!(s.contains(r#""port":7777"#), "{s}");
+    assert!(s.contains(r#""layer":"from-extless""#), "{s}");
+    assert!(s.contains(r#""token":"legacy-ok""#), "{s}");
+
+    // Higher-priority env var wins over fallback.
+    let req2 = CString::new(format!(
+        r#"{{"args":[],"env":[["FFI_NEW_TOK","primary"],["FFI_OLD_TOK","legacy"]],"cwd":"{}"}}"#,
+        sub.display()
+    ))
+    .unwrap();
+    let p2 = unsafe { clic_run_compiled(handle, req2.as_ptr(), std::ptr::null()) };
+    let s2 = unsafe { CStr::from_ptr(p2) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(p2) };
+    assert!(s2.contains(r#""token":"primary""#), "{s2}");
+
+    // Invalid `stop_at` without `walk_up` fails schema compilation.
+    let bad_schema = CString::new(
+        r#"{"name":"bad32","discover":{"local":true,"stop_at":[".git"]},"fields":[]}"#,
+    )
+    .unwrap();
+    let mut bad_handle: *mut ClicSchema = std::ptr::null_mut();
+    let bp = unsafe { clic_compile_schema(bad_schema.as_ptr(), &mut bad_handle) };
+    let bs = unsafe { CStr::from_ptr(bp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(bp) };
+    assert!(bad_handle.is_null(), "{bs}");
+    assert!(bs.contains("stop_at"), "{bs}");
+
+    unsafe { clic_free_schema(handle) };
+    let _ = fs::remove_dir_all(&tmp);
+}

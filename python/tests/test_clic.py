@@ -1868,3 +1868,72 @@ def test_subcommand_aliases_default_external_and_cli_grammar_extensions() -> Non
     assert "--color-mode[=<string>]" in h.stdout
     assert "old-s" not in h.stdout
     assert "external" not in h.stdout
+
+
+def test_config_layers_stdin_discovery_and_env_fallbacks(
+    tmp_path: pathlib.Path,
+) -> None:
+    outer = tmp_path / "outer"
+    repo = outer / "repo"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    (outer / ".pypr32rc.toml").write_text('host = "outer-ignored"\n')
+    (repo / ".pypr32rc.toml").write_text('host = "repo-host"\nport = 7001\n')
+    extless = sub / ".myrc"
+    extless.write_text('{"layer": "extless-json"}')
+
+    @clic.command(
+        name="pypr32",
+        discover=clic.Discover(walk_up=True, local=True, stop_at=(".git",)),
+        config_name=(".pypr32rc", "pypr32"),
+    )
+    @dataclass
+    class PyPr32:
+        host: str = "def-host"
+        port: int = 8080
+        layer: str = "def-layer"
+        token: Annotated[
+            str, clic.opt(env=("PY_NEW_TOK", "PY_OLD_TOK", "PYPR32_LEGACY_TOK"))
+        ] = "none"
+
+    opts = (
+        clic.ParseOptions()
+        .with_cwd(sub)
+        .with_default_format("json")
+        .with_base_config_str("toml", 'host = "base-preset"\n')
+        .with_optional_config_file(sub / "absent.toml")
+        .with_config_str("json", '{"port": 7002}')
+        .with_stdin('{"port": 7777}')
+    )
+    res = PyPr32.parse_from(
+        ["-c", str(extless), "-c", "-"],
+        env={"PY_OLD_TOK": "from-fallback", "PYPR32_LEGACY_TOK": "lower"},
+        options=opts,
+    )
+    assert isinstance(res, Run)
+    assert res.value.host == "repo-host"
+    assert res.value.port == 7777
+    assert res.value.layer == "extless-json"
+    assert res.value.token == "from-fallback"
+    assert res.warnings == ()
+
+    # First env var wins over lower-priority fallback vars.
+    res2 = PyPr32.parse_from(
+        [],
+        env={"PY_NEW_TOK": "primary", "PY_OLD_TOK": "fallback"},
+        options=clic.ParseOptions().with_cwd(sub),
+    )
+    assert isinstance(res2, Run)
+    assert res2.value.token == "primary"
+
+    # Format hint prefix `toml:-` overrides default_format="json".
+    res3 = PyPr32.parse_from(
+        ["-c", "toml:-"],
+        options=clic.ParseOptions()
+        .with_cwd(sub)
+        .with_default_format("json")
+        .with_stdin("port = 9191\n"),
+    )
+    assert isinstance(res3, Run)
+    assert res3.value.port == 9191
