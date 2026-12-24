@@ -89,7 +89,7 @@ jobs:
         run: |
           set -eu
           mkdir -p raw-dist dist
-          env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir raw-dist python
+          env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir raw-dist bindings/python
           auditwheel repair raw-dist/x_tangent_lab_clic-*.whl --plat manylinux_2_28_x86_64 -w dist/
           cp raw-dist/x_tangent_lab_clic-*.tar.gz dist/
           ls -la dist/
@@ -139,7 +139,7 @@ jobs:
         run: |
           set -eu
           mkdir -p dist
-          env -u CLIC_FFI_LIB uv build --wheel --out-dir dist python
+          env -u CLIC_FFI_LIB uv build --wheel --out-dir dist bindings/python
           ls -la dist/
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT

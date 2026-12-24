@@ -1,0 +1,57 @@
+[package]
+name = "x-tangent-lab-clic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/x-tangent-lab-clic"
+readme = "README.md"
+description = "Unified CLI, environment variable, multi-format config file, and interactive prompt library driven by a single typed Rust structure."
+keywords = ["cli", "config", "env", "prompt", "parser"]
+categories = ["command-line-interface", "config"]
+include = [
+    "/src/**",
+    "/examples/**",
+    "/tests/**",
+    "/Cargo.toml",
+    "/README.md",
+]
+
+[lib]
+name = "clic"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["derive", "toml", "json", "interactive", "completions"]
+# Provide the `#[derive(Clic)]` proc-macro.
+derive = ["dep:clic-derive"]
+# Parse `.toml` config files and inline TOML values.
+toml = ["dep:toml"]
+# Parse `.json` config files via the built-in zero-dependency parser.
+json = []
+# Parse `.yaml` / `.yml` config files via `saphyr`.
+yaml = ["dep:saphyr"]
+# Enable TTY interactive prompting via `TerminalPrompter`.
+interactive = []
+# Enable built-in shell completion generation (`--completions`).
+completions = []
+# Enable the `clic::Serde<T>` adapter for `serde::Deserialize` types.
+serde = ["dep:serde"]
+
+[dependencies]
+clic-syntax = { workspace = true }
+clic-derive = { workspace = true, optional = true }
+saphyr = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+toml = { workspace = true, features = ["parse", "std"], optional = true }
+
+[[example]]
+name = "demo"
+required-features = ["derive", "toml", "json"]
+
+[[example]]
+name = "custom_format"
+required-features = ["derive"]

@@ -124,7 +124,7 @@ error: `token`: missing field `token`
 # exit code: 1
 ```
 
-For full runnable programs, see [`examples/demo.rs`](examples/demo.rs), [`examples/custom_format.rs`](examples/custom_format.rs), [`python/README.md`](python/README.md), and [`mojo/README.md`](mojo/README.md).
+For full runnable programs, see [`crates/clic/examples/demo.rs`](crates/clic/examples/demo.rs), [`crates/clic/examples/custom_format.rs`](crates/clic/examples/custom_format.rs), [`bindings/python/README.md`](bindings/python/README.md), and [`bindings/mojo/README.md`](bindings/mojo/README.md).
 
 ## Scope
 
@@ -149,14 +149,14 @@ For full runnable programs, see [`examples/demo.rs`](examples/demo.rs), [`exampl
 
 | Language | Package | Import / Library | Guide |
 |---|---|---|---|
-| **Rust** | `x-tangent-lab-clic` | `use clic::Clic;` | [`src/lib.rs`](src/lib.rs) |
-| **C ABI** | `x-tangent-lab-clic-ffi` | `libclic_ffi` (`clic_ffi.h`) | [`ffi/README.md`](ffi/README.md) |
-| **Python** | `x-tangent-lab-clic` | `import clic` (`@clic.command`) | [`python/README.md`](python/README.md) |
-| **Mojo** | `x-tangent-lab-clic-mojo` | `import clic` (reflected structs) | [`mojo/README.md`](mojo/README.md) |
+| **Rust** | `x-tangent-lab-clic` | `use clic::Clic;` | [`crates/clic/src/lib.rs`](crates/clic/src/lib.rs) |
+| **C ABI** | `x-tangent-lab-clic-ffi` | `libclic_ffi` (`clic_ffi.h`) | [`crates/clic-ffi/README.md`](crates/clic-ffi/README.md) |
+| **Python** | `x-tangent-lab-clic` | `import clic` (`@clic.command`) | [`bindings/python/README.md`](bindings/python/README.md) |
+| **Mojo** | `x-tangent-lab-clic-mojo` | `import clic` (reflected structs) | [`bindings/mojo/README.md`](bindings/mojo/README.md) |
 
 ## Documentation
 
-- **Specification & layer order:** [`SPEC.md`](SPEC.md), [`src/run.rs`](src/run.rs)
+- **Specification & layer order:** [`SPEC.md`](SPEC.md), [`crates/clic/src/run.rs`](crates/clic/src/run.rs)
 - **Full Rust API & attribute reference:** `cargo doc --all-features --no-deps --open`
 - **Agent-readable documentation:** [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt)
 - **Changelog & security:** [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md)
@@ -175,9 +175,9 @@ Architectural invariants, scope boundaries, and cross-cutting contracts for `cli
 Detailed references:
 
 - User overview, feature flags, and runnable examples: [`README.md`](README.md)
-- `#[derive(Clic)]` naming and attribute reference: [`src/lib.rs`](src/lib.rs)
-- Layer precedence and auto-discovery order: [`src/run.rs`](src/run.rs)
-- Formats, CLI grammar, env mapping, option packs, prompting, and exit codes: module headers in [`src/format/mod.rs`](src/format/mod.rs), [`src/cli.rs`](src/cli.rs), [`src/env.rs`](src/env.rs), [`src/packs.rs`](src/packs.rs), [`src/prompt.rs`](src/prompt.rs), and [`src/error.rs`](src/error.rs)
+- `#[derive(Clic)]` naming and attribute reference: [`crates/clic/src/lib.rs`](crates/clic/src/lib.rs)
+- Layer precedence and auto-discovery order: [`crates/clic/src/run.rs`](crates/clic/src/run.rs)
+- Formats, CLI grammar, env mapping, option packs, prompting, and exit codes: module headers in [`crates/clic/src/format/mod.rs`](crates/clic/src/format/mod.rs), [`crates/clic/src/cli.rs`](crates/clic/src/cli.rs), [`crates/clic/src/env.rs`](crates/clic/src/env.rs), [`crates/clic/src/packs.rs`](crates/clic/src/packs.rs), [`crates/clic/src/prompt.rs`](crates/clic/src/prompt.rs), and [`crates/clic/src/error.rs`](crates/clic/src/error.rs)
 
 ## 1. Core Invariants
 
@@ -228,12 +228,12 @@ Detailed references:
 
 ### Workspace & language bindings contract
 
-- Workspace crates: `x-tangent-lab-clic` (`clic` core library), `syntax/` (`x-tangent-lab-clic-syntax`, internal shared kebab/remap helpers), `derive/` (`x-tangent-lab-clic-derive`, internal proc-macro re-exported by `clic`), and `ffi/` (`x-tangent-lab-clic-ffi`, C-ABI bridge).
+- Workspace crates: `crates/clic/` (`x-tangent-lab-clic`, core library), `crates/clic-syntax/` (`x-tangent-lab-clic-syntax`, internal shared kebab/remap helpers), `crates/clic-derive/` (`x-tangent-lab-clic-derive`, internal proc-macro re-exported by `clic`), and `crates/clic-ffi/` (`x-tangent-lab-clic-ffi`, C-ABI bridge).
 - `clic-ffi` compiles schemas into an arena-owned `CompiledCommand` inside a bounded cache (freeing all allocations on rejection or eviction) and fails closed if a host validator callback returns no response.
-- Native single-struct bindings (`python/` and `mojo/`) delegate parsing, discovery, layering, validation, help, templates, completions, and prompting to `clic-ffi`, load `libclic_ffi` exclusively from `CLIC_FFI_LIB` or beside their own package directory, and keep their package manifests and lockfiles version-synced with `Cargo.toml`.
+- Native single-struct bindings (`bindings/python/` and `bindings/mojo/`) delegate parsing, discovery, layering, validation, help, templates, completions, and prompting to `clic-ffi`, load `libclic_ffi` exclusively from `CLIC_FFI_LIB` or beside their own package directory, and keep their package manifests and lockfiles version-synced with `Cargo.toml`.
 
 ---
-<!-- Source: python/README.md (Python Bindings) -->
+<!-- Source: bindings/python/README.md (Python Bindings) -->
 
 # clic (Python)
 
@@ -253,7 +253,7 @@ The package imports as `import clic` and bundles `libclic_ffi` inside platform w
 - **Typed & packaged:** ships PEP 561 `py.typed`, `@dataclass_transform` metadata, optional `ClicCommand` typed base mixin, `ErrorKind` / `WarningKind` `StrEnum`s, standalone `sdist` builds, and editable installs (`pip install -e`).
 - **Shared core engine:** uses `libclic_ffi` for layering, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), collision-checked CLI argument remapping (`Remap`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
 
-For the layer precedence order and discovered config file locations, see [`src/run.rs`](../src/run.rs).
+For the layer precedence order and discovered config file locations, see [`crates/clic/src/run.rs`](../../crates/clic/src/run.rs).
 
 ## Examples
 
@@ -388,11 +388,11 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 
 ```bash
 cargo build -p x-tangent-lab-clic-ffi --all-features
-cd python && uv run --frozen pytest -v
+cd bindings/python && uv run --frozen pytest -v
 ```
 
 ---
-<!-- Source: mojo/README.md (Mojo Bindings) -->
+<!-- Source: bindings/mojo/README.md (Mojo Bindings) -->
 
 # clic (Mojo)
 
@@ -403,7 +403,7 @@ Zero-dependency Mojo bindings for `clic` driven by compile-time struct reflectio
 - **One schema (`@fieldwise_init struct`):** root options, nested structs, generic `Optional[T]` / `List[T]` / `Set[T]`, `Dict[String, V]` / `Map[V]` named collections, variadic `Tup[*Ts]` tuples, all 12 integer widths (`Int`..`Int128`, `UInt`..`UInt128`), `std.pathlib.Path` (literal) vs `clic.Path` (config-relative), unit and payload `ValueEnum[*Variants]`, positionals, unbounded variadic `Subcommand[*Variants]`, defaults, declarative bounds, custom `validate` callbacks, and docs live in one reflected Mojo struct.
 - **Shared core engine:** uses `libclic_ffi` for layering, provenance comments (`--print-config`), starter templates (`--print-default-config`), JSON Schema export (`--print-schema`), shell completions (`--completions`), `Secret[T]` redaction and `*_FILE` secret loading, `Path` / `Written` relative resolution, option packs (`Verbosity`/`LogLevel`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), CLI argument remapping (`Remap`), `Meta` / `MetaFlag` prefixing/renames/disables, `overrides="bare"|"both"`, `ArcPointer`-owned `ConfigFormat` / `FormatSpec` and `Prompter` / `PrompterSpec` hooks, live re-prompting custom validators, typed `raises ClicError`, and direct `clic.validate(cli)`.
 
-For the layer precedence order and discovered config file locations, see [`src/run.rs`](../src/run.rs).
+For the layer precedence order and discovered config file locations, see [`crates/clic/src/run.rs`](../../crates/clic/src/run.rs).
 
 ## Examples
 
@@ -475,10 +475,10 @@ def main() raises:
 ```
 
 ```text
-$ API_TOKEN=secret mojo -I mojo svc.mojo -vv serve -p 9000 --mode safe --routes.web.target=127.0.0.1:80
+$ API_TOKEN=secret mojo -I bindings/mojo svc.mojo -vv serve -p 9000 --mode safe --routes.web.target=127.0.0.1:80
 debug "<redacted>" 9000 safe
-$ mojo -I mojo svc.mojo --print-default-config > svc.toml
-$ mojo -I mojo svc.mojo --completions bash
+$ mojo -I bindings/mojo svc.mojo --print-default-config > svc.toml
+$ mojo -I bindings/mojo svc.mojo --completions bash
 ```
 
 ### 2. Payload value enums, tuples, and live custom validation
@@ -555,10 +555,10 @@ Directly instantiated structs run all declarative, enum, cross-field, and custom
 
 ```bash
 cargo build -p x-tangent-lab-clic-ffi --all-features
-mojo -I mojo mojo/tests/test_clic.mojo
+mojo -I bindings/mojo bindings/mojo/tests/test_clic.mojo
 ```
 
-Compiled Mojo binaries (`mojo build -I mojo app.mojo -o dist/bin/app`) resolve `libclic_ffi` in this order (never checking CWD) and cache the loaded handle for the process lifetime:
+Compiled Mojo binaries (`mojo build -I bindings/mojo app.mojo -o dist/bin/app`) resolve `libclic_ffi` in this order (never checking CWD) and cache the loaded handle for the process lifetime:
 
 1. `CLIC_FFI_LIB` environment variable (if set)
 2. Statically linked / preloaded process symbols (`libclic_ffi.a` via `cargo build -p x-tangent-lab-clic-ffi --release`)
@@ -566,7 +566,7 @@ Compiled Mojo binaries (`mojo build -I mojo app.mojo -o dist/bin/app`) resolve `
 4. Package-relative directory beside `clic/ffi.mojo` (development runs)
 
 ---
-<!-- Source: ffi/README.md (C-ABI Bridge (clic-ffi)) -->
+<!-- Source: crates/clic-ffi/README.md (C-ABI Bridge (clic-ffi)) -->
 
 # clic-ffi
 

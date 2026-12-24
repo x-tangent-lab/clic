@@ -32,16 +32,16 @@ step "version-sync"
 python3 -c '
 import tomllib
 ws = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
-py = tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"]
+py = tomllib.load(open("bindings/python/pyproject.toml", "rb"))["project"]["version"]
 py_lock = next(
     p["version"]
-    for p in tomllib.load(open("python/uv.lock", "rb"))["package"]
+    for p in tomllib.load(open("bindings/python/uv.lock", "rb"))["package"]
     if p["name"] == "x-tangent-lab-clic"
 )
-mojo = tomllib.load(open("mojo/pyproject.toml", "rb"))["project"]["version"]
+mojo = tomllib.load(open("bindings/mojo/pyproject.toml", "rb"))["project"]["version"]
 mojo_lock = next(
     p["version"]
-    for p in tomllib.load(open("mojo/uv.lock", "rb"))["package"]
+    for p in tomllib.load(open("bindings/mojo/uv.lock", "rb"))["package"]
     if p["name"] == "x-tangent-lab-clic-mojo"
 )
 assert ws == py == py_lock == mojo == mojo_lock, (
@@ -113,17 +113,17 @@ cargo build -p x-tangent-lab-clic-ffi --locked --all-features
 
 step "test-python"
 UV_PROJECT_ENVIRONMENT="${TARGET_DIR}/py-venv-default" \
-  uv sync --project python --frozen --no-install-project
+  uv sync --project bindings/python --frozen --no-install-project
 UV_PROJECT_ENVIRONMENT="${TARGET_DIR}/py-venv-default" \
   CLIC_FFI_LIB="${TARGET_DIR}/debug/libclic_ffi.so" \
-  PYTHONPATH="$ROOT/python/src" \
-  uv run --project python --no-sync pytest -v python/tests
+  PYTHONPATH="$ROOT/bindings/python/src" \
+  uv run --project bindings/python --no-sync pytest -v bindings/python/tests
 
 step "test-python-wheel (wheel, standalone sdist, editable)"
 (
   tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp" "$ROOT/python/src/clic/libclic_ffi.so" "$ROOT/python/src/clic/libclic_ffi.dylib"' EXIT
-  env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir "$tmp/dist" python
+  trap 'rm -rf "$tmp" "$ROOT/bindings/python/src/clic/libclic_ffi.so" "$ROOT/bindings/python/src/clic/libclic_ffi.dylib"' EXIT
+  env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir "$tmp/dist" bindings/python
 
   # 1. Pre-built wheel install in an isolated directory.
   uv venv "$tmp/venv-wheel"
@@ -149,7 +149,7 @@ step "test-python-wheel (wheel, standalone sdist, editable)"
   # 3. Editable install against a throwaway venv using prebuilt libclic_ffi.
   uv venv "$tmp/venv-edit"
   CLIC_FFI_LIB="${TARGET_DIR}/debug/libclic_ffi.so" \
-    uv pip install --python "$tmp/venv-edit/bin/python" -e python
+    uv pip install --python "$tmp/venv-edit/bin/python" -e bindings/python
   (
     cd "$tmp"
     env -u CLIC_FFI_LIB "$tmp/venv-edit/bin/python" -c \
@@ -160,7 +160,7 @@ step "test-python-wheel (wheel, standalone sdist, editable)"
 step "test-mojo"
 UV_PROJECT_ENVIRONMENT="${TARGET_DIR}/mojo-venv" \
   CLIC_FFI_LIB="${TARGET_DIR}/debug/libclic_ffi.so" \
-  uv run --project mojo --frozen mojo -I mojo mojo/tests/test_clic.mojo
+  uv run --project bindings/mojo --frozen mojo -I bindings/mojo bindings/mojo/tests/test_clic.mojo
 
 if [ "$FULL" -eq 1 ]; then
   step "test-stress-core"
@@ -175,10 +175,10 @@ if [ "$FULL" -eq 1 ]; then
   step "test-python-versions (3.11, 3.12, 3.13)"
   for py in 3.11 3.12 3.13; do
     UV_PROJECT_ENVIRONMENT="${TARGET_DIR}/py-venv-${py}" \
-      uv sync --project python --python "$py" --frozen --no-install-project
+      uv sync --project bindings/python --python "$py" --frozen --no-install-project
     UV_PROJECT_ENVIRONMENT="${TARGET_DIR}/py-venv-${py}" \
       CLIC_FFI_LIB="${TARGET_DIR}/debug/libclic_ffi.so" \
-      PYTHONPATH="$ROOT/python/src" \
-      uv run --project python --python "$py" --no-sync pytest -v python/tests
+      PYTHONPATH="$ROOT/bindings/python/src" \
+      uv run --project bindings/python --python "$py" --no-sync pytest -v bindings/python/tests
   done
 fi

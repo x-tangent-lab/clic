@@ -115,7 +115,7 @@ error: `token`: missing field `token`
 # exit code: 1
 ```
 
-For full runnable programs, see [`examples/demo.rs`](examples/demo.rs), [`examples/custom_format.rs`](examples/custom_format.rs), [`python/README.md`](python/README.md), and [`mojo/README.md`](mojo/README.md).
+For full runnable programs, see [`crates/clic/examples/demo.rs`](crates/clic/examples/demo.rs), [`crates/clic/examples/custom_format.rs`](crates/clic/examples/custom_format.rs), [`bindings/python/README.md`](bindings/python/README.md), and [`bindings/mojo/README.md`](bindings/mojo/README.md).
 
 ## Scope
 
@@ -140,14 +140,14 @@ For full runnable programs, see [`examples/demo.rs`](examples/demo.rs), [`exampl
 
 | Language | Package | Import / Library | Guide |
 |---|---|---|---|
-| **Rust** | `x-tangent-lab-clic` | `use clic::Clic;` | [`src/lib.rs`](src/lib.rs) |
-| **C ABI** | `x-tangent-lab-clic-ffi` | `libclic_ffi` (`clic_ffi.h`) | [`ffi/README.md`](ffi/README.md) |
-| **Python** | `x-tangent-lab-clic` | `import clic` (`@clic.command`) | [`python/README.md`](python/README.md) |
-| **Mojo** | `x-tangent-lab-clic-mojo` | `import clic` (reflected structs) | [`mojo/README.md`](mojo/README.md) |
+| **Rust** | `x-tangent-lab-clic` | `use clic::Clic;` | [`crates/clic/src/lib.rs`](crates/clic/src/lib.rs) |
+| **C ABI** | `x-tangent-lab-clic-ffi` | `libclic_ffi` (`clic_ffi.h`) | [`crates/clic-ffi/README.md`](crates/clic-ffi/README.md) |
+| **Python** | `x-tangent-lab-clic` | `import clic` (`@clic.command`) | [`bindings/python/README.md`](bindings/python/README.md) |
+| **Mojo** | `x-tangent-lab-clic-mojo` | `import clic` (reflected structs) | [`bindings/mojo/README.md`](bindings/mojo/README.md) |
 
 ## Documentation
 
-- **Specification & layer order:** [`SPEC.md`](SPEC.md), [`src/run.rs`](src/run.rs)
+- **Specification & layer order:** [`SPEC.md`](SPEC.md), [`crates/clic/src/run.rs`](crates/clic/src/run.rs)
 - **Full Rust API & attribute reference:** `cargo doc --all-features --no-deps --open`
 - **Agent-readable documentation:** [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt)
 - **Changelog & security:** [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md)
