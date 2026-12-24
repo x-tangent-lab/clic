@@ -5,17 +5,38 @@ from __future__ import annotations
 
 from dataclasses import MISSING, dataclass, fields, is_dataclass
 import copy
+import datetime
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 import inspect
+import ipaddress
+import json
 import math
 import pathlib
+import re
+import sys
 import types
-from typing import Annotated, Any, Callable, Sequence, Union, get_args, get_origin, get_type_hints
+import typing
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Literal,
+    Sequence,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
+import uuid
 
 from .types import (
+    ClicError,
     Color,
     Discover,
+    ErrorKind,
     Format,
+    Issue,
     LogLevel,
     Meta,
     Opt,
@@ -24,10 +45,103 @@ from .types import (
     Secret,
     Verbosity,
     Written,
+    exit as clic_exit,
 )
 
 ValidatorMap = dict[str, tuple["TypePlan", Callable[[Any], Any]]]
 ParserMap = dict[str, Callable[[str], Any]]
+
+_TYPE_ALIAS_TYPE: Any = getattr(typing, "TypeAliasType", None)
+_DEFAULT_OPT = Opt()
+_OPT_FIELDS = tuple(f.name for f in fields(Opt))
+
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|us|µs|s|m|h|d)")
+
+
+def _parse_decimal(raw: str) -> Decimal:
+    try:
+        return Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError(f"invalid decimal {raw!r}") from exc
+
+
+def _parse_timedelta(raw: str) -> datetime.timedelta:
+    s = raw.strip()
+    if not s:
+        raise ValueError("duration must not be empty")
+    sign = -1 if s.startswith("-") else 1
+    body = s[1:].strip() if sign < 0 else s
+    if not body:
+        raise ValueError(f"invalid duration {raw!r}")
+    secs: float | None
+    try:
+        secs = float(body)
+    except ValueError:
+        secs = None
+    if secs is not None:
+        if not math.isfinite(secs):
+            raise ValueError(f"duration must be finite, got {raw!r}")
+        try:
+            return datetime.timedelta(seconds=sign * secs)
+        except OverflowError as exc:
+            raise ValueError(f"duration out of range: {raw!r}") from exc
+    pos = 0
+    total_secs = 0.0
+    for m in _DURATION_TOKEN_RE.finditer(body):
+        if body[pos : m.start()].strip():
+            raise ValueError(
+                f"invalid duration {raw!r} (expected e.g. `30s`, `5m`, `1h30m`, `500ms`, `2d`)"
+            )
+        amount = float(m.group(1))
+        unit = m.group(2)
+        mult = {
+            "us": 1e-6,
+            "µs": 1e-6,
+            "ms": 1e-3,
+            "s": 1.0,
+            "m": 60.0,
+            "h": 3600.0,
+            "d": 86400.0,
+        }[unit]
+        total_secs += amount * mult
+        pos = m.end()
+    if pos == 0 or body[pos:].strip():
+        raise ValueError(
+            f"invalid duration {raw!r} (expected e.g. `30s`, `5m`, `1h30m`, `500ms`, `2d`)"
+        )
+    try:
+        return datetime.timedelta(seconds=sign * total_secs)
+    except OverflowError as exc:
+        raise ValueError(f"duration out of range: {raw!r}") from exc
+
+
+def _format_timedelta(val: datetime.timedelta) -> str:
+    total = val.total_seconds()
+    if total == int(total):
+        return f"{int(total)}s"
+    return f"{total:g}s"
+
+
+_STDLIB_LEAVES: dict[
+    type[Any], tuple[str, Callable[[str], Any], Callable[[Any], str]]
+] = {
+    uuid.UUID: ("uuid", uuid.UUID, str),
+    Decimal: ("decimal", _parse_decimal, str),
+    ipaddress.IPv4Address: ("ipv4-address", ipaddress.IPv4Address, str),
+    ipaddress.IPv6Address: ("ipv6-address", ipaddress.IPv6Address, str),
+    ipaddress.IPv4Network: ("ipv4-network", ipaddress.IPv4Network, str),
+    ipaddress.IPv6Network: ("ipv6-network", ipaddress.IPv6Network, str),
+    ipaddress.IPv4Interface: ("ipv4-interface", ipaddress.IPv4Interface, str),
+    ipaddress.IPv6Interface: ("ipv6-interface", ipaddress.IPv6Interface, str),
+    datetime.date: ("date", datetime.date.fromisoformat, lambda d: d.isoformat()),
+    datetime.time: ("time", datetime.time.fromisoformat, lambda t: t.isoformat()),
+    datetime.datetime: (
+        "datetime",
+        datetime.datetime.fromisoformat,
+        lambda dt: dt.isoformat(),
+    ),
+    datetime.timedelta: ("duration", _parse_timedelta, _format_timedelta),
+}
 
 
 def _is_ascii_upper(ch: str) -> bool:
@@ -95,10 +209,12 @@ class TypePlan:
     elems: tuple[TypePlan, ...] = ()
     enum_map: dict[str, Enum] | None = None
     enum_rev: dict[Enum, str] | None = None
+    literal_values: tuple[str, ...] = ()
     union_variants: tuple[EnumVariantPlan, ...] = ()
     struct_plan: ScopePlan | None = None
     parser_id: str | None = None
     parser_fn: Callable[[str], Any] | None = None
+    formatter: Callable[[Any], str] | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +253,7 @@ class ScopePlan:
     subcommand_attr: str | None
     subcommand_optional: bool
     subcommands: tuple[SubcommandVariant, ...]
+    subcommand_nullable: bool = True
     subcommand_default: Any = None
     subcommand_default_factory: Callable[[], Any] | None = None
 
@@ -254,16 +371,145 @@ def _normalize_discover(
     )
 
 
+def _unwrap_alias(tp: Any) -> Any:
+    while _TYPE_ALIAS_TYPE is not None and isinstance(tp, _TYPE_ALIAS_TYPE):
+        tp = tp.__value__
+    return tp
+
+
+def _merge_opt(outer: Opt, inner: Opt) -> Opt:
+    kwargs: dict[str, Any] = {}
+    for fname in _OPT_FIELDS:
+        ov = getattr(outer, fname)
+        dv = getattr(_DEFAULT_OPT, fname)
+        kwargs[fname] = ov if ov != dv else getattr(inner, fname)
+    return Opt(**kwargs)
+
+
 def _unwrap_annotated(tp: Any) -> tuple[Any, Opt]:
-    if get_origin(tp) is Annotated:
-        args = get_args(tp)
-        base = args[0]
-        found_opt: Opt | None = None
-        for meta in args[1:]:
-            if isinstance(meta, Opt):
-                found_opt = meta
-        return base, (found_opt if found_opt is not None else Opt())
-    return tp, Opt()
+    accum_opt: Opt | None = None
+    cur = tp
+    while True:
+        unaliased = _unwrap_alias(cur)
+        if unaliased is not cur:
+            cur = unaliased
+            continue
+        if get_origin(cur) is Annotated:
+            args = get_args(cur)
+            cur = args[0]
+            for meta in args[1:]:
+                if isinstance(meta, Opt):
+                    accum_opt = (
+                        meta if accum_opt is None else _merge_opt(accum_opt, meta)
+                    )
+            continue
+        break
+    return cur, (accum_opt if accum_opt is not None else _DEFAULT_OPT)
+
+
+def _resolve_type_hints(
+    cls: type[Any],
+    localns: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    merged_globals: dict[str, Any] = {}
+    merged_locals: dict[str, Any] = {}
+    for base in reversed(cls.__mro__):
+        mod = sys.modules.get(base.__module__)
+        if mod is not None:
+            merged_globals.update(vars(mod))
+        saved = getattr(base, "__clic_localns__", None)
+        if isinstance(saved, dict):
+            merged_locals.update(saved)
+    if localns:
+        merged_locals.update(localns)
+    merged_locals.setdefault(cls.__name__, cls)
+    return get_type_hints(
+        cls,
+        globalns=merged_globals,
+        localns=merged_locals,
+        include_extras=True,
+    )
+
+
+def _build_constraints(field_name: str, opt_meta: Opt) -> list[dict[str, Any]]:
+    constraints: list[dict[str, Any]] = []
+    for attr_name, int_kind, float_kind in (
+        ("min", "min_int", "min_float"),
+        ("max", "max_int", "max_float"),
+        ("gt", "gt_int", "gt_float"),
+        ("lt", "lt_int", "lt_float"),
+    ):
+        bound = getattr(opt_meta, attr_name)
+        if bound is not None:
+            if isinstance(bound, bool):
+                raise TypeError(f"field `{field_name}` `{attr_name}` cannot be a bool")
+            if isinstance(bound, float):
+                constraints.append({"kind": float_kind, "value": bound})
+            else:
+                constraints.append({"kind": int_kind, "value": bound})
+    if opt_meta.non_empty:
+        constraints.append({"kind": "non_empty"})
+    if opt_meta.min_len is not None:
+        if isinstance(opt_meta.min_len, bool) or opt_meta.min_len < 0:
+            raise ValueError(
+                f"field `{field_name}` `min_len` must be a non-negative int"
+            )
+        constraints.append({"kind": "min_len", "value": opt_meta.min_len})
+    if opt_meta.max_len is not None:
+        if isinstance(opt_meta.max_len, bool) or opt_meta.max_len < 0:
+            raise ValueError(
+                f"field `{field_name}` `max_len` must be a non-negative int"
+            )
+        constraints.append({"kind": "max_len", "value": opt_meta.max_len})
+    if opt_meta.unique:
+        constraints.append({"kind": "unique"})
+    return constraints
+
+
+def _type_uses_custom_leaf(plan: TypePlan) -> bool:
+    if plan.kind == "custom":
+        return True
+    if plan.inner is not None and _type_uses_custom_leaf(plan.inner):
+        return True
+    return any(_type_uses_custom_leaf(e) for e in plan.elems)
+
+
+def _format_default_display(plan: TypePlan, value: Any) -> str | None:
+    if value is None:
+        return None
+    if plan.kind == "optional":
+        assert plan.inner is not None
+        return _format_default_display(plan.inner, value)
+    if plan.kind == "custom":
+        if plan.formatter is not None:
+            return plan.formatter(value)
+        return str(value)
+    if plan.kind in ("list", "set", "frozenset", "var_tuple"):
+        assert plan.inner is not None
+        if len(value) == 0:
+            return None
+        items = [
+            _format_default_display(plan.inner, x) or str(x) for x in value
+        ]
+        if plan.kind in ("set", "frozenset"):
+            items.sort()
+        return f"[{', '.join(items)}]"
+    if plan.kind == "tuple":
+        items = [
+            _format_default_display(ep, x) or str(x)
+            for ep, x in zip(plan.elems, value)
+        ]
+        return f"({', '.join(items)})"
+    if plan.kind == "map":
+        assert plan.inner is not None
+        if len(value) == 0:
+            return None
+        pairs = [
+            f"{k}={_format_default_display(plan.inner, v) or str(v)}"
+            for k, v in value.items()
+        ]
+        return "{" + ", ".join(pairs) + "}"
+    return str(value)
 
 
 def _build_scope(
@@ -276,7 +522,7 @@ def _build_scope(
     allow_auto_flatten_packs: bool = True,
     extra_validators: Sequence[Callable[[Any], Any]] = (),
 ) -> tuple[dict[str, Any], ScopePlan]:
-    hints = get_type_hints(cls, localns=localns, include_extras=True)
+    hints = _resolve_type_hints(cls, localns=localns)
     schema_fields: list[dict[str, Any]] = []
     field_bindings: list[FieldBinding] = []
     flattened_bindings: list[FlattenedBinding] = []
@@ -284,12 +530,15 @@ def _build_scope(
     lifted_validator_ids: list[Any] = []
     subcommand_attr: str | None = None
     subcommand_optional = False
+    subcommand_nullable = True
     subcommand_default: Any = None
     subcommand_default_factory: Callable[[], Any] | None = None
     subcommand_variants: list[SubcommandVariant] = []
     schema_subcommands: list[dict[str, Any]] = []
 
     for f in fields(cls):
+        if not f.init:
+            continue
         raw_tp = hints.get(f.name, Any)
         base_tp, opt_meta = _unwrap_annotated(raw_tp)
 
@@ -327,6 +576,7 @@ def _build_scope(
                 else:
                     subcommand_default = raw_sub_default
             subcommand_optional = is_opt or has_sub_default
+            subcommand_nullable = is_opt
             for sub_cls in sub_classes:
                 explicit = getattr(sub_cls, "__clic_subcommand_name__", None)
                 cli_name = explicit if explicit else to_kebab_case(sub_cls.__name__)
@@ -572,12 +822,17 @@ def _build_scope(
                 type_plan, raw_def, default_pool=default_pool
             )
             if (
-                opt_meta.parse is not None
+                (opt_meta.parse is not None or _type_uses_custom_leaf(type_plan))
                 and raw_def is not None
                 and not _type_contains_secret(type_plan)
-                and not (isinstance(raw_def, (list, dict)) and len(raw_def) == 0)
+                and not (
+                    isinstance(raw_def, (list, dict, set, frozenset, tuple))
+                    and len(raw_def) == 0
+                )
             ):
-                f_schema["default_display"] = str(raw_def)
+                disp = _format_default_display(type_plan, raw_def)
+                if disp is not None:
+                    f_schema["default_display"] = disp
 
         if opt_meta.env is True:
             if opt_meta.no_env or opt_meta.cli_only or opt_meta.config_only:
@@ -624,33 +879,7 @@ def _build_scope(
         elif opt_meta.prompt:
             f_schema["prompt"] = {"mode": "always", "label": None}
 
-        constraints: list[dict[str, Any]] = []
-        for attr_name, int_kind, float_kind in (
-            ("min", "min_int", "min_float"),
-            ("max", "max_int", "max_float"),
-            ("gt", "gt_int", "gt_float"),
-            ("lt", "lt_int", "lt_float"),
-        ):
-            bound = getattr(opt_meta, attr_name)
-            if bound is not None:
-                if isinstance(bound, bool):
-                    raise TypeError(f"field `{f.name}` `{attr_name}` cannot be a bool")
-                if isinstance(bound, float):
-                    constraints.append({"kind": float_kind, "value": bound})
-                else:
-                    constraints.append({"kind": int_kind, "value": bound})
-        if opt_meta.non_empty:
-            constraints.append({"kind": "non_empty"})
-        if opt_meta.min_len is not None:
-            if isinstance(opt_meta.min_len, bool) or opt_meta.min_len < 0:
-                raise ValueError(f"field `{f.name}` `min_len` must be a non-negative int")
-            constraints.append({"kind": "min_len", "value": opt_meta.min_len})
-        if opt_meta.max_len is not None:
-            if isinstance(opt_meta.max_len, bool) or opt_meta.max_len < 0:
-                raise ValueError(f"field `{f.name}` `max_len` must be a non-negative int")
-            constraints.append({"kind": "max_len", "value": opt_meta.max_len})
-        if opt_meta.unique:
-            constraints.append({"kind": "unique"})
+        constraints = _build_constraints(f.name, opt_meta)
         if constraints:
             f_schema["constraints"] = constraints
 
@@ -706,6 +935,7 @@ def _build_scope(
         subcommand_attr=subcommand_attr,
         subcommand_optional=subcommand_optional,
         subcommands=tuple(subcommand_variants),
+        subcommand_nullable=subcommand_nullable,
         subcommand_default=subcommand_default,
         subcommand_default_factory=subcommand_default_factory,
     )
@@ -859,7 +1089,7 @@ def _build_union_value_enum(
         vdoc = clean_class_doc(vcls)
         vdep = getattr(vcls, "__clic_variant_deprecated__", False)
         vvals = tuple(getattr(vcls, "__clic_variant_validators__", ()))
-        vfields = fields(vcls)
+        vfields = [f for f in fields(vcls) if f.init]
         is_newtype_marked = bool(getattr(vcls, "__clic_variant_newtype__", False))
 
         if len(vfields) == 0:
@@ -867,7 +1097,7 @@ def _build_union_value_enum(
             variant_plans.append(EnumVariantPlan(name=vname, cls=vcls, kind="unit"))
         elif len(vfields) == 1 and (is_newtype_marked or vfields[0].name == "value"):
             f0 = vfields[0]
-            hints = get_type_hints(vcls, localns=localns, include_extras=True)
+            hints = _resolve_type_hints(vcls, localns=localns)
             base_tp, opt_meta = _unwrap_annotated(hints.get(f0.name, Any))
             p_schema, p_plan = _build_type(
                 base_tp,
@@ -879,6 +1109,24 @@ def _build_union_value_enum(
                 leaf_parser=opt_meta.parse,
             )
             v_entry = {"name": vname, "doc": vdoc, "payload": p_schema}
+            newtype_constraints = _build_constraints(f0.name, opt_meta)
+            if newtype_constraints:
+                v_entry["constraints"] = newtype_constraints
+            if opt_meta.validate is not None:
+                field_fns = (
+                    (opt_meta.validate,)
+                    if callable(opt_meta.validate)
+                    else tuple(opt_meta.validate)
+                )
+                wrapped_field_fns = tuple(
+                    (
+                        lambda variant_inst, _fn=fn, _attr=f0.name: _fn(
+                            getattr(variant_inst, _attr)
+                        )
+                    )
+                    for fn in field_fns
+                )
+                vvals = (*wrapped_field_fns, *vvals)
             variant_plans.append(
                 EnumVariantPlan(
                     name=vname,
@@ -968,8 +1216,34 @@ def _build_type(
     default_pool: list[Any],
     leaf_parser: Callable[[str], Any] | None = None,
 ) -> tuple[dict[str, Any], TypePlan]:
+    tp = _unwrap_alias(tp)
+    if get_origin(tp) is Annotated:
+        tp, inner_opt = _unwrap_annotated(tp)
+        if bits is None:
+            bits = inner_opt.bits
+        if leaf_parser is None:
+            leaf_parser = inner_opt.parse
     origin = get_origin(tp)
     args = get_args(tp)
+
+    if origin is Literal:
+        if not args:
+            raise TypeError("Literal[...] requires at least one string choice")
+        vals: list[str] = []
+        for a in args:
+            if not isinstance(a, str):
+                raise TypeError(
+                    f"clic Literal[...] only supports string choices, got {a!r}"
+                )
+            if a not in vals:
+                vals.append(a)
+        return (
+            {
+                "kind": "enum",
+                "variants": [{"name": v, "doc": "", "payload": None} for v in vals],
+            },
+            TypePlan(kind="literal", py_type=tp, literal_values=tuple(vals)),
+        )
 
     if origin in (Union, types.UnionType):
         has_none = type(None) in args
@@ -1028,7 +1302,7 @@ def _build_type(
             TypePlan(kind="secret", py_type=Secret, inner=inner_plan),
         )
 
-    if origin is list:
+    if origin is list or tp is list:
         elem_tp = args[0] if args else str
         inner_schema, inner_plan = _build_type(
             elem_tp,
@@ -1044,8 +1318,28 @@ def _build_type(
             TypePlan(kind="list", py_type=list, inner=inner_plan),
         )
 
-    if origin is dict:
-        if len(args) == 2 and args[0] is not str:
+    if origin in (set, frozenset) or tp in (set, frozenset):
+        kind_name = (
+            "frozenset" if (origin is frozenset or tp is frozenset) else "set"
+        )
+        py_cls = frozenset if kind_name == "frozenset" else set
+        elem_tp = args[0] if args else str
+        inner_schema, inner_plan = _build_type(
+            elem_tp,
+            None,
+            localns=localns,
+            validators=validators,
+            parsers=parsers,
+            default_pool=default_pool,
+            leaf_parser=leaf_parser,
+        )
+        return (
+            {"kind": "list", "inner": inner_schema},
+            TypePlan(kind=kind_name, py_type=py_cls, inner=inner_plan),
+        )
+
+    if origin is dict or tp is dict:
+        if len(args) == 2 and _unwrap_alias(args[0]) is not str:
             raise TypeError(f"clic map keys must be `str`, got {args[0]!r}")
         val_tp = args[1] if len(args) == 2 else str
         inner_schema, inner_plan = _build_type(
@@ -1063,8 +1357,22 @@ def _build_type(
         )
 
     if origin is tuple:
-        if not args or (len(args) == 2 and args[1] is Ellipsis):
-            raise TypeError(f"fixed-length tuple required, got {tp!r}")
+        if not args:
+            raise TypeError(f"typed tuple required, got {tp!r}")
+        if len(args) == 2 and args[1] is Ellipsis:
+            inner_schema, inner_plan = _build_type(
+                args[0],
+                None,
+                localns=localns,
+                validators=validators,
+                parsers=parsers,
+                default_pool=default_pool,
+                leaf_parser=leaf_parser,
+            )
+            return (
+                {"kind": "list", "inner": inner_schema},
+                TypePlan(kind="var_tuple", py_type=tuple, inner=inner_plan),
+            )
         elem_schemas = []
         elem_plans = []
         for elem in args:
@@ -1098,6 +1406,21 @@ def _build_type(
             ),
         )
 
+    if isinstance(tp, type) and tp in _STDLIB_LEAVES:
+        label, std_parser, std_formatter = _STDLIB_LEAVES[tp]
+        pid = f"p{len(parsers)}"
+        parsers[pid] = std_parser
+        return (
+            {"kind": "custom", "name": label, "parser": pid},
+            TypePlan(
+                kind="custom",
+                py_type=tp,
+                parser_id=pid,
+                parser_fn=std_parser,
+                formatter=std_formatter,
+            ),
+        )
+
     if tp is bool:
         return {"kind": "bool"}, TypePlan(kind="bool", py_type=bool)
     if tp is int:
@@ -1111,7 +1434,9 @@ def _build_type(
     if tp is Path:
         return {"kind": "path"}, TypePlan(kind="clic_path", py_type=Path)
     if tp is pathlib.Path:
-        return {"kind": "path"}, TypePlan(kind="pathlib_path", py_type=pathlib.Path)
+        return {"kind": "path", "resolve": False}, TypePlan(
+            kind="pathlib_path", py_type=pathlib.Path
+        )
     if tp is Written:
         return {"kind": "written"}, TypePlan(kind="written", py_type=Written)
     if tp is Verbosity:
@@ -1286,6 +1611,8 @@ def materialize_value(
     if plan.kind == "enum":
         assert plan.enum_map is not None
         return plan.enum_map[raw]
+    if plan.kind == "literal":
+        return str(raw)
     if plan.kind == "union_enum":
         if isinstance(raw, str):
             v = next(x for x in plan.union_variants if x.name == raw)
@@ -1321,6 +1648,30 @@ def materialize_value(
             )
             for item in raw
         ]
+    if plan.kind == "set":
+        assert plan.inner is not None
+        return {
+            materialize_value(
+                plan.inner, item, custom_pool=custom_pool, default_pool=default_pool
+            )
+            for item in raw
+        }
+    if plan.kind == "frozenset":
+        assert plan.inner is not None
+        return frozenset(
+            materialize_value(
+                plan.inner, item, custom_pool=custom_pool, default_pool=default_pool
+            )
+            for item in raw
+        )
+    if plan.kind == "var_tuple":
+        assert plan.inner is not None
+        return tuple(
+            materialize_value(
+                plan.inner, item, custom_pool=custom_pool, default_pool=default_pool
+            )
+            for item in raw
+        )
     if plan.kind == "map":
         assert plan.inner is not None
         return {
@@ -1402,6 +1753,7 @@ def serialize_scope(
     if plan.subcommand_attr is not None:
         sub_inst = getattr(instance, plan.subcommand_attr)
         if sub_inst is not None:
+            matched_sub = False
             for variant in plan.subcommands:
                 if type(sub_inst) is variant.cls or isinstance(sub_inst, variant.cls):
                     sub_vals, tail = serialize_scope(
@@ -1412,7 +1764,28 @@ def serialize_scope(
                     )
                     out[variant.config_key] = sub_vals
                     active_subs = [variant.config_key, *tail]
+                    matched_sub = True
                     break
+            if not matched_sub:
+                expected = ", ".join(v.cls.__name__ for v in plan.subcommands)
+                msg = (
+                    f"invalid subcommand value of type `{type(sub_inst).__name__}` "
+                    f"(expected one of: {expected})"
+                )
+                raise ClicError(
+                    ErrorKind.VALIDATION,
+                    clic_exit.ERROR,
+                    msg,
+                    [Issue(ErrorKind.VALIDATION, msg, path=(plan.subcommand_attr,))],
+                )
+        elif plan.subcommand_optional and not plan.subcommand_nullable:
+            msg = "missing required subcommand"
+            raise ClicError(
+                ErrorKind.VALIDATION,
+                clic_exit.ERROR,
+                msg,
+                [Issue(ErrorKind.VALIDATION, msg, path=(plan.subcommand_attr,))],
+            )
 
     return out, active_subs
 
@@ -1444,6 +1817,14 @@ def serialize_value(
             default_pool=default_pool,
         )
     if plan.kind == "custom":
+        if isinstance(plan.py_type, type) and plan.py_type in _STDLIB_LEAVES:
+            if not isinstance(value, plan.py_type) or (
+                plan.py_type is datetime.date
+                and isinstance(value, datetime.datetime)
+            ):
+                raise TypeError(
+                    f"expected `{plan.py_type.__name__}`, got {type(value).__name__}"
+                )
         if default_pool is not None:
             idx = len(default_pool)
             default_pool.append(value)
@@ -1452,6 +1833,8 @@ def serialize_value(
             idx = len(custom_pool)
             custom_pool.append(value)
             return {"__clic_obj__": idx}
+        if plan.formatter is not None:
+            return plan.formatter(value)
         return str(value)
     if plan.kind == "bool":
         if not isinstance(value, bool):
@@ -1508,6 +1891,13 @@ def serialize_value(
                 f"expected `{plan.py_type.__name__}`, got {type(value).__name__}"
             )
         return plan.enum_rev[value]
+    if plan.kind == "literal":
+        if not isinstance(value, str):
+            expected = ", ".join(repr(v) for v in plan.literal_values)
+            raise TypeError(
+                f"expected one of {expected}, got {type(value).__name__}"
+            )
+        return value
     if plan.kind == "union_enum":
         for v in plan.union_variants:
             if type(value) is v.cls or isinstance(value, v.cls):
@@ -1537,6 +1927,31 @@ def serialize_value(
         assert plan.inner is not None
         if not isinstance(value, list):
             raise TypeError(f"expected `list`, got {type(value).__name__}")
+        return [
+            serialize_value(
+                plan.inner, item, custom_pool=custom_pool, default_pool=default_pool
+            )
+            for item in value
+        ]
+    if plan.kind in ("set", "frozenset"):
+        assert plan.inner is not None
+        expected_cls = frozenset if plan.kind == "frozenset" else set
+        if not isinstance(value, expected_cls):
+            raise TypeError(
+                f"expected `{plan.kind}`, got {type(value).__name__}"
+            )
+        serialized = [
+            serialize_value(
+                plan.inner, item, custom_pool=custom_pool, default_pool=default_pool
+            )
+            for item in value
+        ]
+        serialized.sort(key=lambda x: json.dumps(x, sort_keys=True, allow_nan=False))
+        return serialized
+    if plan.kind == "var_tuple":
+        assert plan.inner is not None
+        if not isinstance(value, tuple):
+            raise TypeError(f"expected `tuple`, got {type(value).__name__}")
         return [
             serialize_value(
                 plan.inner, item, custom_pool=custom_pool, default_pool=default_pool
