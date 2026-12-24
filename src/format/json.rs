@@ -35,6 +35,10 @@ impl ConfigFormat for JsonFormat {
             )),
         }
     }
+
+    fn serialize(&self, table: &Table) -> Option<Result<String, Error>> {
+        Some(crate::render::serialize_table_json(table))
+    }
 }
 
 /// Parses any RFC 8259 JSON value (scalar, array, or object).

@@ -145,6 +145,18 @@ pub struct CliParse {
 
 /// Parses `args` (without `argv[0]`) against `spec`.
 pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<CliParse, Error> {
+    parse_args_with_formats(spec, args, cwd, &[])
+}
+
+/// Parses `args` against `spec`, recognizing `extra_formats` as optional
+/// space-separated format arguments to `--print-config` /
+/// `--print-default-config`.
+pub(crate) fn parse_args_with_formats(
+    spec: &CommandSpec,
+    args: &[OsString],
+    cwd: &Path,
+    extra_formats: &[&str],
+) -> Result<CliParse, Error> {
     let mut out = CliParse {
         subcommands: Vec::new(),
         subcommand_cli_names: Vec::new(),
@@ -156,7 +168,7 @@ pub fn parse_args(spec: &CommandSpec, args: &[OsString], cwd: &Path) -> Result<C
         warnings: Vec::new(),
     };
 
-    match parse_args_inner(spec, args, cwd, &mut out) {
+    match parse_args_inner(spec, args, cwd, extra_formats, &mut out) {
         Ok(()) => Ok(out),
         Err(err) => {
             if err.help().is_none() && err.issues().iter().any(|i| i.kind() == ErrorKind::Usage) {
@@ -250,6 +262,7 @@ fn parse_args_inner(
     spec: &CommandSpec,
     args: &[OsString],
     cwd: &Path,
+    extra_formats: &[&str],
     out: &mut CliParse,
 ) -> Result<(), Error> {
     // Active command scope stack: root + entered subcommands.
@@ -399,6 +412,7 @@ fn parse_args_inner(
                         args,
                         &mut idx,
                         active_subcommands(spec, &active_subs),
+                        extra_formats,
                     ),
                 };
                 out.meta = Some(MetaAction::PrintConfig { format });
@@ -420,6 +434,7 @@ fn parse_args_inner(
                         args,
                         &mut idx,
                         active_subcommands(spec, &active_subs),
+                        extra_formats,
                     ),
                 };
                 out.meta = Some(MetaAction::PrintDefaultConfig { format });
@@ -2148,9 +2163,23 @@ fn take_optional_format_arg(
     args: &[OsString],
     idx: &mut usize,
     active_subs: &[SubcommandSpec],
+    extra_formats: &[&str],
 ) -> Option<String> {
     let next = args.get(*idx)?.to_str()?;
-    if matches!(next, "toml" | "json") && !active_subs.iter().any(|s| s.name == next) {
+    let is_builtin = {
+        #[cfg(feature = "yaml")]
+        {
+            matches!(next, "toml" | "json" | "yaml" | "yml")
+        }
+        #[cfg(not(feature = "yaml"))]
+        {
+            matches!(next, "toml" | "json")
+        }
+    };
+    let is_extra = extra_formats
+        .iter()
+        .any(|ext| ext.eq_ignore_ascii_case(next));
+    if (is_builtin || is_extra) && !active_subs.iter().any(|s| s.name == next) {
         *idx += 1;
         Some(next.to_owned())
     } else {

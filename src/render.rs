@@ -62,6 +62,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use crate::error::{Error, ErrorKind, Issue, format_deprecated_tag};
+use crate::format::{ConfigFormat, FormatRegistry};
 #[cfg(feature = "completions")]
 use crate::remap::{ExpandedRemap, ExpandedSeg};
 use crate::remap::{TargetCursor, expand_scope_remaps, find_exclusive_remap_hint};
@@ -69,7 +70,9 @@ use crate::schema::{
     CommandSpec, Constraint, EnvBinding, FieldSpec, OverrideSyntax, RemapSpec, SubcommandSpec,
     TypeSpec, field_accepts_config, type_has_cli_opt_in,
 };
-use crate::tree::{Entry, Node, Scalar, SourceKind, Table, format_path, push_quoted_string};
+use crate::tree::{
+    Entry, Node, Origin, Scalar, SourceKind, Table, format_path, push_quoted_string,
+};
 
 /// Renders `--version` output (`<name> <version>\n`).
 pub fn render_version(spec: &CommandSpec) -> String {
@@ -887,13 +890,13 @@ fn render_builtin_help(out: &mut String, spec: &CommandSpec) {
     }
     if let Some(pc) = meta.print_config {
         rows.push((
-            format!("    --{pc} [toml|json]"),
+            format!("    --{pc} [{}]", print_format_help_spec()),
             "Print effective configuration with provenance".into(),
         ));
     }
     if let Some(pdc) = meta.print_default_config {
         rows.push((
-            format!("    --{pdc} [toml|json]"),
+            format!("    --{pdc} [{}]", print_format_help_spec()),
             "Print generated default configuration template".into(),
         ));
     }
@@ -909,8 +912,31 @@ fn render_builtin_help(out: &mut String, spec: &CommandSpec) {
     }
 }
 
-/// Renders `--print-config [toml|json]` with loaded-file provenance and
-/// secret redaction.
+const fn print_format_help_spec() -> &'static str {
+    #[cfg(feature = "yaml")]
+    {
+        "toml|json|yaml"
+    }
+    #[cfg(not(feature = "yaml"))]
+    {
+        "toml|json"
+    }
+}
+
+#[cfg(feature = "completions")]
+const fn print_format_completion_words() -> &'static str {
+    #[cfg(feature = "yaml")]
+    {
+        "toml json yaml"
+    }
+    #[cfg(not(feature = "yaml"))]
+    {
+        "toml json"
+    }
+}
+
+/// Renders `--print-config [toml|json|yaml|<ext>]` with loaded-file provenance
+/// and secret redaction.
 pub fn render_print_config(
     spec: &CommandSpec,
     active_subcommands: &[String],
@@ -918,24 +944,26 @@ pub fn render_print_config(
     loaded_files: &[PathBuf],
     format: Option<&str>,
 ) -> Result<String, Error> {
-    let fmt = parse_output_format(format)?;
+    render_print_config_with_formats(spec, active_subcommands, tree, loaded_files, format, None)
+}
+
+/// Renders `--print-config` using built-in format renderers or a registered
+/// custom [`ConfigFormat`] implementing [`ConfigFormat::serialize`].
+pub(crate) fn render_print_config_with_formats(
+    spec: &CommandSpec,
+    active_subcommands: &[String],
+    tree: &Table,
+    loaded_files: &[PathBuf],
+    format: Option<&str>,
+    formats: Option<&FormatRegistry>,
+) -> Result<String, Error> {
+    let fmt = parse_output_format(format, formats)?;
     let resolved = build_effective_view(spec, active_subcommands, tree);
     match fmt {
         OutputFormat::Toml => {
             let mut out = String::new();
-            if loaded_files.is_empty() {
-                out.push_str("# Config files loaded: (none)\n");
-            } else {
-                out.push_str("# Config files loaded (lowest -> highest precedence):\n");
-                for path in loaded_files {
-                    let display = crate::tree::sanitize_comment(&path.display().to_string());
-                    let _ = writeln!(out, "#   - {display}");
-                }
-            }
-            if !active_subcommands.is_empty() {
-                let _ = writeln!(out, "# Active subcommand: {}", active_subcommands.join(" "));
-            }
-            emit_toml_table(&mut out, &[], &resolved);
+            emit_comment_header(&mut out, loaded_files, active_subcommands);
+            emit_toml_table_inner(&mut out, &[], &resolved, true)?;
             Ok(out)
         }
         OutputFormat::Json => {
@@ -944,15 +972,58 @@ pub fn render_print_config(
             out.push('\n');
             Ok(out)
         }
+        #[cfg(feature = "yaml")]
+        OutputFormat::Yaml => {
+            let mut out = String::new();
+            emit_comment_header(&mut out, loaded_files, active_subcommands);
+            emit_yaml_table(&mut out, &resolved, 0, true);
+            Ok(out)
+        }
+        OutputFormat::Custom { ext, format } => {
+            let table = rendered_entries_to_table(&resolved);
+            match format.serialize(&table) {
+                Some(res) => res,
+                None => Err(Error::from_issue(Issue::new(
+                    ErrorKind::Usage,
+                    format!("config format `{ext}` does not support serialization"),
+                ))),
+            }
+        }
     }
 }
 
-/// Renders `--print-default-config [toml|json]` directly from the schema.
+fn emit_comment_header(out: &mut String, loaded_files: &[PathBuf], active_subcommands: &[String]) {
+    if loaded_files.is_empty() {
+        out.push_str("# Config files loaded: (none)\n");
+    } else {
+        out.push_str("# Config files loaded (lowest -> highest precedence):\n");
+        for path in loaded_files {
+            let display = crate::tree::sanitize_comment(&path.display().to_string());
+            let _ = writeln!(out, "#   - {display}");
+        }
+    }
+    if !active_subcommands.is_empty() {
+        let _ = writeln!(out, "# Active subcommand: {}", active_subcommands.join(" "));
+    }
+}
+
+/// Renders `--print-default-config [toml|json|yaml|<ext>]` directly from the
+/// schema.
 pub fn render_print_default_config(
     spec: &CommandSpec,
     format: Option<&str>,
 ) -> Result<String, Error> {
-    let fmt = parse_output_format(format)?;
+    render_print_default_config_with_formats(spec, format, None)
+}
+
+/// Renders `--print-default-config` using built-in format renderers or a
+/// registered custom [`ConfigFormat`] implementing [`ConfigFormat::serialize`].
+pub(crate) fn render_print_default_config_with_formats(
+    spec: &CommandSpec,
+    format: Option<&str>,
+    formats: Option<&FormatRegistry>,
+) -> Result<String, Error> {
+    let fmt = parse_output_format(format, formats)?;
     match fmt {
         OutputFormat::Toml => {
             let mut out = String::new();
@@ -990,7 +1061,76 @@ pub fn render_print_default_config(
             out.push('\n');
             Ok(out)
         }
+        #[cfg(feature = "yaml")]
+        OutputFormat::Yaml => {
+            let mut out = String::new();
+            let _ = writeln!(out, "# Default configuration template for {}", spec.name);
+            let env_prefix = spec.resolve_active_env_prefix();
+            let root_env = env_prefix.as_deref().map(|p| format!("{p}_"));
+            emit_default_yaml_scope(
+                &mut out,
+                0,
+                spec.fields,
+                spec.subcommands,
+                DefaultTomlOpts {
+                    env_prefix: root_env.as_deref(),
+                    scope_no_config: spec.no_config,
+                    scope_no_env: spec.root_no_env(),
+                    commented_out: false,
+                    redacted: spec.redacted,
+                    parent_defaults: None,
+                    parent_secret: false,
+                },
+            );
+            Ok(out)
+        }
+        OutputFormat::Custom { ext, format } => {
+            let entries = build_default_json_scope(
+                spec.fields,
+                spec.subcommands,
+                spec.no_config,
+                spec.redacted,
+                None,
+                false,
+            );
+            let table = rendered_entries_to_table(&entries);
+            match format.serialize(&table) {
+                Some(res) => res,
+                None => Err(Error::from_issue(Issue::new(
+                    ErrorKind::Usage,
+                    format!("config format `{ext}` does not support serialization"),
+                ))),
+            }
+        }
     }
+}
+
+/// Serializes a format-agnostic [`Table`] as TOML.
+#[cfg(feature = "toml")]
+pub(crate) fn serialize_table_toml(table: &Table) -> Result<String, Error> {
+    let entries = table_to_rendered_entries(table);
+    let mut out = String::new();
+    emit_toml_table_inner(&mut out, &[], &entries, false)?;
+    Ok(out)
+}
+
+/// Serializes a format-agnostic [`Table`] as pretty-printed RFC 8259 JSON.
+#[cfg(feature = "json")]
+pub(crate) fn serialize_table_json(table: &Table) -> Result<String, Error> {
+    let entries = table_to_rendered_entries(table);
+    let mut out = String::new();
+    emit_json_table(&mut out, &entries, 0)?;
+    out.push('\n');
+    Ok(out)
+}
+
+/// Serializes a format-agnostic [`Table`] as YAML 1.2.
+#[cfg(feature = "yaml")]
+pub(crate) fn serialize_table_yaml(table: &Table) -> Result<String, Error> {
+    let entries = table_to_rendered_entries(table);
+    let mut out = String::new();
+    emit_yaml_table(&mut out, &entries, 0, false);
+    Ok(out)
 }
 
 /// Renders shell completion scripts for `bash`, `zsh`, or `fish`.
@@ -1016,20 +1156,49 @@ pub fn render_completions(spec: &CommandSpec, shell: &str) -> Result<String, Err
     }
 }
 
-#[derive(Clone, Copy)]
-enum OutputFormat {
+enum OutputFormat<'a> {
     Toml,
     Json,
+    #[cfg(feature = "yaml")]
+    Yaml,
+    Custom {
+        ext: String,
+        format: &'a dyn ConfigFormat,
+    },
 }
 
-fn parse_output_format(format: Option<&str>) -> Result<OutputFormat, Error> {
-    match format.map(str::to_ascii_lowercase).as_deref() {
+fn parse_output_format<'a>(
+    format: Option<&str>,
+    formats: Option<&'a FormatRegistry>,
+) -> Result<OutputFormat<'a>, Error> {
+    let lowered = format.map(str::to_ascii_lowercase);
+    match lowered.as_deref() {
         None | Some("toml") => Ok(OutputFormat::Toml),
         Some("json") => Ok(OutputFormat::Json),
-        Some(other) => Err(Error::from_issue(Issue::new(
-            ErrorKind::Usage,
-            format!("unknown config output format `{other}` (expected `toml` or `json`)"),
-        ))),
+        #[cfg(feature = "yaml")]
+        Some("yaml" | "yml") => Ok(OutputFormat::Yaml),
+        Some(other) => {
+            if let Some(fmt) = formats.and_then(|reg| reg.for_extension(other)) {
+                return Ok(OutputFormat::Custom {
+                    ext: other.to_owned(),
+                    format: fmt,
+                });
+            }
+            let expected = {
+                #[cfg(feature = "yaml")]
+                {
+                    "`toml`, `json`, or `yaml`"
+                }
+                #[cfg(not(feature = "yaml"))]
+                {
+                    "`toml` or `json`"
+                }
+            };
+            Err(Error::from_issue(Issue::new(
+                ErrorKind::Usage,
+                format!("unknown config output format `{other}` (expected {expected})"),
+            )))
+        }
     }
 }
 
@@ -1622,7 +1791,12 @@ fn normalize_enum_default(display: &str, variants: &[crate::schema::VariantSpec]
     display.to_owned()
 }
 
-fn emit_toml_table(out: &mut String, path: &[String], entries: &[(String, RenderedEntry)]) {
+fn emit_toml_table_inner(
+    out: &mut String,
+    path: &[String],
+    entries: &[(String, RenderedEntry)],
+    with_provenance: bool,
+) -> Result<(), Error> {
     // Emit leaf keys first (required by TOML before sub-table headers).
     let mut sub_tables: Vec<(&str, &[(String, RenderedEntry)])> = Vec::new();
     for (key, entry) in entries {
@@ -1632,13 +1806,21 @@ fn emit_toml_table(out: &mut String, path: &[String], entries: &[(String, Render
             }
             RenderedNode::List(items) => {
                 let k = format_toml_key(key);
-                let v = format_toml_list(items);
-                let _ = writeln!(out, "{k} = {v}  # {}", entry.provenance);
+                let v = format_toml_list_checked(items, !with_provenance)?;
+                if with_provenance && !entry.provenance.is_empty() {
+                    let _ = writeln!(out, "{k} = {v}  # {}", entry.provenance);
+                } else {
+                    let _ = writeln!(out, "{k} = {v}");
+                }
             }
             RenderedNode::Value(val) => {
                 let k = format_toml_key(key);
-                let v = format_toml_value(val);
-                let _ = writeln!(out, "{k} = {v}  # {}", entry.provenance);
+                let v = format_toml_value_checked(val, !with_provenance)?;
+                if with_provenance && !entry.provenance.is_empty() {
+                    let _ = writeln!(out, "{k} = {v}  # {}", entry.provenance);
+                } else {
+                    let _ = writeln!(out, "{k} = {v}");
+                }
             }
         }
     }
@@ -1650,13 +1832,598 @@ fn emit_toml_table(out: &mut String, path: &[String], entries: &[(String, Render
             .iter()
             .any(|(_, e)| !matches!(e.node, RenderedNode::Table(_)));
         if has_direct_leaves || children.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
             let _ = writeln!(
                 out,
-                "\n[{}]",
+                "[{}]",
                 format_path(next_path.iter().map(String::as_str))
             );
         }
-        emit_toml_table(out, &next_path, children);
+        emit_toml_table_inner(out, &next_path, children, with_provenance)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
+fn table_to_rendered_entries(table: &Table) -> Vec<(String, RenderedEntry)> {
+    table
+        .iter()
+        .map(|(k, entry)| (k.clone(), entry_to_plain_rendered(entry)))
+        .collect()
+}
+
+#[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
+fn entry_to_plain_rendered(entry: &Entry) -> RenderedEntry {
+    let node = match &entry.node {
+        Node::Table(map) => RenderedNode::Table(table_to_rendered_entries(map)),
+        Node::List(items) => {
+            RenderedNode::List(items.iter().map(entry_to_plain_rendered_value).collect())
+        }
+        _ => RenderedNode::Value(entry_to_plain_rendered_value(entry)),
+    };
+    RenderedEntry {
+        node,
+        provenance: String::new(),
+    }
+}
+
+#[cfg(any(feature = "toml", feature = "json", feature = "yaml"))]
+fn entry_to_plain_rendered_value(entry: &Entry) -> RenderedValue {
+    match &entry.node {
+        Node::Scalar(Scalar::String(s)) => RenderedValue::String(s.clone()),
+        Node::Scalar(Scalar::OsString(s)) => {
+            RenderedValue::String(s.to_string_lossy().into_owned())
+        }
+        Node::Scalar(Scalar::Int(v)) => RenderedValue::Int(*v),
+        Node::Scalar(Scalar::Uint(v)) => RenderedValue::Uint(*v),
+        Node::Scalar(Scalar::Float(v)) => RenderedValue::Float(*v),
+        Node::Scalar(Scalar::Bool(b)) => RenderedValue::Bool(*b),
+        Node::Scalar(Scalar::Null) => RenderedValue::Null,
+        Node::Typed { value, .. } => RenderedValue::String(value.clone()),
+        Node::List(items) => {
+            RenderedValue::List(items.iter().map(entry_to_plain_rendered_value).collect())
+        }
+        Node::Table(_) => RenderedValue::EmptyTable,
+    }
+}
+
+fn rendered_entries_to_table(entries: &[(String, RenderedEntry)]) -> Table {
+    let origin = Origin::file("rendered", PathBuf::new(), String::new());
+    let mut table = Table::new();
+    for (k, entry) in entries {
+        table.insert(
+            k.clone(),
+            Entry::new(
+                rendered_node_to_node(&entry.node, &origin),
+                origin.clone(),
+                None,
+            ),
+        );
+    }
+    table
+}
+
+fn rendered_node_to_node(node: &RenderedNode, origin: &std::rc::Rc<Origin>) -> Node {
+    match node {
+        RenderedNode::Table(children) => {
+            let mut table = Table::new();
+            for (k, child) in children {
+                table.insert(
+                    k.clone(),
+                    Entry::new(
+                        rendered_node_to_node(&child.node, origin),
+                        origin.clone(),
+                        None,
+                    ),
+                );
+            }
+            Node::Table(table)
+        }
+        RenderedNode::List(items) => Node::List(
+            items
+                .iter()
+                .map(|v| Entry::new(rendered_value_to_node(v, origin), origin.clone(), None))
+                .collect(),
+        ),
+        RenderedNode::Value(val) => rendered_value_to_node(val, origin),
+    }
+}
+
+fn rendered_value_to_node(val: &RenderedValue, origin: &std::rc::Rc<Origin>) -> Node {
+    match val {
+        RenderedValue::String(s) => Node::Scalar(Scalar::String(s.clone())),
+        RenderedValue::Int(v) => Node::Scalar(Scalar::Int(*v)),
+        RenderedValue::Uint(v) => Node::Scalar(Scalar::Uint(*v)),
+        RenderedValue::Float(v) => Node::Scalar(Scalar::Float(*v)),
+        RenderedValue::Bool(b) => Node::Scalar(Scalar::Bool(*b)),
+        RenderedValue::Null => Node::Scalar(Scalar::Null),
+        RenderedValue::List(items) => Node::List(
+            items
+                .iter()
+                .map(|v| Entry::new(rendered_value_to_node(v, origin), origin.clone(), None))
+                .collect(),
+        ),
+        RenderedValue::EmptyTable => Node::Table(Table::new()),
+    }
+}
+
+#[cfg(feature = "yaml")]
+fn emit_yaml_table(
+    out: &mut String,
+    entries: &[(String, RenderedEntry)],
+    indent: usize,
+    with_provenance: bool,
+) {
+    if indent == 0 && entries.is_empty() {
+        out.push_str("{}\n");
+        return;
+    }
+    for (key, entry) in entries {
+        push_indent(out, indent);
+        let k = format_yaml_key(key);
+        match &entry.node {
+            RenderedNode::Table(children) if children.is_empty() => {
+                if with_provenance && !entry.provenance.is_empty() {
+                    let _ = writeln!(out, "{k}: {{}}  # {}", entry.provenance);
+                } else {
+                    let _ = writeln!(out, "{k}: {{}}");
+                }
+            }
+            RenderedNode::Table(children) => {
+                let _ = writeln!(out, "{k}:");
+                emit_yaml_table(out, children, indent + 2, with_provenance);
+            }
+            RenderedNode::List(items) => {
+                let v = format_yaml_list(items);
+                if with_provenance && !entry.provenance.is_empty() {
+                    let _ = writeln!(out, "{k}: {v}  # {}", entry.provenance);
+                } else {
+                    let _ = writeln!(out, "{k}: {v}");
+                }
+            }
+            RenderedNode::Value(val) => {
+                let v = format_yaml_value(val);
+                if with_provenance && !entry.provenance.is_empty() {
+                    let _ = writeln!(out, "{k}: {v}  # {}", entry.provenance);
+                } else {
+                    let _ = writeln!(out, "{k}: {v}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "yaml")]
+fn emit_yaml_default_nested(
+    out: &mut String,
+    entries: &[(String, RenderedEntry)],
+    indent: usize,
+    comment_pfx: &str,
+) {
+    for (key, entry) in entries {
+        push_indent(out, indent);
+        let k = format_yaml_key(key);
+        match &entry.node {
+            RenderedNode::Table(children) if children.is_empty() => {
+                let _ = writeln!(out, "{comment_pfx}{k}: {{}}");
+            }
+            RenderedNode::Table(children) => {
+                let _ = writeln!(out, "{comment_pfx}{k}:");
+                emit_yaml_default_nested(out, children, indent + 2, comment_pfx);
+            }
+            RenderedNode::List(items) => {
+                let _ = writeln!(out, "{comment_pfx}{k}: {}", format_yaml_list(items));
+            }
+            RenderedNode::Value(val) => {
+                let _ = writeln!(out, "{comment_pfx}{k}: {}", format_yaml_value(val));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "yaml")]
+fn default_yaml_scope_has_active(
+    fields: &[FieldSpec],
+    subcommands: &[SubcommandSpec],
+    scope_no_config: bool,
+    redacted: &'static str,
+    parent_defaults: Option<&Table>,
+    parent_secret: bool,
+) -> bool {
+    for field in fields {
+        if !field_accepts_config(field, scope_no_config) {
+            continue;
+        }
+        let allows = field.allows_config_in(scope_no_config);
+        if let TypeSpec::Struct(inner) = field.type_spec.unwrap_wrappers() {
+            if field.type_spec.is_optional() {
+                continue;
+            }
+            let child_secret = parent_secret || field.secret || field.type_spec.is_secret();
+            let owned_default = if child_secret {
+                None
+            } else {
+                eval_field_default_node(field)
+            };
+            let child_defaults = if child_secret {
+                None
+            } else {
+                match owned_default.as_ref() {
+                    Some(Node::Table(t)) => Some(t),
+                    _ => parent_defaults.and_then(|t| match t.get(field.name) {
+                        Some(Entry {
+                            node: Node::Table(t),
+                            ..
+                        }) => Some(t),
+                        _ => None,
+                    }),
+                }
+            };
+            if default_yaml_scope_has_active(
+                inner,
+                &[],
+                !allows,
+                redacted,
+                child_defaults,
+                child_secret,
+            ) {
+                return true;
+            }
+            continue;
+        }
+        if allows
+            && resolve_default_entry_with_parent(field, parent_defaults, parent_secret, redacted)
+                .is_some()
+        {
+            return true;
+        }
+    }
+    for sub in subcommands {
+        let sub_no_config = scope_no_config || sub.no_config;
+        if sub_no_config && !sub_has_any_config_field(sub, sub_no_config) {
+            continue;
+        }
+        if default_yaml_scope_has_active(
+            sub.fields,
+            sub.subcommands,
+            sub_no_config,
+            redacted,
+            None,
+            false,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "yaml")]
+fn emit_default_yaml_scope(
+    out: &mut String,
+    indent: usize,
+    fields: &[FieldSpec],
+    subcommands: &[SubcommandSpec],
+    opts: DefaultTomlOpts<'_>,
+) {
+    let mut nested_structs: Vec<(&FieldSpec, &[FieldSpec], bool, bool, bool)> = Vec::new();
+    let comment_pfx = if opts.commented_out { "# " } else { "" };
+
+    for field in fields {
+        if !field_accepts_config(field, opts.scope_no_config) {
+            continue;
+        }
+        let allows = field.allows_config_in(opts.scope_no_config);
+        let child_no_env = !field.binds_default_env_in(opts.scope_no_env);
+        if let TypeSpec::Struct(inner) = field.type_spec.unwrap_wrappers() {
+            nested_structs.push((
+                field,
+                inner,
+                opts.commented_out || field.type_spec.is_optional(),
+                !allows,
+                child_no_env,
+            ));
+            continue;
+        }
+        if !allows {
+            continue;
+        }
+        if !field.doc.is_empty() {
+            for line in field.doc.lines() {
+                push_indent(out, indent);
+                let _ = writeln!(out, "# {}", crate::tree::sanitize_comment(line));
+            }
+        }
+        if let Some(note) = field.deprecated {
+            push_indent(out, indent);
+            let _ = writeln!(out, "# {}", format_deprecated_tag(note));
+        }
+        let k = format_yaml_key(field.name);
+        let env_hint = default_env_hint(field, opts.env_prefix, opts.scope_no_env);
+        if let Some(rendered_entry) = resolve_default_entry_with_parent(
+            field,
+            opts.parent_defaults,
+            opts.parent_secret,
+            opts.redacted,
+        ) {
+            push_indent(out, indent);
+            match &rendered_entry.node {
+                RenderedNode::Value(val) => {
+                    let rendered = format_yaml_value(val);
+                    match env_hint {
+                        Some(env) => {
+                            let _ = writeln!(out, "{comment_pfx}{k}: {rendered}  # env: {env}");
+                        }
+                        None => {
+                            let _ = writeln!(out, "{comment_pfx}{k}: {rendered}");
+                        }
+                    }
+                }
+                RenderedNode::List(items) => {
+                    let rendered = format_yaml_list(items);
+                    match env_hint {
+                        Some(env) => {
+                            let _ = writeln!(out, "{comment_pfx}{k}: {rendered}  # env: {env}");
+                        }
+                        None => {
+                            let _ = writeln!(out, "{comment_pfx}{k}: {rendered}");
+                        }
+                    }
+                }
+                RenderedNode::Table(children) if children.is_empty() => match env_hint {
+                    Some(env) => {
+                        let _ = writeln!(out, "{comment_pfx}{k}: {{}}  # env: {env}");
+                    }
+                    None => {
+                        let _ = writeln!(out, "{comment_pfx}{k}: {{}}");
+                    }
+                },
+                RenderedNode::Table(children) => {
+                    match env_hint {
+                        Some(env) => {
+                            let _ = writeln!(out, "{comment_pfx}{k}:  # env: {env}");
+                        }
+                        None => {
+                            let _ = writeln!(out, "{comment_pfx}{k}:");
+                        }
+                    }
+                    emit_yaml_default_nested(out, children, indent + 2, comment_pfx);
+                }
+            }
+        } else if let Some(def) = field.default_display
+            && !(field.type_spec.is_optional() && matches!(def, "default" | "None"))
+        {
+            let ty = field.type_spec.label();
+            let clean_def = if field.secret || field.type_spec.contains_secret() {
+                opts.redacted.to_owned()
+            } else {
+                crate::tree::sanitize_comment(def)
+            };
+            push_indent(out, indent);
+            match env_hint {
+                Some(env) => {
+                    let _ = writeln!(out, "# {k}: <{ty}>  # default: {clean_def}, env: {env}");
+                }
+                None => {
+                    let _ = writeln!(out, "# {k}: <{ty}>  # default: {clean_def}");
+                }
+            }
+        } else {
+            let ty = field.type_spec.label();
+            let req = if field.required {
+                "required"
+            } else {
+                "optional"
+            };
+            push_indent(out, indent);
+            match env_hint {
+                Some(env) => {
+                    let _ = writeln!(out, "# {k}: <{ty}>  # {req}, env: {env}");
+                }
+                None => {
+                    let _ = writeln!(out, "# {k}: <{ty}>  # {req}");
+                }
+            }
+        }
+    }
+
+    for (field, inner, child_commented, child_no_config, child_no_env) in nested_structs {
+        if indent == 0 {
+            out.push('\n');
+        }
+        if !field.doc.is_empty() {
+            for line in field.doc.lines() {
+                push_indent(out, indent);
+                let _ = writeln!(out, "# {}", crate::tree::sanitize_comment(line));
+            }
+        }
+        if let Some(note) = field.deprecated {
+            push_indent(out, indent);
+            let _ = writeln!(out, "# {}", format_deprecated_tag(note));
+        }
+        let child_secret = opts.parent_secret || field.secret || field.type_spec.is_secret();
+        let owned_default = if child_secret {
+            None
+        } else {
+            eval_field_default_node(field)
+        };
+        let child_defaults = if child_secret {
+            None
+        } else {
+            match owned_default.as_ref() {
+                Some(Node::Table(t)) => Some(t),
+                _ => opts.parent_defaults.and_then(|t| match t.get(field.name) {
+                    Some(Entry {
+                        node: Node::Table(t),
+                        ..
+                    }) => Some(t),
+                    _ => None,
+                }),
+            }
+        };
+        let has_active = !child_commented
+            && default_yaml_scope_has_active(
+                inner,
+                &[],
+                child_no_config,
+                opts.redacted,
+                child_defaults,
+                child_secret,
+            );
+        let effective_commented = child_commented || !has_active;
+        let hdr_pfx = if effective_commented { "# " } else { "" };
+        push_indent(out, indent);
+        let _ = writeln!(out, "{hdr_pfx}{}:", format_yaml_key(field.name));
+        let next_env = opts
+            .env_prefix
+            .map(|p| format!("{p}{}__", field.name.to_ascii_uppercase()));
+        emit_default_yaml_scope(
+            out,
+            indent + 2,
+            inner,
+            &[],
+            DefaultTomlOpts {
+                env_prefix: next_env.as_deref(),
+                scope_no_config: child_no_config,
+                scope_no_env: child_no_env,
+                commented_out: effective_commented,
+                redacted: opts.redacted,
+                parent_defaults: child_defaults,
+                parent_secret: child_secret,
+            },
+        );
+    }
+
+    for sub in subcommands {
+        let sub_no_config = opts.scope_no_config || sub.no_config;
+        let sub_no_env = opts.scope_no_env || sub.no_env;
+        if sub_no_config && !sub_has_any_config_field(sub, sub_no_config) {
+            continue;
+        }
+        if indent == 0 {
+            out.push('\n');
+        }
+        if !sub.about.is_empty() {
+            for line in sub.about.lines() {
+                push_indent(out, indent);
+                let _ = writeln!(out, "# {}", crate::tree::sanitize_comment(line));
+            }
+        }
+        if let Some(note) = sub.deprecated {
+            push_indent(out, indent);
+            let _ = writeln!(out, "# {}", format_deprecated_tag(note));
+        }
+        let has_active = !opts.commented_out
+            && default_yaml_scope_has_active(
+                sub.fields,
+                sub.subcommands,
+                sub_no_config,
+                opts.redacted,
+                None,
+                false,
+            );
+        let effective_commented = opts.commented_out || !has_active;
+        let hdr_pfx = if effective_commented { "# " } else { "" };
+        push_indent(out, indent);
+        let _ = writeln!(out, "{hdr_pfx}{}:", format_yaml_key(sub.config_key));
+        let next_env = opts
+            .env_prefix
+            .map(|p| format!("{p}{}__", sub.config_key.to_ascii_uppercase()));
+        emit_default_yaml_scope(
+            out,
+            indent + 2,
+            sub.fields,
+            sub.subcommands,
+            DefaultTomlOpts {
+                env_prefix: next_env.as_deref(),
+                scope_no_config: sub_no_config,
+                scope_no_env: sub_no_env,
+                commented_out: effective_commented,
+                redacted: opts.redacted,
+                parent_defaults: None,
+                parent_secret: false,
+            },
+        );
+    }
+}
+
+#[cfg(feature = "yaml")]
+fn format_yaml_key(key: &str) -> String {
+    let mut chars = key.chars();
+    let plain_ok = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        && !matches!(
+            key.to_ascii_lowercase().as_str(),
+            "null" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n" | "nan" | "inf"
+        );
+    if plain_ok {
+        key.to_owned()
+    } else {
+        let mut out = String::with_capacity(key.len() + 2);
+        push_yaml_quoted_string(&mut out, key);
+        out
+    }
+}
+
+#[cfg(feature = "yaml")]
+fn push_yaml_quoted_string(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20
+                || c == '\u{7F}'
+                || (0x80..=0x9F).contains(&(c as u32))
+                || matches!(c, '\u{2028}' | '\u{2029}') =>
+            {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(feature = "yaml")]
+fn format_yaml_list(items: &[RenderedValue]) -> String {
+    let parts: Vec<String> = items.iter().map(format_yaml_value).collect();
+    format!("[{}]", parts.join(", "))
+}
+
+#[cfg(feature = "yaml")]
+fn format_yaml_value(value: &RenderedValue) -> String {
+    match value {
+        RenderedValue::String(s) => {
+            let mut out = String::with_capacity(s.len() + 2);
+            push_yaml_quoted_string(&mut out, s);
+            out
+        }
+        RenderedValue::Int(v) => v.to_string(),
+        RenderedValue::Uint(v) => v.to_string(),
+        RenderedValue::Float(v) => {
+            if v.is_nan() {
+                ".nan".to_owned()
+            } else if v.is_infinite() {
+                if v.is_sign_negative() {
+                    "-.inf".to_owned()
+                } else {
+                    ".inf".to_owned()
+                }
+            } else {
+                format_finite_float(*v)
+            }
+        }
+        RenderedValue::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        RenderedValue::Null => "null".to_owned(),
+        RenderedValue::List(items) => format_yaml_list(items),
+        RenderedValue::EmptyTable => "{}".to_owned(),
     }
 }
 
@@ -2108,6 +2875,25 @@ fn format_toml_list(items: &[RenderedValue]) -> String {
     format!("[{}]", parts.join(", "))
 }
 
+fn format_toml_list_checked(items: &[RenderedValue], reject_null: bool) -> Result<String, Error> {
+    let mut parts = Vec::with_capacity(items.len());
+    for item in items {
+        parts.push(format_toml_value_checked(item, reject_null)?);
+    }
+    Ok(format!("[{}]", parts.join(", ")))
+}
+
+fn format_toml_value_checked(value: &RenderedValue, reject_null: bool) -> Result<String, Error> {
+    match value {
+        RenderedValue::Null if reject_null => Err(Error::from_issue(Issue::new(
+            ErrorKind::Operation,
+            "cannot render `null` value as TOML",
+        ))),
+        RenderedValue::List(items) => format_toml_list_checked(items, reject_null),
+        _ => Ok(format_toml_value(value)),
+    }
+}
+
 fn format_toml_value(value: &RenderedValue) -> String {
     match value {
         RenderedValue::String(s) => {
@@ -2469,6 +3255,20 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
             "        {pat}) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;"
         );
     }
+    if let Some(pc) = spec.meta.print_config {
+        let _ = writeln!(
+            out,
+            "        *:--{pc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
+            print_format_completion_words()
+        );
+    }
+    if let Some(pdc) = spec.meta.print_default_config {
+        let _ = writeln!(
+            out,
+            "        *:--{pdc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
+            print_format_completion_words()
+        );
+    }
     if let Some(comp) = spec.meta.completions {
         let _ = writeln!(
             out,
@@ -2712,13 +3512,29 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
     if let Some(pc) = spec.meta.print_config {
         let _ = writeln!(
             out,
-            "        '--{pc}[Print effective config]:format:(toml json)'"
+            "        '--{pc}[Print effective config]:format:({})'",
+            print_format_completion_words()
         );
     }
     if let Some(pdc) = spec.meta.print_default_config {
         let _ = writeln!(
             out,
-            "        '--{pdc}[Print default config]:format:(toml json)'"
+            "        '--{pdc}[Print default config]:format:({})'",
+            print_format_completion_words()
+        );
+    }
+    if let Some(pc) = spec.meta.print_config {
+        let _ = writeln!(
+            out,
+            "        *:--{pc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
+            print_format_completion_words()
+        );
+    }
+    if let Some(pdc) = spec.meta.print_default_config {
+        let _ = writeln!(
+            out,
+            "        *:--{pdc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
+            print_format_completion_words()
         );
     }
     if let Some(comp) = spec.meta.completions {
@@ -2924,13 +3740,29 @@ fn render_fish_completions(spec: &CommandSpec) -> String {
     if let Some(pc) = spec.meta.print_config {
         let _ = writeln!(
             out,
-            "complete -c {name} -l {pc} -a 'toml json' -d 'Print effective config'"
+            "complete -c {name} -l {pc} -a '{}' -d 'Print effective config'",
+            print_format_completion_words()
         );
     }
     if let Some(pdc) = spec.meta.print_default_config {
         let _ = writeln!(
             out,
-            "complete -c {name} -l {pdc} -a 'toml json' -d 'Print default config'"
+            "complete -c {name} -l {pdc} -a '{}' -d 'Print default config'",
+            print_format_completion_words()
+        );
+    }
+    if let Some(pc) = spec.meta.print_config {
+        let _ = writeln!(
+            out,
+            "        *:--{pc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
+            print_format_completion_words()
+        );
+    }
+    if let Some(pdc) = spec.meta.print_default_config {
+        let _ = writeln!(
+            out,
+            "        *:--{pdc}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
+            print_format_completion_words()
         );
     }
     if let Some(comp) = spec.meta.completions {

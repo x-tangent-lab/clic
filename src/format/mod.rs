@@ -71,8 +71,8 @@ use crate::error::{Error, ErrorKind, Issue};
 use crate::schema::CommandSpec;
 use crate::tree::{Node, Origin, Table, validate_no_table_in_list, validate_node_no_table_in_list};
 
-/// A pluggable parser for a configuration file format (such as TOML, JSON,
-/// YAML, or a user-defined format).
+/// A pluggable parser (and optional serializer) for a configuration file format
+/// (such as TOML, JSON, YAML, or a user-defined format).
 pub trait ConfigFormat: Send + Sync {
     /// Lowercase file extensions handled by this format without leading dots
     /// (such as `&["toml"]` or `&["yaml", "yml"]`).
@@ -81,6 +81,15 @@ pub trait ConfigFormat: Send + Sync {
     /// Parses `text` (whose origin is `origin`) into a format-agnostic
     /// [`Table`].
     fn parse(&self, origin: &Rc<Origin>, text: &str) -> Result<Table, Error>;
+
+    /// Optionally serializes a format-agnostic [`Table`] back into text for
+    /// `--print-config <ext>` and `--print-default-config <ext>`.
+    ///
+    /// Returns `None` by default so read-only formats only need to implement
+    /// [`ConfigFormat::extensions`] and [`ConfigFormat::parse`].
+    fn serialize(&self, _table: &Table) -> Option<Result<String, Error>> {
+        None
+    }
 }
 
 /// Collection of enabled [`ConfigFormat`] parsers used to load files by

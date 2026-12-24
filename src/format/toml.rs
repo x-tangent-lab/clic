@@ -28,6 +28,10 @@ impl ConfigFormat for TomlFormat {
         })?;
         convert_table(parsed.get_ref(), origin, true)
     }
+
+    fn serialize(&self, table: &Table) -> Option<Result<String, Error>> {
+        Some(crate::render::serialize_table_toml(table))
+    }
 }
 
 /// Parses an inline CLI/env value starting with `{`, `[`, `"`, or `'` as TOML.
