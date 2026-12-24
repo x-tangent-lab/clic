@@ -2,13 +2,15 @@
 `Subcommand` / `ValueEnum` / `Tup`, reflection codec, `Opt`, `Secret`, `Path`,
 `Written`, `Map`, `Seq`, `Maybe`, `Flatten`, and `ordered`."""
 
-from std.collections import Dict, List, Optional
-from std.memory import Pointer
+from std.collections import Dict, List, Optional, Set
+from std.memory import ArcPointer, Pointer
+from std.memory.alloc import unsafe_alloc
 from std.os import getenv
+from std.pathlib import Path as OsPath
 from std.reflection import reflect
 from std.utils import Variant
 
-from .json import JsonDoc, json_quote
+from .json import JsonDoc, json_encode_float64, json_quote
 
 comptime EXIT_OK: Int = 0
 comptime EXIT_ERROR: Int = 1
@@ -123,7 +125,7 @@ def _split_csv_variants_json(csv: String) -> String:
 # ---------------------------------------------------------------------------
 
 
-struct Issue(Copyable, Defaultable, Deinitable):
+struct Issue(Copyable, Defaultable, Deinitable, Equatable, Writable):
     """One diagnostic collected during parsing or validation."""
 
     var kind: String
@@ -153,9 +155,36 @@ struct Issue(Copyable, Defaultable, Deinitable):
         self.path = path^
         self.line = line^
 
+    def __eq__(self, other: Self) -> Bool:
+        if self.kind != other.kind or self.message != other.message:
+            return False
+        if Bool(self.origin) != Bool(other.origin):
+            return False
+        if self.origin and self.origin.value() != other.origin.value():
+            return False
+        if Bool(self.line) != Bool(other.line):
+            return False
+        if self.line and self.line.value() != other.line.value():
+            return False
+        if len(self.path) != len(other.path):
+            return False
+        for i in range(len(self.path)):
+            if self.path[i] != other.path[i]:
+                return False
+        return True
 
-struct ClicError(Copyable, Defaultable, Deinitable, Writable):
-    """Structured error returned by `clic` parsing and validation."""
+    def write_to[W: Writer](self, mut writer: W):
+        if self.origin:
+            writer.write(self.origin.value(), ": ")
+        if len(self.path) > 0:
+            writer.write("`", _join(self.path, "."), "`: ")
+        writer.write(self.message)
+        if self.line:
+            writer.write("\n", self.line.value())
+
+
+struct ClicError(Copyable, Defaultable, Deinitable, Equatable, Writable):
+    """Structured error returned or raised by `clic` parsing and validation."""
 
     var kind: String
     var exit_code: Int
@@ -183,6 +212,24 @@ struct ClicError(Copyable, Defaultable, Deinitable, Writable):
         self.message = message^
         self.issues = issues^
         self.help = help^
+
+    def __eq__(self, other: Self) -> Bool:
+        if (
+            self.kind != other.kind
+            or self.exit_code != other.exit_code
+            or self.message != other.message
+        ):
+            return False
+        if Bool(self.help) != Bool(other.help):
+            return False
+        if self.help and self.help.value() != other.help.value():
+            return False
+        if len(self.issues) != len(other.issues):
+            return False
+        for i in range(len(self.issues)):
+            if self.issues[i] != other.issues[i]:
+                return False
+        return True
 
     def write_to[W: Writer](self, mut writer: W):
         writer.write(self.message)
@@ -236,7 +283,7 @@ struct Warning(Copyable, Defaultable, Deinitable, Writable):
             writer.write("\n", self.line.value())
 
 
-struct Parsed[T: Copyable & Deinitable & Defaultable](Copyable, Deinitable):
+struct Parsed[T: Copyable & Deinitable](Copyable, Deinitable):
     """Successful parse result containing the typed value, loaded files, and warnings.
     """
 
@@ -255,12 +302,12 @@ struct Parsed[T: Copyable & Deinitable & Defaultable](Copyable, Deinitable):
         self.warnings = warnings^
 
 
-struct Outcome[T: Copyable & Deinitable & Defaultable](Copyable, Deinitable):
+struct Outcome[T: Copyable & Deinitable](Copyable, Deinitable):
     """Pure outcome returned by `parse_from`: `Run(value)`, `Exit(stdout, code)`, or `Err(ClicError)`.
     """
 
     var _state: Int  # 0=run, 1=exit, 2=err
-    var value: Self.T
+    var _value: Optional[Self.T]
     var stdout: String
     var code: Int
     var files: List[String]
@@ -274,28 +321,30 @@ struct Outcome[T: Copyable & Deinitable & Defaultable](Copyable, Deinitable):
         var warnings: List[Warning],
     ):
         self._state = 0
-        self.value = value^
+        self._value = Optional[Self.T](value^)
         self.stdout = String()
         self.code = EXIT_OK
         self.files = files^
         self.warnings = warnings^
         self.err = ClicError()
 
+    def __init__(out self, *, _state: Int, var _stdout: String, _code: Int, var _err: ClicError):
+        self._state = _state
+        self._value = None
+        self.stdout = _stdout^
+        self.code = _code
+        self.files = List[String]()
+        self.warnings = List[Warning]()
+        self.err = _err^
+
     @staticmethod
     def exit(var stdout: String, code: Int) -> Self:
-        var out = Self(Self.T(), List[String](), List[Warning]())
-        out._state = 1
-        out.stdout = stdout^
-        out.code = code
-        return out^
+        return Self(_state=1, _stdout=stdout^, _code=code, _err=ClicError())
 
     @staticmethod
     def error(var err: ClicError) -> Self:
-        var out = Self(Self.T(), List[String](), List[Warning]())
-        out._state = 2
-        out.code = err.exit_code
-        out.err = err^
-        return out^
+        var code = err.exit_code
+        return Self(_state=2, _stdout=String(), _code=code, _err=err^)
 
     def is_run(self) -> Bool:
         return self._state == 0
@@ -306,12 +355,33 @@ struct Outcome[T: Copyable & Deinitable & Defaultable](Copyable, Deinitable):
     def is_err(self) -> Bool:
         return self._state == 2
 
-    def unwrap(self) raises -> Self.T:
+    def value(ref self) -> ref[self._value.value()] Self.T:
+        """Returns a zero-copy reference to the parsed value (valid when `is_run()`)."""
+        return self._value.value()
+
+    def unwrap_ref(ref self) raises ClicError -> ref[self._value.value()] Self.T:
+        """Returns a zero-copy reference to the parsed value, raising typed `ClicError` otherwise."""
         if self._state == 0:
-            return self.value.copy()
+            return self._value.value()
         if self._state == 2:
-            raise Error(self.err.message)
-        raise Error("expected Run outcome, got Exit(" + String(self.code) + ")")
+            raise self.err.copy()
+        raise ClicError(
+            "error",
+            EXIT_ERROR,
+            "expected Run outcome, got Exit(" + String(self.code) + ")",
+        )
+
+    def unwrap(self) raises ClicError -> Self.T:
+        """Returns a copy of the parsed value, raising typed `ClicError` on `Err` or `Exit`."""
+        if self._state == 0:
+            return self._value.value().copy()
+        if self._state == 2:
+            raise self.err.copy()
+        raise ClicError(
+            "error",
+            EXIT_ERROR,
+            "expected Run outcome, got Exit(" + String(self.code) + ")",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -372,33 +442,33 @@ def _noop_validate[T: AnyType](v: T) raises:
     pass
 
 
-def _noop_parse[T: Copyable & Deinitable & Defaultable](raw: String) raises -> T:
-    return T()
+def _noop_parse[T: Copyable & Deinitable](raw: String) raises -> T:
+    return _default_of[T]()
 
 
 def _run_typed_parser[
-    T: Copyable & Deinitable & Defaultable,
+    T: Copyable & Deinitable,
     fn_parse: def(String) raises thin -> T,
 ](raw: String) raises:
     var _ = fn_parse(raw)
 
 
 def _run_typed_validator[
-    T: Copyable & Deinitable & Defaultable,
+    T: Copyable & Deinitable,
     fn_val: def(T) raises thin -> None,
 ](doc: JsonDoc, idx: Int) raises:
-    var v = T()
+    var v = _default_of[T]()
     decode_value(v, doc, idx)
     fn_val(v)
 
 
 def _run_parsed_validator[
-    T: Copyable & Deinitable & Defaultable,
+    T: Copyable & Deinitable,
     fn_parse: def(String) raises thin -> T,
     fn_val: def(T) raises thin -> None,
     default_val: Optional[T],
 ](doc: JsonDoc, idx: Int) raises:
-    var v = T()
+    var v = _default_of[T]()
     if doc.is_string(idx):
         v = fn_parse(doc.as_string(idx))
     elif doc.is_object(idx) and doc.has_key(idx, "__clic_default__"):
@@ -434,8 +504,31 @@ trait ClicField:
 
     @staticmethod
     def _clic_field_json(
-        name: String, mut validators: _ValidatorRegistry
+        name: String,
+        mut validators: _ValidatorRegistry,
+        default_no_cli: Bool = False,
+        default_no_config: Bool = False,
+        default_no_env: Bool = False,
+        allow_packs: Bool = True,
     ) -> String:
+        ...
+
+    @staticmethod
+    def _clic_newtype_payload_json(mut validators: _ValidatorRegistry) -> String:
+        ...
+
+    @staticmethod
+    def _clic_newtype_constraints_json() -> String:
+        ...
+
+    @staticmethod
+    def _clic_newtype_validator_id(mut validators: _ValidatorRegistry) -> String:
+        ...
+
+    def _clic_decode_value(mut self, jdoc: JsonDoc, val_idx: Int) raises:
+        ...
+
+    def _clic_encode_value(self) -> String:
         ...
 
     @staticmethod
@@ -510,7 +603,9 @@ def _run_variant_validator[
                 var val_idx = doc.get(idx, "value")
                 comptime F0 = reflect[V].field_types()[0]
                 comptime if conforms_to(F0, ClicField):
-                    decode_struct(inst, doc, val_idx, List[String]())
+                    reflect[V].field_ref[0](inst)._clic_decode_value(
+                        doc, val_idx
+                    )
                 else:
                     decode_value(
                         reflect[V].field_ref[0](inst), doc, val_idx
@@ -520,6 +615,14 @@ def _run_variant_validator[
         elif reflect[V].field_count() > 0:
             decode_struct(inst, doc, doc.get(idx, "value"), List[String]())
         inst.validate()
+
+
+def _run_newtype_field_validator[
+    V: Copyable & Deinitable & Defaultable,
+    F0: ClicField & Copyable & Deinitable & Defaultable,
+    fn_val: def(JsonDoc, Int) raises thin -> None,
+](doc: JsonDoc, idx: Int) raises:
+    fn_val(doc, doc.get(idx, "value"))
 
 
 trait ClicCommand:
@@ -968,34 +1071,274 @@ struct PromptRequest(Copyable, Deinitable):
         self.secret = secret
 
 
+struct _OwnedState(Copyable, Deinitable):
+    """Type-erased reference-counted owner keeping an `ArcPointer[S]` alive
+    across `PrompterSpec` / `FormatSpec` copies so Mojo ASAP destruction can
+    never invalidate callback state."""
+
+    var _box_ptr: Int
+    var data_ptr: Int
+    var _clone_fn: Int
+    var _drop_fn: Int
+
+    def __init__(out self):
+        self._box_ptr = 0
+        self.data_ptr = 0
+        self._clone_fn = 0
+        self._drop_fn = 0
+
+    @staticmethod
+    def _clone[S: Copyable & Deinitable](raw: Int) -> Int:
+        var src = Pointer[ArcPointer[S], MutAnyOrigin](unsafe_from_address=raw)
+        var dst = unsafe_alloc[ArcPointer[S]](1)
+        dst.unsafe_write(src[])
+        return Int(dst)
+
+    @staticmethod
+    def _drop[S: Copyable & Deinitable](raw: Int):
+        var p = Pointer[ArcPointer[S], MutAnyOrigin](unsafe_from_address=raw)
+        p.unsafe_deinit_pointee()
+        p.unsafe_free()
+
+    @staticmethod
+    def from_arc[S: Copyable & Deinitable](arc: ArcPointer[S]) -> Self:
+        var dst = unsafe_alloc[ArcPointer[S]](1)
+        dst.unsafe_write(arc)
+        var out = Self()
+        out._box_ptr = Int(dst)
+        out.data_ptr = Int(Pointer(to=dst[][]))
+        var cf: def(Int) thin -> Int = Self._clone[S]
+        var df: def(Int) thin -> None = Self._drop[S]
+        out._clone_fn = Pointer(to=cf).unsafe_bitcast[Int]()[]
+        out._drop_fn = Pointer(to=df).unsafe_bitcast[Int]()[]
+        return out^
+
+    def __init__(out self, *, copy: Self):
+        if copy._box_ptr != 0:
+            var cf_addr = copy._clone_fn
+            var cf = Pointer(to=cf_addr).unsafe_bitcast[def(Int) thin -> Int]()[]
+            self._box_ptr = cf(copy._box_ptr)
+            self.data_ptr = copy.data_ptr
+            self._clone_fn = copy._clone_fn
+            self._drop_fn = copy._drop_fn
+        else:
+            self._box_ptr = 0
+            self.data_ptr = 0
+            self._clone_fn = 0
+            self._drop_fn = 0
+
+    def __deinit__(deinit self):
+        if self._box_ptr != 0:
+            var df_addr = self._drop_fn
+            var df = Pointer(to=df_addr).unsafe_bitcast[
+                def(Int) thin -> None
+            ]()[]
+            df(self._box_ptr)
+
+
+trait Prompter(Copyable, Deinitable):
+    """Lifetime-safe interactive prompter trait wrapped via
+    `PrompterSpec.from_prompter(ArcPointer(my_prompter))`."""
+
+    def is_interactive(self) -> Bool:
+        ...
+
+    def prompt(mut self, req: PromptRequest) raises -> Optional[String]:
+        ...
+
+    def report_error(mut self, message: String):
+        ...
+
+
+trait ConfigFormat(Copyable, Deinitable):
+    """Lifetime-safe custom configuration format trait wrapped via
+    `FormatSpec.from_format(ArcPointer(my_format))`."""
+
+    def extensions(self) -> List[String]:
+        ...
+
+    def parse(mut self, text: String, name: String) raises -> String:
+        ...
+
+    def can_serialize(self) -> Bool:
+        ...
+
+    def serialize(mut self, table_json: String) raises -> String:
+        ...
+
+
 comptime FormatParseFn = def(String, String) raises thin -> String
 comptime FormatSerializeFn = def(String) raises thin -> String
-comptime PromptIsInteractiveFn = def(Int) thin -> Bool
-comptime PromptLineFn = def(Int, String) raises thin -> Optional[String]
-comptime PromptRequestFn = def(Int, PromptRequest) raises thin -> Optional[String]
-comptime PromptReportErrorFn = def(Int, String) thin -> None
+comptime PromptIsInteractiveFn = def() thin -> Bool
+comptime PromptLineFn = def(String) raises thin -> Optional[String]
+comptime PromptRequestFn = def(PromptRequest) raises thin -> Optional[String]
+comptime PromptReportErrorFn = def(String) thin -> None
+
+comptime _FmtParseTramp = def(Int, Int, String, String) raises thin -> String
+comptime _FmtSerTramp = def(Int, Int, String) raises thin -> String
+comptime _PromptIsIntTramp = def(Int, Int) thin -> Bool
+comptime _PromptReqTramp = def(Int, Int, PromptRequest) raises thin -> Optional[String]
+comptime _PromptLineTramp = def(Int, Int, String) raises thin -> Optional[String]
+comptime _PromptErrTramp = def(Int, Int, String) thin -> None
 
 
-def _default_is_interactive(user_data: Int) -> Bool:
+def _default_is_interactive() -> Bool:
     return True
 
 
-def _default_report_error(user_data: Int, msg: String):
+def _default_report_error(msg: String):
     pass
+
+
+def _stateless_fmt_parse(
+    _state: Int, fn_addr: Int, text: String, name: String
+) raises -> String:
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[FormatParseFn]()[]
+    return f(text, name)
+
+
+def _stateless_fmt_ser(
+    _state: Int, fn_addr: Int, table_json: String
+) raises -> String:
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[FormatSerializeFn]()[]
+    return f(table_json)
+
+
+def _stateful_fmt_parse[
+    S: Copyable & Deinitable
+](state_ptr: Int, fn_addr: Int, text: String, name: String) raises -> String:
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[
+        def(mut S, String, String) raises thin -> String
+    ]()[]
+    var st = Pointer[S, MutAnyOrigin](unsafe_from_address=state_ptr)
+    return f(st[], text, name)
+
+
+def _stateful_fmt_ser[
+    S: Copyable & Deinitable
+](state_ptr: Int, fn_addr: Int, table_json: String) raises -> String:
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[
+        def(mut S, String) raises thin -> String
+    ]()[]
+    var st = Pointer[S, MutAnyOrigin](unsafe_from_address=state_ptr)
+    return f(st[], table_json)
+
+
+def _trait_fmt_parse[
+    F: ConfigFormat
+](state_ptr: Int, _fn_addr: Int, text: String, name: String) raises -> String:
+    var st = Pointer[F, MutAnyOrigin](unsafe_from_address=state_ptr)
+    return st[].parse(text, name)
+
+
+def _trait_fmt_ser[
+    F: ConfigFormat
+](state_ptr: Int, _fn_addr: Int, table_json: String) raises -> String:
+    var st = Pointer[F, MutAnyOrigin](unsafe_from_address=state_ptr)
+    return st[].serialize(table_json)
+
+
+def _stateless_is_int(_state: Int, fn_addr: Int) -> Bool:
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[PromptIsInteractiveFn]()[]
+    return f()
+
+
+def _stateless_prompt_req(
+    _state: Int, fn_addr: Int, req: PromptRequest
+) raises -> Optional[String]:
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[PromptRequestFn]()[]
+    return f(req)
+
+
+def _stateless_prompt_line(
+    _state: Int, fn_addr: Int, prompt: String
+) raises -> Optional[String]:
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[PromptLineFn]()[]
+    return f(prompt)
+
+
+def _stateless_report_err(_state: Int, fn_addr: Int, msg: String):
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[PromptReportErrorFn]()[]
+    f(msg)
+
+
+def _stateful_is_int[S: Copyable & Deinitable](state_ptr: Int, fn_addr: Int) -> Bool:
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[def(S) thin -> Bool]()[]
+    var st = Pointer[S, ImmutAnyOrigin](unsafe_from_address=state_ptr)
+    return f(st[])
+
+
+def _stateful_prompt_req[
+    S: Copyable & Deinitable
+](state_ptr: Int, fn_addr: Int, req: PromptRequest) raises -> Optional[String]:
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[
+        def(mut S, PromptRequest) raises thin -> Optional[String]
+    ]()[]
+    var st = Pointer[S, MutAnyOrigin](unsafe_from_address=state_ptr)
+    return f(st[], req)
+
+
+def _stateful_prompt_line[
+    S: Copyable & Deinitable
+](state_ptr: Int, fn_addr: Int, prompt: String) raises -> Optional[String]:
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[
+        def(mut S, String) raises thin -> Optional[String]
+    ]()[]
+    var st = Pointer[S, MutAnyOrigin](unsafe_from_address=state_ptr)
+    return f(st[], prompt)
+
+
+def _stateful_report_err[
+    S: Copyable & Deinitable
+](state_ptr: Int, fn_addr: Int, msg: String):
+    var addr = fn_addr
+    var f = Pointer(to=addr).unsafe_bitcast[def(mut S, String) thin -> None]()[]
+    var st = Pointer[S, MutAnyOrigin](unsafe_from_address=state_ptr)
+    f(st[], msg)
+
+
+def _trait_is_int[P: Prompter](state_ptr: Int, _fn_addr: Int) -> Bool:
+    var st = Pointer[P, ImmutAnyOrigin](unsafe_from_address=state_ptr)
+    return st[].is_interactive()
+
+
+def _trait_prompt_req[
+    P: Prompter
+](state_ptr: Int, _fn_addr: Int, req: PromptRequest) raises -> Optional[String]:
+    var st = Pointer[P, MutAnyOrigin](unsafe_from_address=state_ptr)
+    return st[].prompt(req)
+
+
+def _trait_report_err[P: Prompter](state_ptr: Int, _fn_addr: Int, msg: String):
+    var st = Pointer[P, MutAnyOrigin](unsafe_from_address=state_ptr)
+    st[].report_error(msg)
 
 
 struct FormatSpec(Copyable, Deinitable):
     """Pluggable configuration file format registered on [`ParseOptions`].
 
-    `parse_fn(text, name)` returns a JSON object string representing the parsed
-    configuration table, or raises an `Error` on syntax errors. Optional
-    `serialize_fn(table_json)` serializes a JSON object string back to text for
-    `--print-config <ext>` and `--print-default-config <ext>`.
+    Supports stateless callbacks (`FormatSpec(exts, parse_fn, serialize_fn)`),
+    lifetime-safe `ArcPointer`-owned state (`FormatSpec.with_state(...)`), and
+    `ConfigFormat` trait implementations (`FormatSpec.from_format(ArcPointer(...))`).
     """
 
     var extensions: List[String]
-    var _parse_addr: Int
-    var _serialize_addr: Int
+    var _state: _OwnedState
+    var _parse_tramp: Int
+    var _parse_fn: Int
+    var _ser_tramp: Int
+    var _ser_fn: Int
 
     def __init__(
         out self,
@@ -1004,108 +1347,331 @@ struct FormatSpec(Copyable, Deinitable):
         serialize_fn: Optional[FormatSerializeFn] = None,
     ):
         self.extensions = extensions^
-        var copy = parse_fn
-        self._parse_addr = Pointer(to=copy).unsafe_bitcast[Int]()[]
+        self._state = _OwnedState()
+        var pt: _FmtParseTramp = _stateless_fmt_parse
+        self._parse_tramp = Pointer(to=pt).unsafe_bitcast[Int]()[]
+        var pf = parse_fn
+        self._parse_fn = Pointer(to=pf).unsafe_bitcast[Int]()[]
         if serialize_fn:
-            var scopy = serialize_fn.value()
-            self._serialize_addr = Pointer(to=scopy).unsafe_bitcast[Int]()[]
+            var st: _FmtSerTramp = _stateless_fmt_ser
+            self._ser_tramp = Pointer(to=st).unsafe_bitcast[Int]()[]
+            var sf = serialize_fn.value()
+            self._ser_fn = Pointer(to=sf).unsafe_bitcast[Int]()[]
         else:
-            self._serialize_addr = 0
-
-    def can_serialize(self) -> Bool:
-        return self._serialize_addr != 0
-
-    def invoke(self, text: String, name: String) raises -> String:
-        var addr = self._parse_addr
-        var fn_ptr = Pointer(to=addr).unsafe_bitcast[FormatParseFn]()[]
-        return fn_ptr(text, name)
-
-    def invoke_serialize(self, table_json: String) raises -> String:
-        var addr = self._serialize_addr
-        if addr == 0:
-            raise Error("custom format does not support serialization")
-        var fn_ptr = Pointer(to=addr).unsafe_bitcast[FormatSerializeFn]()[]
-        return fn_ptr(table_json)
-
-
-struct PrompterSpec(Copyable, Deinitable):
-    """Pluggable interactive prompter registered on [`ParseOptions`]."""
-
-    var user_data: Int
-    var _is_interactive_addr: Int
-    var _prompt_addr: Int
-    var _prompt_line_addr: Int
-    var _prompt_secret_addr: Int
-    var _report_error_addr: Int
+            self._ser_tramp = 0
+            self._ser_fn = 0
 
     def __init__(
         out self,
         *,
-        user_data: Int = 0,
+        var _extensions: List[String],
+        var _state: _OwnedState,
+        _parse_tramp: Int,
+        _parse_fn: Int,
+        _ser_tramp: Int,
+        _ser_fn: Int,
+    ):
+        self.extensions = _extensions^
+        self._state = _state^
+        self._parse_tramp = _parse_tramp
+        self._parse_fn = _parse_fn
+        self._ser_tramp = _ser_tramp
+        self._ser_fn = _ser_fn
+
+    @staticmethod
+    def with_state[
+        S: Copyable & Deinitable
+    ](
+        var extensions: List[String],
+        state: ArcPointer[S],
+        parse_fn: def(mut S, String, String) raises thin -> String,
+        serialize_fn: Optional[
+            def(mut S, String) raises thin -> String
+        ] = None,
+    ) -> Self:
+        var pt: _FmtParseTramp = _stateful_fmt_parse[S]
+        var pf = parse_fn
+        var ser_tramp = 0
+        var ser_fn = 0
+        if serialize_fn:
+            var st: _FmtSerTramp = _stateful_fmt_ser[S]
+            ser_tramp = Pointer(to=st).unsafe_bitcast[Int]()[]
+            var sf = serialize_fn.value()
+            ser_fn = Pointer(to=sf).unsafe_bitcast[Int]()[]
+        return Self(
+            _extensions=extensions^,
+            _state=_OwnedState.from_arc(state),
+            _parse_tramp=Pointer(to=pt).unsafe_bitcast[Int]()[],
+            _parse_fn=Pointer(to=pf).unsafe_bitcast[Int]()[],
+            _ser_tramp=ser_tramp,
+            _ser_fn=ser_fn,
+        )
+
+    @staticmethod
+    def from_format[F: ConfigFormat](fmt: ArcPointer[F]) -> Self:
+        var exts = fmt[].extensions()
+        var pt: _FmtParseTramp = _trait_fmt_parse[F]
+        var ser_tramp = 0
+        if fmt[].can_serialize():
+            var st: _FmtSerTramp = _trait_fmt_ser[F]
+            ser_tramp = Pointer(to=st).unsafe_bitcast[Int]()[]
+        return Self(
+            _extensions=exts^,
+            _state=_OwnedState.from_arc(fmt),
+            _parse_tramp=Pointer(to=pt).unsafe_bitcast[Int]()[],
+            _parse_fn=0,
+            _ser_tramp=ser_tramp,
+            _ser_fn=0,
+        )
+
+    def can_serialize(self) -> Bool:
+        return self._ser_tramp != 0
+
+    def invoke(self, text: String, name: String) raises -> String:
+        var addr = self._parse_tramp
+        var tramp = Pointer(to=addr).unsafe_bitcast[_FmtParseTramp]()[]
+        return tramp(self._state.data_ptr, self._parse_fn, text, name)
+
+    def invoke_serialize(self, table_json: String) raises -> String:
+        var addr = self._ser_tramp
+        if addr == 0:
+            raise Error("custom format does not support serialization")
+        var tramp = Pointer(to=addr).unsafe_bitcast[_FmtSerTramp]()[]
+        return tramp(self._state.data_ptr, self._ser_fn, table_json)
+
+
+struct PrompterSpec(Copyable, Deinitable):
+    """Lifetime-safe pluggable interactive prompter registered on [`ParseOptions`].
+
+    Use `PrompterSpec(prompt=...)` for stateless callbacks,
+    `PrompterSpec.with_state(ArcPointer(state), ...)` for stateful callbacks, or
+    `PrompterSpec.from_prompter(ArcPointer(impl))` for `Prompter` trait types.
+    """
+
+    var _state: _OwnedState
+    var _is_int_tramp: Int
+    var _is_int_fn: Int
+    var _prompt_tramp: Int
+    var _prompt_fn: Int
+    var _line_tramp: Int
+    var _line_fn: Int
+    var _secret_tramp: Int
+    var _secret_fn: Int
+    var _err_tramp: Int
+    var _err_fn: Int
+
+    def __init__(
+        out self,
+        *,
         prompt: Optional[PromptRequestFn] = None,
         prompt_line: Optional[PromptLineFn] = None,
         prompt_secret: Optional[PromptLineFn] = None,
         is_interactive: PromptIsInteractiveFn = _default_is_interactive,
         report_error: PromptReportErrorFn = _default_report_error,
     ):
-        self.user_data = user_data
+        self._state = _OwnedState()
+        var it: _PromptIsIntTramp = _stateless_is_int
+        self._is_int_tramp = Pointer(to=it).unsafe_bitcast[Int]()[]
         var f_int = is_interactive
-        self._is_interactive_addr = Pointer(to=f_int).unsafe_bitcast[Int]()[]
+        self._is_int_fn = Pointer(to=f_int).unsafe_bitcast[Int]()[]
+
         if prompt:
+            var rt: _PromptReqTramp = _stateless_prompt_req
+            self._prompt_tramp = Pointer(to=rt).unsafe_bitcast[Int]()[]
             var f_req = prompt.value()
-            self._prompt_addr = Pointer(to=f_req).unsafe_bitcast[Int]()[]
+            self._prompt_fn = Pointer(to=f_req).unsafe_bitcast[Int]()[]
         else:
-            self._prompt_addr = 0
+            self._prompt_tramp = 0
+            self._prompt_fn = 0
+
         if prompt_line:
+            var lt: _PromptLineTramp = _stateless_prompt_line
+            self._line_tramp = Pointer(to=lt).unsafe_bitcast[Int]()[]
             var f_line = prompt_line.value()
-            self._prompt_line_addr = Pointer(to=f_line).unsafe_bitcast[Int]()[]
+            self._line_fn = Pointer(to=f_line).unsafe_bitcast[Int]()[]
         else:
-            self._prompt_line_addr = 0
+            self._line_tramp = 0
+            self._line_fn = 0
+
         if prompt_secret:
+            var st: _PromptLineTramp = _stateless_prompt_line
+            self._secret_tramp = Pointer(to=st).unsafe_bitcast[Int]()[]
             var f_sec = prompt_secret.value()
-            self._prompt_secret_addr = Pointer(to=f_sec).unsafe_bitcast[Int]()[]
+            self._secret_fn = Pointer(to=f_sec).unsafe_bitcast[Int]()[]
         else:
-            self._prompt_secret_addr = 0
+            self._secret_tramp = 0
+            self._secret_fn = 0
+
+        var et: _PromptErrTramp = _stateless_report_err
+        self._err_tramp = Pointer(to=et).unsafe_bitcast[Int]()[]
         var f_err = report_error
-        self._report_error_addr = Pointer(to=f_err).unsafe_bitcast[Int]()[]
+        self._err_fn = Pointer(to=f_err).unsafe_bitcast[Int]()[]
+
+    def __init__(
+        out self,
+        *,
+        var _state: _OwnedState,
+        _is_int_tramp: Int,
+        _is_int_fn: Int,
+        _prompt_tramp: Int,
+        _prompt_fn: Int,
+        _line_tramp: Int,
+        _line_fn: Int,
+        _secret_tramp: Int,
+        _secret_fn: Int,
+        _err_tramp: Int,
+        _err_fn: Int,
+    ):
+        self._state = _state^
+        self._is_int_tramp = _is_int_tramp
+        self._is_int_fn = _is_int_fn
+        self._prompt_tramp = _prompt_tramp
+        self._prompt_fn = _prompt_fn
+        self._line_tramp = _line_tramp
+        self._line_fn = _line_fn
+        self._secret_tramp = _secret_tramp
+        self._secret_fn = _secret_fn
+        self._err_tramp = _err_tramp
+        self._err_fn = _err_fn
+
+    @staticmethod
+    def with_state[
+        S: Copyable & Deinitable
+    ](
+        state: ArcPointer[S],
+        *,
+        prompt: Optional[
+            def(mut S, PromptRequest) raises thin -> Optional[String]
+        ] = None,
+        prompt_line: Optional[
+            def(mut S, String) raises thin -> Optional[String]
+        ] = None,
+        prompt_secret: Optional[
+            def(mut S, String) raises thin -> Optional[String]
+        ] = None,
+        is_interactive: Optional[def(S) thin -> Bool] = None,
+        report_error: Optional[def(mut S, String) thin -> None] = None,
+    ) -> Self:
+        var it_addr: Int
+        var if_addr: Int
+        if is_interactive:
+            var it: _PromptIsIntTramp = _stateful_is_int[S]
+            it_addr = Pointer(to=it).unsafe_bitcast[Int]()[]
+            var f_int = is_interactive.value()
+            if_addr = Pointer(to=f_int).unsafe_bitcast[Int]()[]
+        else:
+            var it: _PromptIsIntTramp = _stateless_is_int
+            it_addr = Pointer(to=it).unsafe_bitcast[Int]()[]
+            var f_int: PromptIsInteractiveFn = _default_is_interactive
+            if_addr = Pointer(to=f_int).unsafe_bitcast[Int]()[]
+
+        var pt_addr = 0
+        var pf_addr = 0
+        if prompt:
+            var rt: _PromptReqTramp = _stateful_prompt_req[S]
+            pt_addr = Pointer(to=rt).unsafe_bitcast[Int]()[]
+            var f_req = prompt.value()
+            pf_addr = Pointer(to=f_req).unsafe_bitcast[Int]()[]
+
+        var lt_addr = 0
+        var lf_addr = 0
+        if prompt_line:
+            var lt: _PromptLineTramp = _stateful_prompt_line[S]
+            lt_addr = Pointer(to=lt).unsafe_bitcast[Int]()[]
+            var f_line = prompt_line.value()
+            lf_addr = Pointer(to=f_line).unsafe_bitcast[Int]()[]
+
+        var st_addr = 0
+        var sf_addr = 0
+        if prompt_secret:
+            var st: _PromptLineTramp = _stateful_prompt_line[S]
+            st_addr = Pointer(to=st).unsafe_bitcast[Int]()[]
+            var f_sec = prompt_secret.value()
+            sf_addr = Pointer(to=f_sec).unsafe_bitcast[Int]()[]
+
+        var et_addr: Int
+        var ef_addr: Int
+        if report_error:
+            var et: _PromptErrTramp = _stateful_report_err[S]
+            et_addr = Pointer(to=et).unsafe_bitcast[Int]()[]
+            var f_err = report_error.value()
+            ef_addr = Pointer(to=f_err).unsafe_bitcast[Int]()[]
+        else:
+            var et: _PromptErrTramp = _stateless_report_err
+            et_addr = Pointer(to=et).unsafe_bitcast[Int]()[]
+            var f_err: PromptReportErrorFn = _default_report_error
+            ef_addr = Pointer(to=f_err).unsafe_bitcast[Int]()[]
+
+        return Self(
+            _state=_OwnedState.from_arc(state),
+            _is_int_tramp=it_addr,
+            _is_int_fn=if_addr,
+            _prompt_tramp=pt_addr,
+            _prompt_fn=pf_addr,
+            _line_tramp=lt_addr,
+            _line_fn=lf_addr,
+            _secret_tramp=st_addr,
+            _secret_fn=sf_addr,
+            _err_tramp=et_addr,
+            _err_fn=ef_addr,
+        )
+
+    @staticmethod
+    def from_prompter[P: Prompter](prompter: ArcPointer[P]) -> Self:
+        var it: _PromptIsIntTramp = _trait_is_int[P]
+        var rt: _PromptReqTramp = _trait_prompt_req[P]
+        var et: _PromptErrTramp = _trait_report_err[P]
+        return Self(
+            _state=_OwnedState.from_arc(prompter),
+            _is_int_tramp=Pointer(to=it).unsafe_bitcast[Int]()[],
+            _is_int_fn=0,
+            _prompt_tramp=Pointer(to=rt).unsafe_bitcast[Int]()[],
+            _prompt_fn=0,
+            _line_tramp=0,
+            _line_fn=0,
+            _secret_tramp=0,
+            _secret_fn=0,
+            _err_tramp=Pointer(to=et).unsafe_bitcast[Int]()[],
+            _err_fn=0,
+        )
 
     def has_structured_prompt(self) -> Bool:
-        return self._prompt_addr != 0
+        return self._prompt_tramp != 0
 
     def call_is_interactive(self) -> Bool:
-        var addr = self._is_interactive_addr
-        var fn_ptr = Pointer(to=addr).unsafe_bitcast[PromptIsInteractiveFn]()[]
-        return fn_ptr(self.user_data)
+        var addr = self._is_int_tramp
+        var tramp = Pointer(to=addr).unsafe_bitcast[_PromptIsIntTramp]()[]
+        return tramp(self._state.data_ptr, self._is_int_fn)
 
     def call_prompt(self, req: PromptRequest) raises -> Optional[String]:
-        var addr = self._prompt_addr
+        var addr = self._prompt_tramp
         if addr == 0:
             raise Error("structured prompt callback is not configured")
-        var fn_ptr = Pointer(to=addr).unsafe_bitcast[PromptRequestFn]()[]
-        return fn_ptr(self.user_data, req)
+        var tramp = Pointer(to=addr).unsafe_bitcast[_PromptReqTramp]()[]
+        return tramp(self._state.data_ptr, self._prompt_fn, req)
 
     def call_prompt_line(self, prompt: String) raises -> Optional[String]:
-        var addr = self._prompt_line_addr
+        var addr = self._line_tramp
         if addr == 0:
             raise Error("line prompt callback is not configured")
-        var fn_ptr = Pointer(to=addr).unsafe_bitcast[PromptLineFn]()[]
-        return fn_ptr(self.user_data, prompt)
+        var tramp = Pointer(to=addr).unsafe_bitcast[_PromptLineTramp]()[]
+        return tramp(self._state.data_ptr, self._line_fn, prompt)
 
     def call_prompt_secret(self, prompt: String) raises -> Optional[String]:
-        var addr = self._prompt_secret_addr
+        var addr = self._secret_tramp
         if addr == 0:
             raise Error(
                 "secret prompting is not supported by this prompter; "
                 "pass `prompt_secret=...` without echo or supply the value via "
                 "environment variable or config file"
             )
-        var fn_ptr = Pointer(to=addr).unsafe_bitcast[PromptLineFn]()[]
-        return fn_ptr(self.user_data, prompt)
+        var tramp = Pointer(to=addr).unsafe_bitcast[_PromptLineTramp]()[]
+        return tramp(self._state.data_ptr, self._secret_fn, prompt)
 
     def call_report_error(self, message: String):
-        var addr = self._report_error_addr
-        var fn_ptr = Pointer(to=addr).unsafe_bitcast[PromptReportErrorFn]()[]
-        fn_ptr(self.user_data, message)
+        var addr = self._err_tramp
+        var tramp = Pointer(to=addr).unsafe_bitcast[_PromptErrTramp]()[]
+        tramp(self._state.data_ptr, self._err_fn, message)
 
 
 struct ConfigLayer(Copyable, Deinitable):
@@ -1212,8 +1778,9 @@ struct ParseOptions(Copyable, Deinitable):
     var default_format: String
     var config_layers: List[ConfigLayer]
     var stdin: Optional[String]
+    var help_width: Optional[Int]
     var prompter: Optional[PrompterSpec]
-    var mock_prompts: Optional[List[String]]
+    var mock_prompts: Optional[List[Optional[String]]]
 
     def __init__(
         out self,
@@ -1224,8 +1791,9 @@ struct ParseOptions(Copyable, Deinitable):
         default_format: String = "",
         var config_layers: List[ConfigLayer] = List[ConfigLayer](),
         var stdin: Optional[String] = None,
+        help_width: Optional[Int] = None,
         var prompter: Optional[PrompterSpec] = None,
-        var mock_prompts: Optional[List[String]] = None,
+        var mock_prompts: Optional[List[Optional[String]]] = None,
     ):
         self.cwd = cwd
         self.system_config_dir = system_config_dir
@@ -1233,6 +1801,7 @@ struct ParseOptions(Copyable, Deinitable):
         self.default_format = default_format
         self.config_layers = config_layers^
         self.stdin = stdin^
+        self.help_width = help_width
         self.prompter = prompter^
         self.mock_prompts = mock_prompts^
 
@@ -1306,17 +1875,30 @@ struct ParseOptions(Copyable, Deinitable):
         out.stdin = Optional[String](text)
         return out^
 
+    def with_help_width(self, width: Int) raises -> Self:
+        if width < 0:
+            raise Error("`help_width` must be non-negative")
+        var out = self.copy()
+        out.help_width = Optional[Int](width)
+        return out^
+
     def with_prompter(self, var prompter: PrompterSpec) -> Self:
         var out = self.copy()
         out.prompter = Optional[PrompterSpec](prompter^)
         out.mock_prompts = None
         return out^
 
-    def with_mock_prompts(self, var answers: List[String]) -> Self:
+    def with_mock_prompts(self, var answers: List[Optional[String]]) -> Self:
         var out = self.copy()
-        out.mock_prompts = Optional[List[String]](answers^)
+        out.mock_prompts = Optional[List[Optional[String]]](answers^)
         out.prompter = None
         return out^
+
+    def with_mock_prompts(self, var answers: List[String]) -> Self:
+        var wrapped = List[Optional[String]]()
+        for i in range(len(answers)):
+            wrapped.append(Optional[String](answers[i]))
+        return self.with_mock_prompts(wrapped^)
 
 
 # ---------------------------------------------------------------------------
@@ -1372,6 +1954,14 @@ struct Path(ClicType, Copyable, Defaultable, Deinitable, Equatable, Writable):
     def __init__(out self, var path: String):
         self.value = path^
 
+    @implicit
+    def __init__(out self, path: OsPath):
+        self.value = String(path)
+
+    def as_os_path(self) -> OsPath:
+        """Converts this resolved path to `std.pathlib.Path`."""
+        return OsPath(self.value)
+
     def __eq__(self, other: Self) -> Bool:
         return self.value == other.value
 
@@ -1415,6 +2005,8 @@ struct Written(ClicType, Copyable, Defaultable, Deinitable, Equatable):
         return True
 
     def resolve(self) -> String:
+        if self.text.startswith("/"):
+            return self.text
         if self.folder:
             var f = self.folder.value()
             if f.byte_length() > 0 and not f.endswith("/"):
@@ -1550,9 +2142,44 @@ struct Verbosity(
 
     @staticmethod
     def _clic_field_json(
-        name: String, mut validators: _ValidatorRegistry
+        name: String,
+        mut validators: _ValidatorRegistry,
+        default_no_cli: Bool = False,
+        default_no_config: Bool = False,
+        default_no_env: Bool = False,
+        allow_packs: Bool = True,
     ) -> String:
-        return '{"name":' + json_quote(name) + ',"pack":"verbosity"}'
+        var parts = List[String]()
+        parts.append('"name":' + json_quote(name))
+        if allow_packs:
+            parts.append('"pack":"verbosity"')
+        else:
+            parts.append('"type":{"kind":"verbosity"}')
+        if default_no_cli:
+            parts.append('"default_no_cli":true')
+        if default_no_config:
+            parts.append('"default_no_config":true')
+        if default_no_env:
+            parts.append('"default_no_env":true')
+        return "{" + _join(parts, ",") + "}"
+
+    @staticmethod
+    def _clic_newtype_payload_json(mut validators: _ValidatorRegistry) -> String:
+        return '{"kind":"verbosity"}'
+
+    @staticmethod
+    def _clic_newtype_constraints_json() -> String:
+        return ""
+
+    @staticmethod
+    def _clic_newtype_validator_id(mut validators: _ValidatorRegistry) -> String:
+        return ""
+
+    def _clic_decode_value(mut self, jdoc: JsonDoc, val_idx: Int) raises:
+        self._clic_decode(jdoc, val_idx)
+
+    def _clic_encode_value(self) -> String:
+        return self._clic_encode()
 
     @staticmethod
     def _clic_subcommands_json(mut validators: _ValidatorRegistry) -> String:
@@ -1684,9 +2311,44 @@ struct Color(
 
     @staticmethod
     def _clic_field_json(
-        name: String, mut validators: _ValidatorRegistry
+        name: String,
+        mut validators: _ValidatorRegistry,
+        default_no_cli: Bool = False,
+        default_no_config: Bool = False,
+        default_no_env: Bool = False,
+        allow_packs: Bool = True,
     ) -> String:
-        return '{"name":' + json_quote(name) + ',"pack":"color"}'
+        var parts = List[String]()
+        parts.append('"name":' + json_quote(name))
+        if allow_packs:
+            parts.append('"pack":"color"')
+        else:
+            parts.append('"type":{"kind":"color"}')
+        if default_no_cli:
+            parts.append('"default_no_cli":true')
+        if default_no_config:
+            parts.append('"default_no_config":true')
+        if default_no_env:
+            parts.append('"default_no_env":true')
+        return "{" + _join(parts, ",") + "}"
+
+    @staticmethod
+    def _clic_newtype_payload_json(mut validators: _ValidatorRegistry) -> String:
+        return '{"kind":"color"}'
+
+    @staticmethod
+    def _clic_newtype_constraints_json() -> String:
+        return ""
+
+    @staticmethod
+    def _clic_newtype_validator_id(mut validators: _ValidatorRegistry) -> String:
+        return ""
+
+    def _clic_decode_value(mut self, jdoc: JsonDoc, val_idx: Int) raises:
+        self._clic_decode(jdoc, val_idx)
+
+    def _clic_encode_value(self) -> String:
+        return self._clic_encode()
 
     @staticmethod
     def _clic_subcommands_json(mut validators: _ValidatorRegistry) -> String:
@@ -1796,9 +2458,44 @@ struct Format(
 
     @staticmethod
     def _clic_field_json(
-        name: String, mut validators: _ValidatorRegistry
+        name: String,
+        mut validators: _ValidatorRegistry,
+        default_no_cli: Bool = False,
+        default_no_config: Bool = False,
+        default_no_env: Bool = False,
+        allow_packs: Bool = True,
     ) -> String:
-        return '{"name":' + json_quote(name) + ',"pack":"format"}'
+        var parts = List[String]()
+        parts.append('"name":' + json_quote(name))
+        if allow_packs:
+            parts.append('"pack":"format"')
+        else:
+            parts.append('"type":{"kind":"format"}')
+        if default_no_cli:
+            parts.append('"default_no_cli":true')
+        if default_no_config:
+            parts.append('"default_no_config":true')
+        if default_no_env:
+            parts.append('"default_no_env":true')
+        return "{" + _join(parts, ",") + "}"
+
+    @staticmethod
+    def _clic_newtype_payload_json(mut validators: _ValidatorRegistry) -> String:
+        return '{"kind":"format"}'
+
+    @staticmethod
+    def _clic_newtype_constraints_json() -> String:
+        return ""
+
+    @staticmethod
+    def _clic_newtype_validator_id(mut validators: _ValidatorRegistry) -> String:
+        return ""
+
+    def _clic_decode_value(mut self, jdoc: JsonDoc, val_idx: Int) raises:
+        self._clic_decode(jdoc, val_idx)
+
+    def _clic_encode_value(self) -> String:
+        return self._clic_encode()
 
     @staticmethod
     def _clic_subcommands_json(mut validators: _ValidatorRegistry) -> String:
@@ -1848,7 +2545,7 @@ struct Format(
 
 
 struct Map[V: Copyable & Deinitable & Defaultable](
-    ClicType, Copyable, Defaultable, Deinitable, Sized
+    ClicType, Copyable, Defaultable, Deinitable, Equatable, Sized
 ):
     """Named string-keyed table collection (mirrors `BTreeMap<String, V>`)."""
 
@@ -1861,6 +2558,9 @@ struct Map[V: Copyable & Deinitable & Defaultable](
 
     def __len__(self) -> Int:
         return len(self.keys)
+
+    def __contains__(self, key: String) -> Bool:
+        return self.contains(key)
 
     def contains(self, key: String) -> Bool:
         for i in range(len(self.keys)):
@@ -1876,11 +2576,41 @@ struct Map[V: Copyable & Deinitable & Defaultable](
         self.keys.append(key)
         self.values.append(value^)
 
+    def __setitem__(mut self, key: String, var value: Self.V):
+        self.set(key, value^)
+
     def get(self, key: String) raises -> Self.V:
         for i in range(len(self.keys)):
             if self.keys[i] == key:
                 return self.values[i].copy()
         raise Error("key `" + key + "` not found in Map")
+
+    def get_ref(ref self, key: String) raises -> ref[self.values[0]] Self.V:
+        for i in range(len(self.keys)):
+            if self.keys[i] == key:
+                return self.values[i]
+        raise Error("key `" + key + "` not found in Map")
+
+    def __getitem__(ref self, key: String) raises -> ref[self.values[0]] Self.V:
+        return self.get_ref(key)
+
+    def __eq__(self, other: Self) -> Bool:
+        comptime if conforms_to(Self.V, Equatable):
+            if len(self.keys) != len(other.keys):
+                return False
+            for i in range(len(self.keys)):
+                var found = False
+                for j in range(len(other.keys)):
+                    if self.keys[i] == other.keys[j]:
+                        if self.values[i] != other.values[j]:
+                            return False
+                        found = True
+                        break
+                if not found:
+                    return False
+            return True
+        else:
+            comptime assert False, "Map.__eq__ requires V to conform to Equatable"
 
     @staticmethod
     def _clic_type_schema(mut validators: _ValidatorRegistry) -> String:
@@ -1908,7 +2638,7 @@ struct Map[V: Copyable & Deinitable & Defaultable](
 
 
 struct Seq[T: Copyable & Deinitable & Defaultable](
-    ClicType, Copyable, Defaultable, Deinitable, Sized
+    ClicType, Copyable, Defaultable, Deinitable, Equatable, Sized, Writable
 ):
     """Ordered list wrapper supporting arbitrary nested Mojo structs."""
 
@@ -1920,8 +2650,36 @@ struct Seq[T: Copyable & Deinitable & Defaultable](
     def __len__(self) -> Int:
         return len(self.items)
 
+    def __getitem__(ref self, idx: Int) -> ref[self.items[idx]] Self.T:
+        return self.items[idx]
+
+    def __setitem__(mut self, idx: Int, var item: Self.T):
+        self.items[idx] = item^
+
     def append(mut self, var item: Self.T):
         self.items.append(item^)
+
+    def __eq__(self, other: Self) -> Bool:
+        comptime if conforms_to(Self.T, Equatable):
+            if len(self.items) != len(other.items):
+                return False
+            for i in range(len(self.items)):
+                if self.items[i] != other.items[i]:
+                    return False
+            return True
+        else:
+            comptime assert False, "Seq.__eq__ requires T to conform to Equatable"
+
+    def write_to[W: Writer](self, mut writer: W):
+        comptime if conforms_to(Self.T, Writable):
+            writer.write("[")
+            for i in range(len(self.items)):
+                if i > 0:
+                    writer.write(", ")
+                self.items[i].write_to(writer)
+            writer.write("]")
+        else:
+            comptime assert False, "Seq.write_to requires T to conform to Writable"
 
     @staticmethod
     def _clic_type_schema(mut validators: _ValidatorRegistry) -> String:
@@ -1945,7 +2703,7 @@ struct Seq[T: Copyable & Deinitable & Defaultable](
 
 
 struct Maybe[T: Copyable & Deinitable & Defaultable](
-    ClicType, Copyable, Defaultable, Deinitable
+    Boolable, ClicType, Copyable, Defaultable, Deinitable, Equatable, Writable
 ):
     """Optional wrapper supporting arbitrary nested Mojo structs."""
 
@@ -1961,6 +2719,9 @@ struct Maybe[T: Copyable & Deinitable & Defaultable](
         self._has_value = True
         self._value = value^
 
+    def __bool__(self) -> Bool:
+        return self._has_value
+
     def has_value(self) -> Bool:
         return self._has_value
 
@@ -1968,6 +2729,30 @@ struct Maybe[T: Copyable & Deinitable & Defaultable](
         if not self._has_value:
             raise Error("Maybe has no value")
         return self._value.copy()
+
+    def value_ref(ref self) raises -> ref[self._value] Self.T:
+        if not self._has_value:
+            raise Error("Maybe has no value")
+        return self._value
+
+    def __eq__(self, other: Self) -> Bool:
+        comptime if conforms_to(Self.T, Equatable):
+            if self._has_value != other._has_value:
+                return False
+            if not self._has_value:
+                return True
+            return self._value == other._value
+        else:
+            comptime assert False, "Maybe.__eq__ requires T to conform to Equatable"
+
+    def write_to[W: Writer](self, mut writer: W):
+        comptime if conforms_to(Self.T, Writable):
+            if self._has_value:
+                self._value.write_to(writer)
+            else:
+                writer.write("None")
+        else:
+            comptime assert False, "Maybe.write_to requires T to conform to Writable"
 
     @staticmethod
     def _clic_type_schema(mut validators: _ValidatorRegistry) -> String:
@@ -1994,7 +2779,7 @@ struct Maybe[T: Copyable & Deinitable & Defaultable](
 
 
 struct Tup[*Ts: Copyable & Deinitable & Defaultable](
-    ClicType, Copyable, Defaultable, Deinitable
+    ClicType, Copyable, Defaultable, Deinitable, Equatable, Writable
 ):
     """Fixed-length variadic tuple wrapper with implicit conversion from native Mojo tuples.
     """
@@ -2007,6 +2792,26 @@ struct Tup[*Ts: Copyable & Deinitable & Defaultable](
     @implicit
     def __init__(out self, var values: Tuple[*Self.Ts]):
         self.values = values^
+
+    def __eq__(self, other: Self) -> Bool:
+        comptime for i in range(len(Self.Ts)):
+            comptime if conforms_to(Self.Ts[i], Equatable):
+                if self.values[i] != other.values[i]:
+                    return False
+            else:
+                comptime assert False, "Tup.__eq__ requires every element to conform to Equatable"
+        return True
+
+    def write_to[W: Writer](self, mut writer: W):
+        writer.write("(")
+        comptime for i in range(len(Self.Ts)):
+            comptime if i > 0:
+                writer.write(", ")
+            comptime if conforms_to(Self.Ts[i], Writable):
+                self.values[i].write_to(writer)
+            else:
+                comptime assert False, "Tup.write_to requires every element to conform to Writable"
+        writer.write(")")
 
     @staticmethod
     def _clic_type_schema(mut validators: _ValidatorRegistry) -> String:
@@ -2083,21 +2888,29 @@ def _variant_schema_entry[
     else:
         if _variant_is_newtype[V]():
             comptime F0 = reflect[V].field_types()[0]
+            var v_ids = List[String]()
             comptime if conforms_to(F0, ClicField):
-                var fjson = F0._clic_field_json(
-                    String(reflect[V].field_names()[0]), validators
-                )
                 parts.append(
-                    '"payload":{"kind":"struct","fields":[' + fjson + "]}"
+                    '"payload":' + F0._clic_newtype_payload_json(validators)
                 )
+                var cjson = F0._clic_newtype_constraints_json()
+                if cjson.byte_length() > 0:
+                    parts.append('"constraints":' + cjson)
+                var fvid = F0._clic_newtype_validator_id(validators)
+                if fvid.byte_length() > 0:
+                    v_ids.append(json_quote(fvid))
             else:
                 parts.append('"payload":' + type_schema_of[F0](validators))
             comptime if conforms_to(V, ClicValidate):
                 var vid = validators.register(_run_variant_validator[V])
-                parts.append('"validators":[' + json_quote(vid) + "]")
+                v_ids.append(json_quote(vid))
+            if len(v_ids) > 0:
+                parts.append('"validators":[' + _join(v_ids, ",") + "]")
         else:
             var fields = List[String]()
-            collect_scope_fields_json[V](fields, validators)
+            collect_scope_fields_json[V, allow_subcommand=False](
+                fields, validators, allow_packs=False
+            )
             var v_ids = List[String]()
             collect_scope_validators[V](v_ids, validators)
             var pparts = List[String]()
@@ -2140,6 +2953,15 @@ struct ValueEnum[*Variants: Copyable & Deinitable & Defaultable](
             )
         return self._val[T].copy()
 
+    def get_ref[
+        T: Copyable & Deinitable & Defaultable
+    ](ref self) raises -> ref[self._val[T]] T:
+        if not self._val.isa[T]():
+            raise Error(
+                "active value enum variant is not " + String(reflect[T].name())
+            )
+        return self._val[T]
+
     def active_name(self) -> String:
         comptime for i in range(len(Self.Variants)):
             comptime V = Self.Variants[i]
@@ -2173,7 +2995,9 @@ struct ValueEnum[*Variants: Copyable & Deinitable & Defaultable](
                     if _variant_is_newtype[V]():
                         comptime F0 = reflect[V].field_types()[0]
                         comptime if conforms_to(F0, ClicField):
-                            decode_struct(inst, doc, val_idx, List[String]())
+                            reflect[V].field_ref[0](inst)._clic_decode_value(
+                                doc, val_idx
+                            )
                         else:
                             decode_value(
                                 reflect[V].field_ref[0](inst), doc, val_idx
@@ -2197,15 +3021,15 @@ struct ValueEnum[*Variants: Copyable & Deinitable & Defaultable](
                     if _variant_is_newtype[V]():
                         comptime F0 = reflect[V].field_types()[0]
                         comptime if conforms_to(F0, ClicField):
-                            var entries = List[String]()
-                            var subs = List[String]()
-                            encode_struct_entries(self._val[V], entries, subs)
+                            var payload = reflect[V].field_ref[0](
+                                self._val[V]
+                            )._clic_encode_value()
                             return (
                                 '{"variant":'
                                 + json_quote(vname)
-                                + ',"value":{'
-                                + _join(entries, ",")
-                                + "}}"
+                                + ',"value":'
+                                + payload
+                                + "}"
                             )
                         else:
                             var payload = encode_value(
@@ -2247,8 +3071,196 @@ struct ValueEnum[*Variants: Copyable & Deinitable & Defaultable](
 # ---------------------------------------------------------------------------
 
 
+def _wrap_custom_parser_schema[
+    T: AnyType
+](leaf_json: String) -> String:
+    """Preserves outer `Secret` / `Optional` / `Maybe` wrappers when `Opt`
+    attaches a custom leaf `parse` function."""
+    comptime tname = String(reflect[T].name())
+    comptime if conforms_to(T, ClicType):
+        comptime if tname.startswith("clic.types.Secret[") or tname.startswith(
+            "types.Secret["
+        ):
+            return '{"kind":"secret","inner":' + leaf_json + "}"
+        elif tname.startswith("clic.types.Maybe[") or tname.startswith(
+            "types.Maybe["
+        ):
+            return '{"kind":"optional","inner":' + leaf_json + "}"
+    elif conforms_to(T, Iterable):
+        comptime Elem = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if (
+            conforms_to(Elem, Copyable)
+            and conforms_to(Elem, Deinitable)
+            and (conforms_to(Elem, Defaultable) or Elem == OsPath)
+        ):
+            comptime if T == Optional[Elem]:
+                return '{"kind":"optional","inner":' + leaf_json + "}"
+    return leaf_json
+
+
+def _is_finite_f64(v: Float64) -> Bool:
+    if v != v:
+        return False
+    var inf = Float64(1.0) / Float64(0.0)
+    return v != inf and v != -inf
+
+
+def _choices_type_schema[T: AnyType, choices: String]() -> String:
+    """Preserves `Optional`, `Secret`, `Maybe`, `List`, `Seq`, and `Set`
+    wrappers around `Opt[..., choices=...]` while validating a `String` leaf."""
+    comptime if T == String:
+        return (
+            '{"kind":"enum","variants":'
+            + _split_csv_variants_json(choices)
+            + "}"
+        )
+    elif conforms_to(T, ClicType):
+        comptime tname = String(reflect[T].name())
+        comptime if tname.startswith("clic.types.Secret[") or tname.startswith(
+            "types.Secret["
+        ):
+            comptime Inner = reflect[T].field_types()[0]
+            return (
+                '{"kind":"secret","inner":'
+                + _choices_type_schema[Inner, choices]()
+                + "}"
+            )
+        elif tname.startswith("clic.types.Maybe[") or tname.startswith(
+            "types.Maybe["
+        ):
+            comptime Inner = reflect[T].field_types()[1]
+            return (
+                '{"kind":"optional","inner":'
+                + _choices_type_schema[Inner, choices]()
+                + "}"
+            )
+        elif tname.startswith("clic.types.Seq[") or tname.startswith(
+            "types.Seq["
+        ):
+            comptime ListTy = reflect[T].field_types()[0]
+            comptime if conforms_to(ListTy, Iterable):
+                comptime Inner = ListTy.IteratorType[ImmutAnyOrigin].Element
+                return (
+                    '{"kind":"list","inner":'
+                    + _choices_type_schema[Inner, choices]()
+                    + "}"
+                )
+            else:
+                comptime assert (
+                    False
+                ), "Opt `choices` requires a String leaf (or Optional/Secret/Maybe/List/Seq/Set of String)"
+        else:
+            comptime assert (
+                False
+            ), "Opt `choices` requires a String leaf (or Optional/Secret/Maybe/List/Seq/Set of String)"
+    elif conforms_to(T, Iterable):
+        comptime Elem = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if conforms_to(Elem, Copyable) and conforms_to(
+            Elem, Deinitable
+        ):
+            comptime if T == Optional[Elem]:
+                return (
+                    '{"kind":"optional","inner":'
+                    + _choices_type_schema[Elem, choices]()
+                    + "}"
+                )
+            elif T == List[Elem]:
+                return (
+                    '{"kind":"list","inner":'
+                    + _choices_type_schema[Elem, choices]()
+                    + "}"
+                )
+            elif conforms_to(Elem, KeyElement):
+                comptime if T == Set[Elem]:
+                    return (
+                        '{"kind":"list","inner":'
+                        + _choices_type_schema[Elem, choices]()
+                        + "}"
+                    )
+                else:
+                    comptime assert (
+                        False
+                    ), "Opt `choices` requires a String leaf (or Optional/Secret/Maybe/List/Seq/Set of String)"
+            else:
+                comptime assert (
+                    False
+                ), "Opt `choices` requires a String leaf (or Optional/Secret/Maybe/List/Seq/Set of String)"
+        else:
+            comptime assert (
+                False
+            ), "Opt `choices` requires a String leaf (or Optional/Secret/Maybe/List/Seq/Set of String)"
+    else:
+        comptime assert (
+            False
+        ), "Opt `choices` requires a String leaf (or Optional/Secret/Maybe/List/Seq/Set of String)"
+
+
+def _empty_set[
+    E: KeyElement & Copyable & Deinitable, T: Copyable & Deinitable
+]() -> T:
+    var s = Set[E]()
+    return Pointer(to=s).unsafe_bitcast[T]()[].copy()
+
+
+def _default_of[T: Copyable & Deinitable]() -> T:
+    comptime if T == OsPath:
+        var p = OsPath("")
+        return Pointer(to=p).unsafe_bitcast[T]()[].copy()
+    elif conforms_to(T, Defaultable):
+        return T()
+    elif conforms_to(T, Iterable):
+        comptime Elem = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if (
+            conforms_to(Elem, KeyElement)
+            and conforms_to(Elem, Copyable)
+            and conforms_to(Elem, Deinitable)
+        ):
+            comptime if T == Set[Elem]:
+                return _empty_set[Elem, T]()
+            else:
+                comptime assert (
+                    False
+                ), "type must conform to Defaultable (or be std.pathlib.Path or Set)"
+        else:
+            comptime assert (
+                False
+            ), "type must conform to Defaultable (or be std.pathlib.Path or Set)"
+    else:
+        comptime assert (
+            False
+        ), "type must conform to Defaultable (or be std.pathlib.Path or Set)"
+
+
+def _run_newtype_typed_validator[
+    T: Copyable & Deinitable,
+    fn_val: def(T) raises thin -> None,
+](doc: JsonDoc, idx: Int) raises:
+    var v = _default_of[T]()
+    decode_value(v, doc, doc.get(idx, "value"))
+    fn_val(v)
+
+
+def _run_newtype_parsed_validator[
+    T: Copyable & Deinitable,
+    fn_parse: def(String) raises thin -> T,
+    fn_val: def(T) raises thin -> None,
+    default_val: Optional[T],
+](doc: JsonDoc, idx: Int) raises:
+    var val_idx = doc.get(idx, "value")
+    var v = _default_of[T]()
+    if doc.is_string(val_idx):
+        v = fn_parse(doc.as_string(val_idx))
+    elif doc.is_object(val_idx) and doc.has_key(val_idx, "__clic_default__"):
+        comptime if default_val:
+            var d = materialize[default_val]()
+            v = d.take()
+    else:
+        decode_value(v, doc, val_idx)
+    fn_val(v)
+
+
 struct Opt[
-    T: Copyable & Deinitable & Defaultable,
+    T: Copyable & Deinitable,
     short: String = "",
     long: String = "",
     doc: String = "",
@@ -2289,6 +3301,14 @@ struct Opt[
     max: Optional[Int] = None,
     gt: Optional[Int] = None,
     lt: Optional[Int] = None,
+    min_i128: Optional[Int128] = None,
+    max_i128: Optional[Int128] = None,
+    gt_i128: Optional[Int128] = None,
+    lt_i128: Optional[Int128] = None,
+    min_u128: Optional[UInt128] = None,
+    max_u128: Optional[UInt128] = None,
+    gt_u128: Optional[UInt128] = None,
+    lt_u128: Optional[UInt128] = None,
     min_float: Optional[Float64] = None,
     max_float: Optional[Float64] = None,
     gt_float: Optional[Float64] = None,
@@ -2301,7 +3321,16 @@ struct Opt[
     validate: def(T) raises thin -> None = _noop_validate[T],
     parse: def(String) raises thin -> T = _noop_parse[T],
     type_name: String = "",
-](ClicField, Copyable, Defaultable, Deinitable):
+](
+    Boolable,
+    ClicField,
+    Comparable,
+    Copyable,
+    Defaultable,
+    Deinitable,
+    Equatable,
+    Writable,
+):
     """Field wrapper attaching compile-time `clic` metadata (short, default,
     bounds, choices, env, source rules, prompts, validators, custom parsers,
     relations, docs) to any Mojo field type `T`."""
@@ -2313,11 +3342,35 @@ struct Opt[
             var d = materialize[Self.default]()
             self.value = d.take()
         else:
-            self.value = Self.T()
+            self.value = _default_of[Self.T]()
 
     @implicit
     def __init__(out self, var value: Self.T):
         self.value = value^
+
+    def __eq__(self, other: Self) -> Bool:
+        comptime if conforms_to(Self.T, Equatable):
+            return self.value == other.value
+        else:
+            comptime assert False, "Opt.__eq__ requires T to conform to Equatable"
+
+    def __lt__(self, other: Self) -> Bool:
+        comptime if conforms_to(Self.T, Comparable):
+            return self.value < other.value
+        else:
+            comptime assert False, "Opt.__lt__ requires T to conform to Comparable"
+
+    def write_to[W: Writer](self, mut writer: W):
+        comptime if conforms_to(Self.T, Writable):
+            self.value.write_to(writer)
+        else:
+            comptime assert False, "Opt.write_to requires T to conform to Writable"
+
+    def __bool__(self) -> Bool:
+        comptime if conforms_to(Self.T, Boolable):
+            return Bool(self.value)
+        else:
+            comptime assert False, "Opt.__bool__ requires T to conform to Boolable"
 
     @staticmethod
     def _has_custom_parser() -> Bool:
@@ -2329,17 +3382,169 @@ struct Opt[
         )
 
     @staticmethod
-    def _clic_is_subcommand() -> Bool:
-        return False
+    def _has_custom_validator() -> Bool:
+        var f_cur: def(Self.T) raises thin -> None = Self.validate
+        var f_noop: def(Self.T) raises thin -> None = _noop_validate[Self.T]
+        return (
+            Pointer(to=f_cur).unsafe_bitcast[Int]()[]
+            != Pointer(to=f_noop).unsafe_bitcast[Int]()[]
+        )
 
     @staticmethod
-    def _clic_field_json(
-        name: String, mut validators: _ValidatorRegistry
-    ) -> String:
-        var parts = List[String]()
-        parts.append('"name":' + json_quote(name))
-        var has_parser = Self._has_custom_parser()
-        if has_parser:
+    def _check_comptime_rules():
+        comptime only_count = Int(Self.cli_only) + Int(Self.config_only) + Int(
+            Self.env_only
+        )
+        comptime assert (
+            only_count <= 1
+        ), "Opt has conflicting source rules (at most one of cli_only, config_only, env_only)"
+        comptime assert not (
+            Self.cli_only and Self.no_cli
+        ), "Opt cannot combine cli_only and no_cli"
+        comptime assert not (
+            Self.config_only and Self.no_config
+        ), "Opt cannot combine config_only and no_config"
+        comptime assert not (
+            Self.env_only and Self.no_env
+        ), "Opt cannot combine env_only and no_env"
+        comptime assert not (
+            Self.no_env and Self.env.byte_length() > 0
+        ), "Opt cannot combine no_env and env"
+        comptime assert not (
+            Self.env_opt_in
+            and (Self.no_env or Self.cli_only or Self.config_only)
+        ), "Opt cannot combine env_opt_in with no_env, cli_only, or config_only"
+        comptime assert not (
+            Self.cli and (Self.no_cli or Self.config_only or Self.env_only)
+        ), "Opt cannot combine cli with no_cli, config_only, or env_only"
+        comptime assert not (
+            Self.config and (Self.no_config or Self.cli_only or Self.env_only)
+        ), "Opt cannot combine config with no_config, cli_only, or env_only"
+        comptime if Self.min_float:
+            comptime assert _is_finite_f64(
+                Self.min_float.value()
+            ), "Opt min_float bound must be finite"
+        comptime if Self.max_float:
+            comptime assert _is_finite_f64(
+                Self.max_float.value()
+            ), "Opt max_float bound must be finite"
+        comptime if Self.gt_float:
+            comptime assert _is_finite_f64(
+                Self.gt_float.value()
+            ), "Opt gt_float bound must be finite"
+        comptime if Self.lt_float:
+            comptime assert _is_finite_f64(
+                Self.lt_float.value()
+            ), "Opt lt_float bound must be finite"
+
+    @staticmethod
+    def _build_constraints_list() -> List[String]:
+        var constraints = List[String]()
+        comptime if Self.min:
+            constraints.append(
+                '{"kind":"min_int","value":' + String(Self.min.value()) + "}"
+            )
+        comptime if Self.max:
+            constraints.append(
+                '{"kind":"max_int","value":' + String(Self.max.value()) + "}"
+            )
+        comptime if Self.gt:
+            constraints.append(
+                '{"kind":"gt_int","value":' + String(Self.gt.value()) + "}"
+            )
+        comptime if Self.lt:
+            constraints.append(
+                '{"kind":"lt_int","value":' + String(Self.lt.value()) + "}"
+            )
+        comptime if Self.min_i128:
+            constraints.append(
+                '{"kind":"min_int","value":'
+                + String(Self.min_i128.value())
+                + "}"
+            )
+        comptime if Self.max_i128:
+            constraints.append(
+                '{"kind":"max_int","value":'
+                + String(Self.max_i128.value())
+                + "}"
+            )
+        comptime if Self.gt_i128:
+            constraints.append(
+                '{"kind":"gt_int","value":' + String(Self.gt_i128.value()) + "}"
+            )
+        comptime if Self.lt_i128:
+            constraints.append(
+                '{"kind":"lt_int","value":' + String(Self.lt_i128.value()) + "}"
+            )
+        comptime if Self.min_u128:
+            constraints.append(
+                '{"kind":"min_uint","value":'
+                + String(Self.min_u128.value())
+                + "}"
+            )
+        comptime if Self.max_u128:
+            constraints.append(
+                '{"kind":"max_uint","value":'
+                + String(Self.max_u128.value())
+                + "}"
+            )
+        comptime if Self.gt_u128:
+            constraints.append(
+                '{"kind":"gt_uint","value":'
+                + String(Self.gt_u128.value())
+                + "}"
+            )
+        comptime if Self.lt_u128:
+            constraints.append(
+                '{"kind":"lt_uint","value":'
+                + String(Self.lt_u128.value())
+                + "}"
+            )
+        comptime if Self.min_float:
+            constraints.append(
+                '{"kind":"min_float","value":'
+                + json_encode_float64(Self.min_float.value())
+                + "}"
+            )
+        comptime if Self.max_float:
+            constraints.append(
+                '{"kind":"max_float","value":'
+                + json_encode_float64(Self.max_float.value())
+                + "}"
+            )
+        comptime if Self.gt_float:
+            constraints.append(
+                '{"kind":"gt_float","value":'
+                + json_encode_float64(Self.gt_float.value())
+                + "}"
+            )
+        comptime if Self.lt_float:
+            constraints.append(
+                '{"kind":"lt_float","value":'
+                + json_encode_float64(Self.lt_float.value())
+                + "}"
+            )
+        comptime if Self.non_empty:
+            constraints.append('{"kind":"non_empty"}')
+        comptime if Self.min_len:
+            constraints.append(
+                '{"kind":"min_len","value":'
+                + String(Self.min_len.value())
+                + "}"
+            )
+        comptime if Self.max_len:
+            constraints.append(
+                '{"kind":"max_len","value":'
+                + String(Self.max_len.value())
+                + "}"
+            )
+        comptime if Self.unique:
+            constraints.append('{"kind":"unique"}')
+        return constraints^
+
+    @staticmethod
+    def _build_type_json(mut validators: _ValidatorRegistry) -> String:
+        if Self._has_custom_parser():
             var pid = validators.register_parser(
                 _run_typed_parser[Self.T, Self.parse]
             )
@@ -2348,22 +3553,93 @@ struct Opt[
                 label = to_kebab_case(String(reflect[Self.T].name()))
             if label.byte_length() == 0 or label == "value":
                 label = "custom"
-            parts.append(
-                '"type":{"kind":"custom","name":'
+            var leaf = (
+                '{"kind":"custom","name":'
                 + json_quote(label)
                 + ',"parser":'
                 + json_quote(pid)
                 + "}"
             )
-        else:
-            comptime if Self.choices.byte_length() > 0:
+            return _wrap_custom_parser_schema[Self.T](leaf)
+        comptime if Self.choices.byte_length() > 0:
+            return _choices_type_schema[Self.T, Self.choices]()
+        return type_schema_of[Self.T](validators)
+
+    @staticmethod
+    def _clic_is_subcommand() -> Bool:
+        return False
+
+    @staticmethod
+    def _clic_field_json(
+        name: String,
+        mut validators: _ValidatorRegistry,
+        default_no_cli: Bool = False,
+        default_no_config: Bool = False,
+        default_no_env: Bool = False,
+        allow_packs: Bool = True,
+    ) -> String:
+        Self._check_comptime_rules()
+        var parts = List[String]()
+        parts.append('"name":' + json_quote(name))
+        var has_parser = Self._has_custom_parser()
+
+        # Option packs (`Verbosity`, `Color`, `Format`) wrapped in `Opt` emit
+        # `"pack"` metadata (supporting custom defaults and source controls)
+        # when auto-flattening is active in this scope.
+        comptime is_pack = (
+            Self.T == Verbosity or Self.T == Color or Self.T == Format
+        )
+        if is_pack and allow_packs and not has_parser and Self.choices.byte_length() == 0:
+            comptime if Self.T == Verbosity:
+                parts.append('"pack":"verbosity"')
+            elif Self.T == Color:
+                parts.append('"pack":"color"')
+            elif Self.T == Format:
+                parts.append('"pack":"format"')
+            comptime if Self.default:
+                var d = materialize[Self.default]()
+                var val = d.take()
+                parts.append('"default_value":' + encode_value(val))
+            comptime if Self.cli:
+                parts.append('"opt_in_cli":true')
+            else:
+                if default_no_cli:
+                    parts.append('"default_no_cli":true')
+            comptime if Self.config:
+                parts.append('"opt_in_config":true')
+            else:
+                if default_no_config:
+                    parts.append('"default_no_config":true')
+            comptime if Self.env_opt_in:
+                parts.append('"opt_in_env":true')
+            else:
+                if default_no_env:
+                    parts.append('"default_no_env":true')
+            comptime if Self.cli_only:
+                parts.append('"source":"cli_only"')
+            elif Self.config_only:
+                parts.append('"source":"config_only"')
+            elif Self.env_only:
+                parts.append('"source":"env_only"')
+            elif Self.no_cli or Self.no_config or Self.no_env or Self.no_prompt:
                 parts.append(
-                    '"type":{"kind":"enum","variants":'
-                    + _split_csv_variants_json(Self.choices)
+                    '"source":{"cli":'
+                    + ("false" if Self.no_cli else "true")
+                    + ',"config":'
+                    + ("false" if Self.no_config else "true")
+                    + ',"env":'
+                    + ("false" if Self.no_env else "true")
+                    + ',"prompt":'
+                    + ("false" if Self.no_prompt else "true")
                     + "}"
                 )
-            else:
-                parts.append('"type":' + type_schema_of[Self.T](validators))
+            comptime if Self.deprecated.byte_length() > 0:
+                parts.append('"deprecated":' + json_quote(Self.deprecated))
+            elif Self.is_deprecated:
+                parts.append('"deprecated":true')
+            return "{" + _join(parts, ",") + "}"
+
+        parts.append('"type":' + Self._build_type_json(validators))
         comptime if Self.short.byte_length() > 0:
             parts.append('"short":' + json_quote(Self.short))
         comptime if Self.long.byte_length() > 0:
@@ -2406,10 +3682,19 @@ struct Opt[
                 )
         comptime if Self.cli:
             parts.append('"opt_in_cli":true')
+        else:
+            if default_no_cli:
+                parts.append('"default_no_cli":true')
         comptime if Self.config:
             parts.append('"opt_in_config":true')
+        else:
+            if default_no_config:
+                parts.append('"default_no_config":true')
         comptime if Self.env_opt_in:
             parts.append('"opt_in_env":true')
+        else:
+            if default_no_env:
+                parts.append('"default_no_env":true')
         comptime if Self.cli_only:
             parts.append('"source":"cli_only"')
         elif Self.config_only:
@@ -2454,63 +3739,7 @@ struct Opt[
         comptime if Self.no_negate:
             parts.append('"no_negate":true')
 
-        var constraints = List[String]()
-        comptime if Self.min:
-            constraints.append(
-                '{"kind":"min_int","value":' + String(Self.min.value()) + "}"
-            )
-        comptime if Self.max:
-            constraints.append(
-                '{"kind":"max_int","value":' + String(Self.max.value()) + "}"
-            )
-        comptime if Self.gt:
-            constraints.append(
-                '{"kind":"gt_int","value":' + String(Self.gt.value()) + "}"
-            )
-        comptime if Self.lt:
-            constraints.append(
-                '{"kind":"lt_int","value":' + String(Self.lt.value()) + "}"
-            )
-        comptime if Self.min_float:
-            constraints.append(
-                '{"kind":"min_float","value":'
-                + String(Self.min_float.value())
-                + "}"
-            )
-        comptime if Self.max_float:
-            constraints.append(
-                '{"kind":"max_float","value":'
-                + String(Self.max_float.value())
-                + "}"
-            )
-        comptime if Self.gt_float:
-            constraints.append(
-                '{"kind":"gt_float","value":'
-                + String(Self.gt_float.value())
-                + "}"
-            )
-        comptime if Self.lt_float:
-            constraints.append(
-                '{"kind":"lt_float","value":'
-                + String(Self.lt_float.value())
-                + "}"
-            )
-        comptime if Self.non_empty:
-            constraints.append('{"kind":"non_empty"}')
-        comptime if Self.min_len:
-            constraints.append(
-                '{"kind":"min_len","value":'
-                + String(Self.min_len.value())
-                + "}"
-            )
-        comptime if Self.max_len:
-            constraints.append(
-                '{"kind":"max_len","value":'
-                + String(Self.max_len.value())
-                + "}"
-            )
-        comptime if Self.unique:
-            constraints.append('{"kind":"unique"}')
+        var constraints = Self._build_constraints_list()
         if len(constraints) > 0:
             parts.append('"constraints":[' + _join(constraints, ",") + "]")
 
@@ -2521,12 +3750,7 @@ struct Opt[
         comptime if Self.requires.byte_length() > 0:
             parts.append('"requires":' + _split_csv_json(Self.requires))
 
-        var f_cur: def(Self.T) raises thin -> None = Self.validate
-        var f_noop: def(Self.T) raises thin -> None = _noop_validate[Self.T]
-        if (
-            Pointer(to=f_cur).unsafe_bitcast[Int]()[]
-            != Pointer(to=f_noop).unsafe_bitcast[Int]()[]
-        ):
+        if Self._has_custom_validator():
             var vid: String
             if has_parser:
                 vid = validators.register(
@@ -2549,7 +3773,7 @@ struct Opt[
             else:
                 parts.append('"default_value":' + encode_value(val))
         elif Self.default_empty:
-            var dummy = Self.T()
+            var dummy = _default_of[Self.T]()
             parts.append('"has_default":true')
             if has_parser:
                 parts.append('"default_value":{"__clic_default__":true}')
@@ -2557,6 +3781,52 @@ struct Opt[
                 parts.append('"default_value":' + encode_value(dummy))
 
         return "{" + _join(parts, ",") + "}"
+
+    @staticmethod
+    def _clic_newtype_payload_json(mut validators: _ValidatorRegistry) -> String:
+        Self._check_comptime_rules()
+        return Self._build_type_json(validators)
+
+    @staticmethod
+    def _clic_newtype_constraints_json() -> String:
+        var constraints = Self._build_constraints_list()
+        if len(constraints) == 0:
+            return ""
+        return "[" + _join(constraints, ",") + "]"
+
+    @staticmethod
+    def _clic_newtype_validator_id(mut validators: _ValidatorRegistry) -> String:
+        if not Self._has_custom_validator():
+            return ""
+        if Self._has_custom_parser():
+            return validators.register(
+                _run_newtype_parsed_validator[
+                    Self.T, Self.parse, Self.validate, Self.default
+                ]
+            )
+        return validators.register(
+            _run_newtype_typed_validator[Self.T, Self.validate]
+        )
+
+    def _clic_decode_value(mut self, jdoc: JsonDoc, val_idx: Int) raises:
+        if Self._has_custom_parser():
+            if jdoc.is_string(val_idx):
+                self.value = Self.parse(jdoc.as_string(val_idx))
+            elif jdoc.is_object(val_idx) and jdoc.has_key(
+                val_idx, "__clic_default__"
+            ):
+                comptime if Self.default:
+                    var d = materialize[Self.default]()
+                    self.value = d.take()
+                else:
+                    self.value = _default_of[Self.T]()
+            else:
+                decode_value(self.value, jdoc, val_idx)
+        else:
+            decode_value(self.value, jdoc, val_idx)
+
+    def _clic_encode_value(self) -> String:
+        return encode_value(self.value)
 
     @staticmethod
     def _clic_subcommands_json(mut validators: _ValidatorRegistry) -> String:
@@ -2589,22 +3859,7 @@ struct Opt[
         active_subs: List[String],
         name: String,
     ) raises:
-        var val_idx = jdoc.get(scope_idx, name)
-        if Self._has_custom_parser():
-            if jdoc.is_string(val_idx):
-                self.value = Self.parse(jdoc.as_string(val_idx))
-            elif jdoc.is_object(val_idx) and jdoc.has_key(
-                val_idx, "__clic_default__"
-            ):
-                comptime if Self.default:
-                    var d = materialize[Self.default]()
-                    self.value = d.take()
-                else:
-                    self.value = Self.T()
-            else:
-                decode_value(self.value, jdoc, val_idx)
-        else:
-            decode_value(self.value, jdoc, val_idx)
+        self._clic_decode_value(jdoc, jdoc.get(scope_idx, name))
 
     def _clic_encode_into_scope(
         self,
@@ -2612,14 +3867,18 @@ struct Opt[
         mut entries: List[String],
         mut active_subs: List[String],
     ):
-        entries.append(json_quote(name) + ":" + encode_value(self.value))
+        entries.append(json_quote(name) + ":" + self._clic_encode_value())
 
 
-struct Flatten[S: Copyable & Deinitable & Defaultable](
-    ClicField, Copyable, Defaultable, Deinitable
-):
-    """Flattens another Mojo struct's fields directly into the enclosing command scope.
-    """
+struct Flatten[
+    S: Copyable & Deinitable & Defaultable,
+    no_cli: Bool = False,
+    no_config: Bool = False,
+    no_env: Bool = False,
+](ClicField, Copyable, Defaultable, Deinitable):
+    """Flattens another Mojo struct's fields directly into the enclosing command
+    scope, structurally propagating inherited `no_cli` / `no_config` / `no_env`
+    defaults without duplicating JSON keys."""
 
     var value: Self.S
 
@@ -2636,18 +3895,52 @@ struct Flatten[S: Copyable & Deinitable & Defaultable](
 
     @staticmethod
     def _clic_field_json(
-        name: String, mut validators: _ValidatorRegistry
+        name: String,
+        mut validators: _ValidatorRegistry,
+        default_no_cli: Bool = False,
+        default_no_config: Bool = False,
+        default_no_env: Bool = False,
+        allow_packs: Bool = True,
     ) -> String:
-        var items = List[String]()
-        collect_scope_fields_json[Self.S](items, validators)
-        var joined = _join(items, ",")
+        var eff_no_cli = default_no_cli or Self.no_cli
+        var eff_no_config = default_no_config or Self.no_config
+        var eff_no_env = default_no_env or Self.no_env
         comptime if conforms_to(Self.S, ClicSubcommand):
             var info = Self.S.clic_subcommand()
-            if info.no_cli or info.no_config or info.no_env:
-                return _inject_default_no_flags(
-                    joined, info.no_cli, info.no_config, info.no_env
-                )
-        return joined
+            eff_no_cli = eff_no_cli or info.no_cli
+            eff_no_config = eff_no_config or info.no_config
+            eff_no_env = eff_no_env or info.no_env
+        var items = List[String]()
+        collect_scope_fields_json[Self.S, allow_subcommand=False](
+            items,
+            validators,
+            default_no_cli=eff_no_cli,
+            default_no_config=eff_no_config,
+            default_no_env=eff_no_env,
+            allow_packs=allow_packs,
+        )
+        return _join(items, ",")
+
+    @staticmethod
+    def _clic_newtype_payload_json(mut validators: _ValidatorRegistry) -> String:
+        comptime assert False, "Flatten cannot be used as a ValueEnum newtype payload"
+
+    @staticmethod
+    def _clic_newtype_constraints_json() -> String:
+        return ""
+
+    @staticmethod
+    def _clic_newtype_validator_id(mut validators: _ValidatorRegistry) -> String:
+        return ""
+
+    def _clic_decode_value(mut self, jdoc: JsonDoc, val_idx: Int) raises:
+        decode_struct(self.value, jdoc, val_idx, List[String]())
+
+    def _clic_encode_value(self) -> String:
+        var entries = List[String]()
+        var subs = List[String]()
+        encode_struct_entries(self.value, entries, subs)
+        return "{" + _join(entries, ",") + "}"
 
     @staticmethod
     def _clic_subcommands_json(mut validators: _ValidatorRegistry) -> String:
@@ -2691,53 +3984,6 @@ struct Flatten[S: Copyable & Deinitable & Defaultable](
         encode_struct_entries(self.value, entries, active_subs)
 
 
-def _inject_default_no_flags(
-    js: String, no_cli: Bool, no_config: Bool, no_env: Bool
-) -> String:
-    var extra = String()
-    if no_cli:
-        extra += ',"default_no_cli":true'
-    if no_config:
-        extra += ',"default_no_config":true'
-    if no_env:
-        extra += ',"default_no_env":true'
-    if extra.byte_length() == 0:
-        return js
-    var extra_bytes = extra.as_bytes()
-    var bytes = js.as_bytes()
-    var out = List[UInt8]()
-    var depth = 0
-    var in_str = False
-    var escaped = False
-    for i in range(len(bytes)):
-        var b = bytes[i]
-        var c = Int(b)
-        if in_str:
-            out.append(b)
-            if escaped:
-                escaped = False
-            elif c == ord("\\"):
-                escaped = True
-            elif c == ord('"'):
-                in_str = False
-        else:
-            if c == ord('"'):
-                in_str = True
-                out.append(b)
-            elif c == ord("{"):
-                depth += 1
-                out.append(b)
-            elif c == ord("}"):
-                if depth == 1:
-                    for j in range(len(extra_bytes)):
-                        out.append(extra_bytes[j])
-                depth -= 1
-                out.append(b)
-            else:
-                out.append(b)
-    return String(unsafe_from_utf8=Span(out))
-
-
 struct Subcommand[
     *Variants: Copyable & Deinitable & Defaultable,
     required: Bool = True,
@@ -2778,6 +4024,13 @@ struct Subcommand[
             raise Error("active subcommand is not " + String(reflect[T].name()))
         return self._val[T].copy()
 
+    def get_ref[
+        T: Copyable & Deinitable & Defaultable
+    ](ref self) raises -> ref[self._val[T]] T:
+        if not self.is_a[T]():
+            raise Error("active subcommand is not " + String(reflect[T].name()))
+        return self._val[T]
+
     def set[T: Copyable & Deinitable & Defaultable](mut self, var val: T):
         self._has_active = True
         self._val = Variant[*Self.Variants](val^)
@@ -2788,9 +4041,32 @@ struct Subcommand[
 
     @staticmethod
     def _clic_field_json(
-        name: String, mut validators: _ValidatorRegistry
+        name: String,
+        mut validators: _ValidatorRegistry,
+        default_no_cli: Bool = False,
+        default_no_config: Bool = False,
+        default_no_env: Bool = False,
+        allow_packs: Bool = True,
     ) -> String:
         return ""
+
+    @staticmethod
+    def _clic_newtype_payload_json(mut validators: _ValidatorRegistry) -> String:
+        comptime assert False, "Subcommand cannot be used as a ValueEnum newtype payload"
+
+    @staticmethod
+    def _clic_newtype_constraints_json() -> String:
+        return ""
+
+    @staticmethod
+    def _clic_newtype_validator_id(mut validators: _ValidatorRegistry) -> String:
+        return ""
+
+    def _clic_decode_value(mut self, jdoc: JsonDoc, val_idx: Int) raises:
+        raise Error("Subcommand cannot be decoded as a scalar value")
+
+    def _clic_encode_value(self) -> String:
+        return "null"
 
     @staticmethod
     def _clic_subcommands_json(mut validators: _ValidatorRegistry) -> String:
@@ -2949,6 +4225,83 @@ def _subcommand_entry_json[
 # ---------------------------------------------------------------------------
 
 
+def _assert_not_opaque_stdlib_container[T: AnyType]():
+    comptime tname = String(reflect[T].name())
+    comptime assert not tname.startswith(
+        "std.collections.dict.Dict["
+    ), "clic: Dict[String, CustomStruct] is not supported directly; use clic.Map[V] instead"
+    comptime assert not tname.startswith(
+        "std.builtin.tuple.Tuple["
+    ), "clic: native Tuple[...] is not supported directly; use clic.Tup[*Ts] instead"
+    comptime assert not tname.startswith(
+        "std.collections.optional.Optional["
+    ), "clic: Optional element type must be Copyable, Deinitable, and Defaultable"
+    comptime assert not tname.startswith(
+        "List["
+    ), "clic: List element type must be Copyable, Deinitable, and Defaultable"
+    comptime assert not tname.startswith(
+        "std.collections.set.Set["
+    ), "clic: Set element type must conform to KeyElement and Defaultable"
+
+
+def _dict_schema[V: AnyType](mut validators: _ValidatorRegistry) -> String:
+    return '{"kind":"map","inner":' + type_schema_of[V](validators) + "}"
+
+
+def _decode_opt[
+    E: Copyable & Deinitable
+](mut dst: Optional[E], doc: JsonDoc, idx: Int) raises:
+    if doc.is_null(idx):
+        dst = None
+    else:
+        var v = _default_of[E]()
+        decode_value(v, doc, idx)
+        dst = Optional[E](v^)
+
+
+def _decode_list[
+    E: Copyable & Deinitable
+](mut dst: List[E], doc: JsonDoc, idx: Int) raises:
+    var out = List[E]()
+    var n = doc.arr_len(idx)
+    for i in range(n):
+        var item = _default_of[E]()
+        decode_value(item, doc, doc.arr_at(idx, i))
+        out.append(item^)
+    dst = out^
+
+
+def _decode_set[
+    E: KeyElement & Copyable & Deinitable
+](mut dst: Set[E], doc: JsonDoc, idx: Int) raises:
+    var out = Set[E]()
+    var n = doc.arr_len(idx)
+    for i in range(n):
+        var item = _default_of[E]()
+        decode_value(item, doc, doc.arr_at(idx, i))
+        out.add(item^)
+    dst = out^
+
+
+def _dict_decode[
+    V: Copyable & Deinitable
+](mut dst: Dict[String, V], doc: JsonDoc, idx: Int) raises:
+    var out = Dict[String, V]()
+    var n = doc.obj_len(idx)
+    for i in range(n):
+        var v = _default_of[V]()
+        decode_value(v, doc, doc.obj_val(idx, i))
+        out[doc.obj_key(idx, i)] = v^
+    dst = out^
+
+
+def _dict_encode[V: Copyable & Deinitable](ref d: Dict[String, V]) -> String:
+    var parts = List[String]()
+    for e in d.items():
+        parts.append(json_quote(e.key) + ":" + encode_value(e.value))
+    return "{" + _join(parts, ",") + "}"
+
+
 def type_schema_of[T: AnyType](mut validators: _ValidatorRegistry) -> String:
     """Builds the `clic-ffi` JSON `TypeSchema` for Mojo type `T` at compile time.
     """
@@ -2962,6 +4315,8 @@ def type_schema_of[T: AnyType](mut validators: _ValidatorRegistry) -> String:
         return '{"kind":"int","bits":"i32"}'
     elif T == Int64:
         return '{"kind":"int","bits":"i64"}'
+    elif T == Int128:
+        return '{"kind":"int","bits":"i128"}'
     elif T == Int:
         return '{"kind":"int","bits":"isize"}'
     elif T == UInt8:
@@ -2972,78 +4327,123 @@ def type_schema_of[T: AnyType](mut validators: _ValidatorRegistry) -> String:
         return '{"kind":"int","bits":"u32"}'
     elif T == UInt64:
         return '{"kind":"int","bits":"u64"}'
+    elif T == UInt128:
+        return '{"kind":"int","bits":"u128"}'
+    elif T == UInt:
+        return '{"kind":"int","bits":"usize"}'
     elif T == Float32:
         return '{"kind":"float","bits":"f32"}'
     elif T == Float64:
         return '{"kind":"float","bits":"f64"}'
     elif T == String:
         return '{"kind":"string"}'
-    elif T == Optional[String]:
-        return '{"kind":"optional","inner":{"kind":"string"}}'
-    elif T == Optional[Int]:
-        return '{"kind":"optional","inner":{"kind":"int","bits":"isize"}}'
-    elif T == Optional[Int64]:
-        return '{"kind":"optional","inner":{"kind":"int","bits":"i64"}}'
-    elif T == Optional[UInt16]:
-        return '{"kind":"optional","inner":{"kind":"int","bits":"u16"}}'
-    elif T == Optional[Float64]:
-        return '{"kind":"optional","inner":{"kind":"float","bits":"f64"}}'
-    elif T == Optional[Bool]:
-        return '{"kind":"optional","inner":{"kind":"bool"}}'
-    elif T == Optional[List[String]]:
-        return '{"kind":"optional","inner":{"kind":"list","inner":{"kind":"string"}}}'
-    elif T == Optional[Path]:
-        return '{"kind":"optional","inner":{"kind":"path"}}'
-    elif T == Optional[Written]:
-        return '{"kind":"optional","inner":{"kind":"written"}}'
-    elif T == List[String]:
-        return '{"kind":"list","inner":{"kind":"string"}}'
-    elif T == List[Path]:
-        return '{"kind":"list","inner":{"kind":"path"}}'
-    elif T == List[Int]:
-        return '{"kind":"list","inner":{"kind":"int","bits":"isize"}}'
-    elif T == List[UInt16]:
-        return '{"kind":"list","inner":{"kind":"int","bits":"u16"}}'
-    elif T == List[Float64]:
-        return '{"kind":"list","inner":{"kind":"float","bits":"f64"}}'
-    elif T == List[Bool]:
-        return '{"kind":"list","inner":{"kind":"bool"}}'
-    elif T == Dict[String, String]:
-        return '{"kind":"map","inner":{"kind":"string"}}'
-    elif T == Dict[String, Int]:
-        return '{"kind":"map","inner":{"kind":"int","bits":"isize"}}'
-    elif T == Dict[String, Float64]:
-        return '{"kind":"map","inner":{"kind":"float","bits":"f64"}}'
-    elif T == Dict[String, Bool]:
-        return '{"kind":"map","inner":{"kind":"bool"}}'
+    elif T == OsPath:
+        return '{"kind":"path","resolve":false}'
     elif conforms_to(T, ClicType):
         return T._clic_type_schema(validators)
-    else:
-        var fields = List[String]()
-        collect_scope_fields_json[T](fields, validators)
-        var sparts = List[String]()
-        sparts.append('"kind":"struct"')
-        comptime if conforms_to(T, ClicSubcommand):
-            var info = T.clic_subcommand()
-            if info.no_cli:
-                sparts.append('"no_cli":true')
-            if info.no_config:
-                sparts.append('"no_config":true')
-            if info.no_env:
-                sparts.append('"no_env":true')
-            if len(info.remaps) > 0:
-                sparts.append('"remaps":' + _remaps_to_json(info.remaps))
-        var v_ids = List[String]()
+    elif T == Dict[String, String]:
+        return _dict_schema[String](validators)
+    elif T == Dict[String, Bool]:
+        return _dict_schema[Bool](validators)
+    elif T == Dict[String, Int]:
+        return _dict_schema[Int](validators)
+    elif T == Dict[String, Int8]:
+        return _dict_schema[Int8](validators)
+    elif T == Dict[String, Int16]:
+        return _dict_schema[Int16](validators)
+    elif T == Dict[String, Int32]:
+        return _dict_schema[Int32](validators)
+    elif T == Dict[String, Int64]:
+        return _dict_schema[Int64](validators)
+    elif T == Dict[String, Int128]:
+        return _dict_schema[Int128](validators)
+    elif T == Dict[String, UInt]:
+        return _dict_schema[UInt](validators)
+    elif T == Dict[String, UInt8]:
+        return _dict_schema[UInt8](validators)
+    elif T == Dict[String, UInt16]:
+        return _dict_schema[UInt16](validators)
+    elif T == Dict[String, UInt32]:
+        return _dict_schema[UInt32](validators)
+    elif T == Dict[String, UInt64]:
+        return _dict_schema[UInt64](validators)
+    elif T == Dict[String, UInt128]:
+        return _dict_schema[UInt128](validators)
+    elif T == Dict[String, Float32]:
+        return _dict_schema[Float32](validators)
+    elif T == Dict[String, Float64]:
+        return _dict_schema[Float64](validators)
+    elif T == Dict[String, Path]:
+        return _dict_schema[Path](validators)
+    elif T == Dict[String, OsPath]:
+        return _dict_schema[OsPath](validators)
+    elif T == Dict[String, Written]:
+        return _dict_schema[Written](validators)
+    elif conforms_to(T, Iterable):
+        comptime Elem = T.IteratorType[ImmutAnyOrigin].Element
         comptime if (
-            conforms_to(T, Copyable)
-            and conforms_to(T, Deinitable)
-            and conforms_to(T, Defaultable)
+            conforms_to(Elem, Copyable)
+            and conforms_to(Elem, Deinitable)
+            and (conforms_to(Elem, Defaultable) or Elem == OsPath)
         ):
-            collect_scope_validators[T](v_ids, validators)
-        if len(v_ids) > 0:
-            sparts.append('"validators":[' + _join(v_ids, ",") + "]")
-        sparts.append('"fields":[' + _join(fields, ",") + "]")
-        return "{" + _join(sparts, ",") + "}"
+            comptime if T == Optional[Elem]:
+                return (
+                    '{"kind":"optional","inner":'
+                    + type_schema_of[Elem](validators)
+                    + "}"
+                )
+            elif T == List[Elem]:
+                return (
+                    '{"kind":"list","inner":'
+                    + type_schema_of[Elem](validators)
+                    + "}"
+                )
+            elif conforms_to(Elem, KeyElement):
+                comptime if T == Set[Elem]:
+                    return (
+                        '{"kind":"list","inner":'
+                        + type_schema_of[Elem](validators)
+                        + "}"
+                    )
+                else:
+                    return _struct_type_schema[T](validators)
+            else:
+                return _struct_type_schema[T](validators)
+        else:
+            return _struct_type_schema[T](validators)
+    else:
+        return _struct_type_schema[T](validators)
+
+
+def _struct_type_schema[T: AnyType](mut validators: _ValidatorRegistry) -> String:
+    _assert_not_opaque_stdlib_container[T]()
+    var fields = List[String]()
+    collect_scope_fields_json[T, allow_subcommand=False](
+        fields, validators, allow_packs=False
+    )
+    var sparts = List[String]()
+    sparts.append('"kind":"struct"')
+    comptime if conforms_to(T, ClicSubcommand):
+        var info = T.clic_subcommand()
+        if info.no_cli:
+            sparts.append('"no_cli":true')
+        if info.no_config:
+            sparts.append('"no_config":true')
+        if info.no_env:
+            sparts.append('"no_env":true')
+        if len(info.remaps) > 0:
+            sparts.append('"remaps":' + _remaps_to_json(info.remaps))
+    var v_ids = List[String]()
+    comptime if (
+        conforms_to(T, Copyable)
+        and conforms_to(T, Deinitable)
+        and conforms_to(T, Defaultable)
+    ):
+        collect_scope_validators[T](v_ids, validators)
+    if len(v_ids) > 0:
+        sparts.append('"validators":[' + _join(v_ids, ",") + "]")
+    sparts.append('"fields":[' + _join(fields, ",") + "]")
+    return "{" + _join(sparts, ",") + "}"
 
 
 def _strings_json(items: List[String]) -> String:
@@ -3051,6 +4451,17 @@ def _strings_json(items: List[String]) -> String:
     for i in range(len(items)):
         parts.append(json_quote(items[i]))
     return "[" + _join(parts, ",") + "]"
+
+
+def _count_subcommand_fields[S: AnyType]() -> Int:
+    var n = 0
+    comptime count = reflect[S].field_count()
+    comptime for i in range(count):
+        comptime F = reflect[S].field_types()[i]
+        comptime if conforms_to(F, ClicField):
+            if F._clic_is_subcommand():
+                n += 1
+    return n
 
 
 def infer_scope_subcommands[
@@ -3107,25 +4518,53 @@ def collect_scope_validators[
 
 
 def collect_scope_fields_json[
-    S: AnyType
-](mut out: List[String], mut validators: _ValidatorRegistry):
+    S: AnyType,
+    allow_subcommand: Bool = True,
+](
+    mut out: List[String],
+    mut validators: _ValidatorRegistry,
+    *,
+    default_no_cli: Bool = False,
+    default_no_config: Bool = False,
+    default_no_env: Bool = False,
+    allow_packs: Bool = True,
+):
+    comptime sub_count = _count_subcommand_fields[S]()
+    comptime if allow_subcommand:
+        comptime assert (
+            sub_count <= 1
+        ), "clic: a command or subcommand struct can declare at most one Subcommand field"
+    else:
+        comptime assert (
+            sub_count == 0
+        ), "clic: Subcommand is not allowed inside a nested struct, Flatten, or ValueEnum variant"
     comptime count = reflect[S].field_count()
     comptime for i in range(count):
         comptime F = reflect[S].field_types()[i]
         comptime fname = String(reflect[S].field_names()[i])
         comptime if conforms_to(F, ClicField):
             if not F._clic_is_subcommand():
-                var js = F._clic_field_json(fname, validators)
+                var js = F._clic_field_json(
+                    fname,
+                    validators,
+                    default_no_cli,
+                    default_no_config,
+                    default_no_env,
+                    allow_packs,
+                )
                 if js.byte_length() > 0:
                     out.append(js)
         else:
-            out.append(
-                '{"name":'
-                + json_quote(fname)
-                + ',"type":'
-                + type_schema_of[F](validators)
-                + "}"
-            )
+            var fparts = List[String]()
+            fparts.append('"name":' + json_quote(fname))
+            fparts.append('"type":' + type_schema_of[F](validators))
+            if default_no_cli:
+                fparts.append('"default_no_cli":true')
+            if default_no_config:
+                fparts.append('"default_no_config":true')
+            if default_no_env:
+                fparts.append('"default_no_env":true')
+            out.append("{" + _join(fparts, ",") + "}")
 
 
 def collect_scope_subcommands_json[
@@ -3162,152 +4601,95 @@ def decode_value[T: AnyType](mut dst: T, doc: JsonDoc, idx: Int) raises:
         p.unsafe_bitcast[Int32]()[] = Int32(doc.as_int(idx))
     elif T == Int64:
         p.unsafe_bitcast[Int64]()[] = doc.as_int(idx)
+    elif T == Int128:
+        p.unsafe_bitcast[Int128]()[] = doc.as_int128(idx)
     elif T == Int:
         p.unsafe_bitcast[Int]()[] = Int(doc.as_int(idx))
     elif T == UInt8:
-        p.unsafe_bitcast[UInt8]()[] = UInt8(doc.as_int(idx))
+        p.unsafe_bitcast[UInt8]()[] = UInt8(doc.as_uint(idx))
     elif T == UInt16:
-        p.unsafe_bitcast[UInt16]()[] = UInt16(doc.as_int(idx))
+        p.unsafe_bitcast[UInt16]()[] = UInt16(doc.as_uint(idx))
     elif T == UInt32:
-        p.unsafe_bitcast[UInt32]()[] = UInt32(doc.as_int(idx))
+        p.unsafe_bitcast[UInt32]()[] = UInt32(doc.as_uint(idx))
     elif T == UInt64:
         p.unsafe_bitcast[UInt64]()[] = doc.as_uint(idx)
+    elif T == UInt128:
+        p.unsafe_bitcast[UInt128]()[] = doc.as_uint128(idx)
+    elif T == UInt:
+        p.unsafe_bitcast[UInt]()[] = UInt(doc.as_uint(idx))
     elif T == Float32:
         p.unsafe_bitcast[Float32]()[] = Float32(doc.as_float(idx))
     elif T == Float64:
         p.unsafe_bitcast[Float64]()[] = doc.as_float(idx)
     elif T == String:
         p.unsafe_bitcast[String]()[] = doc.as_string(idx)
-    elif T == Optional[String]:
-        if doc.is_null(idx):
-            p.unsafe_bitcast[Optional[String]]()[] = None
-        else:
-            p.unsafe_bitcast[Optional[String]]()[] = Optional[String](
-                doc.as_string(idx)
-            )
-    elif T == Optional[Int]:
-        if doc.is_null(idx):
-            p.unsafe_bitcast[Optional[Int]]()[] = None
-        else:
-            p.unsafe_bitcast[Optional[Int]]()[] = Optional[Int](
-                Int(doc.as_int(idx))
-            )
-    elif T == Optional[Int64]:
-        if doc.is_null(idx):
-            p.unsafe_bitcast[Optional[Int64]]()[] = None
-        else:
-            p.unsafe_bitcast[Optional[Int64]]()[] = Optional[Int64](
-                doc.as_int(idx)
-            )
-    elif T == Optional[UInt16]:
-        if doc.is_null(idx):
-            p.unsafe_bitcast[Optional[UInt16]]()[] = None
-        else:
-            p.unsafe_bitcast[Optional[UInt16]]()[] = Optional[UInt16](
-                UInt16(doc.as_int(idx))
-            )
-    elif T == Optional[Float64]:
-        if doc.is_null(idx):
-            p.unsafe_bitcast[Optional[Float64]]()[] = None
-        else:
-            p.unsafe_bitcast[Optional[Float64]]()[] = Optional[Float64](
-                doc.as_float(idx)
-            )
-    elif T == Optional[Bool]:
-        if doc.is_null(idx):
-            p.unsafe_bitcast[Optional[Bool]]()[] = None
-        else:
-            p.unsafe_bitcast[Optional[Bool]]()[] = Optional[Bool](
-                doc.as_bool(idx)
-            )
-    elif T == Optional[List[String]]:
-        if doc.is_null(idx):
-            p.unsafe_bitcast[Optional[List[String]]]()[] = None
-        else:
-            var out = List[String]()
-            var n = doc.arr_len(idx)
-            for i in range(n):
-                out.append(doc.as_string(doc.arr_at(idx, i)))
-            p.unsafe_bitcast[Optional[List[String]]]()[] = Optional[
-                List[String]
-            ](out^)
-    elif T == Optional[Path]:
-        if doc.is_null(idx):
-            p.unsafe_bitcast[Optional[Path]]()[] = None
-        else:
-            p.unsafe_bitcast[Optional[Path]]()[] = Optional[Path](
-                Path(doc.as_string(idx))
-            )
-    elif T == Optional[Written]:
-        if doc.is_null(idx):
-            p.unsafe_bitcast[Optional[Written]]()[] = None
-        else:
-            var w = Written()
-            w._clic_decode(doc, idx)
-            p.unsafe_bitcast[Optional[Written]]()[] = Optional[Written](w^)
-    elif T == List[String]:
-        var out = List[String]()
-        var n = doc.arr_len(idx)
-        for i in range(n):
-            out.append(doc.as_string(doc.arr_at(idx, i)))
-        p.unsafe_bitcast[List[String]]()[] = out^
-    elif T == List[Path]:
-        var out = List[Path]()
-        var n = doc.arr_len(idx)
-        for i in range(n):
-            out.append(Path(doc.as_string(doc.arr_at(idx, i))))
-        p.unsafe_bitcast[List[Path]]()[] = out^
-    elif T == List[Int]:
-        var out = List[Int]()
-        var n = doc.arr_len(idx)
-        for i in range(n):
-            out.append(Int(doc.as_int(doc.arr_at(idx, i))))
-        p.unsafe_bitcast[List[Int]]()[] = out^
-    elif T == List[UInt16]:
-        var out = List[UInt16]()
-        var n = doc.arr_len(idx)
-        for i in range(n):
-            out.append(UInt16(doc.as_int(doc.arr_at(idx, i))))
-        p.unsafe_bitcast[List[UInt16]]()[] = out^
-    elif T == List[Float64]:
-        var out = List[Float64]()
-        var n = doc.arr_len(idx)
-        for i in range(n):
-            out.append(doc.as_float(doc.arr_at(idx, i)))
-        p.unsafe_bitcast[List[Float64]]()[] = out^
-    elif T == List[Bool]:
-        var out = List[Bool]()
-        var n = doc.arr_len(idx)
-        for i in range(n):
-            out.append(doc.as_bool(doc.arr_at(idx, i)))
-        p.unsafe_bitcast[List[Bool]]()[] = out^
-    elif T == Dict[String, String]:
-        var out = Dict[String, String]()
-        var n = doc.obj_len(idx)
-        for i in range(n):
-            out[doc.obj_key(idx, i)] = doc.as_string(doc.obj_val(idx, i))
-        p.unsafe_bitcast[Dict[String, String]]()[] = out^
-    elif T == Dict[String, Int]:
-        var out = Dict[String, Int]()
-        var n = doc.obj_len(idx)
-        for i in range(n):
-            out[doc.obj_key(idx, i)] = Int(doc.as_int(doc.obj_val(idx, i)))
-        p.unsafe_bitcast[Dict[String, Int]]()[] = out^
-    elif T == Dict[String, Float64]:
-        var out = Dict[String, Float64]()
-        var n = doc.obj_len(idx)
-        for i in range(n):
-            out[doc.obj_key(idx, i)] = doc.as_float(doc.obj_val(idx, i))
-        p.unsafe_bitcast[Dict[String, Float64]]()[] = out^
-    elif T == Dict[String, Bool]:
-        var out = Dict[String, Bool]()
-        var n = doc.obj_len(idx)
-        for i in range(n):
-            out[doc.obj_key(idx, i)] = doc.as_bool(doc.obj_val(idx, i))
-        p.unsafe_bitcast[Dict[String, Bool]]()[] = out^
+    elif T == OsPath:
+        p.unsafe_bitcast[OsPath]()[] = OsPath(doc.as_string(idx))
     elif conforms_to(T, ClicType):
         dst._clic_decode(doc, idx)
+    elif T == Dict[String, String]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, String]]()[], doc, idx)
+    elif T == Dict[String, Bool]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Bool]]()[], doc, idx)
+    elif T == Dict[String, Int]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Int]]()[], doc, idx)
+    elif T == Dict[String, Int8]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Int8]]()[], doc, idx)
+    elif T == Dict[String, Int16]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Int16]]()[], doc, idx)
+    elif T == Dict[String, Int32]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Int32]]()[], doc, idx)
+    elif T == Dict[String, Int64]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Int64]]()[], doc, idx)
+    elif T == Dict[String, Int128]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Int128]]()[], doc, idx)
+    elif T == Dict[String, UInt]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, UInt]]()[], doc, idx)
+    elif T == Dict[String, UInt8]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, UInt8]]()[], doc, idx)
+    elif T == Dict[String, UInt16]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, UInt16]]()[], doc, idx)
+    elif T == Dict[String, UInt32]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, UInt32]]()[], doc, idx)
+    elif T == Dict[String, UInt64]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, UInt64]]()[], doc, idx)
+    elif T == Dict[String, UInt128]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, UInt128]]()[], doc, idx)
+    elif T == Dict[String, Float32]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Float32]]()[], doc, idx)
+    elif T == Dict[String, Float64]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Float64]]()[], doc, idx)
+    elif T == Dict[String, Path]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Path]]()[], doc, idx)
+    elif T == Dict[String, OsPath]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, OsPath]]()[], doc, idx)
+    elif T == Dict[String, Written]:
+        _dict_decode(p.unsafe_bitcast[Dict[String, Written]]()[], doc, idx)
+    elif conforms_to(T, Iterable):
+        comptime Elem = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if (
+            conforms_to(Elem, Copyable)
+            and conforms_to(Elem, Deinitable)
+            and (conforms_to(Elem, Defaultable) or Elem == OsPath)
+        ):
+            comptime if T == Optional[Elem]:
+                _decode_opt(p.unsafe_bitcast[Optional[Elem]]()[], doc, idx)
+            elif T == List[Elem]:
+                _decode_list(p.unsafe_bitcast[List[Elem]]()[], doc, idx)
+            elif conforms_to(Elem, KeyElement):
+                comptime if T == Set[Elem]:
+                    _decode_set(p.unsafe_bitcast[Set[Elem]]()[], doc, idx)
+                else:
+                    _assert_not_opaque_stdlib_container[T]()
+                    decode_struct(dst, doc, idx, List[String]())
+            else:
+                _assert_not_opaque_stdlib_container[T]()
+                decode_struct(dst, doc, idx, List[String]())
+        else:
+            _assert_not_opaque_stdlib_container[T]()
+            decode_struct(dst, doc, idx, List[String]())
     else:
+        _assert_not_opaque_stdlib_container[T]()
         decode_struct(dst, doc, idx, List[String]())
 
 
@@ -3329,17 +4711,6 @@ def decode_struct[
                 )
 
 
-def _encode_float64(v: Float64) -> String:
-    if v != v:
-        return '"NaN"'
-    var pos_inf = Float64(1.0) / Float64(0.0)
-    if v == pos_inf:
-        return '"Infinity"'
-    if v == -pos_inf:
-        return '"-Infinity"'
-    return String(v)
-
-
 def encode_value[T: AnyType](ref val: T) -> String:
     var p = Pointer(to=val)
     comptime if T == Bool:
@@ -3352,6 +4723,8 @@ def encode_value[T: AnyType](ref val: T) -> String:
         return String(p.unsafe_bitcast[Int32]()[])
     elif T == Int64:
         return String(p.unsafe_bitcast[Int64]()[])
+    elif T == Int128:
+        return String(p.unsafe_bitcast[Int128]()[])
     elif T == Int:
         return String(p.unsafe_bitcast[Int]()[])
     elif T == UInt8:
@@ -3362,115 +4735,97 @@ def encode_value[T: AnyType](ref val: T) -> String:
         return String(p.unsafe_bitcast[UInt32]()[])
     elif T == UInt64:
         return String(p.unsafe_bitcast[UInt64]()[])
+    elif T == UInt128:
+        return String(p.unsafe_bitcast[UInt128]()[])
+    elif T == UInt:
+        return String(p.unsafe_bitcast[UInt]()[])
     elif T == Float32:
-        return _encode_float64(Float64(p.unsafe_bitcast[Float32]()[]))
+        return json_encode_float64(Float64(p.unsafe_bitcast[Float32]()[]))
     elif T == Float64:
-        return _encode_float64(p.unsafe_bitcast[Float64]()[])
+        return json_encode_float64(p.unsafe_bitcast[Float64]()[])
     elif T == String:
         return json_quote(p.unsafe_bitcast[String]()[])
-    elif T == Optional[String]:
-        ref opt = p.unsafe_bitcast[Optional[String]]()[]
-        return json_quote(opt.value()) if opt else "null"
-    elif T == Optional[Int]:
-        ref opt = p.unsafe_bitcast[Optional[Int]]()[]
-        return String(opt.value()) if opt else "null"
-    elif T == Optional[Int64]:
-        ref opt = p.unsafe_bitcast[Optional[Int64]]()[]
-        return String(opt.value()) if opt else "null"
-    elif T == Optional[UInt16]:
-        ref opt = p.unsafe_bitcast[Optional[UInt16]]()[]
-        return String(opt.value()) if opt else "null"
-    elif T == Optional[Float64]:
-        ref opt = p.unsafe_bitcast[Optional[Float64]]()[]
-        return _encode_float64(opt.value()) if opt else "null"
-    elif T == Optional[Bool]:
-        ref opt = p.unsafe_bitcast[Optional[Bool]]()[]
-        if not opt:
-            return "null"
-        return "true" if opt.value() else "false"
-    elif T == Optional[List[String]]:
-        ref opt = p.unsafe_bitcast[Optional[List[String]]]()[]
-        if not opt:
-            return "null"
-        var parts = List[String]()
-        for i in range(len(opt.value())):
-            parts.append(json_quote(opt.value()[i]))
-        return "[" + _join(parts, ",") + "]"
-    elif T == Optional[Path]:
-        ref opt = p.unsafe_bitcast[Optional[Path]]()[]
-        return json_quote(opt.value().value) if opt else "null"
-    elif T == Optional[Written]:
-        ref opt = p.unsafe_bitcast[Optional[Written]]()[]
-        return opt.value()._clic_encode() if opt else "null"
-    elif T == List[String]:
-        ref items = p.unsafe_bitcast[List[String]]()[]
-        var parts = List[String]()
-        for i in range(len(items)):
-            parts.append(json_quote(items[i]))
-        return "[" + _join(parts, ",") + "]"
-    elif T == List[Path]:
-        ref items = p.unsafe_bitcast[List[Path]]()[]
-        var parts = List[String]()
-        for i in range(len(items)):
-            parts.append(json_quote(items[i].value))
-        return "[" + _join(parts, ",") + "]"
-    elif T == List[Int]:
-        ref items = p.unsafe_bitcast[List[Int]]()[]
-        var parts = List[String]()
-        for i in range(len(items)):
-            parts.append(String(items[i]))
-        return "[" + _join(parts, ",") + "]"
-    elif T == List[UInt16]:
-        ref items = p.unsafe_bitcast[List[UInt16]]()[]
-        var parts = List[String]()
-        for i in range(len(items)):
-            parts.append(String(items[i]))
-        return "[" + _join(parts, ",") + "]"
-    elif T == List[Float64]:
-        ref items = p.unsafe_bitcast[List[Float64]]()[]
-        var parts = List[String]()
-        for i in range(len(items)):
-            parts.append(_encode_float64(items[i]))
-        return "[" + _join(parts, ",") + "]"
-    elif T == List[Bool]:
-        ref items = p.unsafe_bitcast[List[Bool]]()[]
-        var parts = List[String]()
-        for i in range(len(items)):
-            parts.append("true" if items[i] else "false")
-        return "[" + _join(parts, ",") + "]"
-    elif T == Dict[String, String]:
-        ref d = p.unsafe_bitcast[Dict[String, String]]()[]
-        var parts = List[String]()
-        for e in d.items():
-            parts.append(json_quote(e.key) + ":" + json_quote(e.value))
-        return "{" + _join(parts, ",") + "}"
-    elif T == Dict[String, Int]:
-        ref d = p.unsafe_bitcast[Dict[String, Int]]()[]
-        var parts = List[String]()
-        for e in d.items():
-            parts.append(json_quote(e.key) + ":" + String(e.value))
-        return "{" + _join(parts, ",") + "}"
-    elif T == Dict[String, Float64]:
-        ref d = p.unsafe_bitcast[Dict[String, Float64]]()[]
-        var parts = List[String]()
-        for e in d.items():
-            parts.append(json_quote(e.key) + ":" + _encode_float64(e.value))
-        return "{" + _join(parts, ",") + "}"
-    elif T == Dict[String, Bool]:
-        ref d = p.unsafe_bitcast[Dict[String, Bool]]()[]
-        var parts = List[String]()
-        for e in d.items():
-            parts.append(
-                json_quote(e.key) + ":" + ("true" if e.value else "false")
-            )
-        return "{" + _join(parts, ",") + "}"
+    elif T == OsPath:
+        return json_quote(String(p.unsafe_bitcast[OsPath]()[]))
     elif conforms_to(T, ClicType):
         return val._clic_encode()
+    elif T == Dict[String, String]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, String]]()[])
+    elif T == Dict[String, Bool]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Bool]]()[])
+    elif T == Dict[String, Int]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Int]]()[])
+    elif T == Dict[String, Int8]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Int8]]()[])
+    elif T == Dict[String, Int16]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Int16]]()[])
+    elif T == Dict[String, Int32]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Int32]]()[])
+    elif T == Dict[String, Int64]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Int64]]()[])
+    elif T == Dict[String, Int128]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Int128]]()[])
+    elif T == Dict[String, UInt]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, UInt]]()[])
+    elif T == Dict[String, UInt8]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, UInt8]]()[])
+    elif T == Dict[String, UInt16]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, UInt16]]()[])
+    elif T == Dict[String, UInt32]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, UInt32]]()[])
+    elif T == Dict[String, UInt64]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, UInt64]]()[])
+    elif T == Dict[String, UInt128]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, UInt128]]()[])
+    elif T == Dict[String, Float32]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Float32]]()[])
+    elif T == Dict[String, Float64]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Float64]]()[])
+    elif T == Dict[String, Path]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Path]]()[])
+    elif T == Dict[String, OsPath]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, OsPath]]()[])
+    elif T == Dict[String, Written]:
+        return _dict_encode(p.unsafe_bitcast[Dict[String, Written]]()[])
+    elif conforms_to(T, Iterable):
+        comptime Elem = T.IteratorType[ImmutAnyOrigin].Element
+        comptime if (
+            conforms_to(Elem, Copyable)
+            and conforms_to(Elem, Deinitable)
+            and (conforms_to(Elem, Defaultable) or Elem == OsPath)
+        ):
+            comptime if T == Optional[Elem]:
+                ref opt = p.unsafe_bitcast[Optional[Elem]]()[]
+                return encode_value(opt.value()) if opt else "null"
+            elif T == List[Elem]:
+                ref items = p.unsafe_bitcast[List[Elem]]()[]
+                var parts = List[String]()
+                for i in range(len(items)):
+                    parts.append(encode_value(items[i]))
+                return "[" + _join(parts, ",") + "]"
+            elif conforms_to(Elem, KeyElement):
+                comptime if T == Set[Elem]:
+                    ref items = p.unsafe_bitcast[Set[Elem]]()[]
+                    var parts = List[String]()
+                    for item in items:
+                        parts.append(encode_value(item))
+                    return "[" + _join(parts, ",") + "]"
+                else:
+                    return _encode_struct_json(val)
+            else:
+                return _encode_struct_json(val)
+        else:
+            return _encode_struct_json(val)
     else:
-        var entries = List[String]()
-        var subs = List[String]()
-        encode_struct_entries(val, entries, subs)
-        return "{" + _join(entries, ",") + "}"
+        return _encode_struct_json(val)
+
+
+def _encode_struct_json[T: AnyType](ref val: T) -> String:
+    _assert_not_opaque_stdlib_container[T]()
+    var entries = List[String]()
+    var subs = List[String]()
+    encode_struct_entries(val, entries, subs)
+    return "{" + _join(entries, ",") + "}"
 
 
 def encode_struct_entries[
@@ -3492,15 +4847,21 @@ def encode_struct_entries[
             )
 
 
+def _ordered_error(msg: String) -> ClicError:
+    var issues = List[Issue]()
+    issues.append(Issue("validation", msg))
+    return ClicError("validation", EXIT_ERROR, msg, issues^)
+
+
 def ordered[
     V: Copyable & Deinitable & Defaultable
-](named: Map[V], order: Optional[List[String]]) raises -> List[V]:
-    """Orders entries from `named` according to `order`, omitting unlisted keys.
-    """
+](named: Map[V], order: Optional[List[String]]) raises ClicError -> List[V]:
+    """Orders entries from `named` according to `order`, omitting unlisted keys,
+    and raising typed `ClicError` on ambiguity, duplicates, or unknown names."""
     if not order:
         if len(named) > 1:
             var names = _join(named.keys, "`, `")
-            raise Error(
+            raise _ordered_error(
                 "`" + names + "` are several, and nothing says their order"
             )
         var out = List[V]()
@@ -3519,11 +4880,56 @@ def ordered[
                 already = True
                 break
         if already:
-            raise Error("`" + name + "` is in the order twice")
+            raise _ordered_error("`" + name + "` is in the order twice")
         if not named.contains(name):
-            raise Error(
+            raise _ordered_error(
                 "`" + name + "` is in the order, and nothing has that name"
             )
         seen.append(name)
-        out.append(named.get(name))
+        try:
+            out.append(named.get(name))
+        except e:
+            raise _ordered_error(String(e))
+    return out^
+
+
+def ordered[
+    V: Copyable & Deinitable
+](named: Dict[String, V], order: Optional[List[String]]) raises ClicError -> List[V]:
+    """Orders entries from a native `Dict[String, V]` according to `order`,
+    raising typed `ClicError` on ambiguity, duplicates, or unknown names."""
+    if not order:
+        if len(named) > 1:
+            var key_list = List[String]()
+            for k in named.keys():
+                key_list.append(k)
+            raise _ordered_error(
+                "`"
+                + _join(key_list, "`, `")
+                + "` are several, and nothing says their order"
+            )
+        var out = List[V]()
+        for e in named.items():
+            out.append(e.value.copy())
+        return out^
+
+    ref ord_list = order.value()
+    var out = List[V]()
+    var seen = List[String]()
+    for i in range(len(ord_list)):
+        var name = ord_list[i]
+        var already = False
+        for j in range(len(seen)):
+            if seen[j] == name:
+                already = True
+                break
+        if already:
+            raise _ordered_error("`" + name + "` is in the order twice")
+        var found = named.get(name)
+        if not found:
+            raise _ordered_error(
+                "`" + name + "` is in the order, and nothing has that name"
+            )
+        seen.append(name)
+        out.append(found.value().copy())
     return out^
