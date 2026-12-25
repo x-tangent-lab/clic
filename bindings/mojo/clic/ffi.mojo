@@ -236,12 +236,13 @@ def _call_ffi_compiled[
     )
     keep(sch)
     if Int(comp_ptr) == 0:
+        if handle != 0:
+            lib.call["clic_free_schema", NoneType](handle)
         raise Error("clic_compile_schema returned null pointer")
     var comp_str = String(unsafe_from_utf8_ptr=comp_ptr)
     lib.call["clic_free", NoneType](comp_ptr)
-    var comp_doc = parse_json(comp_str)
     if handle == 0:
-        return comp_doc^
+        return parse_json(comp_str)
 
     var req = request_json
     var local_hooks = hooks

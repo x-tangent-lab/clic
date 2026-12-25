@@ -2682,3 +2682,24 @@ def test_large_schema_and_multithreaded_parsing() -> None:
         futs = [pool.submit(worker, tid) for tid in range(8)]
         for fut in futs:
             fut.result()
+
+    # 4. Non-JSON-serializable or NaN callback responses turn into clean ClicErrors.
+    class BadFormat(clic.ConfigFormat):
+        def extensions(self) -> tuple[str, ...]:
+            return ("badfmt",)
+
+        def parse(self, text: str, *, name: str) -> dict[str, Any]:
+            return {"ratio": float("nan")}
+
+    @clic.command(name="pybadcb")
+    @dataclass
+    class PyBadCb:
+        ratio: float = 1.0
+
+    with pytest.raises(ClicError) as bad_cb_err:
+        PyBadCb.parse_from(
+            ["--config", "badfmt:-"],
+            options=clic.ParseOptions(formats=[BadFormat()], stdin="x"),
+        )
+    assert bad_cb_err.value.kind is clic.ErrorKind.SYNTAX
+    assert "NaN" in str(bad_cb_err.value) or "JSON" in str(bad_cb_err.value)

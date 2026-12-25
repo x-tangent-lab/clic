@@ -7,12 +7,14 @@ import json
 import os
 import pathlib
 import sys
+import threading
 from typing import Any, Callable
 import weakref
 
 EXPECTED_ABI_VERSION = 3
 
 _LIB: ctypes.CDLL | None = None
+_LIB_LOCK = threading.Lock()
 
 _WRITE_RESULT_CB = ctypes.CFUNCTYPE(
     None, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t
@@ -63,42 +65,51 @@ def _load_lib() -> ctypes.CDLL:
     global _LIB
     if _LIB is not None:
         return _LIB
-    path = _find_library()
-    lib = ctypes.CDLL(str(path))
-    lib.clic_abi_version.argtypes = []
-    lib.clic_abi_version.restype = ctypes.c_uint32
-    ver = int(lib.clic_abi_version())
-    if ver != EXPECTED_ABI_VERSION:
-        raise RuntimeError(
-            f"incompatible libclic_ffi ABI version {ver} (expected {EXPECTED_ABI_VERSION})"
-        )
-    lib.clic_compile_schema.argtypes = [
-        ctypes.c_char_p,
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    lib.clic_compile_schema.restype = ctypes.c_void_p
-    lib.clic_free_schema.argtypes = [ctypes.c_void_p]
-    lib.clic_free_schema.restype = None
-    lib.clic_run_with_hooks.argtypes = [ctypes.c_char_p, ctypes.POINTER(_ClicHooks)]
-    lib.clic_run_with_hooks.restype = ctypes.c_void_p
-    lib.clic_run_compiled.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_char_p,
-        ctypes.POINTER(_ClicHooks),
-    ]
-    lib.clic_run_compiled.restype = ctypes.c_void_p
-    lib.clic_validate_with_hooks.argtypes = [ctypes.c_char_p, ctypes.POINTER(_ClicHooks)]
-    lib.clic_validate_with_hooks.restype = ctypes.c_void_p
-    lib.clic_validate_compiled.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_char_p,
-        ctypes.POINTER(_ClicHooks),
-    ]
-    lib.clic_validate_compiled.restype = ctypes.c_void_p
-    lib.clic_free.argtypes = [ctypes.c_void_p]
-    lib.clic_free.restype = None
-    _LIB = lib
-    return lib
+    with _LIB_LOCK:
+        if _LIB is not None:
+            return _LIB
+        path = _find_library()
+        lib = ctypes.CDLL(str(path))
+        lib.clic_abi_version.argtypes = []
+        lib.clic_abi_version.restype = ctypes.c_uint32
+        ver = int(lib.clic_abi_version())
+        if ver != EXPECTED_ABI_VERSION:
+            raise RuntimeError(
+                f"incompatible libclic_ffi ABI version {ver} (expected {EXPECTED_ABI_VERSION})"
+            )
+        lib.clic_compile_schema.argtypes = [
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.clic_compile_schema.restype = ctypes.c_void_p
+        lib.clic_free_schema.argtypes = [ctypes.c_void_p]
+        lib.clic_free_schema.restype = None
+        lib.clic_run_with_hooks.argtypes = [
+            ctypes.c_char_p,
+            ctypes.POINTER(_ClicHooks),
+        ]
+        lib.clic_run_with_hooks.restype = ctypes.c_void_p
+        lib.clic_run_compiled.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(_ClicHooks),
+        ]
+        lib.clic_run_compiled.restype = ctypes.c_void_p
+        lib.clic_validate_with_hooks.argtypes = [
+            ctypes.c_char_p,
+            ctypes.POINTER(_ClicHooks),
+        ]
+        lib.clic_validate_with_hooks.restype = ctypes.c_void_p
+        lib.clic_validate_compiled.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(_ClicHooks),
+        ]
+        lib.clic_validate_compiled.restype = ctypes.c_void_p
+        lib.clic_free.argtypes = [ctypes.c_void_p]
+        lib.clic_free.restype = None
+        _LIB = lib
+        return lib
 
 
 def _free_schema_handle(lib: ctypes.CDLL, handle: int) -> None:
@@ -136,12 +147,15 @@ def _wrap_callback(
         try:
             req = json.loads(req_ptr.decode("utf-8"))
             resp = handler(req)
+            raw = json.dumps(resp, allow_nan=False).encode("utf-8")
         except Exception as exc:  # noqa: BLE001
-            resp = {"err": str(exc) or type(exc).__name__}
+            err_msg = str(exc) or type(exc).__name__
+            raw = json.dumps({"err": err_msg}, allow_nan=False).encode("utf-8")
         except BaseException as exc:  # noqa: BLE001
             pending_exc.append(exc)
-            resp = {"err": f"{type(exc).__name__}: {exc}"}
-        raw = json.dumps(resp, allow_nan=False).encode("utf-8")
+            raw = json.dumps(
+                {"err": f"{type(exc).__name__}: {exc}"}, allow_nan=False
+            ).encode("utf-8")
         write_res(rust_ctx, raw, len(raw))
 
     return _CLIC_CB(_trampoline)
