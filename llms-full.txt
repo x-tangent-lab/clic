@@ -1245,7 +1245,7 @@ The package imports as `import clic` and bundles `libclic_ffi` inside platform w
 - **Typed & packaged:** ships PEP 561 `py.typed`, `@dataclass_transform` metadata, optional `ClicCommand` typed base mixin, `ErrorKind` / `WarningKind` `StrEnum`s, standalone `sdist` builds, and editable installs (`pip install -e`).
 - **Shared core engine:** uses `libclic_ffi` for layering, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), collision-checked CLI argument remapping (`Remap`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
 
-For the full specification, layer precedence order, and config discovery rules, see [`docs/spec.md`](../../docs/spec.md) and [`docs/reference/cli-and-env.md`](../../docs/reference/cli-and-env.md).
+For the full specification, layer precedence order, and config discovery rules, see [`docs/spec.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/spec.md) and [`docs/reference/cli-and-env.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/reference/cli-and-env.md).
 
 ## Examples
 
@@ -1365,7 +1365,7 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 - **`cli.validate()` / `clic.validate(cli)`**: Runs all declarative bounds, enum checks, cross-field relations, and custom `validate` callbacks on a directly instantiated command.
 
 ### Field options (`Annotated[T, clic.opt(...)]`)
-- **CLI & naming:** `short`, `long`, `doc`, `positional`, `subcommand`, `flatten` (`Verbosity`/`Color`/`Format` auto-flatten unless `flatten=False`), `count`, `hidden`, `no_negate` (disable `--no-<flag>` on a `bool` field), `bits` (`"u8"`..`"u128"`, `"i8"`..`"i128"`, `"f32"`, `"f64"`).
+- **CLI & naming:** `short`, `long`, `aliases`, `hidden_aliases`, `short_aliases`, `negate_short`, `negate_long`, `local`, `num_args`, `doc`, `positional`, `subcommand`, `flatten` (`Verbosity`/`Color`/`Format` auto-flatten unless `flatten=False`), `count`, `hidden`, `no_negate` (disable `--no-<flag>` on a `bool` field), `bits` (`"u8"`..`"u128"`, `"i8"`..`"i128"`, `"f32"`, `"f64"`).
 - **Environment & sources:** `cli`, `config`, `env` (`True` to opt into prefixed env or `"VAR"` for a custom name), `no_env`, `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `allow_cli` (opt-in CLI secret passing); individual disables combine freely.
 - **Prompting:** `prompt` (`True` or custom label string), `no_prompt`.
 - **Validation & relations:** `min`, `max`, `non_empty`, `validate` (`fn(value)` raising or returning an error string; runs live during interactive prompting, parsing, and `.validate()`), `conflicts_with`, `requires`.
@@ -1566,12 +1566,12 @@ C-ABI bridge exposing `clic`'s unified CLI, environment variable, multi-format c
 
 ## Scope
 
-- Exports a panic-safe C ABI ([`include/clic_ffi.h`](include/clic_ffi.h)) checked at load time via `clic_abi_version()`.
+- Exports a panic-safe C ABI ([`include/clic_ffi.h`](https://github.com/x-tangent-lab/clic/blob/main/crates/clic-ffi/include/clic_ffi.h)) checked at load time via `clic_abi_version()`.
 - Compiles and validates JSON command schemas once into reusable opaque `ClicSchema` handles (`clic_compile_schema` / `clic_free_schema`) or runs one-shot requests (`clic_run` / `clic_validate`).
 - Supports synchronous host callbacks via versioned `ClicHooks` (`struct_size == sizeof(ClicHooks)`) for custom config formats, custom prompters, live custom field validators, and custom leaf parsers.
 - All strings returned by `clic_*` entrypoints are heap-allocated NUL-terminated UTF-8 JSON and must be freed with `clic_free`.
 
-For the cross-language specification and C-ABI design rationale, see [`docs/spec.md`](../../docs/spec.md) and [`docs/adr/0003-json-c-abi-and-bounded-schema-arena.md`](../../docs/adr/0003-json-c-abi-and-bounded-schema-arena.md).
+For the cross-language specification and C-ABI design rationale, see [`docs/spec.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/spec.md) and [`docs/adr/0003-json-c-abi-and-bounded-schema-arena.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/adr/0003-json-c-abi-and-bounded-schema-arena.md).
 
 ## C ABI Entrypoints
 
@@ -1683,7 +1683,7 @@ Every callback receives NUL-terminated UTF-8 JSON and writes its UTF-8 JSON resp
 - Any field, subcommand, enum variant, or remap may set `"deprecated": true` or `"deprecated": "use --new-flag instead"` to annotate `--help` / `--print-default-config` and emit structured `"warnings"` entries with `"kind": "deprecated"` and exact source provenance when used.
 - Any remap may set `"hidden": true` to omit it from `--help`, shell completions, and typo suggestions while continuing to accept it on the CLI.
 - Subcommands support `"aliases": [...]`, `"hidden_aliases": [...]`, `"default": true` (default active subcommand when omitted on CLI), and `"external": true` (catch-all capturing unrecognized subcommand tokens and remaining arguments verbatim into `"args"`).
-- Fields support `"trailing": true` (final variadic positional stopping flag parsing), `"last": true` (final positional populated strictly after `--`), `"default_missing_value": "..."` (optional flag value when passed bare without `=value`), `"delimiter": ","` (splitting CLI items and env values for list fields), and `"env": { "mode": "custom", "value": ["NEW_VAR", "OLD_VAR"] }` (ordered fallback env var lists where the first present variable wins). Map flags also accept repeated `KEY=VALUE` entries alongside inline tables and dotted flags.
+- Fields support `"aliases": [...]`, `"hidden_aliases": [...]`, `"short_aliases": [...]`, `"negate_short": "P"`, `"negate_long": "no-pager"`, `"local": true`, `"num_args": 2` (or `3`), `"trailing": true` (final variadic positional stopping flag parsing), `"last": true` (final positional populated strictly after `--`), `"default_missing_value": "..."` (optional flag value when passed bare without `=value`), `"delimiter": ","` (splitting CLI items and env values for list fields), and `"env": { "mode": "custom", "value": ["NEW_VAR", "OLD_VAR"] }` (ordered fallback env var lists where the first present variable wins). Map flags also accept repeated `KEY=VALUE` entries alongside inline tables and dotted flags.
 - Field `"constraints"` support `min_int`, `max_int`, `min_uint`, `max_uint`, `gt_int`, `lt_int`, `gt_uint`, `lt_uint`, `min_float`, `max_float`, `gt_float`, `lt_float`, `non_empty`, `min_len`, `max_len`, and `unique`. `conflicts_with` and `requires` accept dotted sibling paths (`"tls.cert"`) and work on explicitly-provided defaulted fields.
 - Command schemas support multi-stem discovery (`"config_name": [".apprc", "app"]` or `"config_names": [...]`), `walk_up` stop markers (`"discover": { "walk_up": true, "stop_at": [".git"] }`), and `"before_help"` / `"after_help"` text blocks. Explicit config flags (`-c` / `<PREFIX>_CONFIG`) accept stdin (`-`), format-hint prefixes (`toml:-`, `json:/dev/fd/63`), and extensionless files via the default format.
 - Subcommands support `"before_help"`, `"after_help"`, and `"hidden": true`. Fields support `"help_heading"`, `"value_name"`, `"value_hint"` (`"path"`, `"dir"`, `"command"`, `"hostname"`), `"secret_file": true` (enabling `<VAR>_FILE` and `--<flag>-file <path>` file-backed secret loading), and `"prompt_confirm": true` / `"prompt": { "mode": "always", "label": ..., "confirm": true }` (opt-in double-entry confirmation during interactive prompting). `meta` supports `"print_config_diff"`, `"print_schema"`, and `"help_subcommand"`.
