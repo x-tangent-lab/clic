@@ -16,6 +16,8 @@ include = [
     "/tests/**",
     "/Cargo.toml",
     "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
 ]
 
 [lib]
