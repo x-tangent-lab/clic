@@ -97,10 +97,13 @@ rustup target add x86_64-unknown-linux-musl
 cargo test -p x-tangent-lab-clic --target x86_64-unknown-linux-musl --locked --all-features
 
 step "package-rust"
+# Verify tarballs in a clean target dir and drop cached local-registry unpacks
+# from earlier runs at the same pre-release version.
+rm -rf "${TARGET_DIR}/package-verify" "${CARGO_HOME:-$HOME/.cargo}"/registry/src/-*/x-tangent-lab-clic-*
 if [ "$ALLOW_DIRTY" -eq 1 ]; then
-  cargo package --workspace --allow-dirty
+  cargo package --workspace --target-dir "${TARGET_DIR}/package-verify" --allow-dirty
 else
-  cargo package --workspace
+  cargo package --workspace --target-dir "${TARGET_DIR}/package-verify"
 fi
 
 if [ "${CI:-}" = "true" ] || command -v cargo-deny >/dev/null 2>&1; then
