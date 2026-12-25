@@ -903,6 +903,11 @@ impl ReadCtx {
 pub struct Path(pub PathBuf);
 
 impl Path {
+    /// Extracts a [`std::path::Path`] slice containing the resolved path.
+    pub fn as_path(&self) -> &path::Path {
+        &self.0
+    }
+
     /// Returns the inner [`PathBuf`].
     pub fn into_inner(self) -> PathBuf {
         self.0

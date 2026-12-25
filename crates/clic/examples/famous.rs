@@ -13,11 +13,10 @@ mod famous_clis;
 
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
-use clic::Color;
-use famous_clis::RunResult;
+use clic::{Color, write_outcome_colored};
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -31,37 +30,22 @@ fn main() -> ExitCode {
     let tool = tool_os.to_string_lossy();
     let rest: Vec<OsString> = args.collect();
     let env_vars: Vec<(OsString, OsString)> = env::vars_os().collect();
+    let color_out = Color::Auto.use_color(io::stdout().is_terminal());
     let color_err = Color::Auto.use_color(io::stderr().is_terminal());
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
 
-    match famous_clis::dispatch(&tool, rest, env_vars) {
-        Ok(RunResult::Run { debug, warnings }) => {
-            let mut stderr = io::stderr().lock();
-            for warning in &warnings {
-                if color_err {
-                    let _ = writeln!(stderr, "{}", warning.display_colored());
-                } else {
-                    let _ = writeln!(stderr, "{warning}");
-                }
-            }
-            println!("{debug}");
+    match write_outcome_colored(
+        famous_clis::dispatch(&tool, rest, env_vars),
+        &mut stdout,
+        &mut stderr,
+        color_out,
+        color_err,
+    ) {
+        Ok(parsed) => {
+            println!("{}", parsed.value);
             ExitCode::SUCCESS
         }
-        Ok(RunResult::Exit { stdout, code }) => {
-            print!("{stdout}");
-            let _ = io::stdout().flush();
-            ExitCode::from(code)
-        }
-        Err(error) => {
-            let mut stderr = io::stderr().lock();
-            if color_err {
-                let _ = writeln!(stderr, "{}", error.display_colored());
-            } else {
-                let _ = writeln!(stderr, "error: {error}");
-            }
-            if let Some(help) = error.help() {
-                let _ = writeln!(stderr, "\n{help}");
-            }
-            ExitCode::from(error.exit_code())
-        }
+        Err(code) => ExitCode::from(code),
     }
 }

@@ -4364,3 +4364,42 @@ fn derive_constraints_relations_and_json_ansi_diagnostics() {
         "{help}"
     );
 }
+
+#[test]
+fn typed_bound_suffixes_outcome_map_and_path_as_path() {
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "sfx", version = "1.0.0")]
+    struct Sfx {
+        #[clic(
+            default = 200_000_000_000_000_000_000_000_000_000_000_000_000_u128,
+            min = 200_000_000_000_000_000_000_000_000_000_000_000_000_u128
+        )]
+        huge: u128,
+        #[clic(default = 5.0, min = 1_f64, max = 10_f64)]
+        scale: f64,
+        #[clic(default = "dir/file.txt")]
+        path: clic::Path,
+    }
+
+    let run = Sfx::parse_from(["--scale", "7.5"], [("SFX_TYPO", "1")])
+        .unwrap()
+        .map(|v| (v.huge, v.scale, v.path.as_path().to_path_buf()));
+    let Outcome::Run(parsed) = run else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        parsed.value.0,
+        200_000_000_000_000_000_000_000_000_000_000_000_000
+    );
+    assert_eq!(parsed.value.1, 7.5);
+    assert!(parsed.value.2.ends_with("dir/file.txt"));
+    assert_eq!(parsed.warnings.len(), 1);
+
+    let exit = Sfx::parse_from(["--version"], Vec::<(&str, &str)>::new())
+        .unwrap()
+        .map(|_| unreachable!("Exit must not invoke map closure"));
+    assert!(matches!(exit, Outcome::Exit { code: 0, .. }));
+
+    let low = Sfx::parse_from(["--scale", "0.5"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(low.kind(), ErrorKind::Validation);
+}

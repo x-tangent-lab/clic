@@ -751,14 +751,17 @@ const fn scope_accepts_config(
 /// Applies command-level `no_config` meta-flag finalization before validation.
 ///
 /// When `spec.no_config` is `true` and no field in the command tree opts into
-/// config files, `-c`/`--config`, `--no-config`, `<PREFIX>_CONFIG`, and
-/// `--print-default-config` are disabled automatically (freeing `-c`/`--config`
-/// for user fields).
+/// config files, `-c`/`--config`, `--no-config`, `<PREFIX>_CONFIG`,
+/// `--print-config`, `--print-config-diff`, `--print-default-config`, and
+/// `--print-schema` are disabled automatically (freeing `-c`/`--config` for
+/// user fields).
 #[doc(hidden)]
 pub const fn finalize_spec(mut spec: CommandSpec) -> CommandSpec {
     if spec.no_config && !spec.accepts_config() {
         spec.meta.config = None;
         spec.meta.no_config = None;
+        spec.meta.print_config = None;
+        spec.meta.print_config_diff = None;
         spec.meta.print_default_config = None;
         spec.meta.print_schema = None;
     }
@@ -1049,6 +1052,19 @@ impl TypeSpec {
                 Self::Optional(inner) | Self::Secret(inner) => cur = inner,
                 _ => return cur,
             }
+        }
+    }
+
+    /// Enum variants directly represented by this type or by elements of a
+    /// list of enums (`Vec<E>`, `Option<Vec<E>>`, `Secret<E>`, etc.).
+    pub const fn enum_variants(&self) -> Option<&'static [VariantSpec]> {
+        match self.unwrap_wrappers() {
+            Self::Enum(variants) => Some(variants),
+            Self::List(elem) => match elem.unwrap_wrappers() {
+                Self::Enum(variants) => Some(variants),
+                _ => None,
+            },
+            _ => None,
         }
     }
 

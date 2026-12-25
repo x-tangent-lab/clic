@@ -32,15 +32,15 @@ pub struct PrometheusCli {
     pub listen_address: String,
     #[clic(
         default = 1_296_000_000_000_000_u128,
-        min = 1_000_000_000,
-        max = 315_360_000_000_000_000,
+        min = 1_000_000_000_u128,
+        max = 315_360_000_000_000_000_u128,
         help_heading = "Storage"
     )]
     pub retention_ns: u128,
     #[clic(
         default = 0_i128,
-        min = -60_000_000_000,
-        max = 60_000_000_000,
+        min = -60_000_000_000_i128,
+        max = 60_000_000_000_i128,
         help_heading = "Storage"
     )]
     pub clock_skew_ns: i128,

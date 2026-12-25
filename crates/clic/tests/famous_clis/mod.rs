@@ -27,7 +27,7 @@ pub mod support;
 use std::ffi::OsString;
 use std::fmt::Debug;
 
-use clic::{Clic, Error, ErrorKind, Outcome, ParseOptions, Warning};
+use clic::{Clic, Error, ErrorKind, Outcome, ParseOptions};
 
 /// Canonical names of all 20 modeled CLIs.
 pub const TOOLS: &[&str] = &[
@@ -53,34 +53,14 @@ pub const TOOLS: &[&str] = &[
     "prometheus",
 ];
 
-/// Rendered result of dispatching one famous CLI example.
-#[derive(Debug)]
-pub enum RunResult {
-    Run {
-        debug: String,
-        warnings: Vec<Warning>,
-    },
-    Exit {
-        stdout: String,
-        code: u8,
-    },
-}
-
-/// Parses `args` and `env` with command `T` and returns either its `{:#?}`
-/// representation or meta-action output.
+/// Parses `args` and `env` with command `T` and maps any parsed value to its
+/// `{:#?}` representation.
 pub fn run_cli<T: Clic + Debug>(
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     options: ParseOptions,
-) -> Result<RunResult, Error> {
-    match T::parse_with(args, env, options)? {
-        Outcome::Run(parsed) => Ok(RunResult::Run {
-            debug: format!("{:#?}", parsed.value),
-            warnings: parsed.warnings,
-        }),
-        Outcome::Exit { stdout, code, .. } => Ok(RunResult::Exit { stdout, code }),
-        _ => unreachable!("unexpected Outcome variant"),
-    }
+) -> Result<Outcome<String>, Error> {
+    T::parse_with(args, env, options).map(|outcome| outcome.map(|v| format!("{v:#?}")))
 }
 
 /// Parses `args` and `env` with the selected CLI model and returns its
@@ -89,7 +69,7 @@ pub fn dispatch(
     tool: &str,
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
-) -> Result<RunResult, Error> {
+) -> Result<Outcome<String>, Error> {
     match tool {
         "git" => run_cli::<git::GitCli>(args, env, ParseOptions::new()),
         "curl" => run_cli::<curl::CurlCli>(args, env, ParseOptions::new()),

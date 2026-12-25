@@ -103,6 +103,13 @@ mod tests {
         };
         assert_eq!(code, 0);
         assert_eq!(stdout, "dd 9.5\n");
+
+        let help = clic::render_help::<DdCli>();
+        assert!(
+            help.contains("possible values: ascii, ebcdic, sync, noerror, notrunc, fsync"),
+            "{help}"
+        );
+        assert!(!help.contains("--print-config"), "{help}");
     }
 
     #[test]

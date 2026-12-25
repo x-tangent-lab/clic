@@ -62,7 +62,7 @@ Nested structs (non-root), flattened structs, and newtype/enum containers:
 | | Completion hint | `value_hint = "path"\|"dir"\|"command"\|"hostname"` | `value_hint="..."` | `value_hint="..."` |
 | | Hide from help/completions | `hidden` | `hidden=True` | `hidden=True` |
 | | Deprecate field | `deprecated` / `deprecated = "..."` | `deprecated=True \| "..."` | `is_deprecated=True` / `deprecated="..."` |
-| **Structure** | Positional argument | `positional`, `trailing`, `last` | `positional=True`, `trailing=True`, `last=True` | `positional=True`, `trailing=True`, `last=True` |
+| **Structure** | Positional argument | `positional` (+ optional `trailing` or `last`) | `positional=True` (+ `trailing` / `last`) | `positional=True` (+ `trailing` / `last`) |
 | | Subcommand enum field | `subcommand` | `subcommand=True` | `Subcommand[*Variants, required=True]` |
 | | Flatten child struct / pack | `flatten` | `flatten=True` (packs auto-flatten) | `Flatten[S, ...]` (packs auto-flatten) |
 | | Countable flag (`-vvv`) | `count` | `count=True` | `count=True` |

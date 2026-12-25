@@ -114,7 +114,8 @@ use std::path::PathBuf;
 /// - `no_config` — Disables config files by default while allowing per-field
 ///   `#[clic(config)]` / `#[clic(config_only)]` opt-ins. When no field anywhere
 ///   in the command opts into config files, `-c`/`--config`, `--no-config`,
-///   `<PREFIX>_CONFIG`, and `--print-default-config` are disabled automatically
+///   `<PREFIX>_CONFIG`, `--print-config`, `--print-config-diff`,
+///   `--print-default-config`, and `--print-schema` are disabled automatically
 ///   (freeing `-c`/`--config` for user fields).
 /// - `remap("canonical.path" => "cli.alias", short = 'x', exclusive, hidden, deprecated)` —
 ///   Repeatable CLI argument remapping rule supporting concrete leaves, concrete
@@ -176,9 +177,10 @@ use std::path::PathBuf;
 ///   for flags and positionals.
 /// - `value_hint = "path" | "dir" | "command" | "hostname"` — Semantic shell
 ///   completion hint for value-taking options and positionals.
-/// - `positional` / `trailing` / `last` — Positional CLI argument (a trailing
-///   `Vec<T>` collects remaining positionals; `trailing` stops flag parsing
-///   after the first captured token; `last` collects only arguments after `--`).
+/// - `positional` (optionally paired with `trailing` or `last`) — Positional
+///   CLI argument (a trailing `Vec<T>` collects remaining positionals;
+///   `positional, trailing` stops flag parsing after the first captured token;
+///   `positional, last` collects only arguments after `--`).
 /// - `default_missing_value = "..."` — Optional value for a value-taking flag
 ///   when passed bare (`--flag` / `-f`); explicit values require `--flag=val`
 ///   or attached `-fval`.
@@ -748,6 +750,29 @@ use std::path::PathBuf;
 /// enum ManualCmd { Run }
 /// impl Subcommand for ManualCmd {}
 /// ```
+///
+/// Numeric bound literals with incompatible or overflowing Rust type suffixes
+/// are rejected at compile time:
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// struct BadNegUnsigned {
+///     #[clic(min = -1u8)]
+///     n: i16,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use clic::Clic;
+///
+/// #[derive(Clic)]
+/// struct BadOverflowSuffix {
+///     #[clic(max = 300u8)]
+///     n: u16,
+/// }
+/// ```
 #[cfg(feature = "derive")]
 pub use clic_derive::Clic;
 
@@ -777,6 +802,17 @@ pub struct Parsed<T> {
     pub warnings: Vec<Warning>,
 }
 
+impl<T> Parsed<T> {
+    /// Transforms the parsed value while preserving loaded files and warnings.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Parsed<U> {
+        Parsed {
+            value: f(self.value),
+            files: self.files,
+            warnings: self.warnings,
+        }
+    }
+}
+
 /// Pure parsing outcome returned by non-exiting entrypoints (`parse_from`,
 /// `parse_with`, `try_parse`, `try_parse_with`).
 #[non_exhaustive]
@@ -794,6 +830,17 @@ pub enum Outcome<T> {
         /// Process exit code (`0` on success).
         code: u8,
     },
+}
+
+impl<T> Outcome<T> {
+    /// Transforms the value inside [`Outcome::Run`] while leaving
+    /// [`Outcome::Exit`] untouched.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Outcome<U> {
+        match self {
+            Self::Run(parsed) => Outcome::Run(parsed.map(f)),
+            Self::Exit { stdout, code } => Outcome::Exit { stdout, code },
+        }
+    }
 }
 
 /// Renders detailed `--help` output for command `T` at root scope.

@@ -16,7 +16,7 @@ Complete reference for built-in CLI meta-actions, offline Rust renderers, struct
 
 ## 2. Effective Configuration (`--print-config` & `--print-config-diff`)
 
-Both flags run the full layering, prompting, and validation pipeline, then emit the effective configuration to `stdout` and exit `0`:
+Both flags are active when `spec.accepts_config()` is `true`, run the full layering, prompting, and validation pipeline, then emit the effective configuration to `stdout` and exit `0`:
 
 - **`--print-config [fmt]`:** Prints all config-eligible keys in the active command scope (including defaults).
 - **`--print-config-diff [fmt]`:** Prints only keys that differ from defaults (entries not originating from `SourceKind::Default`).
@@ -37,7 +37,7 @@ Both flags run the full layering, prompting, and validation pipeline, then emit 
 ## 3. Default Config Templates and JSON Schema
 
 - **`--print-default-config [fmt]`:** Generates a starter configuration template from the schema, evaluated default expressions (`Value::to_node`), and `///` doc comments (scoped to any subcommand path preceding the flag). Secret fields emit the command's `redacted` marker. Active only when `spec.accepts_config()` is `true`.
-- **`--print-schema`:** Emits a JSON Schema Draft 2020-12 document (`"$schema": "https://json-schema.org/draft/2020-12/schema"`) describing valid configuration files for the root command or active subcommand path, including types, defaults, enum variants, numeric/length/uniqueness constraints, descriptions, and `deprecated` annotations.
+- **`--print-schema`:** Emits a JSON Schema Draft 2020-12 document (`"$schema": "https://json-schema.org/draft/2020-12/schema"`) describing valid configuration files for the root command or active subcommand path, including types, defaults, enum variants, numeric/length/uniqueness constraints, descriptions, and `deprecated` annotations. Active only when `spec.accepts_config()` is `true`.
 
 ---
 
