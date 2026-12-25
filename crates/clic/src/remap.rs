@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use crate::error::{Error, ErrorKind, Issue};
 use crate::schema::{
     CommandSpec, FieldSpec, MAX_REMAP_CAPTURES, MAX_REMAP_SEGS, MetaConfig, OverrideSyntax,
-    RemapSegment, RemapSpec, SubcommandSpec, TypeSpec, has_builtin_negated, str_eq,
-    str_eq_file_suffix, str_eq_no_prefix,
+    RemapSegment, RemapSpec, SubcommandSpec, TypeSpec, has_builtin_negated, is_valid_short_flag,
+    str_eq, str_eq_no_prefix,
 };
 use crate::tree::{SourceKind, format_path};
 
@@ -438,7 +438,12 @@ const fn check_remap_syntax(remap: &RemapSpec) -> Result<(), &'static str> {
         c += 1;
     }
 
-    if remap.short.is_some() {
+    if let Some(ch) = remap.short {
+        if !is_valid_short_flag(ch) {
+            return Err(
+                "clic: remap `short` flag must be a printable ASCII character other than `-` or `=`",
+            );
+        }
         if max_cap != 0 || remap.to.len() != 1 {
             return Err(
                 "clic: remap `short` flag is only supported on concrete single-segment remaps",
@@ -960,7 +965,7 @@ const fn check_expanded_against_scope(
     excl: ScopeExcl<'_>,
     accepts_flags: bool,
 ) -> Option<&'static str> {
-    if let Some(err) = check_expanded_against_fields_only(exp, fields, excl, accepts_flags) {
+    if let Some(err) = check_expanded_against_fields_only(exp, fields, excl, accepts_flags, false) {
         return Some(err);
     }
     let alias = exp.alias_slice();
@@ -992,11 +997,38 @@ const fn check_expanded_against_scope(
     None
 }
 
+const fn field_has_no_prefix_match(f: &FieldSpec, root_seg: &str) -> bool {
+    if !f.long.is_empty() && str_eq_no_prefix(f.long, root_seg) {
+        return true;
+    }
+    let mut i = 0;
+    while i < f.aliases.len() {
+        if str_eq_no_prefix(f.aliases[i], root_seg) {
+            return true;
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < f.hidden_aliases.len() {
+        if str_eq_no_prefix(f.hidden_aliases[j], root_seg) {
+            return true;
+        }
+        j += 1;
+    }
+    if let Some(neg) = f.negate_long
+        && str_eq_no_prefix(neg, root_seg)
+    {
+        return true;
+    }
+    false
+}
+
 const fn check_expanded_against_fields_only(
     exp: &ConstExpanded,
     fields: &'static [FieldSpec],
     excl: ScopeExcl<'_>,
     accepts_flags: bool,
+    skip_local: bool,
 ) -> Option<&'static str> {
     let alias = exp.alias_slice();
     let root_seg = match alias[0] {
@@ -1007,36 +1039,38 @@ const fn check_expanded_against_fields_only(
     let mut i = 0;
     while i < fields.len() {
         let f = &fields[i];
-        if !f.positional && f.exposes_on_cli_in(excl.no_cli) {
+        if !f.positional && !(skip_local && f.local) && f.exposes_on_cli_in(excl.no_cli) {
             let next_excl = excl.descend(f.name, false);
             if !excl.is_excluded(next_excl.canon) {
                 if accepts_flags
                     && let Some(ch) = exp.short
-                    && let Some(fch) = f.short
-                    && ch == fch
+                    && (f.matches_short(ch) || f.matches_negate_short(ch))
                 {
                     return Some("clic: remap short flag collides with a CLI short flag");
                 }
                 if alias.len() == 1 {
                     if accepts_flags {
-                        if exp.allows_negation() && str_eq_no_prefix(f.long, root_seg) {
+                        if exp.allows_negation() && field_has_no_prefix_match(f, root_seg) {
                             return Some(
                                 "clic: boolean remap's `--no-<flag>` negation collides with a CLI option",
                             );
                         }
-                        if f.allows_negation() && str_eq_no_prefix(root_seg, f.long) {
+                        if f.matches_negate_long(root_seg) {
                             return Some(
-                                "clic: remap alias collides with a boolean option's `--no-<flag>` negation",
+                                "clic: remap alias collides with a boolean option's negation flag",
                             );
                         }
                     }
-                    if f.secret_file && str_eq_file_suffix(root_seg, f.long) {
+                    if f.matches_secret_file_long(root_seg) {
                         return Some(
                             "clic: remap alias collides with a `secret_file` option's `--<flag>-file` flag",
                         );
                     }
                 }
-                if cli_seg_eq(f.long, root_seg) || cli_seg_eq(f.name, root_seg) {
+                if f.matches_long(root_seg)
+                    || cli_seg_eq(f.long, root_seg)
+                    || cli_seg_eq(f.name, root_seg)
+                {
                     if alias.len() == 1 {
                         return Some("clic: remap alias collides with an existing CLI option");
                     }
@@ -1077,7 +1111,8 @@ const fn check_expanded_against_ancestors(
             current_remaps: remaps,
             current_depth: *depth,
         };
-        if let Some(err) = check_expanded_against_fields_only(exp, fields, anc_excl, accepts_flags)
+        if let Some(err) =
+            check_expanded_against_fields_only(exp, fields, anc_excl, accepts_flags, true)
         {
             return Some(err);
         }
@@ -1297,7 +1332,7 @@ const fn check_literal_tail_in_fields(
         let f = &fields[i];
         if !f.positional
             && f.exposes_on_cli_in(excl.no_cli)
-            && (cli_seg_eq(f.long, name) || cli_seg_eq(f.name, name))
+            && (f.matches_long(name) || cli_seg_eq(f.long, name) || cli_seg_eq(f.name, name))
         {
             let next_excl = excl.descend(f.name, false);
             if !excl.is_excluded(next_excl.canon) {

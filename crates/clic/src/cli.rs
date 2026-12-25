@@ -286,7 +286,7 @@ fn parse_args_inner(
     let mut end_of_flags = false;
     let mut idx = 0;
 
-    while idx < args.len() {
+    'arg_loop: while idx < args.len() {
         let raw_os = &args[idx];
         idx += 1;
 
@@ -371,6 +371,9 @@ fn parse_args_inner(
             let Some((long_body, flag_part, inline_val, long_flag_owned, raw_arg_display)) =
                 parsed_long
             else {
+                if try_trigger_tail(spec, &active_subs, &args[idx - 1..], cwd, out) {
+                    break 'arg_loop;
+                }
                 if push_positional(
                     spec,
                     &active_subs,
@@ -571,129 +574,123 @@ fn parse_args_inner(
             }
 
             if spec.overrides.accepts_flags() {
-                if !flag_part.contains('.') {
-                    if let Some(matched) =
+                if !flag_part.contains('.')
+                    && let Some(matched) =
                         match_cli_remap(spec, &active_subs, &[flag_part.to_owned()])
-                    {
-                        let mut cur = CliCursor {
-                            spec,
-                            args,
-                            idx: &mut idx,
-                            cwd,
-                            out,
-                        };
-                        handle_remap_flag(&mut cur, matched, long_flag, arg, inline_val)?;
-                        continue;
+                {
+                    let mut cur = CliCursor {
+                        spec,
+                        args,
+                        idx: &mut idx,
+                        cwd,
+                        out,
+                    };
+                    handle_remap_flag(&mut cur, matched, long_flag, arg, inline_val)?;
+                    continue;
+                }
+                if let Some((prefix, field)) = find_long_field(spec, &active_subs, flag_part) {
+                    let mut path = prefix;
+                    path.push(field.name.to_owned());
+                    if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
+                        return Err(usage_err(
+                            long_flag,
+                            format!("option `--{flag_part}` is remapped; use `--{hint}`"),
+                        ));
                     }
-                    if let Some((prefix, field)) = find_long_field(spec, &active_subs, flag_part) {
-                        let mut path = prefix;
-                        path.push(field.name.to_owned());
-                        if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
-                            return Err(usage_err(
-                                long_flag,
-                                format!("option `--{flag_part}` is remapped; use `--{hint}`"),
-                            ));
-                        }
-                        let mut cur = CliCursor {
-                            spec,
-                            args,
-                            idx: &mut idx,
-                            cwd,
-                            out,
-                        };
-                        handle_field_flag(&mut cur, field, path, long_flag, arg, inline_val)?;
-                        continue;
+                    let mut cur = CliCursor {
+                        spec,
+                        args,
+                        idx: &mut idx,
+                        cwd,
+                        out,
+                    };
+                    handle_field_flag(&mut cur, field, path, long_flag, arg, inline_val)?;
+                    continue;
+                }
+                if !flag_part.contains('.')
+                    && let Some(base) = flag_part.strip_prefix("no-")
+                    && let Some(matched) = match_cli_remap(spec, &active_subs, &[base.to_owned()])
+                    && matched.extra_tail.is_empty()
+                    && matched.cursor.is_bool()
+                    && matched.leaf_field.is_none_or(|f| !f.no_negate)
+                {
+                    if inline_val.is_some() {
+                        return Err(usage_err(
+                            long_flag,
+                            format!("negated flag `--{flag_part}` does not take a value"),
+                        ));
                     }
-                    if let Some(base) = flag_part.strip_prefix("no-") {
-                        if let Some(matched) =
-                            match_cli_remap(spec, &active_subs, &[base.to_owned()])
-                            && matched.extra_tail.is_empty()
-                            && matched.cursor.is_bool()
-                            && matched.leaf_field.is_none_or(|f| !f.no_negate)
-                        {
-                            if inline_val.is_some() {
-                                return Err(usage_err(
-                                    long_flag,
-                                    format!("negated flag `--{flag_part}` does not take a value"),
-                                ));
-                            }
-                            let origin = Origin::cli(long_flag, cwd.to_path_buf());
-                            push_deprecated_remap_warning(
-                                &mut out.warnings,
-                                long_flag,
-                                &matched.canonical_prefix,
-                                matched.deprecated,
-                            );
-                            out.ops.push(CliOp::Set {
-                                path: matched.canonical_prefix,
-                                entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
-                            });
-                            continue;
-                        }
-                        if let Some((prefix, field)) = find_long_field(spec, &active_subs, base)
-                            && field.allows_negation()
-                        {
-                            let mut path = prefix;
-                            path.push(field.name.to_owned());
-                            if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
-                                return Err(usage_err(
-                                    long_flag,
-                                    format!(
-                                        "option `--{flag_part}` is remapped; use `--no-{hint}`"
-                                    ),
-                                ));
-                            }
-                            if inline_val.is_some() {
-                                return Err(usage_err(
-                                    long_flag,
-                                    format!("negated flag `--{flag_part}` does not take a value"),
-                                ));
-                            }
-                            let origin = Origin::cli(long_flag, cwd.to_path_buf());
-                            out.ops.push(CliOp::Set {
-                                path,
-                                entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
-                            });
-                            continue;
-                        }
+                    let origin = Origin::cli(long_flag, cwd.to_path_buf());
+                    push_deprecated_remap_warning(
+                        &mut out.warnings,
+                        long_flag,
+                        &matched.canonical_prefix,
+                        matched.deprecated,
+                    );
+                    out.ops.push(CliOp::Set {
+                        path: matched.canonical_prefix,
+                        entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
+                    });
+                    continue;
+                }
+                if let Some((prefix, field)) = find_negate_long_field(spec, &active_subs, flag_part)
+                {
+                    let mut path = prefix;
+                    path.push(field.name.to_owned());
+                    if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
+                        return Err(usage_err(
+                            long_flag,
+                            format!("option `--{flag_part}` is remapped; use `--no-{hint}`"),
+                        ));
                     }
-                    if let Some(base) = flag_part.strip_suffix("-file")
-                        && let Some((prefix, field)) = find_long_field(spec, &active_subs, base)
-                        && field.secret_file
-                    {
-                        let mut path = prefix;
-                        path.push(field.name.to_owned());
-                        if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
-                            return Err(usage_err(
-                                long_flag,
-                                format!("option `--{flag_part}` is remapped; use `--{hint}`"),
-                            ));
-                        }
-                        let mut cur = CliCursor {
-                            spec,
-                            args,
-                            idx: &mut idx,
-                            cwd,
-                            out,
-                        };
-                        handle_secret_file_flag(&mut cur, field, path, long_flag, inline_val)?;
-                        continue;
+                    if inline_val.is_some() {
+                        return Err(usage_err(
+                            long_flag,
+                            format!("negated flag `--{flag_part}` does not take a value"),
+                        ));
                     }
+                    let origin = Origin::cli(long_flag, cwd.to_path_buf());
+                    out.ops.push(CliOp::Set {
+                        path,
+                        entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
+                    });
+                    continue;
+                }
+                if let Some((prefix, field)) = find_secret_file_field(spec, &active_subs, flag_part)
+                {
+                    let mut path = prefix;
+                    path.push(field.name.to_owned());
+                    if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
+                        return Err(usage_err(
+                            long_flag,
+                            format!("option `--{flag_part}` is remapped; use `--{hint}`"),
+                        ));
+                    }
+                    let mut cur = CliCursor {
+                        spec,
+                        args,
+                        idx: &mut idx,
+                        cwd,
+                        out,
+                    };
+                    handle_secret_file_flag(&mut cur, field, path, long_flag, inline_val)?;
+                    continue;
+                }
 
-                    if let Some(def_sub) = active_default_subcommand(spec, &active_subs)
-                        && default_sub_accepts_long(spec, &active_subs, def_sub, flag_part)
-                    {
-                        enter_subcommand(
-                            def_sub,
-                            &mut active_subs,
-                            out,
-                            &mut pos_index,
-                            &mut last_pos_index,
-                            &mut trailing_active,
-                        );
-                        idx -= 1;
-                        continue;
-                    }
+                if !flag_part.contains('.')
+                    && let Some(def_sub) = active_default_subcommand(spec, &active_subs)
+                    && default_sub_accepts_long(spec, &active_subs, def_sub, flag_part)
+                {
+                    enter_subcommand(
+                        def_sub,
+                        &mut active_subs,
+                        out,
+                        &mut pos_index,
+                        &mut last_pos_index,
+                        &mut trailing_active,
+                    );
+                    idx -= 1;
+                    continue;
                 }
 
                 let dotted_parsed: Option<(Vec<String>, String, Option<InlineVal<'_>>)> =
@@ -729,15 +726,40 @@ fn parse_args_inner(
                         cwd,
                         out,
                     };
-                    handle_dotted_long_flag(
+                    if try_handle_dotted_long_flag(
                         &mut cur,
                         &active_subs,
                         &segments,
                         &safe_flag,
                         arg,
                         dotted_val,
-                    )?;
-                    continue;
+                    )? {
+                        continue;
+                    }
+                    if let Some(def_sub) = active_default_subcommand(spec, &active_subs)
+                        && default_sub_accepts_long(spec, &active_subs, def_sub, flag_part)
+                    {
+                        enter_subcommand(
+                            def_sub,
+                            &mut active_subs,
+                            out,
+                            &mut pos_index,
+                            &mut last_pos_index,
+                            &mut trailing_active,
+                        );
+                        idx -= 1;
+                        continue;
+                    }
+                    if try_trigger_tail(spec, &active_subs, &args[idx - 1..], cwd, out) {
+                        break 'arg_loop;
+                    }
+                    let first = &segments[0];
+                    let candidates = all_visible_long_flags(spec, &active_subs);
+                    let mut msg = format!("unknown option root `{first}`");
+                    if let Some(hint) = suggest(first, candidates.iter().map(String::as_str)) {
+                        msg.push_str(&format!("; did you mean `{hint}`?"));
+                    }
+                    return Err(usage_err(&safe_flag, msg));
                 }
             } else if let Some((segments, trailing)) = parse_key_path(long_body)
                 && (trailing.is_empty() || trailing.starts_with('='))
@@ -755,6 +777,9 @@ fn parse_args_inner(
                 ));
             }
 
+            if try_trigger_tail(spec, &active_subs, &args[idx - 1..], cwd, out) {
+                break 'arg_loop;
+            }
             let candidates = all_visible_long_flags(spec, &active_subs);
             let mut message = format!("unknown option `--{flag_part}`");
             if let Some(hint) = suggest(flag_part, candidates.iter().map(String::as_str)) {
@@ -768,6 +793,9 @@ fn parse_args_inner(
         {
             let short_prefix = leading_utf8_prefix(short_bytes);
             if short_prefix.is_empty() {
+                if try_trigger_tail(spec, &active_subs, &args[idx - 1..], cwd, out) {
+                    break 'arg_loop;
+                }
                 if push_positional(
                     spec,
                     &active_subs,
@@ -797,7 +825,8 @@ fn parse_args_inner(
             if looks_negative_number
                 && (!spec.overrides.accepts_flags()
                     || (match_cli_remap_short(spec, &active_subs, first_ch).is_none()
-                        && find_short_field(spec, &active_subs, first_ch).is_none()))
+                        && find_short_field(spec, &active_subs, first_ch).is_none()
+                        && find_negate_short_field(spec, &active_subs, first_ch).is_none()))
                 && has_positional_slot(spec, &active_subs, pos_index)
             {
                 if push_positional(
@@ -816,7 +845,18 @@ fn parse_args_inner(
                 continue;
             }
 
+            let saved_ops = out.ops.len();
+            let saved_warnings = out.warnings.len();
+            let saved_subs_len = active_subs.len();
+            let saved_out_subs_len = out.subcommands.len();
+            let saved_out_sub_names_len = out.subcommand_cli_names.len();
+            let saved_pos_index = pos_index;
+            let saved_last_pos_index = last_pos_index;
+            let saved_trailing_active = trailing_active;
+            let saved_config_files_len = out.config_files.len();
+
             let mut consumed_rest = false;
+            let mut triggered = false;
             for (byte_idx, ch) in short_prefix.char_indices() {
                 let rest_bytes = &short_bytes[byte_idx + ch.len_utf8()..];
                 fn rest_inline(bytes: &[u8]) -> Option<InlineVal<'_>> {
@@ -852,6 +892,12 @@ fn parse_args_inner(
                 }
 
                 if !spec.overrides.accepts_flags() {
+                    if find_trigger_field(spec, &active_subs[..saved_subs_len])
+                        .is_some_and(|f| (f.trigger.unwrap())(raw_os))
+                    {
+                        triggered = true;
+                        break;
+                    }
                     let short_flag = format!("-{ch}");
                     return Err(usage_err(&short_flag, format!("unknown option `-{ch}`")));
                 }
@@ -898,21 +944,24 @@ fn parse_args_inner(
                     consumed_rest = true;
                     break;
                 }
-                let short_lookup = find_short_field(spec, &active_subs, ch).or_else(|| {
-                    let def_sub = active_default_subcommand(spec, &active_subs)?;
-                    if !default_sub_accepts_short(spec, &active_subs, def_sub, ch) {
-                        return None;
+                if let Some((prefix, field)) = find_negate_short_field(spec, &active_subs, ch) {
+                    let mut path = prefix;
+                    path.push(field.name.to_owned());
+                    if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
+                        let short_flag = format!("-{ch}");
+                        return Err(usage_err(
+                            &short_flag,
+                            format!("option `-{ch}` is remapped; use `--no-{hint}`"),
+                        ));
                     }
-                    enter_subcommand(
-                        def_sub,
-                        &mut active_subs,
-                        out,
-                        &mut pos_index,
-                        &mut last_pos_index,
-                        &mut trailing_active,
-                    );
-                    find_short_field(spec, &active_subs, ch)
-                });
+                    let origin = Origin::cli(format!("-{ch}"), cwd.to_path_buf());
+                    out.ops.push(CliOp::Set {
+                        path,
+                        entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
+                    });
+                    continue;
+                }
+                let mut short_lookup = find_short_field(spec, &active_subs, ch);
                 if short_lookup.is_none()
                     && let Some(def_sub) = active_default_subcommand(spec, &active_subs)
                     && default_sub_accepts_short(spec, &active_subs, def_sub, ch)
@@ -968,8 +1017,32 @@ fn parse_args_inner(
                         consumed_rest = true;
                         break;
                     }
+                    if let Some((prefix, field)) = find_negate_short_field(spec, &active_subs, ch) {
+                        let mut path = prefix;
+                        path.push(field.name.to_owned());
+                        if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
+                            let short_flag = format!("-{ch}");
+                            return Err(usage_err(
+                                &short_flag,
+                                format!("option `-{ch}` is remapped; use `--no-{hint}`"),
+                            ));
+                        }
+                        let origin = Origin::cli(format!("-{ch}"), cwd.to_path_buf());
+                        out.ops.push(CliOp::Set {
+                            path,
+                            entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
+                        });
+                        continue;
+                    }
+                    short_lookup = find_short_field(spec, &active_subs, ch);
                 }
                 let Some((prefix, field)) = short_lookup else {
+                    if find_trigger_field(spec, &active_subs[..saved_subs_len])
+                        .is_some_and(|f| (f.trigger.unwrap())(raw_os))
+                    {
+                        triggered = true;
+                        break;
+                    }
                     let short_flag = format!("-{ch}");
                     return Err(usage_err(&short_flag, format!("unknown option `-{ch}`")));
                 };
@@ -1010,12 +1083,32 @@ fn parse_args_inner(
                 consumed_rest = true;
                 break;
             }
-            if !consumed_rest && short_prefix.len() < short_bytes.len() {
-                let bad = String::from_utf8_lossy(&short_bytes[short_prefix.len()..]);
-                return Err(usage_err(
-                    &format!("-{bad}"),
-                    format!("unknown option `-{bad}`"),
-                ));
+            if !triggered && !consumed_rest && short_prefix.len() < short_bytes.len() {
+                if find_trigger_field(spec, &active_subs[..saved_subs_len])
+                    .is_some_and(|f| (f.trigger.unwrap())(raw_os))
+                {
+                    triggered = true;
+                } else {
+                    let bad = String::from_utf8_lossy(&short_bytes[short_prefix.len()..]);
+                    return Err(usage_err(
+                        &format!("-{bad}"),
+                        format!("unknown option `-{bad}`"),
+                    ));
+                }
+            }
+            if triggered {
+                out.ops.truncate(saved_ops);
+                out.warnings.truncate(saved_warnings);
+                active_subs.truncate(saved_subs_len);
+                out.subcommands.truncate(saved_out_subs_len);
+                out.subcommand_cli_names.truncate(saved_out_sub_names_len);
+                pos_index = saved_pos_index;
+                last_pos_index = saved_last_pos_index;
+                trailing_active = saved_trailing_active;
+                out.config_files.truncate(saved_config_files_len);
+                let tfield = find_trigger_field(spec, &active_subs).expect("trigger matched");
+                capture_triggered_args(tfield, &active_subs, &args[idx - 1..], cwd, out);
+                break 'arg_loop;
             }
             continue;
         }
@@ -1070,7 +1163,37 @@ fn parse_args_inner(
                         type_spec: resolved.type_spec,
                         is_secret: resolved.is_secret,
                         delimiter: resolved.leaf_field.and_then(|f| f.delimiter),
+                        num_args: 1,
                         via_remap: true,
+                    };
+                    push_typed_cli_value(&mut cur, target, &safe_flag, &raw_disp, Some(val))?;
+                    continue;
+                }
+                if let Some((prefix, field)) = find_long_field(spec, &active_subs, &safe_flag) {
+                    let mut path = prefix;
+                    path.push(field.name.to_owned());
+                    if let Some(hint) = find_exclusive_remap_hint(spec, &path) {
+                        let msg = if spec.overrides == OverrideSyntax::Bare {
+                            format!("option `{safe_flag}` is remapped; use `{hint}=<value>`")
+                        } else {
+                            format!("option `{safe_flag}` is remapped; use `--{hint}`")
+                        };
+                        return Err(usage_err(&safe_flag, msg));
+                    }
+                    let mut cur = CliCursor {
+                        spec,
+                        args,
+                        idx: &mut idx,
+                        cwd,
+                        out,
+                    };
+                    let target = CliValueTarget {
+                        path,
+                        type_spec: Some(&field.type_spec),
+                        is_secret: field.secret || field.type_spec.contains_secret(),
+                        delimiter: field.delimiter,
+                        num_args: 1,
+                        via_remap: false,
                     };
                     push_typed_cli_value(&mut cur, target, &safe_flag, &raw_disp, Some(val))?;
                     continue;
@@ -1124,10 +1247,14 @@ fn parse_args_inner(
                         type_spec: resolved.type_spec,
                         is_secret: resolved.is_secret,
                         delimiter: resolved.leaf_field.and_then(|f| f.delimiter),
+                        num_args: 1,
                         via_remap: false,
                     };
                     push_typed_cli_value(&mut cur, target, &safe_flag, &raw_disp, Some(val))?;
                     continue;
+                }
+                if try_trigger_tail(spec, &active_subs, &args[idx - 1..], cwd, out) {
+                    break 'arg_loop;
                 }
                 if !(spec.overrides == OverrideSyntax::Both
                     && has_positional_slot(spec, &active_subs, pos_index))
@@ -1144,6 +1271,9 @@ fn parse_args_inner(
         }
 
         let Some(arg) = raw_os.to_str() else {
+            if try_trigger_tail(spec, &active_subs, &args[idx - 1..], cwd, out) {
+                break 'arg_loop;
+            }
             if has_positional_slot(spec, &active_subs, pos_index) {
                 if push_positional(
                     spec,
@@ -1268,6 +1398,10 @@ fn parse_args_inner(
                 });
                 return Ok(());
             }
+        }
+
+        if try_trigger_tail(spec, &active_subs, &args[idx - 1..], cwd, out) {
+            break 'arg_loop;
         }
 
         if has_positional_slot(spec, &active_subs, pos_index) {
@@ -1547,17 +1681,18 @@ struct CliValueTarget<'a> {
     type_spec: Option<&'a TypeSpec>,
     is_secret: bool,
     delimiter: Option<char>,
+    num_args: u8,
     via_remap: bool,
 }
 
-fn handle_dotted_long_flag(
+fn try_handle_dotted_long_flag(
     cur: &mut CliCursor<'_>,
     active_subs: &[&SubcommandSpec],
     segments: &[String],
     safe_flag: &str,
     raw_flag: &str,
     inline_val: Option<InlineVal<'_>>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let mut fallback: Option<(ResolvedPath<'_>, bool, Option<&'static str>)> = None;
     if let Some(matched) = match_cli_remap(cur.spec, active_subs, segments) {
         let deprecated = matched.deprecated;
@@ -1574,7 +1709,8 @@ fn handle_dotted_long_flag(
                 &resolved.path,
                 deprecated,
             );
-            return emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, true);
+            emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, true)?;
+            return Ok(true);
         }
         fallback = Some((resolved, true, deprecated));
     } else if let Some(resolved) = resolve_schema_path(cur.spec, active_subs, segments, true) {
@@ -1585,7 +1721,8 @@ fn handle_dotted_long_flag(
             ));
         }
         if resolved.type_spec.is_some() {
-            return emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, false);
+            emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, false)?;
+            return Ok(true);
         }
         fallback = Some((resolved, false, None));
     }
@@ -1619,7 +1756,7 @@ fn handle_dotted_long_flag(
                 path: resolved.path,
                 entry: Entry::new(Node::Scalar(Scalar::Bool(false)), origin, None),
             });
-            return Ok(());
+            return Ok(true);
         }
         Some(DottedNegation::Disabled) => {
             return Err(usage_err(
@@ -1637,27 +1774,23 @@ fn handle_dotted_long_flag(
                 format!("option `{safe_flag}` is remapped; use `--{hint}`"),
             ));
         }
-        return handle_secret_file_flag(
+        handle_secret_file_flag(
             cur,
             resolved.leaf_field.expect("secret_file leaf"),
             resolved.path,
             safe_flag,
             inline_val,
-        );
+        )?;
+        return Ok(true);
     }
 
     if let Some((resolved, via_remap, deprecated)) = fallback {
         push_deprecated_remap_warning(&mut cur.out.warnings, safe_flag, &resolved.path, deprecated);
-        return emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, via_remap);
+        emit_dotted_resolved(cur, resolved, safe_flag, raw_flag, inline_val, via_remap)?;
+        return Ok(true);
     }
 
-    let first = &segments[0];
-    let candidates = all_visible_long_flags(cur.spec, active_subs);
-    let mut msg = format!("unknown option root `{first}`");
-    if let Some(hint) = suggest(first, candidates.iter().map(String::as_str)) {
-        msg.push_str(&format!("; did you mean `{hint}`?"));
-    }
-    Err(usage_err(safe_flag, msg))
+    Ok(false)
 }
 
 fn emit_dotted_resolved(
@@ -1691,6 +1824,7 @@ fn emit_dotted_resolved(
                 type_spec: resolved.type_spec,
                 is_secret: resolved.is_secret,
                 delimiter: resolved.leaf_field.and_then(|f| f.delimiter),
+                num_args: 1,
                 via_remap,
             };
             return push_typed_cli_value(
@@ -1702,11 +1836,16 @@ fn emit_dotted_resolved(
             );
         }
     }
+    let num_args = resolved
+        .leaf_field
+        .filter(|f| resolved.type_spec == Some(&f.type_spec))
+        .map_or(1, FieldSpec::effective_num_args);
     let target = CliValueTarget {
         path: resolved.path,
         type_spec: resolved.type_spec,
         is_secret: resolved.is_secret,
         delimiter: resolved.leaf_field.and_then(|f| f.delimiter),
+        num_args,
         via_remap,
     };
     push_typed_cli_value(cur, target, safe_flag, raw_flag, inline_val)
@@ -1772,15 +1911,20 @@ fn try_negatable_dotted<'a>(
     if let Some(resolved) = resolve_schema_path(spec, active_subs, cand, true)
         && resolved.type_spec.is_some_and(TypeSpec::is_bool)
     {
-        return Some(if resolved.leaf_field.is_none_or(|f| !f.no_negate) {
-            DottedNegation::Allowed {
-                resolved,
-                via_remap: false,
-                remap_deprecated: None,
-            }
-        } else {
-            DottedNegation::Disabled
-        });
+        return Some(
+            if resolved
+                .leaf_field
+                .is_none_or(|f| !f.no_negate && f.negate_long.is_none())
+            {
+                DottedNegation::Allowed {
+                    resolved,
+                    via_remap: false,
+                    remap_deprecated: None,
+                }
+            } else {
+                DottedNegation::Disabled
+            },
+        );
     }
     None
 }
@@ -1865,6 +2009,7 @@ fn handle_field_flag(
         type_spec: Some(&field.type_spec),
         is_secret: field.secret || field.type_spec.contains_secret(),
         delimiter: field.delimiter,
+        num_args: field.effective_num_args(),
         via_remap: false,
     };
     push_typed_cli_value(cur, target, safe_flag, eff_raw_flag, eff_inline)
@@ -1941,11 +2086,16 @@ fn handle_remap_flag(
         (None, Some(missing)) => (Some(InlineVal::Str(missing)), safe_flag),
         (other, _) => (other, raw_flag),
     };
+    let num_args = resolved
+        .leaf_field
+        .filter(|f| resolved.type_spec == Some(&f.type_spec))
+        .map_or(1, FieldSpec::effective_num_args);
     let target = CliValueTarget {
         path: resolved.path,
         type_spec: resolved.type_spec,
         is_secret: resolved.is_secret,
         delimiter: resolved.leaf_field.and_then(|f| f.delimiter),
+        num_args,
         via_remap: true,
     };
     push_typed_cli_value(cur, target, safe_flag, eff_raw_flag, eff_inline)
@@ -1978,6 +2128,21 @@ fn push_typed_cli_value(
     raw_flag: &str,
     inline_val: Option<InlineVal<'_>>,
 ) -> Result<(), Error> {
+    if target.num_args > 1 {
+        if inline_val.is_some() && safe_flag.starts_with('-') {
+            return Err(usage_err(
+                safe_flag,
+                format!(
+                    "option `{safe_flag}` requires {} separate arguments (cannot use inline value)",
+                    target.num_args
+                ),
+            ));
+        }
+        if inline_val.is_none() {
+            return push_multi_arg_cli_value(cur, target, safe_flag);
+        }
+    }
+
     let raw_os: OsString;
     let (text_opt, raw_non_utf8, origin) = match inline_val {
         Some(v) => {
@@ -2114,6 +2279,114 @@ fn push_typed_cli_value(
     Ok(())
 }
 
+fn push_multi_arg_cli_value(
+    cur: &mut CliCursor<'_>,
+    target: CliValueTarget<'_>,
+    safe_flag: &str,
+) -> Result<(), Error> {
+    let n = usize::from(target.num_args);
+    let mut tokens = Vec::with_capacity(n);
+    for _ in 0..n {
+        if *cur.idx < cur.args.len() {
+            tokens.push(cur.args[*cur.idx].clone());
+            *cur.idx += 1;
+        } else {
+            return Err(usage_err(
+                safe_flag,
+                format!("option `{safe_flag}` requires {n} arguments"),
+            ));
+        }
+    }
+
+    let origin = if target.is_secret {
+        Origin::cli(safe_flag, cur.cwd.to_path_buf())
+    } else {
+        let mut label = safe_flag.to_owned();
+        for tok in &tokens {
+            label.push(' ');
+            label.push_str(&tok.to_string_lossy());
+        }
+        Origin::cli(label, cur.cwd.to_path_buf())
+    };
+
+    match target.type_spec.map(TypeSpec::unwrap_wrappers) {
+        Some(TypeSpec::Map(val_ty)) => {
+            let key = tokens[0].to_str().ok_or_else(|| {
+                usage_err(
+                    safe_flag,
+                    format!("map key for `{safe_flag}` must be valid UTF-8"),
+                )
+            })?;
+            if key.is_empty() {
+                return Err(usage_err(
+                    safe_flag,
+                    format!("map key must not be empty for `{safe_flag}`"),
+                ));
+            }
+            let mut entry_path = target.path;
+            entry_path.push(key.to_owned());
+            let node = match tokens[1].to_str() {
+                Some(text) => parse_scalar_or_inline(text, Some(*val_ty), &origin)?,
+                None => Node::Scalar(Scalar::OsString(tokens[1].clone())),
+            };
+            if matches!(node, Node::Table(_)) {
+                validate_cli_inline_node(
+                    cur.spec,
+                    &entry_path,
+                    Some(*val_ty),
+                    &node,
+                    safe_flag,
+                    target.via_remap,
+                )?;
+            }
+            cur.out.ops.push(CliOp::Set {
+                path: entry_path,
+                entry: Entry::new(node, origin, None),
+            });
+            Ok(())
+        }
+        Some(TypeSpec::Tuple(elems)) => {
+            let mut items = Vec::with_capacity(n);
+            for (tok, elem_ty) in tokens.into_iter().zip(elems.iter()) {
+                let node = match tok.to_str() {
+                    Some(text) => parse_scalar_or_inline(text, Some(elem_ty), &origin)?,
+                    None => Node::Scalar(Scalar::OsString(tok)),
+                };
+                items.push(Entry::new(node, Rc::clone(&origin), None));
+            }
+            cur.out.ops.push(CliOp::Set {
+                path: target.path,
+                entry: Entry::new(Node::List(items), origin, None),
+            });
+            Ok(())
+        }
+        Some(TypeSpec::List(inner)) => {
+            let elems: &[TypeSpec] = match inner.unwrap_wrappers() {
+                TypeSpec::Tuple(elems) => elems,
+                _ => &[],
+            };
+            let mut items = Vec::with_capacity(n);
+            for (i, tok) in tokens.into_iter().enumerate() {
+                let elem_ty = elems.get(i);
+                let node = match tok.to_str() {
+                    Some(text) => parse_scalar_or_inline(text, elem_ty, &origin)?,
+                    None => Node::Scalar(Scalar::OsString(tok)),
+                };
+                items.push(Entry::new(node, Rc::clone(&origin), None));
+            }
+            cur.out.ops.push(CliOp::Push {
+                path: target.path,
+                entry: Entry::new(Node::List(items), origin, None),
+            });
+            Ok(())
+        }
+        _ => Err(usage_err(
+            safe_flag,
+            format!("option `{safe_flag}` does not accept {n} arguments"),
+        )),
+    }
+}
+
 /// Validates that an inline CLI table (`--net='{...}'`) does not write through
 /// any exclusively-remapped canonical path or any nested field disabled on CLI.
 fn validate_cli_inline_node(
@@ -2211,7 +2484,7 @@ fn push_positional(
         let shown = raw_os.to_string_lossy();
         return Err(usage_err(&shown, format!("unexpected argument `{shown}`")));
     };
-    if !field.variadic {
+    if !field.variadic && !field.custom_args {
         if use_last {
             *last_pos_index += 1;
         } else {
@@ -2273,7 +2546,7 @@ fn push_positional(
         Some(text) => parse_scalar_or_inline(text, elem_ty, &origin)?,
         None => Node::Scalar(Scalar::OsString(raw_os.clone())),
     };
-    if field.variadic || field.type_spec.is_list() {
+    if field.variadic || field.custom_args || field.type_spec.is_list() {
         out.ops.push(CliOp::Push {
             path,
             entry: Entry::new(node, origin, None),
@@ -2285,6 +2558,80 @@ fn push_positional(
         });
     }
     Ok(field.trailing)
+}
+
+fn find_trigger_field<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+) -> Option<&'a FieldSpec> {
+    let fields = active_fields(spec, active_subs);
+    let no_cli = active_no_cli(spec, active_subs);
+    fields
+        .iter()
+        .find(|f| f.positional && f.trailing && f.trigger.is_some() && f.exposes_on_cli_in(no_cli))
+}
+
+fn try_trigger_tail(
+    spec: &CommandSpec,
+    active_subs: &[&SubcommandSpec],
+    remaining: &[OsString],
+    cwd: &Path,
+    out: &mut CliParse,
+) -> bool {
+    let Some(first) = remaining.first() else {
+        return false;
+    };
+    let Some(field) = find_trigger_field(spec, active_subs) else {
+        return false;
+    };
+    let pred = field.trigger.expect("trigger present");
+    if !pred(first.as_os_str()) {
+        return false;
+    }
+    capture_triggered_args(field, active_subs, remaining, cwd, out);
+    true
+}
+
+fn capture_triggered_args(
+    field: &FieldSpec,
+    active_subs: &[&SubcommandSpec],
+    remaining: &[OsString],
+    cwd: &Path,
+    out: &mut CliParse,
+) {
+    let mut path: Vec<String> = active_subs
+        .iter()
+        .map(|s| s.config_key.to_owned())
+        .collect();
+    path.push(field.name.to_owned());
+
+    let is_secret = field.secret || field.type_spec.contains_secret();
+    let list_origin = if is_secret {
+        Origin::cli(format!("<{}>", field.name), cwd.to_path_buf())
+    } else {
+        let first_label = remaining
+            .first()
+            .map(|os| os.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Origin::cli(first_label, cwd.to_path_buf())
+    };
+    let mut items = Vec::with_capacity(remaining.len());
+    for raw_os in remaining {
+        let item_origin = if is_secret {
+            Rc::clone(&list_origin)
+        } else {
+            Origin::cli(raw_os.to_string_lossy(), cwd.to_path_buf())
+        };
+        let node = match raw_os.to_str() {
+            Some(text) => Node::typed(text),
+            None => Node::Scalar(Scalar::OsString(raw_os.clone())),
+        };
+        items.push(Entry::new(node, item_origin, None));
+    }
+    out.ops.push(CliOp::Set {
+        path,
+        entry: Entry::new(Node::List(items), list_origin, None),
+    });
 }
 
 fn enter_subcommand<'a>(
@@ -2367,27 +2714,20 @@ fn default_sub_accepts_long(
 ) -> bool {
     let mut probe = active_subs.to_vec();
     probe.push(def_sub);
-    if match_cli_remap(spec, &probe, &[flag_part.to_owned()]).is_some()
+    if (!flag_part.contains('.')
+        && match_cli_remap(spec, &probe, &[flag_part.to_owned()]).is_some())
         || find_long_field(spec, &probe, flag_part).is_some()
+        || find_negate_long_field(spec, &probe, flag_part).is_some()
+        || find_secret_file_field(spec, &probe, flag_part).is_some()
     {
         return true;
     }
-    if let Some(base) = flag_part.strip_prefix("no-") {
-        if let Some(matched) = match_cli_remap(spec, &probe, &[base.to_owned()])
-            && matched.extra_tail.is_empty()
-            && matched.cursor.is_bool()
-            && matched.leaf_field.is_none_or(|f| !f.no_negate)
-        {
-            return true;
-        }
-        if let Some((_, field)) = find_long_field(spec, &probe, base)
-            && field.allows_negation()
-        {
-            return true;
-        }
-    }
-    if let Some(base) = flag_part.strip_suffix("-file")
-        && find_long_field(spec, &probe, base).is_some_and(|(_, f)| f.secret_file)
+    if !flag_part.contains('.')
+        && let Some(base) = flag_part.strip_prefix("no-")
+        && let Some(matched) = match_cli_remap(spec, &probe, &[base.to_owned()])
+        && matched.extra_tail.is_empty()
+        && matched.cursor.is_bool()
+        && matched.leaf_field.is_none_or(|f| !f.no_negate)
     {
         return true;
     }
@@ -2404,6 +2744,7 @@ fn default_sub_accepts_short(
     probe.push(def_sub);
     match_cli_remap_short(spec, &probe, ch).is_some()
         || find_short_field(spec, &probe, ch).is_some()
+        || find_negate_short_field(spec, &probe, ch).is_some()
 }
 
 fn has_positional_slot(
@@ -2450,11 +2791,15 @@ fn positional_at(fields: &[FieldSpec], scope_no_cli: bool, pos_index: usize) -> 
     let mut seen = 0;
     let mut last_variadic = None;
     for field in fields {
-        if field.positional && !field.last && field.exposes_on_cli_in(scope_no_cli) {
+        if field.positional
+            && !field.last
+            && field.trigger.is_none()
+            && field.exposes_on_cli_in(scope_no_cli)
+        {
             if seen == pos_index {
                 return Some(field);
             }
-            if field.variadic {
+            if field.variadic || field.custom_args {
                 last_variadic = Some(field);
             }
             seen += 1;
@@ -2475,7 +2820,7 @@ fn last_positional_at(
             if seen == last_pos_index {
                 return Some(field);
             }
-            if field.variadic {
+            if field.variadic || field.custom_args {
                 last_variadic = Some(field);
             }
             seen += 1;
@@ -2524,18 +2869,17 @@ fn split_flag_value(body: &str) -> (&str, Option<&str>) {
     (body, None)
 }
 
-fn find_long_field<'a>(
+fn find_scoped_field<'a>(
     spec: &'a CommandSpec,
     active_subs: &[&'a SubcommandSpec],
-    long: &str,
+    mut pred: impl FnMut(&FieldSpec) -> bool,
 ) -> Option<(Vec<String>, &'a FieldSpec)> {
     for depth in (0..active_subs.len()).rev() {
+        let is_active = depth + 1 == active_subs.len();
         let no_cli = scope_no_cli_at(spec, active_subs, depth);
-        if let Some(field) = active_subs[depth]
-            .fields
-            .iter()
-            .find(|f| !f.positional && f.exposes_on_cli_in(no_cli) && f.long == long)
-        {
+        if let Some(field) = active_subs[depth].fields.iter().find(|f| {
+            !f.positional && (is_active || !f.local) && f.exposes_on_cli_in(no_cli) && pred(f)
+        }) {
             let prefix = active_subs[..=depth]
                 .iter()
                 .map(|s| s.config_key.to_owned())
@@ -2543,10 +2887,24 @@ fn find_long_field<'a>(
             return Some((prefix, field));
         }
     }
+    let root_is_active = active_subs.is_empty();
     spec.fields
         .iter()
-        .find(|f| !f.positional && f.exposes_on_cli_in(spec.no_cli) && f.long == long)
+        .find(|f| {
+            !f.positional
+                && (root_is_active || !f.local)
+                && f.exposes_on_cli_in(spec.no_cli)
+                && pred(f)
+        })
         .map(|f| (Vec::new(), f))
+}
+
+fn find_long_field<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+    long: &str,
+) -> Option<(Vec<String>, &'a FieldSpec)> {
+    find_scoped_field(spec, active_subs, |f| f.matches_long(long))
 }
 
 fn find_short_field<'a>(
@@ -2554,24 +2912,31 @@ fn find_short_field<'a>(
     active_subs: &[&'a SubcommandSpec],
     short: char,
 ) -> Option<(Vec<String>, &'a FieldSpec)> {
-    for depth in (0..active_subs.len()).rev() {
-        let no_cli = scope_no_cli_at(spec, active_subs, depth);
-        if let Some(field) = active_subs[depth]
-            .fields
-            .iter()
-            .find(|f| !f.positional && f.exposes_on_cli_in(no_cli) && f.short == Some(short))
-        {
-            let prefix = active_subs[..=depth]
-                .iter()
-                .map(|s| s.config_key.to_owned())
-                .collect();
-            return Some((prefix, field));
-        }
-    }
-    spec.fields
-        .iter()
-        .find(|f| !f.positional && f.exposes_on_cli_in(spec.no_cli) && f.short == Some(short))
-        .map(|f| (Vec::new(), f))
+    find_scoped_field(spec, active_subs, |f| f.matches_short(short))
+}
+
+fn find_negate_long_field<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+    flag: &str,
+) -> Option<(Vec<String>, &'a FieldSpec)> {
+    find_scoped_field(spec, active_subs, |f| f.matches_negate_long(flag))
+}
+
+fn find_negate_short_field<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+    short: char,
+) -> Option<(Vec<String>, &'a FieldSpec)> {
+    find_scoped_field(spec, active_subs, |f| f.matches_negate_short(short))
+}
+
+fn find_secret_file_field<'a>(
+    spec: &'a CommandSpec,
+    active_subs: &[&'a SubcommandSpec],
+    flag: &str,
+) -> Option<(Vec<String>, &'a FieldSpec)> {
+    find_scoped_field(spec, active_subs, |f| f.matches_secret_file_long(flag))
 }
 
 struct ResolvedPath<'a> {
@@ -2646,11 +3011,13 @@ fn resolve_schema_path<'a>(
 ) -> Option<ResolvedPath<'a>> {
     let first = &segments[0];
     for depth in (0..active_subs.len()).rev() {
+        let is_active = depth + 1 == active_subs.len();
         let scope_no_cli = scope_no_cli_at(spec, active_subs, depth);
         if let Some(field) = find_field_by_cli_or_key(
             active_subs[depth].fields,
             first,
             require_cli_exposed,
+            !require_cli_exposed || is_active,
             segments.len() > 1,
             scope_no_cli,
         ) {
@@ -2706,6 +3073,7 @@ fn resolve_schema_path<'a>(
         spec.fields,
         first,
         require_cli_exposed,
+        !require_cli_exposed || active_subs.is_empty(),
         segments.len() > 1,
         spec.no_cli,
     ) {
@@ -2785,20 +3153,21 @@ fn find_field_by_cli_or_key<'a>(
     fields: &'a [FieldSpec],
     seg: &str,
     require_cli_exposed: bool,
+    allow_local: bool,
     has_tail: bool,
     scope_no_cli: bool,
 ) -> Option<&'a FieldSpec> {
     fields.iter().find(|f| {
         let allowed = if !require_cli_exposed {
             true
-        } else if f.positional || !f.source.allows(SourceKind::Cli) {
+        } else if f.positional || !f.source.allows(SourceKind::Cli) || (!allow_local && f.local) {
             false
         } else if has_tail {
             true
         } else {
             f.exposes_on_cli_in(scope_no_cli)
         };
-        allowed && (f.long == seg || eq_kebab_or_snake(f.name, seg))
+        allowed && (f.matches_long(seg) || eq_kebab_or_snake(f.name, seg))
     })
 }
 
@@ -2843,7 +3212,7 @@ fn normalize_scope_tail<'a>(
     };
     if let Some(field) = fields
         .iter()
-        .find(|f| f.long == head || eq_kebab_or_snake(f.name, head))
+        .find(|f| f.matches_long(head) || eq_kebab_or_snake(f.name, head))
     {
         if require_cli_exposed && (field.positional || !field.source.allows(SourceKind::Cli)) {
             return None;
@@ -2899,7 +3268,7 @@ fn normalize_tail<'a>(
         TypeSpec::Struct(fields) => {
             if let Some(field) = fields
                 .iter()
-                .find(|f| f.long == head || eq_kebab_or_snake(f.name, head))
+                .find(|f| f.matches_long(head) || eq_kebab_or_snake(f.name, head))
             {
                 if require_cli_exposed
                     && (field.positional || !field.source.allows(SourceKind::Cli))
@@ -3009,15 +3378,26 @@ fn all_visible_long_flags(spec: &CommandSpec, active_subs: &[&SubcommandSpec]) -
         .map(str::to_owned)
         .collect();
     if spec.overrides.accepts_flags() {
+        let root_is_active = active_subs.is_empty();
         for field in spec.fields {
             if !field.positional
+                && (root_is_active || !field.local)
                 && find_exclusive_remap_hint(spec, &[field.name.to_owned()]).is_none()
             {
                 if field.advertises_on_cli_in(spec.no_cli) {
                     flags.push(field.long.to_owned());
+                    for &alias in field.aliases {
+                        flags.push(alias.to_owned());
+                    }
+                    if let Some(neg) = field.negate_long {
+                        flags.push(neg.to_owned());
+                    }
                 }
                 if field.secret_file && !field.hidden && field.exposes_on_cli_in(spec.no_cli) {
                     flags.push(format!("{}-file", field.long));
+                    for &alias in field.aliases {
+                        flags.push(format!("{alias}-file"));
+                    }
                 }
             }
         }
@@ -3030,17 +3410,30 @@ fn all_visible_long_flags(spec: &CommandSpec, active_subs: &[&SubcommandSpec]) -
         );
         let mut sub_prefix = Vec::new();
         for (depth, sub) in active_subs.iter().enumerate() {
+            let is_active = depth + 1 == active_subs.len();
             sub_prefix.push(sub.config_key.to_owned());
             let no_cli = scope_no_cli_at(spec, active_subs, depth);
             for field in sub.fields {
                 let mut full = sub_prefix.clone();
                 full.push(field.name.to_owned());
-                if !field.positional && find_exclusive_remap_hint(spec, &full).is_none() {
+                if !field.positional
+                    && (is_active || !field.local)
+                    && find_exclusive_remap_hint(spec, &full).is_none()
+                {
                     if field.advertises_on_cli_in(no_cli) {
                         flags.push(field.long.to_owned());
+                        for &alias in field.aliases {
+                            flags.push(alias.to_owned());
+                        }
+                        if let Some(neg) = field.negate_long {
+                            flags.push(neg.to_owned());
+                        }
                     }
                     if field.secret_file && !field.hidden && field.exposes_on_cli_in(no_cli) {
                         flags.push(format!("{}-file", field.long));
+                        for &alias in field.aliases {
+                            flags.push(format!("{alias}-file"));
+                        }
                     }
                 }
             }
@@ -3085,18 +3478,27 @@ fn all_visible_bare_keys(
     include_subcommands: bool,
 ) -> Vec<String> {
     let mut keys = Vec::new();
+    let root_is_active = active_subs.is_empty();
     for field in spec.fields {
-        if !field.positional && find_exclusive_remap_hint(spec, &[field.name.to_owned()]).is_none()
+        if !field.positional
+            && (root_is_active || !field.local)
+            && find_exclusive_remap_hint(spec, &[field.name.to_owned()]).is_none()
         {
             if field.advertises_on_cli_in(spec.no_cli) {
                 keys.push(field.long.to_owned());
                 if field.name != field.long {
                     keys.push(field.name.to_owned());
                 }
+                for &alias in field.aliases {
+                    keys.push(alias.to_owned());
+                }
             }
             if field.secret_file && !field.hidden && field.exposes_on_cli_in(spec.no_cli) {
                 keys.push(format!("{}-file", field.long));
                 keys.push(format!("{}_file", field.name));
+                for &alias in field.aliases {
+                    keys.push(format!("{alias}-file"));
+                }
             }
         }
     }
@@ -3109,21 +3511,31 @@ fn all_visible_bare_keys(
     );
     let mut sub_prefix = Vec::new();
     for (depth, sub) in active_subs.iter().enumerate() {
+        let is_active = depth + 1 == active_subs.len();
         sub_prefix.push(sub.config_key.to_owned());
         let no_cli = scope_no_cli_at(spec, active_subs, depth);
         for field in sub.fields {
             let mut full = sub_prefix.clone();
             full.push(field.name.to_owned());
-            if !field.positional && find_exclusive_remap_hint(spec, &full).is_none() {
+            if !field.positional
+                && (is_active || !field.local)
+                && find_exclusive_remap_hint(spec, &full).is_none()
+            {
                 if field.advertises_on_cli_in(no_cli) {
                     keys.push(field.long.to_owned());
                     if field.name != field.long {
                         keys.push(field.name.to_owned());
                     }
+                    for &alias in field.aliases {
+                        keys.push(alias.to_owned());
+                    }
                 }
                 if field.secret_file && !field.hidden && field.exposes_on_cli_in(no_cli) {
                     keys.push(format!("{}-file", field.long));
                     keys.push(format!("{}_file", field.name));
+                    for &alias in field.aliases {
+                        keys.push(format!("{alias}-file"));
+                    }
                 }
             }
         }

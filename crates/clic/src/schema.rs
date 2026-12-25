@@ -1162,6 +1162,16 @@ pub type FieldValidator = fn(&crate::tree::Entry) -> Result<(), String>;
 /// Evaluated default-value producer stored on [`FieldSpec::default_value`].
 pub type DefaultValueFn = fn() -> Option<crate::tree::Node>;
 
+/// Predicate deciding whether an unmatched CLI token begins a conditional
+/// trailing argument capture (`#[clic(positional, trailing, trigger = ...)]`).
+pub type ArgTriggerFn = fn(&std::ffi::OsStr) -> bool;
+
+/// Whether `ch` is a valid single-character short CLI flag (any printable
+/// ASCII character except `-` and `=`).
+pub const fn is_valid_short_flag(ch: char) -> bool {
+    clic_syntax::is_valid_short_flag(ch)
+}
+
 /// Semantic shell completion hint attached to a CLI option or positional.
 #[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1187,8 +1197,26 @@ pub struct FieldSpec {
     pub name: &'static str,
     /// CLI long flag name without leading `--` (typically `kebab-case`).
     pub long: &'static str,
+    /// Visible alternative long CLI flag names (such as `["concatenate"]`).
+    pub aliases: &'static [&'static str],
+    /// Hidden alternative long CLI flag names accepted on the CLI but omitted
+    /// from `--help`, completions, and typo suggestions.
+    pub hidden_aliases: &'static [&'static str],
     /// Optional single-character CLI short flag.
     pub short: Option<char>,
+    /// Additional single-character CLI short flag aliases.
+    pub short_aliases: &'static [char],
+    /// Optional short flag explicitly setting a boolean field to `false`.
+    pub negate_short: Option<char>,
+    /// Optional custom long flag explicitly setting a boolean field to `false`
+    /// (replaces automatic `--no-<long>`).
+    pub negate_long: Option<&'static str>,
+    /// Whether this option applies only in its own scope (before entering a
+    /// child subcommand), allowing subcommands to reuse its short/long flags.
+    pub local: bool,
+    /// Number of separate CLI value tokens consumed per flag occurrence (`1`
+    /// by default; `2` for `KEY VALUE` maps or 2-tuples; `3` for 3-tuples).
+    pub num_args: u8,
     pub doc: &'static str,
     /// Optional custom option group heading in `--help`.
     pub help_heading: Option<&'static str>,
@@ -1209,6 +1237,12 @@ pub struct FieldSpec {
     /// Final variadic positional that stops flag parsing once the first token
     /// is captured into it (`#[clic(positional, trailing)]`).
     pub trailing: bool,
+    /// Optional predicate triggering conditional handoff of remaining CLI
+    /// tokens into this `trailing` positional field.
+    pub trigger: Option<ArgTriggerFn>,
+    /// Whether this `trailing` positional uses a custom `#[clic(parse_args)]`
+    /// token-slice parser instead of requiring a `Vec<T>` field type.
+    pub custom_args: bool,
     /// Final positional populated strictly from arguments after `--`
     /// (`#[clic(positional, last)]`).
     pub last: bool,
@@ -1266,7 +1300,14 @@ impl PartialEq for FieldSpec {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
             && self.long == other.long
+            && self.aliases == other.aliases
+            && self.hidden_aliases == other.hidden_aliases
             && self.short == other.short
+            && self.short_aliases == other.short_aliases
+            && self.negate_short == other.negate_short
+            && self.negate_long == other.negate_long
+            && self.local == other.local
+            && self.num_args == other.num_args
             && self.doc == other.doc
             && self.help_heading == other.help_heading
             && self.value_name == other.value_name
@@ -1277,6 +1318,8 @@ impl PartialEq for FieldSpec {
             && self.positional == other.positional
             && self.variadic == other.variadic
             && self.trailing == other.trailing
+            && self.trigger.is_some() == other.trigger.is_some()
+            && self.custom_args == other.custom_args
             && self.last == other.last
             && self.countable == other.countable
             && self.default_missing_value == other.default_missing_value
@@ -1310,7 +1353,14 @@ impl FieldSpec {
     pub const PLACEHOLDER: Self = Self {
         name: "",
         long: "",
+        aliases: &[],
+        hidden_aliases: &[],
         short: None,
+        short_aliases: &[],
+        negate_short: None,
+        negate_long: None,
+        local: false,
+        num_args: 1,
         doc: "",
         help_heading: None,
         value_name: None,
@@ -1323,6 +1373,8 @@ impl FieldSpec {
         positional: false,
         variadic: false,
         trailing: false,
+        trigger: None,
+        custom_args: false,
         last: false,
         countable: false,
         default_missing_value: None,
@@ -1348,6 +1400,112 @@ impl FieldSpec {
         default_no_config: false,
         default_no_env: false,
     };
+
+    /// Effective number of CLI arguments consumed per occurrence (defaults to `1`).
+    pub const fn effective_num_args(&self) -> u8 {
+        if self.num_args == 0 { 1 } else { self.num_args }
+    }
+
+    /// Whether `flag` (without leading `--`) matches this field's primary
+    /// `long` flag or any visible/hidden long alias.
+    pub const fn matches_long(&self, flag: &str) -> bool {
+        if !self.long.is_empty() && str_eq(self.long, flag) {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.aliases.len() {
+            if str_eq(self.aliases[i], flag) {
+                return true;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < self.hidden_aliases.len() {
+            if str_eq(self.hidden_aliases[j], flag) {
+                return true;
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// Whether `ch` matches this field's primary `short` flag or any `short_alias`.
+    pub const fn matches_short(&self, ch: char) -> bool {
+        if let Some(s) = self.short
+            && s == ch
+        {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.short_aliases.len() {
+            if self.short_aliases[i] == ch {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether `flag` (without leading `--`) negates this boolean field (either
+    /// matching custom `negate_long`, or `--no-<long|alias>` when `negate_long`
+    /// is unset).
+    pub const fn matches_negate_long(&self, flag: &str) -> bool {
+        if !self.allows_negation() {
+            return false;
+        }
+        if let Some(custom) = self.negate_long {
+            return str_eq(flag, custom);
+        }
+        if !self.long.is_empty() && str_eq_no_prefix(flag, self.long) {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.aliases.len() {
+            if str_eq_no_prefix(flag, self.aliases[i]) {
+                return true;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < self.hidden_aliases.len() {
+            if str_eq_no_prefix(flag, self.hidden_aliases[j]) {
+                return true;
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// Whether `ch` explicitly negates this boolean field (`negate_short`).
+    pub const fn matches_negate_short(&self, ch: char) -> bool {
+        self.allows_negation() && matches!(self.negate_short, Some(s) if s == ch)
+    }
+
+    /// Whether `flag` (without leading `--`) matches a `--<flag>-file` flag
+    /// for this `secret_file` field (primary `long` or any alias).
+    pub const fn matches_secret_file_long(&self, flag: &str) -> bool {
+        if !self.secret_file {
+            return false;
+        }
+        if !self.long.is_empty() && str_eq_file_suffix(flag, self.long) {
+            return true;
+        }
+        let mut i = 0;
+        while i < self.aliases.len() {
+            if str_eq_file_suffix(flag, self.aliases[i]) {
+                return true;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < self.hidden_aliases.len() {
+            if str_eq_file_suffix(flag, self.hidden_aliases[j]) {
+                return true;
+            }
+            j += 1;
+        }
+        false
+    }
 
     /// Whether this field is exposed on the CLI given whether its enclosing
     /// scope defaults to `no_cli`.
@@ -1710,14 +1868,174 @@ pub const fn assert_no_nested_remaps(remaps: &[RemapSpec]) {
     }
 }
 
-/// Validates per-field grammar attributes (`no_negate`, `trailing`, `last`,
-/// `default_missing_value`, `delimiter`) in both `const` and runtime paths.
+/// Validates per-field grammar attributes (`no_negate`, `negate_short`,
+/// `negate_long`, `aliases`, `local`, `num_args`, `trailing`, `trigger`,
+/// `last`, `default_missing_value`, `delimiter`) in both `const` and runtime
+/// paths.
 const fn field_grammar_error(field: &FieldSpec) -> Option<&'static str> {
+    if let Some(ch) = field.short
+        && !is_valid_short_flag(ch)
+    {
+        return Some(
+            "clic: `short` flag must be a printable ASCII character other than `-` or `=`",
+        );
+    }
     if field.no_negate && !field.type_spec.is_bool() {
         return Some("clic: `#[clic(no_negate)]` is only valid on boolean fields");
     }
-    if field.trailing && (!field.positional || !field.variadic) {
-        return Some("clic: `#[clic(trailing)]` requires a variadic positional field (`Vec<T>`)");
+    if field.negate_short.is_some() || field.negate_long.is_some() {
+        if !field.type_spec.is_bool() || field.positional || field.countable {
+            return Some(
+                "clic: `negate_short` and `negate_long` are only valid on boolean option fields",
+            );
+        }
+        if field.no_negate {
+            return Some(
+                "clic: `negate_short` / `negate_long` cannot be combined with `#[clic(no_negate)]`",
+            );
+        }
+    }
+    if let Some(ch) = field.negate_short {
+        if !is_valid_short_flag(ch) {
+            return Some(
+                "clic: `negate_short` must be a printable ASCII character other than `-` or `=`",
+            );
+        }
+        if field.matches_short(ch) {
+            return Some("clic: `negate_short` cannot equal the field's own short flag or alias");
+        }
+    }
+    if let Some(neg) = field.negate_long {
+        if !valid_subcommand_alias(neg) {
+            return Some(
+                "clic: `negate_long` must be non-empty without leading `-`, `=`, or whitespace",
+            );
+        }
+        if field.matches_long(neg) {
+            return Some("clic: `negate_long` cannot equal the field's own long flag or alias");
+        }
+    }
+    if !field.aliases.is_empty()
+        || !field.hidden_aliases.is_empty()
+        || !field.short_aliases.is_empty()
+    {
+        if field.positional {
+            return Some("clic: field flag aliases are not valid on positional arguments");
+        }
+        let mut i = 0;
+        while i < field.aliases.len() {
+            let a = field.aliases[i];
+            if !valid_subcommand_alias(a) {
+                return Some(
+                    "clic: field `alias` must be non-empty without leading `-`, `=`, or whitespace",
+                );
+            }
+            if str_eq(a, field.long) {
+                return Some("clic: field `alias` duplicates the field's own long flag");
+            }
+            let mut j = 0;
+            while j < i {
+                if str_eq(field.aliases[j], a) {
+                    return Some("clic: duplicate field `alias`");
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < field.hidden_aliases.len() {
+            let a = field.hidden_aliases[i];
+            if !valid_subcommand_alias(a) {
+                return Some(
+                    "clic: field `hidden_alias` must be non-empty without leading `-`, `=`, or whitespace",
+                );
+            }
+            if str_eq(a, field.long) {
+                return Some("clic: field `hidden_alias` duplicates the field's own long flag");
+            }
+            let mut j = 0;
+            while j < field.aliases.len() {
+                if str_eq(field.aliases[j], a) {
+                    return Some("clic: duplicate field `alias` / `hidden_alias`");
+                }
+                j += 1;
+            }
+            let mut k = 0;
+            while k < i {
+                if str_eq(field.hidden_aliases[k], a) {
+                    return Some("clic: duplicate field `hidden_alias`");
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < field.short_aliases.len() {
+            let ch = field.short_aliases[i];
+            if !is_valid_short_flag(ch) {
+                return Some(
+                    "clic: `short_alias` must be a printable ASCII character other than `-` or `=`",
+                );
+            }
+            if let Some(s) = field.short
+                && s == ch
+            {
+                return Some("clic: `short_alias` duplicates the field's own `short` flag");
+            }
+            let mut j = 0;
+            while j < i {
+                if field.short_aliases[j] == ch {
+                    return Some("clic: duplicate `short_alias` on field");
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+    if field.local && field.positional {
+        return Some("clic: `#[clic(local)]` is only valid on option flags (not positionals)");
+    }
+    if field.num_args == 0 {
+        return Some("clic: `#[clic(num_args = ...)]` must be at least 1");
+    }
+    if field.num_args > 1 {
+        if field.positional
+            || field.countable
+            || field.type_spec.is_bool()
+            || field.default_missing_value.is_some()
+            || field.delimiter.is_some()
+            || field.secret_file
+        {
+            return Some(
+                "clic: `#[clic(num_args = N)]` (N > 1) is only valid on map or tuple value options",
+            );
+        }
+        let n = field.num_args as usize;
+        let valid_target = match field.type_spec.unwrap_wrappers() {
+            TypeSpec::Map(_) => n == 2,
+            TypeSpec::Tuple(elems) => elems.len() == n,
+            TypeSpec::List(inner) => match inner.unwrap_wrappers() {
+                TypeSpec::Tuple(elems) => elems.len() == n,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !valid_target {
+            return Some(
+                "clic: `#[clic(num_args = N)]` requires a `BTreeMap`/`HashMap` (N = 2) or a tuple / list-of-tuples with arity N",
+            );
+        }
+    }
+    if field.trigger.is_some() && (!field.positional || !field.trailing) {
+        return Some("clic: `#[clic(trigger = ...)]` requires `#[clic(positional, trailing)]`");
+    }
+    if field.custom_args && (!field.positional || !field.trailing) {
+        return Some("clic: `#[clic(parse_args = ...)]` requires `#[clic(positional, trailing)]`");
+    }
+    if field.trailing && (!field.positional || (!field.variadic && !field.custom_args)) {
+        return Some(
+            "clic: `#[clic(trailing)]` requires a variadic positional field (`Vec<T>`) or `#[clic(parse_args = ...)]`",
+        );
     }
     if field.last && !field.positional {
         return Some("clic: `#[clic(last)]` is only valid on positional fields");
@@ -1924,7 +2242,13 @@ const fn positionals_error(fields: &[FieldSpec]) -> Option<&'static str> {
                         "clic: a normal positional argument cannot follow a `#[clic(last)]` positional",
                     );
                 }
-                if normal_variadic_seen {
+                if trailing_seen {
+                    return Some(
+                        "clic: a positional argument cannot follow a `#[clic(trailing)]` positional",
+                    );
+                }
+                let is_triggered_trailing = field.trailing && field.trigger.is_some();
+                if normal_variadic_seen && !is_triggered_trailing {
                     return Some("clic: a positional argument cannot follow a variadic positional");
                 }
                 if field.variadic {
@@ -2063,18 +2387,10 @@ pub const fn assert_valid_spec(spec: &CommandSpec) {
         has_discover,
         overrides: spec.overrides,
     };
-    const_check_scope(&root_ctx);
-    const_check_scope_remaps(&root_ctx);
+    let mut cli_longs = FlagHashSet::EMPTY;
+    let mut scratch = FlagHashSet::EMPTY;
+    const_check_tree(&root_ctx, &mut cli_longs, 0u128, &mut scratch);
     const_check_env_collisions(spec);
-    let root_chain = ScopeChain::Cons {
-        fields: spec.fields,
-        subcommands: spec.subcommands,
-        remaps: spec.remaps,
-        no_cli: spec.no_cli,
-        depth: 0,
-        parent: &ScopeChain::Empty,
-    };
-    const_check_subcommands(&root_ctx, &root_chain);
 }
 
 const fn const_check_builtin_uniqueness(meta: &MetaConfig, has_version: bool, has_discover: bool) {
@@ -2118,127 +2434,322 @@ const fn const_check_builtin_uniqueness(meta: &MetaConfig, has_version: bool, ha
     }
 }
 
-const fn scope_chain_contains_long(
-    chain: &ScopeChain<'_>,
-    scope_canon: CanonPath,
-    long: &str,
-) -> bool {
+const fn scope_chain_has_remaps(chain: &ScopeChain<'_>, remaps: &[RemapSpec]) -> bool {
+    if !remaps.is_empty() {
+        return true;
+    }
     let mut cur = chain;
     while let ScopeChain::Cons {
-        fields,
-        remaps,
-        no_cli,
-        depth,
+        remaps: anc_remaps,
         parent,
         ..
     } = cur
     {
-        let mut anc_canon = scope_canon;
-        if *depth < anc_canon.len {
-            anc_canon.len = *depth;
-        }
-        let mut i = 0;
-        while i < fields.len() {
-            let f = &fields[i];
-            if !f.positional && f.exposes_on_cli_in(*no_cli) {
-                let matches_self =
-                    str_eq(f.long, long) || (f.secret_file && str_eq_file_suffix(long, f.long));
-                if matches_self {
-                    let next_canon = anc_canon.push(f.name);
-                    if !is_canon_excluded(parent, remaps, *depth, next_canon.slice()) {
-                        return true;
-                    }
-                }
-            }
-            i += 1;
+        if !anc_remaps.is_empty() {
+            return true;
         }
         cur = parent;
     }
     false
 }
 
-const fn scope_chain_contains_file_suffix(
-    chain: &ScopeChain<'_>,
-    scope_canon: CanonPath,
-    base: &str,
-) -> bool {
-    let mut cur = chain;
-    while let ScopeChain::Cons {
-        fields,
-        remaps,
-        no_cli,
-        depth,
-        parent,
-        ..
-    } = cur
-    {
-        let mut anc_canon = scope_canon;
-        if *depth < anc_canon.len {
-            anc_canon.len = *depth;
+const fn field_cli_active_in(ctx: &ConstCheckCtx<'_>, field: &FieldSpec, has_remaps: bool) -> bool {
+    if !field.exposes_on_cli_in(ctx.no_cli) {
+        return false;
+    }
+    if !has_remaps {
+        return true;
+    }
+    let canon = ctx.scope_canon.push(field.name);
+    !is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, canon.slice())
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+
+const fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        hash = (hash ^ (bytes[i] as u64)).wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    hash
+}
+
+#[derive(Clone, Copy)]
+enum FlagKey {
+    Exact(&'static str),
+    NoPrefix(&'static str),
+    FileSuffix(&'static str),
+}
+
+impl FlagKey {
+    const EMPTY: Self = Self::Exact("");
+
+    const fn len(self) -> usize {
+        match self {
+            Self::Exact(s) => s.len(),
+            Self::NoPrefix(s) => 3 + s.len(),
+            Self::FileSuffix(s) => s.len() + 5,
+        }
+    }
+
+    const fn byte_at(self, idx: usize) -> u8 {
+        match self {
+            Self::Exact(s) => s.as_bytes()[idx],
+            Self::NoPrefix(s) => {
+                if idx < 3 {
+                    b"no-"[idx]
+                } else {
+                    s.as_bytes()[idx - 3]
+                }
+            }
+            Self::FileSuffix(s) => {
+                let sl = s.len();
+                if idx < sl {
+                    s.as_bytes()[idx]
+                } else {
+                    b"-file"[idx - sl]
+                }
+            }
+        }
+    }
+
+    const fn hash(self) -> u64 {
+        match self {
+            Self::Exact(s) => fnv1a_extend(FNV_OFFSET_BASIS, s.as_bytes()),
+            Self::NoPrefix(s) => {
+                let h = fnv1a_extend(FNV_OFFSET_BASIS, b"no-");
+                fnv1a_extend(h, s.as_bytes())
+            }
+            Self::FileSuffix(s) => {
+                let h = fnv1a_extend(FNV_OFFSET_BASIS, s.as_bytes());
+                fnv1a_extend(h, b"-file")
+            }
+        }
+    }
+
+    const fn eq(self, other: Self) -> bool {
+        let len = self.len();
+        if len != other.len() {
+            return false;
         }
         let mut i = 0;
-        while i < fields.len() {
-            let f = &fields[i];
-            if !f.positional
-                && f.exposes_on_cli_in(*no_cli)
-                && (str_eq_file_suffix(f.long, base) || (f.secret_file && str_eq(f.long, base)))
+        while i < len {
+            if self.byte_at(i) != other.byte_at(i) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FlagEntry {
+    hash: u64,
+    key: FlagKey,
+    next: u16,
+    bucket: u16,
+}
+
+impl FlagEntry {
+    const EMPTY: Self = Self {
+        hash: 0,
+        key: FlagKey::EMPTY,
+        next: 0,
+        bucket: 0,
+    };
+}
+
+const FLAG_BUCKETS: usize = 1024;
+const FLAG_MAX_ENTRIES: usize = 2048;
+
+struct FlagHashSet {
+    heads: [u16; FLAG_BUCKETS],
+    entries: [FlagEntry; FLAG_MAX_ENTRIES],
+    len: usize,
+}
+
+impl FlagHashSet {
+    const EMPTY: Self = Self {
+        heads: [0; FLAG_BUCKETS],
+        entries: [FlagEntry::EMPTY; FLAG_MAX_ENTRIES],
+        len: 0,
+    };
+
+    const fn insert(&mut self, key: FlagKey) -> bool {
+        let hash = key.hash();
+        let bucket = (hash as usize) & (FLAG_BUCKETS - 1);
+        let mut cur = self.heads[bucket];
+        while cur != 0 {
+            let e = &self.entries[(cur - 1) as usize];
+            if e.hash == hash && e.key.eq(key) {
+                return false;
+            }
+            cur = e.next;
+        }
+        if self.len < FLAG_MAX_ENTRIES {
+            let idx = self.len;
+            self.entries[idx] = FlagEntry {
+                hash,
+                key,
+                next: self.heads[bucket],
+                bucket: bucket as u16,
+            };
+            self.heads[bucket] = (idx + 1) as u16;
+            self.len += 1;
+        }
+        true
+    }
+
+    const fn truncate(&mut self, saved_len: usize) {
+        while self.len > saved_len {
+            self.len -= 1;
+            let e = self.entries[self.len];
+            self.heads[e.bucket as usize] = e.next;
+        }
+    }
+}
+
+const fn const_register_long_in_set(
+    ctx: &ConstCheckCtx<'_>,
+    field: &FieldSpec,
+    flag: &'static str,
+    accepts_flags: bool,
+    cli_longs: &mut FlagHashSet,
+) {
+    if flag.is_empty() {
+        return;
+    }
+    if accepts_flags {
+        if ctx
+            .meta
+            .has_builtin_long(ctx.has_version, ctx.has_discover, flag)
+        {
+            panic!(
+                "clic: CLI flag collides with a built-in flag; configure #[clic(meta(...))], \
+                 rename the flag with #[clic(long = \"...\")], mark #[clic(config_only)], \
+                 or use #[clic(overrides = \"bare\")]"
+            );
+        }
+        if field.allows_negation()
+            && field.negate_long.is_none()
+            && has_builtin_negated(ctx.meta, ctx.has_version, ctx.has_discover, flag)
+        {
+            panic!(
+                "clic: boolean flag's `--no-<flag>` negation collides with a built-in flag; \
+                 configure #[clic(meta(...))], rename with #[clic(long = \"...\")], \
+                 add #[clic(no_negate)], mark #[clic(config_only)], \
+                 or use #[clic(overrides = \"bare\")]"
+            );
+        }
+        if field.secret_file
+            && has_builtin_file_suffix(ctx.meta, ctx.has_version, ctx.has_discover, flag)
+        {
+            panic!(
+                "clic: `secret_file` flag `--<flag>-file` collides with a built-in flag; \
+                 configure #[clic(meta(...))], rename with #[clic(long = \"...\")], \
+                 or mark #[clic(no_cli)]"
+            );
+        }
+    }
+    if !cli_longs.insert(FlagKey::Exact(flag)) {
+        panic!("clic: duplicate or shadowing CLI long flag in command scope");
+    }
+    if accepts_flags
+        && field.allows_negation()
+        && field.negate_long.is_none()
+        && !cli_longs.insert(FlagKey::NoPrefix(flag))
+    {
+        panic!("clic: boolean flag's `--no-<flag>` negation collides with another CLI flag");
+    }
+    if field.secret_file && !cli_longs.insert(FlagKey::FileSuffix(flag)) {
+        panic!("clic: `secret_file` flag `--<flag>-file` collides with another CLI flag");
+    }
+}
+
+const fn const_register_short_in_mask(ctx: &ConstCheckCtx<'_>, ch: char, shorts_mask: &mut u128) {
+    if ctx.meta.has_builtin_short(ctx.has_version, ch) {
+        panic!(
+            "clic: short flag collides with a built-in short flag (`-h`, `-V`, or `-c`); \
+             choose another short flag or disable it in #[clic(meta(...))]"
+        );
+    }
+    let bit = 1u128 << (ch as u32);
+    if (*shorts_mask & bit) != 0 {
+        panic!("clic: duplicate or shadowing CLI short flag in command scope");
+    }
+    *shorts_mask |= bit;
+}
+
+const fn const_register_field_cli(
+    ctx: &ConstCheckCtx<'_>,
+    field: &FieldSpec,
+    accepts_flags: bool,
+    cli_longs: &mut FlagHashSet,
+    shorts_mask: &mut u128,
+) {
+    const_register_long_in_set(ctx, field, field.long, accepts_flags, cli_longs);
+    let mut a = 0;
+    while a < field.aliases.len() {
+        const_register_long_in_set(ctx, field, field.aliases[a], accepts_flags, cli_longs);
+        a += 1;
+    }
+    let mut h = 0;
+    while h < field.hidden_aliases.len() {
+        const_register_long_in_set(
+            ctx,
+            field,
+            field.hidden_aliases[h],
+            accepts_flags,
+            cli_longs,
+        );
+        h += 1;
+    }
+    if accepts_flags {
+        if let Some(neg) = field.negate_long {
+            if ctx
+                .meta
+                .has_builtin_long(ctx.has_version, ctx.has_discover, neg)
             {
-                let next_canon = anc_canon.push(f.name);
-                if !is_canon_excluded(parent, remaps, *depth, next_canon.slice()) {
-                    return true;
-                }
+                panic!(
+                    "clic: `negate_long` flag collides with a built-in flag; \
+                     configure #[clic(meta(...))] or choose another `negate_long`"
+                );
             }
-            i += 1;
+            if !cli_longs.insert(FlagKey::Exact(neg)) {
+                panic!("clic: `negate_long` collides with another CLI flag in command scope");
+            }
         }
-        cur = parent;
+        if let Some(short) = field.short {
+            const_register_short_in_mask(ctx, short, shorts_mask);
+        }
+        let mut sa = 0;
+        while sa < field.short_aliases.len() {
+            const_register_short_in_mask(ctx, field.short_aliases[sa], shorts_mask);
+            sa += 1;
+        }
+        if let Some(ns) = field.negate_short {
+            const_register_short_in_mask(ctx, ns, shorts_mask);
+        }
     }
-    false
 }
 
-const fn scope_chain_contains_short(
-    chain: &ScopeChain<'_>,
-    scope_canon: CanonPath,
-    short: char,
-) -> bool {
-    let mut cur = chain;
-    while let ScopeChain::Cons {
-        fields,
-        remaps,
-        no_cli,
-        depth,
-        parent,
-        ..
-    } = cur
-    {
-        let mut anc_canon = scope_canon;
-        if *depth < anc_canon.len {
-            anc_canon.len = *depth;
-        }
-        let mut i = 0;
-        while i < fields.len() {
-            let f = &fields[i];
-            if !f.positional
-                && f.exposes_on_cli_in(*no_cli)
-                && let Some(ch) = f.short
-                && ch == short
-            {
-                let next_canon = anc_canon.push(f.name);
-                if !is_canon_excluded(parent, remaps, *depth, next_canon.slice()) {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-        cur = parent;
-    }
-    false
-}
-
-const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
+const fn const_check_tree(
+    ctx: &ConstCheckCtx<'_>,
+    cli_longs: &mut FlagHashSet,
+    mut shorts_mask: u128,
+    scratch: &mut FlagHashSet,
+) {
     let fields = ctx.fields;
     let subcommands = ctx.subcommands;
     assert_valid_positionals(fields);
     let accepts_flags = ctx.overrides.accepts_flags();
+    let has_remaps = scope_chain_has_remaps(ctx.parents, ctx.remaps);
+
+    // 1. Validate per-field invariants, relations, and field/subcommand config-key uniqueness (O(F + S)).
+    let saved_scratch = scratch.len;
     let mut i = 0;
     while i < fields.len() {
         let field = &fields[i];
@@ -2249,19 +2760,8 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
         assert_valid_field_constraints(&field.type_spec, field.constraints);
         const_check_type_constraints(&field.type_spec);
 
-        let mut k = 0;
-        while k < i {
-            if str_eq(fields[k].name, field.name) {
-                panic!("clic: duplicate field/config key name in command scope");
-            }
-            k += 1;
-        }
-        let mut s = 0;
-        while s < subcommands.len() {
-            if str_eq(subcommands[s].config_key, field.name) {
-                panic!("clic: field name collides with a subcommand config section name");
-            }
-            s += 1;
+        if !scratch.insert(FlagKey::Exact(field.name)) {
+            panic!("clic: duplicate field/config key name in command scope");
         }
 
         let mut c = 0;
@@ -2284,141 +2784,153 @@ const fn const_check_scope(ctx: &ConstCheckCtx<'_>) {
             }
             r += 1;
         }
+        i += 1;
+    }
 
-        let field_canon = ctx.scope_canon.push(field.name);
-        let field_cli_active = field.exposes_on_cli_in(ctx.no_cli)
-            && !is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, field_canon.slice());
+    let mut s = 0;
+    while s < subcommands.len() {
+        if !scratch.insert(FlagKey::Exact(subcommands[s].config_key)) {
+            panic!("clic: duplicate subcommand config key or collision with field name");
+        }
+        s += 1;
+    }
+    scratch.truncate(saved_scratch);
 
-        if field_cli_active {
-            if !field.positional && !field.long.is_empty() {
-                if accepts_flags {
-                    if ctx
-                        .meta
-                        .has_builtin_long(ctx.has_version, ctx.has_discover, field.long)
-                    {
-                        panic!(
-                            "clic: CLI flag collides with a built-in flag; configure #[clic(meta(...))], \
-                             rename the flag with #[clic(long = \"...\")], mark #[clic(config_only)], \
-                             or use #[clic(overrides = \"bare\")]"
-                        );
-                    }
-                    if field.allows_negation()
-                        && has_builtin_negated(
-                            ctx.meta,
-                            ctx.has_version,
-                            ctx.has_discover,
-                            field.long,
-                        )
-                    {
-                        panic!(
-                            "clic: boolean flag's `--no-<flag>` negation collides with a built-in flag; \
-                             configure #[clic(meta(...))], rename with #[clic(long = \"...\")], \
-                             add #[clic(no_negate)], mark #[clic(config_only)], \
-                             or use #[clic(overrides = \"bare\")]"
-                        );
-                    }
-                    if field.secret_file
-                        && has_builtin_file_suffix(
-                            ctx.meta,
-                            ctx.has_version,
-                            ctx.has_discover,
-                            field.long,
-                        )
-                    {
-                        panic!(
-                            "clic: `secret_file` flag `--<flag>-file` collides with a built-in flag; \
-                             configure #[clic(meta(...))], rename with #[clic(long = \"...\")], \
-                             or mark #[clic(no_cli)]"
-                        );
-                    }
-                }
-                if scope_chain_contains_long(ctx.parents, ctx.scope_canon, field.long)
-                    || (field.secret_file
-                        && scope_chain_contains_file_suffix(
-                            ctx.parents,
-                            ctx.scope_canon,
-                            field.long,
-                        ))
-                {
-                    panic!("clic: subcommand option shadows a global option");
-                }
-                let mut j = 0;
-                while j < fields.len() {
-                    if j != i {
-                        let other = &fields[j];
-                        let other_canon = ctx.scope_canon.push(other.name);
-                        let other_active = !other.positional
-                            && other.exposes_on_cli_in(ctx.no_cli)
-                            && !is_canon_excluded(
-                                ctx.parents,
-                                ctx.remaps,
-                                ctx.depth,
-                                other_canon.slice(),
-                            );
-                        if other_active {
-                            if j < i && str_eq(other.long, field.long) {
-                                panic!("clic: duplicate CLI long flag in command scope");
-                            }
-                            if accepts_flags
-                                && field.allows_negation()
-                                && str_eq_no_prefix(other.long, field.long)
-                            {
-                                panic!(
-                                    "clic: boolean flag's `--no-<flag>` negation collides with another CLI flag"
-                                );
-                            }
-                            if field.secret_file && str_eq_file_suffix(other.long, field.long) {
-                                panic!(
-                                    "clic: `secret_file` flag `--<flag>-file` collides with another CLI flag"
-                                );
-                            }
-                            if accepts_flags
-                                && field.secret_file
-                                && other.allows_negation()
-                                && str_eq_no_prefix_file_suffix(other.long, field.long)
-                            {
-                                panic!(
-                                    "clic: `secret_file` flag `--<flag>-file` collides with a boolean option's `--no-<flag>` negation"
-                                );
-                            }
-                        }
-                    }
-                    j += 1;
-                }
-            }
-            if accepts_flags && let Some(short) = field.short {
-                if ctx.meta.has_builtin_short(ctx.has_version, short) {
-                    panic!(
-                        "clic: short flag collides with a built-in short flag (`-h`, `-V`, or `-c`); \
-                         choose another short flag or disable it in #[clic(meta(...))]"
-                    );
-                }
-                if scope_chain_contains_short(ctx.parents, ctx.scope_canon, short) {
-                    panic!("clic: subcommand short flag shadows a global short flag");
-                }
-                let mut j = 0;
-                while j < i {
-                    let prev = &fields[j];
-                    let prev_canon = ctx.scope_canon.push(prev.name);
-                    if !prev.positional
-                        && prev.exposes_on_cli_in(ctx.no_cli)
-                        && !is_canon_excluded(
-                            ctx.parents,
-                            ctx.remaps,
-                            ctx.depth,
-                            prev_canon.slice(),
-                        )
-                        && let Some(prev_ch) = prev.short
-                        && prev_ch == short
-                    {
-                        panic!("clic: duplicate CLI short flag in command scope");
-                    }
-                    j += 1;
-                }
-            }
+    // 2. Register non-local active CLI fields first so they stay live across child subcommands,
+    //    then check local fields against both non-local and local siblings and pop them.
+    let saved_parent_longs = cli_longs.len;
+    let mut i = 0;
+    while i < fields.len() {
+        let field = &fields[i];
+        if !field.positional && !field.local && field_cli_active_in(ctx, field, has_remaps) {
+            const_register_field_cli(ctx, field, accepts_flags, cli_longs, &mut shorts_mask);
         }
         i += 1;
     }
+
+    let saved_non_local_longs = cli_longs.len;
+    let mut local_shorts_mask = shorts_mask;
+    let mut i = 0;
+    while i < fields.len() {
+        let field = &fields[i];
+        if !field.positional && field.local && field_cli_active_in(ctx, field, has_remaps) {
+            const_register_field_cli(ctx, field, accepts_flags, cli_longs, &mut local_shorts_mask);
+        }
+        i += 1;
+    }
+    cli_longs.truncate(saved_non_local_longs);
+
+    // 3. Validate remaps for this scope.
+    if !ctx.remaps.is_empty() {
+        const_check_scope_remaps(ctx);
+    }
+
+    // 4. Validate sibling subcommands (O(S)) and recurse into each child scope.
+    if !subcommands.is_empty() {
+        let mut default_seen = false;
+        let mut external_seen = false;
+        let mut i = 0;
+        while i < subcommands.len() {
+            let sub = &subcommands[i];
+            if !sub.is_external
+                && let Some(help_verb) = ctx.meta.help_subcommand
+                && subcommand_has_trigger(sub, help_verb)
+            {
+                panic!(
+                    "clic: subcommand name or alias collides with built-in `help` subcommand; \
+                     rename the subcommand or disable it with #[clic(meta(help_subcommand = false))]"
+                );
+            }
+            if sub.is_default && sub.is_external {
+                panic!("clic: a subcommand cannot be both `default` and `external`");
+            }
+            if sub.is_default {
+                if default_seen {
+                    panic!(
+                        "clic: at most one subcommand in an enum may be marked `#[clic(default)]`"
+                    );
+                }
+                default_seen = true;
+            }
+            if sub.is_external {
+                if external_seen {
+                    panic!(
+                        "clic: at most one subcommand in an enum may be marked `#[clic(external)]`"
+                    );
+                }
+                if !sub.aliases.is_empty()
+                    || !sub.hidden_aliases.is_empty()
+                    || !sub.subcommands.is_empty()
+                    || !sub.remaps.is_empty()
+                {
+                    panic!(
+                        "clic: `#[clic(external)]` subcommands cannot declare aliases, remaps, or nested subcommands"
+                    );
+                }
+                external_seen = true;
+            } else if !scratch.insert(FlagKey::Exact(sub.name)) {
+                panic!("clic: duplicate subcommand name or alias");
+            }
+            let mut a = 0;
+            while a < sub.aliases.len() {
+                if !valid_subcommand_alias(sub.aliases[a]) {
+                    panic!(
+                        "clic: subcommand alias must be non-empty without leading `-`, `=`, or whitespace"
+                    );
+                }
+                if !scratch.insert(FlagKey::Exact(sub.aliases[a])) {
+                    panic!("clic: duplicate subcommand name or alias");
+                }
+                a += 1;
+            }
+            let mut h = 0;
+            while h < sub.hidden_aliases.len() {
+                if !valid_subcommand_alias(sub.hidden_aliases[h]) {
+                    panic!(
+                        "clic: subcommand hidden_alias must be non-empty without leading `-`, `=`, or whitespace"
+                    );
+                }
+                if !scratch.insert(FlagKey::Exact(sub.hidden_aliases[h])) {
+                    panic!("clic: duplicate subcommand name or alias");
+                }
+                h += 1;
+            }
+            i += 1;
+        }
+        scratch.truncate(saved_scratch);
+
+        let next_chain = ScopeChain::Cons {
+            fields: ctx.fields,
+            subcommands: ctx.subcommands,
+            remaps: ctx.remaps,
+            no_cli: ctx.no_cli,
+            depth: ctx.depth,
+            parent: ctx.parents,
+        };
+        let mut i = 0;
+        while i < subcommands.len() {
+            let sub = &subcommands[i];
+            let sub_no_cli = ctx.no_cli || sub.no_cli;
+            let sub_canon = ctx.scope_canon.push(sub.config_key);
+            let sub_ctx = ConstCheckCtx {
+                fields: sub.fields,
+                subcommands: sub.subcommands,
+                remaps: sub.remaps,
+                no_cli: sub_no_cli,
+                depth: sub_canon.len,
+                scope_canon: sub_canon,
+                parents: &next_chain,
+                meta: ctx.meta,
+                has_version: ctx.has_version,
+                has_discover: ctx.has_discover,
+                overrides: ctx.overrides,
+            };
+            const_check_tree(&sub_ctx, cli_longs, shorts_mask, scratch);
+            i += 1;
+        }
+    }
+
+    cli_longs.truncate(saved_parent_longs);
 }
 
 const fn scope_has_secrets(fields: &[FieldSpec], subcommands: &[SubcommandSpec]) -> bool {
@@ -2542,18 +3054,24 @@ pub const fn resolve_relation_target<'a>(
 struct EnvBuf {
     bytes: [u8; 160],
     len: usize,
+    hash: u64,
 }
 
 impl EnvBuf {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+
     const EMPTY: Self = Self {
         bytes: [0; 160],
         len: 0,
+        hash: Self::FNV_OFFSET,
     };
 
     const fn push_byte(mut self, b: u8) -> Self {
         if self.len < self.bytes.len() {
             self.bytes[self.len] = b;
             self.len += 1;
+            self.hash = (self.hash ^ (b as u64)).wrapping_mul(Self::FNV_PRIME);
         }
         self
     }
@@ -2595,7 +3113,7 @@ impl EnvBuf {
     }
 
     const fn eq(&self, other: &Self) -> bool {
-        if self.len != other.len {
+        if self.hash != other.hash || self.len != other.len {
             return false;
         }
         let mut i = 0;
@@ -2609,31 +3127,53 @@ impl EnvBuf {
     }
 }
 
-#[derive(Clone, Copy)]
+const ENV_BUCKETS: usize = 1024;
+const ENV_MAX_ENTRIES: usize = 1024;
+
 struct EnvSet {
-    items: [EnvBuf; 128],
+    heads: [u16; ENV_BUCKETS],
+    items: [EnvBuf; ENV_MAX_ENTRIES],
+    next: [u16; ENV_MAX_ENTRIES],
+    buckets: [u16; ENV_MAX_ENTRIES],
     len: usize,
 }
 
 impl EnvSet {
     const EMPTY: Self = Self {
-        items: [EnvBuf::EMPTY; 128],
+        heads: [0; ENV_BUCKETS],
+        items: [EnvBuf::EMPTY; ENV_MAX_ENTRIES],
+        next: [0; ENV_MAX_ENTRIES],
+        buckets: [0; ENV_MAX_ENTRIES],
         len: 0,
     };
 
     const fn insert(&mut self, buf: EnvBuf) -> bool {
-        let mut i = 0;
-        while i < self.len {
-            if self.items[i].eq(&buf) {
+        let bucket = (buf.hash as usize) & (ENV_BUCKETS - 1);
+        let mut cur = self.heads[bucket];
+        while cur != 0 {
+            let idx = (cur - 1) as usize;
+            if self.items[idx].eq(&buf) {
                 return false;
             }
-            i += 1;
+            cur = self.next[idx];
         }
-        if self.len < self.items.len() {
-            self.items[self.len] = buf;
+        if self.len < ENV_MAX_ENTRIES {
+            let idx = self.len;
+            self.items[idx] = buf;
+            self.next[idx] = self.heads[bucket];
+            self.buckets[idx] = bucket as u16;
+            self.heads[bucket] = (idx + 1) as u16;
             self.len += 1;
         }
         true
+    }
+
+    const fn truncate(&mut self, saved_len: usize) {
+        while self.len > saved_len {
+            self.len -= 1;
+            let b = self.buckets[self.len] as usize;
+            self.heads[b] = self.next[self.len];
+        }
     }
 }
 
@@ -2696,7 +3236,7 @@ const fn const_check_env_collisions(spec: &CommandSpec) {
         None => None,
     };
     const_collect_scope_envs(spec.fields, base, root_no_env, &mut seen);
-    const_check_subcommand_envs(spec.subcommands, base, root_no_env, &seen);
+    const_check_subcommand_envs(spec.subcommands, base, root_no_env, &mut seen);
 }
 
 const fn const_collect_scope_envs(
@@ -2768,159 +3308,20 @@ const fn const_check_subcommand_envs(
     subcommands: &[SubcommandSpec],
     prefix: Option<EnvBuf>,
     parent_no_env: bool,
-    parent_seen: &EnvSet,
+    seen: &mut EnvSet,
 ) {
     let mut i = 0;
     while i < subcommands.len() {
         let sub = &subcommands[i];
-        let mut branch_seen = *parent_seen;
+        let saved_len = seen.len;
         let sub_no_env = parent_no_env || sub.no_env;
         let sub_prefix = match prefix {
             Some(pfx) => Some(pfx.push_ascii_upper(sub.config_key).push_raw("__")),
             None => None,
         };
-        const_collect_scope_envs(sub.fields, sub_prefix, sub_no_env, &mut branch_seen);
-        const_check_subcommand_envs(sub.subcommands, sub_prefix, sub_no_env, &branch_seen);
-        i += 1;
-    }
-}
-
-const fn const_check_subcommands(parent: &ConstCheckCtx<'_>, next_chain: &ScopeChain<'_>) {
-    let subcommands = parent.subcommands;
-    let mut default_seen = false;
-    let mut external_seen = false;
-    let mut i = 0;
-    while i < subcommands.len() {
-        let sub = &subcommands[i];
-        if !sub.is_external
-            && let Some(help_verb) = parent.meta.help_subcommand
-            && subcommand_has_trigger(sub, help_verb)
-        {
-            panic!(
-                "clic: subcommand name or alias collides with built-in `help` subcommand; \
-                 rename the subcommand or disable it with #[clic(meta(help_subcommand = false))]"
-            );
-        }
-        if sub.is_default && sub.is_external {
-            panic!("clic: a subcommand cannot be both `default` and `external`");
-        }
-        if sub.is_default {
-            if default_seen {
-                panic!("clic: at most one subcommand in an enum may be marked `#[clic(default)]`");
-            }
-            default_seen = true;
-        }
-        if sub.is_external {
-            if external_seen {
-                panic!("clic: at most one subcommand in an enum may be marked `#[clic(external)]`");
-            }
-            if !sub.aliases.is_empty()
-                || !sub.hidden_aliases.is_empty()
-                || !sub.subcommands.is_empty()
-                || !sub.remaps.is_empty()
-            {
-                panic!(
-                    "clic: `#[clic(external)]` subcommands cannot declare aliases, remaps, or nested subcommands"
-                );
-            }
-            external_seen = true;
-        }
-        let mut a = 0;
-        while a < sub.aliases.len() {
-            if !valid_subcommand_alias(sub.aliases[a]) {
-                panic!(
-                    "clic: subcommand alias must be non-empty without leading `-`, `=`, or whitespace"
-                );
-            }
-            if str_eq(sub.aliases[a], sub.name) {
-                panic!("clic: subcommand alias duplicates its own name");
-            }
-            let mut b = 0;
-            while b < a {
-                if str_eq(sub.aliases[b], sub.aliases[a]) {
-                    panic!("clic: duplicate subcommand alias");
-                }
-                b += 1;
-            }
-            a += 1;
-        }
-        let mut h = 0;
-        while h < sub.hidden_aliases.len() {
-            if !valid_subcommand_alias(sub.hidden_aliases[h]) {
-                panic!(
-                    "clic: subcommand hidden_alias must be non-empty without leading `-`, `=`, or whitespace"
-                );
-            }
-            if str_eq(sub.hidden_aliases[h], sub.name) {
-                panic!("clic: subcommand hidden_alias duplicates its own name");
-            }
-            let mut b = 0;
-            while b < sub.aliases.len() {
-                if str_eq(sub.aliases[b], sub.hidden_aliases[h]) {
-                    panic!("clic: subcommand hidden_alias duplicates a visible alias");
-                }
-                b += 1;
-            }
-            let mut b = 0;
-            while b < h {
-                if str_eq(sub.hidden_aliases[b], sub.hidden_aliases[h]) {
-                    panic!("clic: duplicate subcommand hidden_alias");
-                }
-                b += 1;
-            }
-            h += 1;
-        }
-        let mut j = 0;
-        while j < i {
-            let prev = &subcommands[j];
-            if str_eq(prev.config_key, sub.config_key) {
-                panic!("clic: duplicate subcommand config key");
-            }
-            if !sub.is_external && subcommand_has_trigger(prev, sub.name) {
-                panic!("clic: duplicate subcommand name or alias");
-            }
-            let mut a = 0;
-            while a < sub.aliases.len() {
-                if subcommand_has_trigger(prev, sub.aliases[a]) {
-                    panic!("clic: duplicate subcommand name or alias");
-                }
-                a += 1;
-            }
-            let mut h = 0;
-            while h < sub.hidden_aliases.len() {
-                if subcommand_has_trigger(prev, sub.hidden_aliases[h]) {
-                    panic!("clic: duplicate subcommand name or alias");
-                }
-                h += 1;
-            }
-            j += 1;
-        }
-        let sub_no_cli = parent.no_cli || sub.no_cli;
-        let sub_canon = parent.scope_canon.push(sub.config_key);
-        let sub_ctx = ConstCheckCtx {
-            fields: sub.fields,
-            subcommands: sub.subcommands,
-            remaps: sub.remaps,
-            no_cli: sub_no_cli,
-            depth: sub_canon.len,
-            scope_canon: sub_canon,
-            parents: next_chain,
-            meta: parent.meta,
-            has_version: parent.has_version,
-            has_discover: parent.has_discover,
-            overrides: parent.overrides,
-        };
-        const_check_scope(&sub_ctx);
-        const_check_scope_remaps(&sub_ctx);
-        let child_chain = ScopeChain::Cons {
-            fields: sub.fields,
-            subcommands: sub.subcommands,
-            remaps: sub.remaps,
-            no_cli: sub_no_cli,
-            depth: sub_canon.len,
-            parent: next_chain,
-        };
-        const_check_subcommands(&sub_ctx, &child_chain);
+        const_collect_scope_envs(sub.fields, sub_prefix, sub_no_env, seen);
+        const_check_subcommand_envs(sub.subcommands, sub_prefix, sub_no_env, seen);
+        seen.truncate(saved_len);
         i += 1;
     }
 }
@@ -3015,37 +3416,6 @@ pub(crate) const fn str_eq_file_suffix(flag: &str, base: &str) -> bool {
         && f[b.len() + 2] == b'i'
         && f[b.len() + 3] == b'l'
         && f[b.len() + 4] == b'e'
-}
-
-/// Checks whether `no-<bool_long>` equals `<base>-file`.
-const fn str_eq_no_prefix_file_suffix(bool_long: &str, base: &str) -> bool {
-    let b = bool_long.as_bytes();
-    let s = base.as_bytes();
-    if 3 + b.len() != s.len() + 5 {
-        return false;
-    }
-    let mut i = 0;
-    while i < 3 + b.len() {
-        let lhs = if i == 0 {
-            b'n'
-        } else if i == 1 {
-            b'o'
-        } else if i == 2 {
-            b'-'
-        } else {
-            b[i - 3]
-        };
-        let rhs = if i < s.len() {
-            s[i]
-        } else {
-            b"-file"[i - s.len()]
-        };
-        if lhs != rhs {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 pub(crate) const fn str_eq_no_prefix(flag: &str, base: &str) -> bool {
@@ -3154,7 +3524,7 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
         issues,
     };
     let empty_flags = ScopeFlags::default();
-    let mut root_flags = ScopeFlags::default();
+    let mut root_global_flags = ScopeFlags::default();
     let root_ctx = ConstCheckCtx {
         fields: spec.fields,
         subcommands: spec.subcommands,
@@ -3168,7 +3538,7 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
         has_discover,
         overrides: spec.overrides,
     };
-    validator.check_scope(spec.name, &root_ctx, &empty_flags, &mut root_flags);
+    validator.check_scope(spec.name, &root_ctx, &empty_flags, &mut root_global_flags);
     validate_scope_remaps(spec.name, &root_ctx, &mut validator.issues);
     validate_env_collisions(spec, &mut validator.issues);
 
@@ -3180,7 +3550,7 @@ pub fn validate_command_spec(spec: &CommandSpec) -> Result<(), Error> {
         depth: 0,
         parent: &ScopeChain::Empty,
     };
-    validator.check_subcommands(spec.name, &root_ctx, &root_chain, &root_flags);
+    validator.check_subcommands(spec.name, &root_ctx, &root_chain, &root_global_flags);
 
     match Error::from_issues(validator.issues) {
         Some(error) => Err(error),
@@ -3210,25 +3580,34 @@ impl RuntimeSchemaValidator<'_> {
         scope: &str,
         ctx: &ConstCheckCtx<'_>,
         parent_flags: &ScopeFlags,
-        seen_flags: &mut ScopeFlags,
+        propagated_flags: &mut ScopeFlags,
     ) {
         let fields = ctx.fields;
         let subcommands = ctx.subcommands;
         let accepts_flags = ctx.overrides.accepts_flags();
+        let has_remaps = scope_chain_has_remaps(ctx.parents, ctx.remaps);
 
         let mut seen_names = BTreeSet::new();
+        let mut seen_flags = ScopeFlags::default();
         let sub_keys: BTreeSet<&str> = subcommands.iter().map(|s| s.config_key).collect();
-        let all_cli_longs: BTreeSet<&str> = fields
-            .iter()
-            .filter(|f| {
-                if f.positional || !f.exposes_on_cli_in(ctx.no_cli) || f.long.is_empty() {
-                    return false;
-                }
-                let c = ctx.scope_canon.push(f.name);
-                !is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, c.slice())
-            })
-            .map(|f| f.long)
-            .collect();
+        let mut all_cli_longs: BTreeSet<&str> = BTreeSet::new();
+        for f in fields {
+            if f.positional || !field_cli_active_in(ctx, f, has_remaps) {
+                continue;
+            }
+            if !f.long.is_empty() {
+                all_cli_longs.insert(f.long);
+            }
+            for &a in f.aliases.iter().chain(f.hidden_aliases.iter()) {
+                all_cli_longs.insert(a);
+            }
+            if accepts_flags
+                && f.allows_negation()
+                && let Some(neg) = f.negate_long
+            {
+                all_cli_longs.insert(neg);
+            }
+        }
 
         if let Some(msg) = positionals_error(fields) {
             self.issues
@@ -3301,39 +3680,39 @@ impl RuntimeSchemaValidator<'_> {
                     ));
                 }
             }
-            let field_canon = ctx.scope_canon.push(field.name);
-            if !field.exposes_on_cli_in(ctx.no_cli)
-                || is_canon_excluded(ctx.parents, ctx.remaps, ctx.depth, field_canon.slice())
-            {
+            if field.positional || !field_cli_active_in(ctx, field, has_remaps) {
                 continue;
             }
-            if !field.positional && !field.long.is_empty() {
-                if accepts_flags && self.builtin_longs.contains(field.long) {
+            let primary_and_aliases = core::iter::once(field.long)
+                .filter(|s| !s.is_empty())
+                .chain(field.aliases.iter().copied())
+                .chain(field.hidden_aliases.iter().copied());
+            for flag in primary_and_aliases {
+                if accepts_flags && self.builtin_longs.contains(flag) {
                     self.issues.push(Issue::new(
                         ErrorKind::Usage,
                         format!(
-                            "`{scope}`: field `{}` (`--{}`) collides with built-in `--{}`; \
+                            "`{scope}`: field `{}` (`--{flag}`) collides with built-in `--{flag}`; \
                              configure `meta(...)`, rename with `long = \"...\"`, mark `config_only`, \
                              or use `overrides = \"bare\"`",
-                            field.name, field.long, field.long
+                            field.name
                         ),
                     ));
-                } else if parent_flags.longs.contains(field.long) {
+                } else if parent_flags.longs.contains(flag) {
                     self.issues.push(Issue::new(
                         ErrorKind::Usage,
-                        format!(
-                            "`{scope}`: option `--{}` shadows a global option",
-                            field.long
-                        ),
+                        format!("`{scope}`: option `--{flag}` shadows a global option"),
                     ));
-                } else if !seen_flags.longs.insert(field.long.to_owned()) {
+                } else if !seen_flags.longs.insert(flag.to_owned()) {
                     self.issues.push(Issue::new(
                         ErrorKind::Usage,
-                        format!("`{scope}`: duplicate option `--{}`", field.long),
+                        format!("`{scope}`: duplicate option `--{flag}`"),
                     ));
+                } else if !field.local {
+                    propagated_flags.longs.insert(flag.to_owned());
                 }
-                if accepts_flags && field.allows_negation() {
-                    let negated = format!("no-{}", field.long);
+                if accepts_flags && field.allows_negation() && field.negate_long.is_none() {
+                    let negated = format!("no-{flag}");
                     if self.builtin_longs.contains(negated.as_str()) {
                         self.issues.push(Issue::new(
                             ErrorKind::Usage,
@@ -3353,7 +3732,7 @@ impl RuntimeSchemaValidator<'_> {
                     }
                 }
                 if field.secret_file {
-                    let file_flag = format!("{}-file", field.long);
+                    let file_flag = format!("{flag}-file");
                     if accepts_flags && self.builtin_longs.contains(file_flag.as_str()) {
                         self.issues.push(Issue::new(
                             ErrorKind::Usage,
@@ -3382,52 +3761,81 @@ impl RuntimeSchemaValidator<'_> {
                             ErrorKind::Usage,
                             format!("`{scope}`: duplicate option `--{file_flag}`"),
                         ));
+                    } else if !field.local {
+                        propagated_flags.longs.insert(file_flag.clone());
                     }
                     if accepts_flags
                         && fields.iter().any(|other| {
-                            let other_canon = ctx.scope_canon.push(other.name);
                             other.name != field.name
                                 && !other.positional
-                                && other.exposes_on_cli_in(ctx.no_cli)
-                                && !is_canon_excluded(
-                                    ctx.parents,
-                                    ctx.remaps,
-                                    ctx.depth,
-                                    other_canon.slice(),
-                                )
-                                && other.allows_negation()
-                                && format!("no-{}", other.long) == file_flag
+                                && field_cli_active_in(ctx, other, has_remaps)
+                                && other.matches_negate_long(&file_flag)
                         })
                     {
                         self.issues.push(Issue::new(
                             ErrorKind::Usage,
                             format!(
-                                "`{scope}`: `secret_file` flag `--{file_flag}` on `{}` collides with a boolean `--no-<flag>` negation",
+                                "`{scope}`: `secret_file` flag `--{file_flag}` on `{}` collides with a boolean negation",
                                 field.name
                             ),
                         ));
                     }
                 }
             }
-            if accepts_flags && let Some(short) = field.short {
-                if self.builtin_shorts.contains(&short) {
+            if accepts_flags
+                && field.allows_negation()
+                && let Some(neg) = field.negate_long
+            {
+                if self.builtin_longs.contains(neg) {
                     self.issues.push(Issue::new(
                         ErrorKind::Usage,
                         format!(
-                            "`{scope}`: short flag `-{short}` on `{}` collides with built-in `-{short}`",
+                            "`{scope}`: `negate_long` flag `--{neg}` on `{}` collides with built-in `--{neg}`",
                             field.name
                         ),
                     ));
-                } else if parent_flags.shorts.contains(&short) {
+                } else if parent_flags.longs.contains(neg) {
                     self.issues.push(Issue::new(
                         ErrorKind::Usage,
-                        format!("`{scope}`: short flag `-{short}` shadows a global short flag"),
+                        format!("`{scope}`: `negate_long` `--{neg}` shadows a global option"),
                     ));
-                } else if !seen_flags.shorts.insert(short) {
+                } else if !seen_flags.longs.insert(neg.to_owned()) {
                     self.issues.push(Issue::new(
                         ErrorKind::Usage,
-                        format!("`{scope}`: duplicate short flag `-{short}`"),
+                        format!("`{scope}`: duplicate option `--{neg}`"),
                     ));
+                } else if !field.local {
+                    propagated_flags.longs.insert(neg.to_owned());
+                }
+            }
+            if accepts_flags {
+                let all_shorts = field
+                    .short
+                    .into_iter()
+                    .chain(field.short_aliases.iter().copied())
+                    .chain(field.negate_short.filter(|_| field.allows_negation()));
+                for short in all_shorts {
+                    if self.builtin_shorts.contains(&short) {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!(
+                                "`{scope}`: short flag `-{short}` on `{}` collides with built-in `-{short}`",
+                                field.name
+                            ),
+                        ));
+                    } else if parent_flags.shorts.contains(&short) {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!("`{scope}`: short flag `-{short}` shadows a global short flag"),
+                        ));
+                    } else if !seen_flags.shorts.insert(short) {
+                        self.issues.push(Issue::new(
+                            ErrorKind::Usage,
+                            format!("`{scope}`: duplicate short flag `-{short}`"),
+                        ));
+                    } else if !field.local {
+                        propagated_flags.shorts.insert(short);
+                    }
                 }
             }
         }
