@@ -787,3 +787,362 @@ fn main() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn is_grammar_fuzz_tail(tok: &std::ffi::OsStr) -> bool {
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(tok);
+    matches!(bytes, b"(" | b"!") || (bytes.starts_with(b"-") && !bytes.starts_with(b"--"))
+}
+
+fn parse_grammar_fuzz_tail(args: &[OsString]) -> Result<Vec<OsString>, String> {
+    if args.is_empty() {
+        return Err("empty custom tail".to_owned());
+    }
+    if args.iter().any(|a| a == "--fail-tail") {
+        return Err("explicit tail failure".to_owned());
+    }
+    Ok(args.to_vec())
+}
+
+#[test]
+fn concurrent_parsing_help_schema_and_completions() {
+    #[derive(Debug, PartialEq, Clic)]
+    enum WorkerSub {
+        Run {
+            #[clic(short = 'C')]
+            commit: Option<String>,
+            #[clic(short = 'n', default = 1, min = 1, max = 1000)]
+            jobs: u16,
+        },
+        Check {
+            strict: bool,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "concapp", version = "1.0.0", no_config)]
+    struct ConcApp {
+        #[clic(short = 'C', local)]
+        dir: Option<String>,
+        #[clic(
+            short = 'p',
+            negate_short = 'P',
+            negate_long = "no-pager",
+            local,
+            default = true
+        )]
+        pager: bool,
+        #[clic(
+            short = 'x',
+            alias = "get",
+            hidden_alias = "legacy-get",
+            short_alias = 'e'
+        )]
+        extract: bool,
+        #[clic(short = '#', long = "progress-bar")]
+        progress: bool,
+        #[clic(long = "http1.0")]
+        http10: bool,
+        #[clic(long = "arg", num_args = 2, default)]
+        vars: BTreeMap<String, String>,
+        #[clic(env = "CONC_SECRET")]
+        secret: Option<Secret<String>>,
+        #[clic(subcommand)]
+        cmd: Option<WorkerSub>,
+    }
+
+    let handles: Vec<_> = (0..8usize)
+        .map(|tid| {
+            std::thread::spawn(move || {
+                let expected_dir = format!("/work/t{tid}");
+                let expected_commit = format!("rev-{tid}");
+                let expected_val = format!("val-{tid}");
+                let jobs_str = ((tid % 50) + 1).to_string();
+                let canary = format!("THREAD_SECRET_{tid}");
+
+                for iter in 0..100usize {
+                    let pager_flag = if (tid + iter).is_multiple_of(2) {
+                        "-P"
+                    } else {
+                        "-p"
+                    };
+                    let Outcome::Run(parsed) = ConcApp::parse_from(
+                        [
+                            "-C",
+                            expected_dir.as_str(),
+                            pager_flag,
+                            "--get",
+                            "-#",
+                            "--http1.0",
+                            "--arg",
+                            "k",
+                            expected_val.as_str(),
+                            "run",
+                            "-C",
+                            expected_commit.as_str(),
+                            "-n",
+                            jobs_str.as_str(),
+                        ],
+                        [("CONC_SECRET", canary.as_str())],
+                    )
+                    .unwrap() else {
+                        panic!("expected Run");
+                    };
+                    assert_eq!(parsed.value.dir.as_deref(), Some(expected_dir.as_str()));
+                    assert_eq!(parsed.value.pager, !(tid + iter).is_multiple_of(2));
+                    assert!(parsed.value.extract);
+                    assert!(parsed.value.progress);
+                    assert!(parsed.value.http10);
+                    assert_eq!(
+                        parsed.value.vars.get("k").map(String::as_str),
+                        Some(expected_val.as_str())
+                    );
+                    assert_eq!(
+                        parsed.value.secret.as_ref().map(|s| s.expose().as_str()),
+                        Some(canary.as_str())
+                    );
+                    assert!(!format!("{:?}", parsed.value).contains(&canary));
+                    assert_eq!(
+                        parsed.value.cmd,
+                        Some(WorkerSub::Run {
+                            commit: Some(expected_commit.clone()),
+                            jobs: ((tid % 50) + 1) as u16,
+                        })
+                    );
+
+                    if iter % 25 == 0 {
+                        let help = clic::render_help::<ConcApp>();
+                        assert!(help.contains("-P, --no-pager"));
+                        assert!(!help.contains("legacy-get"));
+                        let schema = clic::render_schema::<ConcApp>();
+                        assert!(schema.contains("2020-12/schema"));
+                        let bash = clic::render_completions::<ConcApp>("bash").unwrap();
+                        assert!(!bash.is_empty());
+                    }
+                }
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "stress scenario; run with -- --ignored"]
+fn adversarial_fuzz_grammar_extensions_and_custom_tails() {
+    const CANARY: &str = "EXT_SECRET_CANARY_554433";
+
+    #[derive(Debug, Clic)]
+    enum ExtSub {
+        Exec {
+            #[clic(short = 'C')]
+            commit: Option<String>,
+            #[clic(short = 'p')]
+            patch: bool,
+            #[clic(positional, default)]
+            paths: Vec<OsString>,
+            #[clic(
+                positional,
+                trailing,
+                trigger = is_grammar_fuzz_tail,
+                parse_args = parse_grammar_fuzz_tail,
+                default
+            )]
+            tail: Option<Vec<OsString>>,
+        },
+        Inspect,
+    }
+
+    #[derive(Debug, Clic)]
+    #[clic(name = "extfuzz", version = "3.0.0", meta(short_help = false))]
+    struct ExtFuzzApp {
+        #[clic(short = 'C', local)]
+        dir: Option<String>,
+        #[clic(
+            short = 'p',
+            negate_short = 'P',
+            negate_long = "no-pager",
+            local,
+            default = true
+        )]
+        pager: bool,
+        #[clic(
+            short = 'x',
+            short_alias = 'e',
+            alias = "get",
+            hidden_alias = "legacy-get"
+        )]
+        extract: bool,
+        #[clic(short = '#', long = "progress-bar")]
+        progress: bool,
+        #[clic(short = '?', long = "usage")]
+        usage_flag: bool,
+        #[clic(short = '.', long = "hidden-files")]
+        dot_files: bool,
+        #[clic(short = '@', long = "at-mode")]
+        at_mode: bool,
+        #[clic(short = '$', long = "dollar-mode")]
+        dollar_mode: bool,
+        #[clic(short = ';', long = "semi-mode")]
+        semi_mode: bool,
+        #[clic(long = "http1.0")]
+        http10: bool,
+        #[clic(long = "http1.1")]
+        http11: bool,
+        #[clic(long = "arg", num_args = 2, default)]
+        vars: BTreeMap<String, String>,
+        #[clic(long = "triple", num_args = 3, default)]
+        triples: Vec<(String, u16, bool)>,
+        #[clic(env = "EXTFUZZ_SECRET", secret_file)]
+        secret: Secret<String>,
+        #[clic(subcommand)]
+        cmd: Option<ExtSub>,
+    }
+
+    for shell in ["bash", "zsh"] {
+        let script = clic::render_completions::<ExtFuzzApp>(shell).unwrap();
+        assert!(
+            !script.contains("legacy-get"),
+            "{shell} leaked hidden alias"
+        );
+        assert!(
+            !script.contains("--secret ") && !script.contains("--secret'"),
+            "{shell} advertised direct secret flag:\n{script}"
+        );
+        assert!(
+            script.contains("--secret-file"),
+            "{shell} missing --secret-file:\n{script}"
+        );
+        if Command::new(shell).arg("--version").output().is_ok() {
+            let mut child = Command::new(shell)
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "`{shell} -n` failed on extfuzz completions:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    let mut rng = Rng::new(0xE7F0_2026_9988_7766);
+    let tokens: &[&str] = &[
+        "",
+        "-",
+        "--",
+        "-C",
+        "/tmp/repo",
+        "-p",
+        "-P",
+        "--no-pager",
+        "--pager",
+        "-x",
+        "-e",
+        "--get",
+        "--legacy-get",
+        "--no-get",
+        "-#",
+        "-?",
+        "-.",
+        "-@",
+        "-$",
+        "-;",
+        "-pP#?.@$;",
+        "-xdelete",
+        "-pxunknown",
+        "--http1.0",
+        "--http1.1",
+        "--http1.2",
+        "--arg",
+        "--arg=k=v",
+        "--triple",
+        "--triple=a,1,true",
+        "key",
+        "42",
+        "true",
+        "false",
+        "exec",
+        "inspect",
+        "src/lib.rs",
+        "(",
+        "!",
+        "-name",
+        "*.rs",
+        ")",
+        "--fail-tail",
+        "--help",
+        "--print-config",
+        "json",
+        "--print-schema",
+        "--completions",
+        "bash",
+    ];
+
+    for case in 0..5_000usize {
+        let mut argv: Vec<OsString> = Vec::new();
+        match case % 20 {
+            0 => argv.push(OsString::from(format!("--secret={CANARY}"))),
+            1 => {
+                argv.push(OsString::from("exec"));
+                argv.push(OsString::from(format!("--secret={CANARY}")));
+            }
+            2 => {
+                argv.push(OsString::from("--secret-file"));
+                argv.push(OsString::from("/nonexistent/secret.txt"));
+            }
+            _ => {}
+        }
+
+        let argc = rng.range(12);
+        for _ in 0..argc {
+            match rng.range(18) {
+                0 => {
+                    let raw = vec![b'-', b'n', b'a', b'm', b'e', 0xff, 0xfe];
+                    argv.push(OsString::from_vec(raw));
+                }
+                1 => {
+                    let raw = vec![b'f', b'i', b'l', b'e', b'-', 0x80, 0xff];
+                    argv.push(OsString::from_vec(raw));
+                }
+                _ => argv.push(OsString::from(*rng.pick(tokens))),
+            }
+        }
+
+        let env = [("EXTFUZZ_SECRET", CANARY)];
+        match ExtFuzzApp::parse_from(argv, env) {
+            Ok(Outcome::Run(parsed)) => {
+                let dbg = format!("{:?}", parsed.value);
+                assert!(
+                    !dbg.contains(CANARY),
+                    "grammar fuzz case {case} leaked secret in Debug:\n{dbg}"
+                );
+            }
+            Ok(Outcome::Exit { stdout, .. }) => {
+                assert!(
+                    !stdout.contains(CANARY),
+                    "grammar fuzz case {case} leaked secret in Exit:\n{stdout}"
+                );
+            }
+            Ok(_) => unreachable!("unexpected Outcome variant"),
+            Err(err) => {
+                let rendered = err.to_string();
+                assert!(
+                    !rendered.contains(CANARY),
+                    "grammar fuzz case {case} leaked secret in Error:\n{rendered}"
+                );
+            }
+        }
+    }
+}
