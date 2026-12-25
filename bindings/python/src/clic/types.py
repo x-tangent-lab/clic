@@ -557,7 +557,14 @@ class Opt:
     """Field-level `clic` metadata attached via `Annotated[T, clic.opt(...)]`."""
 
     short: str | None = None
+    short_aliases: tuple[str, ...] = ()
     long: str | None = None
+    aliases: tuple[str, ...] = ()
+    hidden_aliases: tuple[str, ...] = ()
+    negate_short: str | None = None
+    negate_long: str | None = None
+    local: bool = False
+    num_args: int | None = None
     doc: str = ""
     help_heading: str | None = None
     value_name: str | None = None
@@ -605,7 +612,14 @@ class Opt:
 def opt(
     *,
     short: str | None = None,
+    short_aliases: str | Sequence[str] = (),
     long: str | None = None,
+    aliases: str | Sequence[str] = (),
+    hidden_aliases: str | Sequence[str] = (),
+    negate_short: str | None = None,
+    negate_long: str | None = None,
+    local: bool = False,
+    num_args: int | None = None,
     doc: str = "",
     help_heading: str | None = None,
     value_name: str | None = None,
@@ -670,7 +684,14 @@ def opt(
 
     return Opt(
         short=short,
+        short_aliases=_norm(short_aliases),
         long=long,
+        aliases=_norm(aliases),
+        hidden_aliases=_norm(hidden_aliases),
+        negate_short=negate_short,
+        negate_long=negate_long,
+        local=local,
+        num_args=num_args,
         doc=doc,
         help_heading=help_heading,
         value_name=value_name,

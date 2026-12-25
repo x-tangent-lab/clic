@@ -1781,6 +1781,59 @@ pub fn read_parsed_leaf<T, E: Display>(
     }
 }
 
+/// Helper used by `#[clic(parse_args = ...)]` to parse a captured sequence of
+/// raw CLI or config tokens (`&[OsString]`) into a custom type `T`.
+#[doc(hidden)]
+pub fn read_parsed_args<T, E: Display>(
+    entry: &Entry,
+    ctx: &mut ReadCtx,
+    parse: impl FnOnce(&[OsString]) -> Result<T, E>,
+) -> Option<T> {
+    let Node::List(items) = &entry.node else {
+        ctx.error(
+            entry,
+            ErrorKind::Deserialize,
+            format!(
+                "invalid type: {}, expected a list of arguments",
+                entry.node.type_name()
+            ),
+        );
+        return None;
+    };
+    let mut tokens = Vec::with_capacity(items.len());
+    for item in items {
+        match &item.node {
+            Node::Scalar(Scalar::String(s)) | Node::Typed { value: s, .. } => {
+                tokens.push(OsString::from(s));
+            }
+            Node::Scalar(Scalar::OsString(os)) => tokens.push(os.clone()),
+            other => {
+                ctx.error(
+                    item,
+                    ErrorKind::Deserialize,
+                    format!(
+                        "invalid type: {}, expected an argument string",
+                        other.type_name()
+                    ),
+                );
+                return None;
+            }
+        }
+    }
+    match parse(&tokens) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let msg = if ctx.in_secret() {
+                "invalid arguments".to_owned()
+            } else {
+                error.to_string()
+            };
+            ctx.error(entry, ErrorKind::Deserialize, msg);
+            None
+        }
+    }
+}
+
 /// Helper used by `#[clic(from_str)]` to parse a `FromStr` leaf while
 /// preserving secret redaction on error diagnostics.
 #[doc(hidden)]

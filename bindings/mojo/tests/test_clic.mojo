@@ -2677,6 +2677,82 @@ def test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution() raises:
     finally:
         _cleanup(tmp)
 
+
+@fieldwise_init
+struct GramCommitSub(Copyable, Defaultable, Deinitable, ClicSubcommand):
+    var reedit: Opt[Optional[String], short="C"]
+
+    @staticmethod
+    def clic_subcommand() -> SubcommandInfo:
+        return SubcommandInfo(name="commit")
+
+
+@fieldwise_init
+struct MojoGramApp(Copyable, Defaultable, Deinitable, ClicCommand):
+    var dir: Opt[Optional[String], short="C", local=True]
+    var pager: Opt[
+        Bool,
+        short="p",
+        negate_short="P",
+        negate_long="no-pager",
+        default=Optional[Bool](True),
+    ]
+    var extract: Opt[
+        Bool,
+        short="x",
+        short_aliases="e",
+        aliases="get",
+        hidden_aliases="legacy-get",
+    ]
+    var progress: Opt[Bool, short="#", long="progress-bar"]
+    var http10: Opt[Bool, long="http1.0"]
+    var vars: Opt[Dict[String, String], long="arg", num_args=2, default_empty=True]
+    var cmd: Subcommand[GramCommitSub, required=False]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="mojogram", no_config=True)
+
+
+def test_mojo_grammar_extensions() raises:
+    var args: List[String] = [
+        "-C",
+        "/repo",
+        "-P",
+        "--get",
+        "-#",
+        "--http1.0",
+        "--arg",
+        "env",
+        "prod",
+        "commit",
+        "-C",
+        "HEAD",
+    ]
+    var res = clic.parse_from[MojoGramApp](args)
+    assert_true(res.is_run())
+    assert_equal(res.value().dir.value.value(), "/repo")
+    assert_equal(res.value().pager.value, False)
+    assert_equal(res.value().extract.value, True)
+    assert_equal(res.value().progress.value, True)
+    assert_equal(res.value().http10.value, True)
+    assert_equal(res.value().vars.value["env"], "prod")
+    assert_true(res.value().cmd.is_a[GramCommitSub]())
+    assert_equal(res.value().cmd.get[GramCommitSub]().reedit.value.value(), "HEAD")
+
+    var help_args: List[String] = ["--help"]
+    var help_res = clic.parse_from[MojoGramApp](help_args)
+    assert_true(help_res.is_exit())
+    assert_true("-P, --no-pager" in help_res.stdout)
+    assert_true("aliases: -e, --get" in help_res.stdout)
+    assert_true("legacy-get" not in help_res.stdout)
+
+    var sub_help_args: List[String] = ["commit", "--help"]
+    var sub_help = clic.parse_from[MojoGramApp](sub_help_args)
+    assert_true(sub_help.is_exit())
+    assert_true("--dir" not in sub_help.stdout)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -2701,4 +2777,5 @@ def main() raises:
     test_mojo_secret_file_and_interactive_prompting_completeness()
     test_mojo_generic_containers_128bit_paths_and_ergonomics()
     test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution()
-    print("all 23 full-parity mojo clic test suites passed")
+    test_mojo_grammar_extensions()
+    print("all 24 full-parity mojo clic test suites passed")

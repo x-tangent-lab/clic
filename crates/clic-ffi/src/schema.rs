@@ -8,7 +8,8 @@ use clic::__private::remap::{OwnedRemapSeg, parse_remap_pattern_owned};
 use clic::__private::schema::{
     CommandSpec, Constraint, DEFAULT_REDACTED, Discover, EnvBinding, EnvPrefix, FieldSpec,
     MetaConfig, OverrideSyntax, PromptMode, RemapSegment, RemapSpec, SourceRule, SubcommandSpec,
-    TypeSpec, ValueHint, VariantSpec, finalize_spec, type_has_config_opt_in, validate_command_spec,
+    TypeSpec, ValueHint, VariantSpec, finalize_spec, is_valid_short_flag, type_has_config_opt_in,
+    validate_command_spec,
 };
 use clic::error::{Error, ErrorKind, Issue};
 use clic::packs::{Color, Format, LogLevel, Verbosity};
@@ -732,19 +733,69 @@ fn parse_field(
             None => arena.alloc_str(&name.replace('_', "-")),
         }
     };
+    let aliases_vec = parse_str_list(table.get("aliases"), arena)?;
+    let aliases = arena.alloc_slice(aliases_vec);
+    let hidden_aliases_vec = parse_str_list(table.get("hidden_aliases"), arena)?;
+    let hidden_aliases = arena.alloc_slice(hidden_aliases_vec);
     let short = match opt_str(table, "short")? {
         Some(s) => {
             let mut chars = s.chars();
             match (chars.next(), chars.next()) {
-                (Some(ch), None) if ch.is_ascii_alphanumeric() => Some(ch),
+                (Some(ch), None) if is_valid_short_flag(ch) => Some(ch),
                 _ => {
                     return Err(schema_err(format!(
-                        "invalid `short` flag `{s}` on `{name}` (expected single ASCII letter or digit)"
+                        "invalid `short` flag `{s}` on `{name}` (expected a printable ASCII character other than `-` or `=`)"
                     )));
                 }
             }
         }
         None => None,
+    };
+    let short_aliases_raw = parse_str_list(table.get("short_aliases"), arena)?;
+    let mut short_aliases_vec = Vec::with_capacity(short_aliases_raw.len());
+    for s in short_aliases_raw {
+        let mut chars = s.chars();
+        match (chars.next(), chars.next()) {
+            (Some(ch), None) if is_valid_short_flag(ch) => short_aliases_vec.push(ch),
+            _ => {
+                return Err(schema_err(format!(
+                    "invalid `short_aliases` entry `{s}` on `{name}` (expected a printable ASCII character other than `-` or `=`)"
+                )));
+            }
+        }
+    }
+    let short_aliases = arena.alloc_slice(short_aliases_vec);
+    let negate_short = match opt_str(table, "negate_short")? {
+        Some(s) => {
+            let mut chars = s.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) if is_valid_short_flag(ch) => Some(ch),
+                _ => {
+                    return Err(schema_err(format!(
+                        "invalid `negate_short` flag `{s}` on `{name}` (expected a printable ASCII character other than `-` or `=`)"
+                    )));
+                }
+            }
+        }
+        None => None,
+    };
+    let negate_long = opt_str(table, "negate_long")?.map(|s| arena.alloc_str(s));
+    let local = opt_bool(table, "local")?.unwrap_or(false);
+    let num_args = match table.get("num_args") {
+        None
+        | Some(Entry {
+            node: Node::Scalar(Scalar::Null),
+            ..
+        }) => 1u8,
+        Some(_) => {
+            let n = req_usize(table, "num_args")?;
+            let Ok(n_u8) = u8::try_from(n) else {
+                return Err(schema_err(format!(
+                    "`num_args` on `{name}` must be between 1 and 255"
+                )));
+            };
+            n_u8
+        }
     };
     let doc = arena.alloc_str(opt_str(table, "doc")?.unwrap_or(""));
     let help_heading = opt_str(table, "help_heading")?.map(|s| arena.alloc_str(s));
@@ -876,7 +927,14 @@ fn parse_field(
     let spec = FieldSpec {
         name,
         long,
+        aliases,
+        hidden_aliases,
         short,
+        short_aliases,
+        negate_short,
+        negate_long,
+        local,
+        num_args,
         doc,
         help_heading,
         value_name,
@@ -889,6 +947,8 @@ fn parse_field(
         positional,
         variadic,
         trailing,
+        trigger: None,
+        custom_args: false,
         last,
         countable,
         default_missing_value,
@@ -1553,10 +1613,10 @@ fn parse_remaps(entry: Option<&Entry>, arena: &mut SchemaArena) -> Result<Vec<Re
             Some(s) => {
                 let mut chars = s.chars();
                 match (chars.next(), chars.next()) {
-                    (Some(ch), None) if ch.is_ascii_alphanumeric() => Some(ch),
+                    (Some(ch), None) if is_valid_short_flag(ch) => Some(ch),
                     _ => {
                         return Err(schema_err(format!(
-                            "invalid `short` flag `{s}` on remap `{from_raw}` => `{to_raw}` (expected single ASCII letter or digit)"
+                            "invalid `short` flag `{s}` on remap `{from_raw}` => `{to_raw}` (expected a printable ASCII character other than `-` or `=`)"
                         )));
                     }
                 }

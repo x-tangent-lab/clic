@@ -56,13 +56,17 @@ Nested structs (non-root), flattened structs, and newtype/enum containers:
 | Category | Purpose | Rust `#[clic(...)]` | Python `clic.opt(...)` | Mojo `Opt[T, ...]` |
 |---|---|---|---|---|
 | **Naming & help** | Short / long flag | `short = 'p'`, `long = "..."` | `short="p"`, `long="..."` | `short="p"`, `long="..."` |
+| | Flag aliases | `alias = "..."`, `hidden_alias = "..."`, `short_alias = 'x'` | `aliases=(...)`, `hidden_aliases=(...)`, `short_aliases=(...)` | `aliases="a,b"`, `hidden_aliases="..."`, `short_aliases="x,y"` |
+| | Explicit bool negation | `negate_short = 'P'`, `negate_long = "no-pager"` | `negate_short="P"`, `negate_long="no-pager"` | `negate_short="P"`, `negate_long="no-pager"` |
+| | Scope-local option | `local` | `local=True` | `local=True` |
+| | Multi-argument flag | `num_args = 2` (or `3`) | `num_args=2` (or `3`) | `num_args=2` (or `3`) |
 | | Description | `///` doc | `doc="..."` | `doc="..."` |
 | | Custom `--help` section | `help_heading = "..."` | `help_heading="..."` | `help_heading="..."` |
 | | Placeholder label | `value_name = "..."` | `value_name="..."` | `value_name="..."` |
 | | Completion hint | `value_hint = "path"\|"dir"\|"command"\|"hostname"` | `value_hint="..."` | `value_hint="..."` |
 | | Hide from help/completions | `hidden` | `hidden=True` | `hidden=True` |
 | | Deprecate field | `deprecated` / `deprecated = "..."` | `deprecated=True \| "..."` | `is_deprecated=True` / `deprecated="..."` |
-| **Structure** | Positional argument | `positional` (+ optional `trailing` or `last`) | `positional=True` (+ `trailing` / `last`) | `positional=True` (+ `trailing` / `last`) |
+| **Structure** | Positional argument | `positional` (+ optional `trailing`, `trigger = fn`, `parse_args = fn`, or `last`) | `positional=True` (+ `trailing` / `last`) | `positional=True` (+ `trailing` / `last`) |
 | | Subcommand enum field | `subcommand` | `subcommand=True` | `Subcommand[*Variants, required=True]` |
 | | Flatten child struct / pack | `flatten` | `flatten=True` (packs auto-flatten) | `Flatten[S, ...]` (packs auto-flatten) |
 | | Countable flag (`-vvv`) | `count` | `count=True` | `count=True` |

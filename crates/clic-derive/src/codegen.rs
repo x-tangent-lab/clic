@@ -536,8 +536,18 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
         ));
     }
     if inner.attrs.short.is_some()
+        || !inner.attrs.short_aliases.is_empty()
         || inner.attrs.long.is_some()
+        || !inner.attrs.aliases.is_empty()
+        || !inner.attrs.hidden_aliases.is_empty()
+        || inner.attrs.negate_short.is_some()
+        || inner.attrs.negate_long.is_some()
+        || inner.attrs.local
+        || inner.attrs.num_args.is_some()
         || inner.attrs.positional
+        || inner.attrs.trailing
+        || inner.attrs.trigger.is_some()
+        || inner.attrs.last
         || inner.attrs.subcommand
         || inner.attrs.flatten
         || inner.attrs.count
@@ -550,6 +560,10 @@ fn expand_newtype_struct(item: &StructItem, inner: &FieldDef) -> Result<TokenStr
         || inner.attrs.no_negate
         || inner.attrs.secret_file
         || inner.attrs.prompt_confirm
+        || matches!(
+            inner.attrs.leaf_parser,
+            Some(LeafParserAttr::ParseArgsFn(..))
+        )
     {
         return Err(DeriveError::new(
             inner.span,
@@ -2106,7 +2120,11 @@ fn emit_field_spec(
                 format!("::core::option::Option::Some({})", rust_str(display))
             }
         };
-        let variadic_expr = if field.attrs.positional {
+        let custom_args = matches!(
+            field.attrs.leaf_parser,
+            Some(LeafParserAttr::ParseArgsFn(..))
+        );
+        let variadic_expr = if field.attrs.positional && !custom_args {
             format!("<{val_ty} as ::clic::Value>::TYPE_SPEC.is_list()")
         } else {
             "false".to_owned()
@@ -2160,10 +2178,38 @@ fn emit_field_spec(
             ValueHintAttr::Command => "::clic::__private::schema::ValueHint::Command",
             ValueHintAttr::Hostname => "::clic::__private::schema::ValueHint::Hostname",
         };
+        let aliases_expr = str_slice_expr_pairs(&field.attrs.aliases);
+        let hidden_aliases_expr = str_slice_expr_pairs(&field.attrs.hidden_aliases);
+        let short_aliases_expr = char_slice_expr(&field.attrs.short_aliases);
+        let negate_short_expr = match field.attrs.negate_short {
+            Some((ch, _)) => format!("::core::option::Option::Some({ch:?})"),
+            None => "::core::option::Option::None".to_owned(),
+        };
+        let negate_long_expr = opt_str(field.attrs.negate_long.as_ref().map(|(s, _)| s.as_str()));
+        let num_args_val = field.attrs.num_args.map_or(1u8, |(n, _)| n);
+        let trigger_expr = match &field.attrs.trigger {
+            Some((span, path)) => {
+                let path_s = out.splice(path);
+                out.span_wrap(
+                    *span,
+                    &format!(
+                        "::core::option::Option::Some(({path_s}) as ::clic::__private::schema::ArgTriggerFn)"
+                    ),
+                )
+            }
+            None => "::core::option::Option::None".to_owned(),
+        };
         writeln!(out, "::clic::__private::schema::FieldSpec {{").unwrap();
         writeln!(out, "{indent}    name: {},", rust_str(&field.key)).unwrap();
         writeln!(out, "{indent}    long: {},", rust_str(&long)).unwrap();
+        writeln!(out, "{indent}    aliases: {aliases_expr},").unwrap();
+        writeln!(out, "{indent}    hidden_aliases: {hidden_aliases_expr},").unwrap();
         writeln!(out, "{indent}    short: {short_expr},").unwrap();
+        writeln!(out, "{indent}    short_aliases: {short_aliases_expr},").unwrap();
+        writeln!(out, "{indent}    negate_short: {negate_short_expr},").unwrap();
+        writeln!(out, "{indent}    negate_long: {negate_long_expr},").unwrap();
+        writeln!(out, "{indent}    local: {},", field.attrs.local).unwrap();
+        writeln!(out, "{indent}    num_args: {num_args_val}u8,").unwrap();
         writeln!(out, "{indent}    doc: {},", rust_str(&field.doc)).unwrap();
         writeln!(out, "{indent}    help_heading: {help_heading_expr},").unwrap();
         writeln!(out, "{indent}    value_name: {value_name_expr},").unwrap();
@@ -2191,6 +2237,8 @@ fn emit_field_spec(
         writeln!(out, "{indent}    positional: {},", field.attrs.positional).unwrap();
         writeln!(out, "{indent}    variadic: {variadic_expr},").unwrap();
         writeln!(out, "{indent}    trailing: {},", field.attrs.trailing).unwrap();
+        writeln!(out, "{indent}    trigger: {trigger_expr},").unwrap();
+        writeln!(out, "{indent}    custom_args: {custom_args},").unwrap();
         writeln!(out, "{indent}    last: {},", field.attrs.last).unwrap();
         writeln!(out, "{indent}    countable: {},", field.attrs.count).unwrap();
         writeln!(
@@ -3465,8 +3513,18 @@ fn validate_fields(
             }
             if f.attrs.flatten
                 || f.attrs.positional
+                || f.attrs.trailing
+                || f.attrs.trigger.is_some()
+                || f.attrs.last
                 || f.attrs.short.is_some()
+                || !f.attrs.short_aliases.is_empty()
                 || f.attrs.long.is_some()
+                || !f.attrs.aliases.is_empty()
+                || !f.attrs.hidden_aliases.is_empty()
+                || f.attrs.negate_short.is_some()
+                || f.attrs.negate_long.is_some()
+                || f.attrs.local
+                || f.attrs.num_args.is_some()
                 || f.attrs.help_heading.is_some()
                 || f.attrs.value_name.is_some()
                 || f.attrs.value_hint != ValueHintAttr::None
@@ -3486,8 +3544,18 @@ fn validate_fields(
         }
         if f.attrs.flatten {
             if f.attrs.positional
+                || f.attrs.trailing
+                || f.attrs.trigger.is_some()
+                || f.attrs.last
                 || f.attrs.short.is_some()
+                || !f.attrs.short_aliases.is_empty()
                 || f.attrs.long.is_some()
+                || !f.attrs.aliases.is_empty()
+                || !f.attrs.hidden_aliases.is_empty()
+                || f.attrs.negate_short.is_some()
+                || f.attrs.negate_long.is_some()
+                || f.attrs.local
+                || f.attrs.num_args.is_some()
                 || f.attrs.help_heading.is_some()
                 || f.attrs.value_name.is_some()
                 || f.attrs.value_hint != ValueHintAttr::None
@@ -3511,17 +3579,38 @@ fn validate_fields(
         if f.attrs.count && f.attrs.leaf_parser.is_some() {
             return Err(DeriveError::new(
                 f.span,
-                "`#[clic(count)]` cannot be combined with `from_str` or `parse`",
+                "`#[clic(count)]` cannot be combined with `from_str`, `parse`, or `parse_args`",
             ));
         }
         if f.attrs.positional {
-            if f.attrs.short.is_some() || f.attrs.long.is_some() {
+            if f.attrs.short.is_some()
+                || !f.attrs.short_aliases.is_empty()
+                || f.attrs.long.is_some()
+                || !f.attrs.aliases.is_empty()
+                || !f.attrs.hidden_aliases.is_empty()
+                || f.attrs.negate_short.is_some()
+                || f.attrs.negate_long.is_some()
+                || f.attrs.local
+                || f.attrs.num_args.is_some()
+            {
                 return Err(DeriveError::new(
                     f.span,
-                    "`#[clic(positional)]` cannot be combined with `short` or `long`",
+                    "`#[clic(positional)]` cannot be combined with flag option attributes (`short`, `long`, aliases, `negate_*`, `local`, `num_args`)",
                 ));
             }
             continue;
+        }
+        if let Some((sp, _)) = &f.attrs.trigger {
+            return Err(DeriveError::new(
+                *sp,
+                "`#[clic(trigger = ...)]` requires `#[clic(positional, trailing)]`",
+            ));
+        }
+        if let Some(LeafParserAttr::ParseArgsFn(sp, _)) = &f.attrs.leaf_parser {
+            return Err(DeriveError::new(
+                *sp,
+                "`#[clic(parse_args = ...)]` requires `#[clic(positional, trailing)]`",
+            ));
         }
 
         let exposes_cli = f.attrs.allows_cli() && (!scope_no_cli || f.attrs.opt_in_cli());
@@ -3549,14 +3638,48 @@ fn validate_fields(
                 format!("duplicate CLI option `--{long}`"),
             ));
         }
+        for (alias, sp) in f.attrs.aliases.iter().chain(f.attrs.hidden_aliases.iter()) {
+            if !seen_longs.insert(alias.clone()) {
+                return Err(DeriveError::new(
+                    *sp,
+                    format!("duplicate CLI option `--{alias}`"),
+                ));
+            }
+        }
         if accepts_flags
-            && let Some((short, sp)) = f.attrs.short
-            && !seen_shorts.insert(short)
+            && let Some((neg, sp)) = &f.attrs.negate_long
+            && !seen_longs.insert(neg.clone())
         {
             return Err(DeriveError::new(
-                sp,
-                format!("duplicate short flag `-{short}`"),
+                *sp,
+                format!("duplicate CLI option `--{neg}`"),
             ));
+        }
+        if accepts_flags {
+            if let Some((short, sp)) = f.attrs.short
+                && !seen_shorts.insert(short)
+            {
+                return Err(DeriveError::new(
+                    sp,
+                    format!("duplicate short flag `-{short}`"),
+                ));
+            }
+            for &(short, sp) in &f.attrs.short_aliases {
+                if !seen_shorts.insert(short) {
+                    return Err(DeriveError::new(
+                        sp,
+                        format!("duplicate short flag `-{short}`"),
+                    ));
+                }
+            }
+            if let Some((short, sp)) = f.attrs.negate_short
+                && !seen_shorts.insert(short)
+            {
+                return Err(DeriveError::new(
+                    sp,
+                    format!("duplicate short flag `-{short}`"),
+                ));
+            }
         }
     }
 
@@ -3679,6 +3802,16 @@ fn str_slice_expr(items: &[String]) -> String {
     format!("&[{}]", joined.join(", "))
 }
 
+fn str_slice_expr_pairs(items: &[(String, Span)]) -> String {
+    let joined: Vec<String> = items.iter().map(|(s, _)| rust_str(s)).collect();
+    format!("&[{}]", joined.join(", "))
+}
+
+fn char_slice_expr(items: &[(char, Span)]) -> String {
+    let joined: Vec<String> = items.iter().map(|(ch, _)| format!("{ch:?}")).collect();
+    format!("&[{}]", joined.join(", "))
+}
+
 fn opt_str(value: Option<&str>) -> String {
     match value {
         Some(s) => format!("::core::option::Option::Some({})", rust_str(s)),
@@ -3746,8 +3879,11 @@ impl LeafShape {
         }
     }
 
-    fn type_spec_expr(&self) -> String {
+    fn type_spec_expr(&self, is_parse_args: bool) -> String {
         match self {
+            Self::Leaf(_) if is_parse_args => {
+                "::clic::__private::schema::TypeSpec::List(&::clic::__private::schema::TypeSpec::String)".to_owned()
+            }
             Self::Leaf(tokens) => {
                 let label = leaf_type_label(tokens);
                 format!(
@@ -3757,23 +3893,23 @@ impl LeafShape {
             }
             Self::Option(inner) => format!(
                 "::clic::__private::schema::TypeSpec::Optional(&{})",
-                inner.type_spec_expr()
+                inner.type_spec_expr(is_parse_args)
             ),
             Self::Secret(inner) => format!(
                 "::clic::__private::schema::TypeSpec::Secret(&{})",
-                inner.type_spec_expr()
+                inner.type_spec_expr(is_parse_args)
             ),
-            Self::Box(inner) | Self::Arc(inner) => inner.type_spec_expr(),
+            Self::Box(inner) | Self::Arc(inner) => inner.type_spec_expr(is_parse_args),
             Self::Vec(inner)
             | Self::BTreeSet(inner)
             | Self::HashSet(inner)
             | Self::Array(inner) => format!(
                 "::clic::__private::schema::TypeSpec::List(&{})",
-                inner.type_spec_expr()
+                inner.type_spec_expr(is_parse_args)
             ),
             Self::BTreeMap(inner) | Self::HashMap(inner) => format!(
                 "::clic::__private::schema::TypeSpec::Map(&{})",
-                inner.type_spec_expr()
+                inner.type_spec_expr(is_parse_args)
             ),
         }
     }
@@ -3796,6 +3932,13 @@ impl LeafShape {
                     out.span_wrap(
                         *span,
                         &format!("::clic::value::read_parsed_leaf({entry}, {ctx}, {path_s})"),
+                    )
+                }
+                LeafParserAttr::ParseArgsFn(span, path) => {
+                    let path_s = out.splice(path);
+                    out.span_wrap(
+                        *span,
+                        &format!("::clic::value::read_parsed_args({entry}, {ctx}, {path_s})"),
                     )
                 }
             },
@@ -3834,14 +3977,14 @@ impl LeafShape {
                 format!("::clic::value::read_array_with({entry}, {ctx}, |__ie, __ic| {inner_e})")
             }
             Self::BTreeMap(inner) => {
-                let spec_e = inner.type_spec_expr();
+                let spec_e = inner.type_spec_expr(false);
                 let inner_e = inner.read_expr(out, parser, "__ie", "__ic");
                 format!(
                     "::clic::value::read_btreemap_with({entry}, {ctx}, &({spec_e}), |__ie, __ic| {inner_e})"
                 )
             }
             Self::HashMap(inner) => {
-                let spec_e = inner.type_spec_expr();
+                let spec_e = inner.type_spec_expr(false);
                 let inner_e = inner.read_expr(out, parser, "__ie", "__ic");
                 format!(
                     "::clic::value::read_hashmap_with({entry}, {ctx}, &({spec_e}), |__ie, __ic| {inner_e})"
@@ -3885,8 +4028,9 @@ fn leaf_type_label(tokens: &[TokenTree]) -> String {
     }
 }
 
-fn parse_leaf_shape(tokens: &[TokenTree]) -> LeafShape {
-    if let [TokenTree::Group(g)] = tokens
+fn parse_leaf_shape(tokens: &[TokenTree], unwrap_containers: bool) -> LeafShape {
+    if unwrap_containers
+        && let [TokenTree::Group(g)] = tokens
         && g.delimiter() == Delimiter::Bracket
     {
         let inner: Vec<TokenTree> = g.stream().into_iter().collect();
@@ -3909,7 +4053,7 @@ fn parse_leaf_shape(tokens: &[TokenTree]) -> LeafShape {
             && pos > 0
             && pos + 1 < inner.len()
         {
-            return LeafShape::Array(Box::new(parse_leaf_shape(&inner[..pos])));
+            return LeafShape::Array(Box::new(parse_leaf_shape(&inner[..pos], true)));
         }
     }
 
@@ -3963,22 +4107,38 @@ fn parse_leaf_shape(tokens: &[TokenTree]) -> LeafShape {
                 args.pop();
             }
             match (name.as_str(), args.len()) {
-                ("Option", 1) => return LeafShape::Option(Box::new(parse_leaf_shape(&args[0]))),
-                ("Secret", 1) => return LeafShape::Secret(Box::new(parse_leaf_shape(&args[0]))),
-                ("Box", 1) => return LeafShape::Box(Box::new(parse_leaf_shape(&args[0]))),
-                ("Arc", 1) => return LeafShape::Arc(Box::new(parse_leaf_shape(&args[0]))),
-                ("Vec", 1) => return LeafShape::Vec(Box::new(parse_leaf_shape(&args[0]))),
-                ("BTreeSet", 1) => {
-                    return LeafShape::BTreeSet(Box::new(parse_leaf_shape(&args[0])));
+                ("Option", 1) => {
+                    return LeafShape::Option(Box::new(parse_leaf_shape(
+                        &args[0],
+                        unwrap_containers,
+                    )));
                 }
-                ("HashSet", 1 | 2) => {
-                    return LeafShape::HashSet(Box::new(parse_leaf_shape(&args[0])));
+                ("Secret", 1) => {
+                    return LeafShape::Secret(Box::new(parse_leaf_shape(
+                        &args[0],
+                        unwrap_containers,
+                    )));
                 }
-                ("BTreeMap", 2) => {
-                    return LeafShape::BTreeMap(Box::new(parse_leaf_shape(&args[1])));
+                ("Box", 1) => {
+                    return LeafShape::Box(Box::new(parse_leaf_shape(&args[0], unwrap_containers)));
                 }
-                ("HashMap", 2 | 3) => {
-                    return LeafShape::HashMap(Box::new(parse_leaf_shape(&args[1])));
+                ("Arc", 1) => {
+                    return LeafShape::Arc(Box::new(parse_leaf_shape(&args[0], unwrap_containers)));
+                }
+                ("Vec", 1) if unwrap_containers => {
+                    return LeafShape::Vec(Box::new(parse_leaf_shape(&args[0], true)));
+                }
+                ("BTreeSet", 1) if unwrap_containers => {
+                    return LeafShape::BTreeSet(Box::new(parse_leaf_shape(&args[0], true)));
+                }
+                ("HashSet", 1 | 2) if unwrap_containers => {
+                    return LeafShape::HashSet(Box::new(parse_leaf_shape(&args[0], true)));
+                }
+                ("BTreeMap", 2) if unwrap_containers => {
+                    return LeafShape::BTreeMap(Box::new(parse_leaf_shape(&args[1], true)));
+                }
+                ("HashMap", 2 | 3) if unwrap_containers => {
+                    return LeafShape::HashMap(Box::new(parse_leaf_shape(&args[1], true)));
                 }
                 _ => {}
             }
@@ -3993,10 +4153,11 @@ fn emit_leaf_adapters(out: &mut CodeBuf, scope_tag: &str, fields: &[FieldDef]) {
         let Some(parser) = &field.attrs.leaf_parser else {
             continue;
         };
+        let is_parse_args = matches!(parser, LeafParserAttr::ParseArgsFn(..));
         let adapter = leaf_adapter_name(scope_tag, idx);
-        let shape = parse_leaf_shape(&field.ty);
+        let shape = parse_leaf_shape(&field.ty, !is_parse_args);
         let ty_s = out.splice(&field.ty);
-        let spec_expr = shape.type_spec_expr();
+        let spec_expr = shape.type_spec_expr(is_parse_args);
         let has_imp = shape.has_implicit_default();
         let is_sec = shape.is_secret();
         let imp_body = match shape.implicit_default_expr() {

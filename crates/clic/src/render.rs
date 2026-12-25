@@ -182,6 +182,7 @@ impl ResolvedHelpScope {
                 env_prefix: scope_env_prefix,
                 scope_no_cli: self.active_no_cli,
                 scope_no_env: self.active_no_env,
+                skip_local: false,
                 parent_defaults: None,
                 parent_heading: None,
             },
@@ -208,6 +209,7 @@ impl ResolvedHelpScope {
                     env_prefix: root_env_prefix.as_deref(),
                     scope_no_cli: spec.no_cli,
                     scope_no_env: spec.root_no_env(),
+                    skip_local: true,
                     parent_defaults: None,
                     parent_heading: None,
                 },
@@ -239,6 +241,7 @@ impl ResolvedHelpScope {
                         env_prefix: pfx.as_deref(),
                         scope_no_cli: parent_no_cli,
                         scope_no_env: parent_no_env,
+                        skip_local: true,
                         parent_defaults: None,
                         parent_heading: None,
                     },
@@ -273,7 +276,7 @@ impl ResolvedHelpScope {
                 && field.exposes_on_cli_in(self.active_no_cli)
             {
                 let upper = positional_display_name(field);
-                if field.variadic {
+                if field.variadic || field.custom_args {
                     if field.required {
                         let _ = write!(out, " <{upper}>...");
                     } else {
@@ -425,7 +428,7 @@ pub fn render_help_formatted(
             .into_iter()
             .map(|field| {
                 let upper = positional_display_name(field);
-                let label = match (field.required, field.variadic) {
+                let label = match (field.required, field.variadic || field.custom_args) {
                     (true, true) => format!("<{upper}>..."),
                     (true, false) => format!("<{upper}>"),
                     (false, true) => format!("[{upper}]..."),
@@ -763,6 +766,7 @@ struct HelpWalk<'a> {
     env_prefix: Option<&'a str>,
     scope_no_cli: bool,
     scope_no_env: bool,
+    skip_local: bool,
     parent_defaults: Option<&'a Table>,
     parent_heading: Option<&'static str>,
 }
@@ -775,7 +779,11 @@ fn collect_help_options<'a>(
     let spec = walk.spec;
     let overrides = spec.overrides;
     for field in fields {
-        if field.positional || field.hidden || !field.source.allows(SourceKind::Cli) {
+        if field.positional
+            || field.hidden
+            || (walk.skip_local && field.local)
+            || !field.source.allows(SourceKind::Cli)
+        {
             continue;
         }
         let exposes = field.exposes_on_cli_in(walk.scope_no_cli);
@@ -824,6 +832,7 @@ fn collect_help_options<'a>(
                     env_prefix: next_env.as_deref(),
                     scope_no_cli: !exposes,
                     scope_no_env: child_no_env,
+                    skip_local: false,
                     parent_defaults: child_defaults,
                     parent_heading: field.help_heading.or(walk.parent_heading),
                 },
@@ -1086,16 +1095,70 @@ fn format_option_label(field: &FieldSpec, long_prefix: &str, overrides: Override
     }
     let _ = write!(s, "--{long_prefix}{}", field.long);
     if !field.countable && !field.type_spec.is_bool() {
-        let ty = field
-            .value_name
-            .unwrap_or_else(|| field_value_placeholder(&field.type_spec));
-        if field.default_missing_value.is_some() {
-            let _ = write!(s, "[=<{ty}>]");
+        let num_args = field.effective_num_args();
+        if num_args > 1 {
+            format_multi_arg_placeholders(&mut s, field, usize::from(num_args));
         } else {
-            let _ = write!(s, " <{ty}>");
+            let ty = field
+                .value_name
+                .unwrap_or_else(|| field_value_placeholder(&field.type_spec));
+            if field.default_missing_value.is_some() {
+                let _ = write!(s, "[=<{ty}>]");
+            } else {
+                let _ = write!(s, " <{ty}>");
+            }
         }
     }
     s
+}
+
+fn format_multi_arg_placeholders(out: &mut String, field: &FieldSpec, num_args: usize) {
+    if let Some(vn) = field.value_name {
+        let parts: Vec<&str> = vn.split_whitespace().collect();
+        if parts.len() > 1 {
+            for p in parts {
+                if p.starts_with('<') && p.ends_with('>') {
+                    let _ = write!(out, " {p}");
+                } else {
+                    let _ = write!(out, " <{p}>");
+                }
+            }
+            return;
+        }
+        for _ in 0..num_args {
+            let _ = write!(out, " <{vn}>");
+        }
+        return;
+    }
+    match field.type_spec.unwrap_wrappers() {
+        TypeSpec::Map(val_ty) => {
+            let _ = write!(out, " <key> <{}>", field_value_placeholder(val_ty));
+        }
+        TypeSpec::Tuple(elems) => {
+            for e in *elems {
+                let _ = write!(out, " <{}>", field_value_placeholder(e));
+            }
+        }
+        TypeSpec::List(inner) => match inner.unwrap_wrappers() {
+            TypeSpec::Tuple(elems) => {
+                for e in *elems {
+                    let _ = write!(out, " <{}>", field_value_placeholder(e));
+                }
+            }
+            _ => {
+                let ph = field_value_placeholder(&field.type_spec);
+                for _ in 0..num_args {
+                    let _ = write!(out, " <{ph}>");
+                }
+            }
+        },
+        _ => {
+            let ph = field_value_placeholder(&field.type_spec);
+            for _ in 0..num_args {
+                let _ = write!(out, " <{ph}>");
+            }
+        }
+    }
 }
 
 fn field_value_placeholder(ty: &TypeSpec) -> &'static str {
@@ -1145,13 +1208,47 @@ fn build_field_aligned_row(
         meta_tags.push("config/env/prompt only".to_owned());
     }
     if !field.positional && advertised {
+        if remaps_target.is_none()
+            && long_prefix.is_empty()
+            && (!field.aliases.is_empty()
+                || (overrides.accepts_flags() && !field.short_aliases.is_empty()))
+        {
+            let mut alias_list = Vec::new();
+            if overrides.accepts_flags() {
+                for &ch in field.short_aliases {
+                    alias_list.push(format!("-{ch}"));
+                }
+                for &a in field.aliases {
+                    alias_list.push(format!("--{a}"));
+                }
+            } else {
+                for &a in field.aliases {
+                    alias_list.push(a.to_owned());
+                }
+            }
+            if !alias_list.is_empty() {
+                meta_tags.push(format!("aliases: {}", alias_list.join(", ")));
+            }
+        }
         let neg_name = single_alias.unwrap_or(field.long);
         if overrides.accepts_flags()
             && field.allows_negation()
             && !field.countable
             && long_prefix.is_empty()
         {
-            meta_tags.push(format!("--no-{neg_name}"));
+            if remaps_target.is_none() {
+                let neg_long = match field.negate_long {
+                    Some(custom) => format!("--{custom}"),
+                    None => format!("--no-{neg_name}"),
+                };
+                if let Some(neg_short) = field.negate_short {
+                    meta_tags.push(format!("-{neg_short}, {neg_long}"));
+                } else {
+                    meta_tags.push(neg_long);
+                }
+            } else {
+                meta_tags.push(format!("--no-{neg_name}"));
+            }
         }
         if field.type_spec.is_list() {
             meta_tags.push("repeatable".to_owned());
@@ -4499,12 +4596,80 @@ fn resolve_completion_action(hint: ValueHint, ty: Option<&'static TypeSpec>) -> 
 #[cfg(feature = "completions")]
 struct CompletionOpt {
     long: String,
+    aliases: &'static [&'static str],
     short: Option<char>,
+    short_aliases: &'static [char],
+    negate_short: Option<char>,
+    negate_long: Option<&'static str>,
+    local: bool,
     doc: &'static str,
     type_spec: Option<&'static TypeSpec>,
     value_hint: ValueHint,
     countable: bool,
     allows_negation: bool,
+}
+
+#[cfg(feature = "completions")]
+fn bash_escape_dq(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(feature = "completions")]
+fn bash_case_flag(flag: &str) -> String {
+    if flag
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        flag.to_owned()
+    } else {
+        format!("'{}'", flag.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(feature = "completions")]
+fn zsh_escape_flag_spec(flag: &str) -> String {
+    let mut out = String::with_capacity(flag.len());
+    for ch in flag.chars() {
+        match ch {
+            '\'' => out.push_str("'\\''"),
+            '\\' | '[' | ']' | ':' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(feature = "completions")]
+fn fish_short_arg(ch: char) -> String {
+    if ch.is_ascii_alphanumeric() {
+        format!(" -s {ch}")
+    } else if ch == '\'' {
+        " -s \"'\"".to_owned()
+    } else {
+        format!(" -s '{ch}'")
+    }
+}
+
+#[cfg(feature = "completions")]
+fn fish_long_arg(long: &str) -> String {
+    if long
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        format!(" -l {long}")
+    } else {
+        format!(" -l '{}'", long.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
 }
 
 #[cfg(feature = "completions")]
@@ -4529,7 +4694,7 @@ fn collect_scope_positionals(
         out.push(CompletionPos {
             label: f.value_name.unwrap_or(f.name).to_owned(),
             doc: f.doc,
-            variadic: f.variadic,
+            variadic: f.variadic || f.custom_args,
             action,
         });
     }
@@ -4579,11 +4744,32 @@ fn collect_field_completion_opts(
         if f.advertises_on_cli_in(scope_no_cli) {
             out.push(CompletionOpt {
                 long: format!("{long_prefix}{}", f.long),
+                aliases: if long_prefix.is_empty() {
+                    f.aliases
+                } else {
+                    &[]
+                },
                 short: if long_prefix.is_empty() {
                     f.short
                 } else {
                     None
                 },
+                short_aliases: if long_prefix.is_empty() {
+                    f.short_aliases
+                } else {
+                    &[]
+                },
+                negate_short: if long_prefix.is_empty() {
+                    f.negate_short
+                } else {
+                    None
+                },
+                negate_long: if long_prefix.is_empty() {
+                    f.negate_long
+                } else {
+                    None
+                },
+                local: f.local,
                 doc: f.doc,
                 type_spec: Some(&f.type_spec),
                 value_hint: f.value_hint,
@@ -4594,7 +4780,12 @@ fn collect_field_completion_opts(
         if f.secret_file {
             out.push(CompletionOpt {
                 long: format!("{long_prefix}{}-file", f.long),
+                aliases: &[],
                 short: None,
+                short_aliases: &[],
+                negate_short: None,
+                negate_long: None,
+                local: f.local,
                 doc: f.doc,
                 type_spec: None,
                 value_hint: ValueHint::Path,
@@ -4659,7 +4850,12 @@ fn collect_remap_completion_opts(exp: &ExpandedRemap, out: &mut Vec<CompletionOp
         exp.leaf_field.is_some_and(|f| f.countable) && exp.leaf_field.map(|f| &f.type_spec) == ty;
     out.push(CompletionOpt {
         long: alias,
+        aliases: &[],
         short: exp.short,
+        short_aliases: &[],
+        negate_short: None,
+        negate_long: None,
+        local: false,
         doc,
         type_spec: ty,
         value_hint,
@@ -4688,7 +4884,12 @@ fn collect_remap_struct_completion_opts(
         }
         out.push(CompletionOpt {
             long: next,
+            aliases: &[],
             short: None,
+            short_aliases: &[],
+            negate_short: None,
+            negate_long: None,
+            local: false,
             doc: f.doc,
             type_spec: Some(&f.type_spec),
             value_hint: f.value_hint,
@@ -4733,6 +4934,11 @@ fn collect_bare_keys(
         }
         if f.advertises_on_cli_in(scope_no_cli) {
             out.push((format!("{prefix}{}=", f.long), f.doc));
+            if prefix.is_empty() {
+                for &alias in f.aliases {
+                    out.push((format!("{alias}="), f.doc));
+                }
+            }
         }
         if f.secret_file && !f.hidden {
             out.push((format!("{prefix}{}-file=", f.long), f.doc));
@@ -4783,10 +4989,39 @@ struct CompletionScope<'a> {
 }
 
 #[cfg(feature = "completions")]
+fn push_opt_flag_words(opt: &CompletionOpt, flags: &mut Vec<String>) {
+    flags.push(format!("--{}", opt.long));
+    for &alias in opt.aliases {
+        flags.push(format!("--{alias}"));
+    }
+    if opt.allows_negation {
+        match opt.negate_long {
+            Some(custom) => flags.push(format!("--{custom}")),
+            None => {
+                flags.push(format!("--no-{}", opt.long));
+                for &alias in opt.aliases {
+                    flags.push(format!("--no-{alias}"));
+                }
+            }
+        }
+        if let Some(neg_ch) = opt.negate_short {
+            flags.push(format!("-{neg_ch}"));
+        }
+    }
+    if let Some(ch) = opt.short {
+        flags.push(format!("-{ch}"));
+    }
+    for &ch in opt.short_aliases {
+        flags.push(format!("-{ch}"));
+    }
+}
+
+#[cfg(feature = "completions")]
 fn collect_scope_flags(
     spec: &CommandSpec,
     scope: &CompletionScope<'_>,
     include_meta: bool,
+    include_local: bool,
 ) -> Vec<String> {
     let mut flags = Vec::new();
     if include_meta {
@@ -4809,13 +5044,10 @@ fn collect_scope_flags(
             scope.canon_prefix,
             scope.no_cli,
         ) {
-            flags.push(format!("--{}", opt.long));
-            if opt.allows_negation {
-                flags.push(format!("--no-{}", opt.long));
+            if !include_local && opt.local {
+                continue;
             }
-            if let Some(ch) = opt.short {
-                flags.push(format!("-{ch}"));
-            }
+            push_opt_flag_words(&opt, &mut flags);
         }
     } else {
         for (key_eq, _) in collect_scope_bare_entries(spec, scope) {
@@ -4863,7 +5095,8 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
         canon_prefix: &[],
         no_cli: spec.no_cli,
     };
-    let root_flags = collect_scope_flags(spec, &root_scope, true);
+    let root_all_flags = collect_scope_flags(spec, &root_scope, true, true);
+    let root_inherited_flags = collect_scope_flags(spec, &root_scope, true, false);
     let root_opts = if spec.overrides.accepts_flags() {
         collect_scope_completion_opts(
             spec,
@@ -4877,6 +5110,8 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
     } else {
         Vec::new()
     };
+    let root_local_opts: Vec<&CompletionOpt> = root_opts.iter().filter(|o| o.local).collect();
+    let root_global_opts: Vec<&CompletionOpt> = root_opts.iter().filter(|o| !o.local).collect();
 
     let mut out = String::new();
     let _ = writeln!(out, "{fn_name}() {{");
@@ -4898,7 +5133,15 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
     out.push_str("        case \"$cmd_path:$opt\" in\n");
     emit_bash_builtin_value_cases(&mut out, spec, "$val", Some("$opt"), false);
     if spec.overrides.accepts_flags() {
-        emit_bash_value_cases(&mut out, "*", &root_opts, "$val", Some("$opt"), false);
+        emit_bash_value_cases(&mut out, "", &root_local_opts, "$val", Some("$opt"), false);
+        emit_bash_value_cases(
+            &mut out,
+            "*",
+            &root_global_opts,
+            "$val",
+            Some("$opt"),
+            false,
+        );
         emit_bash_subcommand_value_cases(
             &mut out,
             spec,
@@ -4917,7 +5160,8 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
     out.push_str("    case \"$cmd_path:$prev\" in\n");
     emit_bash_builtin_value_cases(&mut out, spec, "$cur", None, true);
     if spec.overrides.accepts_flags() {
-        emit_bash_value_cases(&mut out, "*", &root_opts, "$cur", None, true);
+        emit_bash_value_cases(&mut out, "", &root_local_opts, "$cur", None, true);
+        emit_bash_value_cases(&mut out, "*", &root_global_opts, "$cur", None, true);
         emit_bash_subcommand_value_cases(
             &mut out,
             spec,
@@ -4939,10 +5183,10 @@ fn render_bash_completions(spec: &CommandSpec) -> String {
         "",
         &[],
         spec.no_cli,
-        &root_flags,
+        &root_inherited_flags,
         spec.subcommands,
     );
-    let mut top_words = root_flags;
+    let mut top_words = root_all_flags;
     let mut any_visible_sub = false;
     for sub in spec.subcommands {
         if sub.is_external || sub.hidden {
@@ -5029,6 +5273,7 @@ fn emit_bash_scope_reply(
     words: &[String],
     positionals: &[CompletionPos],
 ) {
+    let escaped_words = bash_escape_dq(&words.join(" "));
     let pos_exprs: Vec<String> = positionals
         .iter()
         .filter_map(|p| bash_compgen_action(p.action, "$cur", None))
@@ -5036,15 +5281,12 @@ fn emit_bash_scope_reply(
     if pos_exprs.is_empty() {
         let _ = writeln!(
             out,
-            "        {pat}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ) ;;",
-            words.join(" ")
+            "        {pat}) COMPREPLY=( $(compgen -W \"{escaped_words}\" -- \"$cur\") ) ;;"
         );
     } else {
         let _ = writeln!(
             out,
-            "        {pat}) if [[ \"$cur\" == -* ]]; then COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); else COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") {} ); fi ;;",
-            words.join(" "),
-            words.join(" "),
+            "        {pat}) if [[ \"$cur\" == -* ]]; then COMPREPLY=( $(compgen -W \"{escaped_words}\" -- \"$cur\") ); else COMPREPLY=( $(compgen -W \"{escaped_words}\" -- \"$cur\") {} ); fi ;;",
             pos_exprs.join(" ")
         );
     }
@@ -5113,7 +5355,17 @@ fn emit_bash_subcommand_value_cases(
             &next_canon,
             sub_no_cli,
         );
-        emit_bash_value_cases(out, &scope_pat, &opts, val_var, prefix_opt, include_short);
+        let local_opts: Vec<&CompletionOpt> = opts.iter().filter(|o| o.local).collect();
+        let global_opts: Vec<&CompletionOpt> = opts.iter().filter(|o| !o.local).collect();
+        emit_bash_value_cases(out, &next, &local_opts, val_var, prefix_opt, include_short);
+        emit_bash_value_cases(
+            out,
+            &scope_pat,
+            &global_opts,
+            val_var,
+            prefix_opt,
+            include_short,
+        );
         emit_bash_subcommand_value_cases(
             out,
             spec,
@@ -5158,9 +5410,11 @@ fn emit_bash_scope_cases(
             canon_prefix: &next_canon,
             no_cli: sub_no_cli,
         };
-        let mut combined = collect_scope_flags(spec, &sub_scope, false);
-        combined.extend(inherited_flags.iter().cloned());
-        let mut words = combined.clone();
+        let mut combined_all = collect_scope_flags(spec, &sub_scope, false, true);
+        combined_all.extend(inherited_flags.iter().cloned());
+        let mut combined_inherited = collect_scope_flags(spec, &sub_scope, false, false);
+        combined_inherited.extend(inherited_flags.iter().cloned());
+        let mut words = combined_all;
         let mut any_visible_child = false;
         for child in sub.subcommands {
             if child.is_external || child.hidden {
@@ -5183,7 +5437,7 @@ fn emit_bash_scope_cases(
             &next,
             &next_canon,
             sub_no_cli,
-            &combined,
+            &combined_inherited,
             sub.subcommands,
         );
     }
@@ -5193,7 +5447,7 @@ fn emit_bash_scope_cases(
 fn emit_bash_value_cases(
     out: &mut String,
     scope_pat: &str,
-    opts: &[CompletionOpt],
+    opts: &[&CompletionOpt],
     val_var: &str,
     prefix_opt: Option<&str>,
     include_short: bool,
@@ -5203,17 +5457,27 @@ fn emit_bash_value_cases(
     } else {
         "        "
     };
-    for opt in opts {
+    for &opt in opts {
         let action = resolve_completion_action(opt.value_hint, opt.type_spec);
         let Some(expr) = bash_compgen_action(action, val_var, prefix_opt) else {
             continue;
         };
+        let mut flag_pats: Vec<String> = Vec::new();
+        if include_short {
+            if let Some(ch) = opt.short {
+                flag_pats.push(bash_case_flag(&format!("-{ch}")));
+            }
+            for &ch in opt.short_aliases {
+                flag_pats.push(bash_case_flag(&format!("-{ch}")));
+            }
+        }
+        flag_pats.push(bash_case_flag(&format!("--{}", opt.long)));
+        for &alias in opt.aliases {
+            flag_pats.push(bash_case_flag(&format!("--{alias}")));
+        }
         let pats: Vec<String> = scope_pat
             .split('|')
-            .flat_map(|sp| match (include_short, opt.short) {
-                (true, Some(ch)) => vec![format!("{sp}:-{ch}"), format!("{sp}:--{}", opt.long)],
-                _ => vec![format!("{sp}:--{}", opt.long)],
-            })
+            .flat_map(|sp| flag_pats.iter().map(move |fp| format!("{sp}:{fp}")))
             .collect();
         let pat = pats.join("|");
         let _ = writeln!(out, "{indent}{pat}) COMPREPLY=( {expr} ); return 0 ;;");
@@ -5242,7 +5506,7 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "#compdef {name}\n");
     let _ = writeln!(out, "{fn_name}() {{");
-    out.push_str("    local -a opts commands bare_opts\n");
+    out.push_str("    local -a opts local_opts commands bare_opts\n");
     out.push_str("    opts=(\n");
     if spec.meta.short_help {
         let _ = writeln!(
@@ -5314,6 +5578,7 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
             "        '--{comp}[Generate completions]:shell:(bash zsh fish)'"
         );
     }
+    let mut root_local_opts = Vec::new();
     if spec.overrides.accepts_flags() {
         let root_opts = collect_scope_completion_opts(
             spec,
@@ -5324,9 +5589,17 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
             &[],
             spec.no_cli,
         );
-        emit_zsh_opt_specs(&mut out, &root_opts);
+        let global_opts: Vec<&CompletionOpt> = root_opts.iter().filter(|o| !o.local).collect();
+        emit_zsh_opt_specs(&mut out, &global_opts);
+        root_local_opts = root_opts.into_iter().filter(|o| o.local).collect();
     }
     out.push_str("    )\n");
+    if !root_local_opts.is_empty() {
+        out.push_str("    local_opts=(\n");
+        let refs: Vec<&CompletionOpt> = root_local_opts.iter().collect();
+        emit_zsh_opt_specs(&mut out, &refs);
+        out.push_str("    )\n");
+    }
 
     let root_scope = CompletionScope {
         name: spec.name,
@@ -5342,6 +5615,11 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
         Vec::new()
     };
     let root_pos = collect_scope_positionals(spec.fields, spec.no_cli);
+    let root_opts_expr = if root_local_opts.is_empty() {
+        "$opts"
+    } else {
+        "$opts $local_opts"
+    };
 
     emit_zsh_scope_dispatch(
         &mut out,
@@ -5351,7 +5629,7 @@ fn render_zsh_completions(spec: &CommandSpec) -> String {
         &root_pos,
         &root_bare,
         "    ",
-        "$opts",
+        root_opts_expr,
     );
     out.push_str("}\n");
 
@@ -5513,7 +5791,8 @@ fn emit_zsh_subcommand_helpers(
                 &next_canon,
                 sub_no_cli,
             );
-            emit_zsh_opt_specs(out, &sub_opts);
+            let refs: Vec<&CompletionOpt> = sub_opts.iter().collect();
+            emit_zsh_opt_specs(out, &refs);
         }
         out.push_str("    )\n");
         let sub_bare = if !overrides.accepts_flags() {
@@ -5546,8 +5825,8 @@ fn emit_zsh_subcommand_helpers(
 }
 
 #[cfg(feature = "completions")]
-fn emit_zsh_opt_specs(out: &mut String, opts: &[CompletionOpt]) {
-    for opt in opts {
+fn emit_zsh_opt_specs(out: &mut String, opts: &[&CompletionOpt]) {
+    for &opt in opts {
         let desc = sanitize_shell_desc(opt.doc);
         let label_name = opt.long.rsplit('.').next().unwrap_or(&opt.long);
         let is_flag_only = opt.countable
@@ -5566,12 +5845,41 @@ fn emit_zsh_opt_specs(out: &mut String, opts: &[CompletionOpt]) {
                 other => zsh_action_suffix(label_name, other),
             }
         };
-        let _ = writeln!(out, "        '--{}[{desc}]{suffix}'", opt.long);
+        let long_esc = zsh_escape_flag_spec(&opt.long);
+        let _ = writeln!(out, "        '--{long_esc}[{desc}]{suffix}'");
+        for &alias in opt.aliases {
+            let alias_esc = zsh_escape_flag_spec(alias);
+            let _ = writeln!(out, "        '--{alias_esc}[{desc}]{suffix}'");
+        }
         if opt.allows_negation {
-            let _ = writeln!(out, "        '--no-{}[Disable {}]'", opt.long, opt.long);
+            match opt.negate_long {
+                Some(custom) => {
+                    let custom_esc = zsh_escape_flag_spec(custom);
+                    let _ = writeln!(out, "        '--{custom_esc}[Disable {}]'", opt.long);
+                }
+                None => {
+                    let _ = writeln!(out, "        '--no-{long_esc}[Disable {}]'", opt.long);
+                    for &alias in opt.aliases {
+                        let alias_esc = zsh_escape_flag_spec(alias);
+                        let _ = writeln!(out, "        '--no-{alias_esc}[Disable {}]'", opt.long);
+                    }
+                }
+            }
+            if let Some(neg_ch) = opt.negate_short {
+                let mut buf = [0u8; 4];
+                let ch_esc = zsh_escape_flag_spec(neg_ch.encode_utf8(&mut buf));
+                let _ = writeln!(out, "        '-{ch_esc}[Disable {}]'", opt.long);
+            }
         }
         if let Some(ch) = opt.short {
-            let _ = writeln!(out, "        '-{ch}[{desc}]{suffix}'");
+            let mut buf = [0u8; 4];
+            let ch_esc = zsh_escape_flag_spec(ch.encode_utf8(&mut buf));
+            let _ = writeln!(out, "        '-{ch_esc}[{desc}]{suffix}'");
+        }
+        for &ch in opt.short_aliases {
+            let mut buf = [0u8; 4];
+            let ch_esc = zsh_escape_flag_spec(ch.encode_utf8(&mut buf));
+            let _ = writeln!(out, "        '-{ch_esc}[{desc}]{suffix}'");
         }
     }
 }
@@ -5820,6 +6128,25 @@ fn emit_fish_subcommands(
 }
 
 #[cfg(feature = "completions")]
+fn fish_local_cond(base_cond: Option<&str>, subcommands: &[SubcommandSpec]) -> Option<String> {
+    let mut children: Vec<&str> = Vec::new();
+    for s in subcommands {
+        if !s.is_external && !s.hidden {
+            children.push(s.name);
+            children.extend_from_slice(s.aliases);
+        }
+    }
+    if children.is_empty() {
+        return base_cond.map(str::to_owned);
+    }
+    let not_seen = format!("not __fish_seen_subcommand_from {}", children.join(" "));
+    Some(match base_cond {
+        Some(base) => format!("{base}; and {not_seen}"),
+        None => not_seen,
+    })
+}
+
+#[cfg(feature = "completions")]
 fn emit_fish_fields(
     out: &mut String,
     spec: &CommandSpec,
@@ -5828,6 +6155,11 @@ fn emit_fish_fields(
 ) {
     let cmd = spec.name;
     let cond_arg = match cond {
+        Some(c) => format!(" -n '{c}'"),
+        None => String::new(),
+    };
+    let local_cond_str = fish_local_cond(cond, scope.subcommands);
+    let local_cond_arg = match local_cond_str.as_deref() {
         Some(c) => format!(" -n '{c}'"),
         None => String::new(),
     };
@@ -5857,9 +6189,14 @@ fn emit_fish_fields(
         scope.canon_prefix,
         scope.no_cli,
     ) {
+        let opt_cond = if opt.local {
+            &local_cond_arg
+        } else {
+            &cond_arg
+        };
         let desc = sanitize_fish_desc(opt.doc);
         let short = match opt.short {
-            Some(ch) => format!(" -s {ch}"),
+            Some(ch) => fish_short_arg(ch),
             None => String::new(),
         };
         let is_flag_only = opt.countable
@@ -5874,15 +6211,54 @@ fn emit_fish_fields(
         };
         let _ = writeln!(
             out,
-            "complete -c {cmd}{cond_arg}{short} -l {}{extra} -d '{desc}'",
-            opt.long
+            "complete -c {cmd}{opt_cond}{short}{}{extra} -d '{desc}'",
+            fish_long_arg(&opt.long)
         );
-        if opt.allows_negation {
+        for &alias in opt.aliases {
             let _ = writeln!(
                 out,
-                "complete -c {cmd}{cond_arg} -l no-{} -d 'Disable {}'",
-                opt.long, opt.long
+                "complete -c {cmd}{opt_cond}{}{extra} -d '{desc}'",
+                fish_long_arg(alias)
             );
+        }
+        for &ch in opt.short_aliases {
+            let _ = writeln!(
+                out,
+                "complete -c {cmd}{opt_cond}{}{extra} -d '{desc}'",
+                fish_short_arg(ch)
+            );
+        }
+        if opt.allows_negation {
+            let neg_short = match opt.negate_short {
+                Some(ch) => fish_short_arg(ch),
+                None => String::new(),
+            };
+            match opt.negate_long {
+                Some(custom) => {
+                    let _ = writeln!(
+                        out,
+                        "complete -c {cmd}{opt_cond}{neg_short}{} -d 'Disable {}'",
+                        fish_long_arg(custom),
+                        opt.long
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "complete -c {cmd}{opt_cond}{neg_short}{} -d 'Disable {}'",
+                        fish_long_arg(&format!("no-{}", opt.long)),
+                        opt.long
+                    );
+                    for &alias in opt.aliases {
+                        let _ = writeln!(
+                            out,
+                            "complete -c {cmd}{opt_cond}{} -d 'Disable {}'",
+                            fish_long_arg(&format!("no-{alias}")),
+                            opt.long
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -170,16 +170,34 @@ use std::path::PathBuf;
 ///
 /// # Field attributes (`#[clic(...)]` on struct or variant fields)
 ///
-/// - `short = 'p'` / `long = "name"` — Short flag (`-p`) and custom long flag.
+/// - `short = 'p'` / `long = "name"` — Short flag (`-p`, any printable ASCII
+///   character other than `-` or `=`) and custom long flag (including exact
+///   literal dotted flags such as `--http1.1`).
+/// - `alias = "..."` / `hidden_alias = "..."` / `short_alias = 'x'` —
+///   Repeatable visible or hidden CLI option aliases (collision-checked at
+///   compile time).
+/// - `negate_short = 'P'` / `negate_long = "no-pager"` — Explicit negation
+///   flag(s) for a `bool` option (mutually exclusive with `no_negate`;
+///   `negate_long` replaces automatic `--no-<long>`).
+/// - `local` — Restricts an option to its declaring command scope (before
+///   entering a child subcommand), letting subcommands reuse its flags.
+/// - `num_args = N` — Consumes `N` separate CLI tokens per occurrence (`N = 2`
+///   for `BTreeMap`/`HashMap` `KEY VALUE` entries, or `N = 2|3` for tuples and
+///   lists of tuples).
 /// - `help_heading = "..."` — Groups this option (or nested struct's leaves)
 ///   under a custom section heading in `--help`.
 /// - `value_name = "..."` — Overrides the `<placeholder>` label in `--help`
 ///   for flags and positionals.
 /// - `value_hint = "path" | "dir" | "command" | "hostname"` — Semantic shell
 ///   completion hint for value-taking options and positionals.
-/// - `positional` (optionally paired with `trailing` or `last`) — Positional
-///   CLI argument (a trailing `Vec<T>` collects remaining positionals;
-///   `positional, trailing` stops flag parsing after the first captured token;
+/// - `positional` (optionally paired with `trailing`, `trigger = fn`,
+///   `parse_args = fn`, or `last`) — Positional CLI argument (a trailing
+///   `Vec<T>` collects remaining positionals; `positional, trailing` stops flag
+///   parsing after the first captured token; `trigger = fn(&OsStr) -> bool`
+///   hands off remaining tokens unconditionally once an unmatched token matches
+///   the predicate — even after a variadic positional — with full rollback if
+///   part of a short-flag cluster fails; `parse_args = fn(&[OsString]) ->
+///   Result<T, E>` parses the captured raw token slice into any custom type;
 ///   `positional, last` collects only arguments after `--`).
 /// - `default_missing_value = "..."` — Optional value for a value-taking flag
 ///   when passed bare (`--flag` / `-f`); explicit values require `--flag=val`

@@ -5,3 +5,9 @@
 
 pub mod kebab;
 pub mod remap_pattern;
+
+/// Whether `ch` is a valid single-character short CLI flag (any printable
+/// ASCII character except `-` and `=`).
+pub const fn is_valid_short_flag(ch: char) -> bool {
+    ch.is_ascii_graphic() && ch != '-' && ch != '='
+}

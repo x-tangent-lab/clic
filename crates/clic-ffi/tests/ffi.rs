@@ -2632,3 +2632,105 @@ fn ffi_literal_paths_variant_constraints_help_width_and_validate_completeness() 
     unsafe { clic_free_schema(handle) };
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ffi_supports_aliases_negate_local_num_args_and_punctuation_shorts() {
+    let schema = CString::new(
+        r##"{
+            "name": "ffigram",
+            "no_config": true,
+            "fields": [
+                {
+                    "name": "dir",
+                    "long": "dir",
+                    "short": "C",
+                    "local": true,
+                    "type": { "kind": "optional", "inner": { "kind": "string" } }
+                },
+                {
+                    "name": "pager",
+                    "short": "p",
+                    "negate_short": "P",
+                    "negate_long": "no-pager",
+                    "has_default": true,
+                    "default_value": true,
+                    "type": { "kind": "bool" }
+                },
+                {
+                    "name": "extract",
+                    "short": "x",
+                    "short_aliases": ["e"],
+                    "aliases": ["get"],
+                    "hidden_aliases": ["old-get"],
+                    "type": { "kind": "bool" }
+                },
+                {
+                    "name": "progress",
+                    "long": "progress-bar",
+                    "short": "#",
+                    "type": { "kind": "bool" }
+                },
+                {
+                    "name": "http10",
+                    "long": "http1.0",
+                    "type": { "kind": "bool" }
+                },
+                {
+                    "name": "vars",
+                    "long": "arg",
+                    "num_args": 2,
+                    "has_default": true,
+                    "default_value": {},
+                    "type": { "kind": "map", "inner": { "kind": "string" } }
+                }
+            ],
+            "subcommands": [
+                {
+                    "name": "sub",
+                    "fields": [
+                        {
+                            "name": "copies",
+                            "short": "C",
+                            "type": { "kind": "bool" }
+                        }
+                    ]
+                }
+            ]
+        }"##,
+    )
+    .unwrap();
+
+    let mut handle: *mut ClicSchema = std::ptr::null_mut();
+    let cp = unsafe { clic_compile_schema(schema.as_ptr(), &mut handle) };
+    let cs = unsafe { CStr::from_ptr(cp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(cp) };
+    assert!(!handle.is_null(), "{cs}");
+
+    let req = CString::new(
+        r#"{"args":["-C","/root","-P","--get","-#","--http1.0","--arg","k","v","sub","-C"],"env":[]}"#,
+    )
+    .unwrap();
+    let rp = unsafe { clic_run_compiled(handle, req.as_ptr(), std::ptr::null()) };
+    let rresp = unsafe { CStr::from_ptr(rp) }.to_str().unwrap().to_owned();
+    unsafe { clic_free(rp) };
+    let doc = parse_json(&rresp);
+    assert_eq!(str_field(&doc, "status"), "run", "{rresp}");
+    let Node::Table(vals) = &doc["values"].node else {
+        panic!("expected values: {rresp}");
+    };
+    assert_eq!(str_field(vals, "dir"), "/root");
+    assert_eq!(vals["pager"].node, Node::Scalar(Scalar::Bool(false)));
+    assert_eq!(vals["extract"].node, Node::Scalar(Scalar::Bool(true)));
+    assert_eq!(vals["progress"].node, Node::Scalar(Scalar::Bool(true)));
+    assert_eq!(vals["http10"].node, Node::Scalar(Scalar::Bool(true)));
+    let Node::Table(vars) = &vals["vars"].node else {
+        panic!("expected vars table");
+    };
+    assert_eq!(str_field(vars, "k"), "v");
+    let Node::Table(sub) = &vals["sub"].node else {
+        panic!("expected sub table");
+    };
+    assert_eq!(sub["copies"].node, Node::Scalar(Scalar::Bool(true)));
+
+    unsafe { clic_free_schema(handle) };
+}

@@ -267,6 +267,7 @@ pub enum BoundNum {
 pub enum LeafParserAttr {
     FromStr(Span),
     ParseFn(Span, Vec<TokenTree>),
+    ParseArgsFn(Span, Vec<TokenTree>),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -281,12 +282,20 @@ pub enum ValueHintAttr {
 
 pub struct FieldAttrs {
     pub short: Option<(char, Span)>,
+    pub short_aliases: Vec<(char, Span)>,
     pub long: Option<(String, Span)>,
+    pub aliases: Vec<(String, Span)>,
+    pub hidden_aliases: Vec<(String, Span)>,
+    pub negate_short: Option<(char, Span)>,
+    pub negate_long: Option<(String, Span)>,
+    pub local: bool,
+    pub num_args: Option<(u8, Span)>,
     pub help_heading: Option<String>,
     pub value_name: Option<String>,
     pub value_hint: ValueHintAttr,
     pub positional: bool,
     pub trailing: bool,
+    pub trigger: Option<(Span, Vec<TokenTree>)>,
     pub last: bool,
     pub subcommand: bool,
     pub flatten: bool,
@@ -324,12 +333,20 @@ impl Default for FieldAttrs {
     fn default() -> Self {
         Self {
             short: None,
+            short_aliases: Vec::new(),
             long: None,
+            aliases: Vec::new(),
+            hidden_aliases: Vec::new(),
+            negate_short: None,
+            negate_long: None,
+            local: false,
+            num_args: None,
             help_heading: None,
             value_name: None,
             value_hint: ValueHintAttr::None,
             positional: false,
             trailing: false,
+            trigger: None,
             last: false,
             subcommand: false,
             flatten: false,
@@ -1363,23 +1380,70 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
         match key_str.as_str() {
             "short" => {
                 let ch = expect_eq_char(&mut cur, key.span(), "short")?;
-                if !ch.is_ascii_alphanumeric() {
+                if !clic_syntax::is_valid_short_flag(ch) {
                     return Err(DeriveError::new(
                         key.span(),
-                        "`short` flag must be an ASCII letter or digit",
+                        "`short` flag must be a printable ASCII character other than `-` or `=`",
                     ));
                 }
                 attrs.short = Some((ch, key.span()));
             }
-            "long" => {
-                let val = expect_eq_string(&mut cur, key.span(), "long")?;
-                if val.is_empty() || val.starts_with('-') {
+            "short_alias" => {
+                let ch = expect_eq_char(&mut cur, key.span(), "short_alias")?;
+                if !clic_syntax::is_valid_short_flag(ch) {
                     return Err(DeriveError::new(
                         key.span(),
-                        "`long` flag must be non-empty and must not start with `-`",
+                        "`short_alias` must be a printable ASCII character other than `-` or `=`",
                     ));
                 }
+                attrs.short_aliases.push((ch, key.span()));
+            }
+            "long" => {
+                let val = expect_eq_string(&mut cur, key.span(), "long")?;
+                validate_flag_name(&val, key.span(), "long")?;
                 attrs.long = Some((val, key.span()));
+            }
+            "alias" => {
+                let val = expect_eq_string(&mut cur, key.span(), "alias")?;
+                validate_flag_name(&val, key.span(), "alias")?;
+                attrs.aliases.push((val, key.span()));
+            }
+            "hidden_alias" => {
+                let val = expect_eq_string(&mut cur, key.span(), "hidden_alias")?;
+                validate_flag_name(&val, key.span(), "hidden_alias")?;
+                attrs.hidden_aliases.push((val, key.span()));
+            }
+            "negate_short" => {
+                let ch = expect_eq_char(&mut cur, key.span(), "negate_short")?;
+                if !clic_syntax::is_valid_short_flag(ch) {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "`negate_short` must be a printable ASCII character other than `-` or `=`",
+                    ));
+                }
+                attrs.negate_short = Some((ch, key.span()));
+            }
+            "negate_long" => {
+                let val = expect_eq_string(&mut cur, key.span(), "negate_long")?;
+                validate_flag_name(&val, key.span(), "negate_long")?;
+                attrs.negate_long = Some((val, key.span()));
+            }
+            "local" => attrs.local = true,
+            "num_args" => {
+                let n = expect_eq_usize(&mut cur, key.span(), "num_args")?;
+                let Ok(n_u8) = u8::try_from(n) else {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "`num_args` must be between 1 and 255",
+                    ));
+                };
+                if n_u8 == 0 {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "`num_args` must be at least 1",
+                    ));
+                }
+                attrs.num_args = Some((n_u8, key.span()));
             }
             "help_heading" => {
                 let val = expect_eq_string(&mut cur, key.span(), "help_heading")?;
@@ -1420,6 +1484,28 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
             }
             "positional" => attrs.positional = true,
             "trailing" => attrs.trailing = true,
+            "trigger" => {
+                if !cur.eat_punct('=') {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected `trigger = path::to::fn`",
+                    ));
+                }
+                let path = collect_expr_tokens(&mut cur);
+                if path.is_empty() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected predicate function path after `trigger =`",
+                    ));
+                }
+                if attrs.trigger.is_some() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "duplicate `trigger` attribute on the same field",
+                    ));
+                }
+                attrs.trigger = Some((key.span(), path));
+            }
             "last" => attrs.last = true,
             "subcommand" => attrs.subcommand = true,
             "flatten" => attrs.flatten = true,
@@ -1551,7 +1637,7 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 if attrs.leaf_parser.is_some() {
                     return Err(DeriveError::new(
                         key.span(),
-                        "cannot combine `from_str` and `parse` on the same field",
+                        "cannot combine `from_str`, `parse`, and `parse_args` on the same field",
                     ));
                 }
                 attrs.leaf_parser = Some(LeafParserAttr::FromStr(key.span()));
@@ -1573,10 +1659,32 @@ fn parse_field_attrs(group: Group, attrs: &mut FieldAttrs) -> Result<(), DeriveE
                 if attrs.leaf_parser.is_some() {
                     return Err(DeriveError::new(
                         key.span(),
-                        "cannot combine `from_str` and `parse` on the same field",
+                        "cannot combine `from_str`, `parse`, and `parse_args` on the same field",
                     ));
                 }
                 attrs.leaf_parser = Some(LeafParserAttr::ParseFn(key.span(), path));
+            }
+            "parse_args" => {
+                if !cur.eat_punct('=') {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected `parse_args = path::to::fn`",
+                    ));
+                }
+                let path = collect_expr_tokens(&mut cur);
+                if path.is_empty() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "expected parser function path after `parse_args =`",
+                    ));
+                }
+                if attrs.leaf_parser.is_some() {
+                    return Err(DeriveError::new(
+                        key.span(),
+                        "cannot combine `from_str`, `parse`, and `parse_args` on the same field",
+                    ));
+                }
+                attrs.leaf_parser = Some(LeafParserAttr::ParseArgsFn(key.span(), path));
             }
             "conflicts_with" => {
                 let other = expect_eq_string(&mut cur, key.span(), "conflicts_with")?;
@@ -1826,10 +1934,10 @@ fn parse_remap_attr(cur: &mut Cursor, span: Span) -> Result<RemapAttr, DeriveErr
                     ));
                 }
                 let ch = expect_eq_char(&mut rcur, opt.span(), "short")?;
-                if !ch.is_ascii_alphanumeric() {
+                if !clic_syntax::is_valid_short_flag(ch) {
                     return Err(DeriveError::new(
                         opt.span(),
-                        "`short` flag must be an ASCII letter or digit",
+                        "`short` flag must be a printable ASCII character other than `-` or `=`",
                     ));
                 }
                 short = Some((ch, opt.span()));
