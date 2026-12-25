@@ -8,10 +8,13 @@ Complete syntax and resolution rules for CLI tokens, remaps, built-in meta-flags
 
 ### Flags and Values (`overrides = "flag"` or `"both"`)
 
-- **Long flags:** `--port 8080` or `--port=8080`. Underscores and hyphens inside long/dotted flag segments match schema keys (`read_timeout` -> `--read-timeout`).
-- **Short flags:** `-p 8080` or attached `-p8080`.
-- **Clustered short flags:** Booleans and countable flags cluster (`-vq`, `-vvv`). A value-taking short flag may end a cluster (`-vp8080` or `-vp 8080`).
-- **Boolean negation:** Every `bool` flag automatically accepts `--no-<flag>` as well as `--<flag>=true` / `--<flag>=false`, unless the field sets `no_negate`.
+- **Long flags:** `--port 8080` or `--port=8080`. Underscores and hyphens inside long/dotted flag segments match schema keys (`read_timeout` -> `--read-timeout`). Exact literal dotted long flags (such as `--http1.0`, `--http1.1`) match in scope before dotted path splitting.
+- **Short flags:** `-p 8080` or attached `-p8080`. Any printable ASCII character other than `-` or `=` is valid (including punctuation such as `-#`, `-?`, `-:`).
+- **Field flag aliases:** Repeatable `alias`, `hidden_alias`, and `short_alias` bind additional long/short spellings to the same field (visible aliases appear in `--help`, completions, and typo suggestions; bare mode also matches `alias` and `hidden_alias`).
+- **Clustered short flags:** Booleans (including `negate_short`) and countable flags cluster (`-vq`, `-vvv`, `-Px`). A value-taking short flag may end a cluster (`-vp8080` or `-vp 8080`).
+- **Boolean negation:** Every `bool` flag automatically accepts `--no-<flag>` (and `--no-<alias>`) as well as `--<flag>=true` / `--<flag>=false`, unless the field sets `no_negate`. Fields may also specify explicit `negate_short` (e.g. `-P`) and custom `negate_long` (replacing `--no-<flag>`). Positive and negative occurrences apply left-to-right (last flag wins).
+- **Scope-local options (`local`):** An option marked `local` is accepted only in its declaring command scope (before entering a child subcommand), omitted from child `Global options:`, and may be freely reused by child subcommands.
+- **Multi-argument flags (`num_args = N`):** Consumes `N` separate space-delimited CLI tokens per occurrence (inline `=val` is rejected): `num_args = 2` on `BTreeMap`/`HashMap` reads `KEY VALUE` pairs; `num_args = 2` or `3` on tuples or lists of tuples reads `N` tuple elements per occurrence.
 - **Countable flags (`count`):** Each occurrence increments by `1` (`-v` -> `1`, `-vvv` -> `3`). Passing `--verbose=3` sets the count directly.
 - **Optional flag values (`default_missing_value`):** Passing `--flag` or `-f` bare applies `default_missing_value`. Explicit values must be attached (`--flag=val` or `-fval`) so a following positional or subcommand is never swallowed.
 - **Lists (`Vec<T>`, sets, arrays):**
@@ -33,6 +36,7 @@ Complete syntax and resolution rules for CLI tokens, remaps, built-in meta-flags
 
 - **Regular positionals (`positional`):** Filled in declaration order. A final `Vec<T>` positional collects remaining positionals.
 - **Trailing variadic positional (`trailing`):** Stops flag parsing after the first token captured into the trailing positional, passing subsequent flag-like tokens (`--foo`) verbatim into the list.
+- **Conditional trailing trigger & custom tail parser (`trigger`, `parse_args`):** Adding `trigger = fn(&OsStr) -> bool` on a `positional, trailing` field allows it to follow a variadic positional and capture all remaining raw tokens starting at the first unmatched token matching `trigger` (before `--`; built-in meta-flags and known options match first, and partially matched short-flag clusters roll back cleanly before capture). Adding `parse_args = fn(&[OsString]) -> Result<T, E>` parses the captured raw token slice (or a config string array) directly into `T`, `Option<T>`, `Box<T>`, or `Arc<T>`.
 - **Post-separator positionals (`last`):** Populated strictly from tokens appearing after `--`.
 - **End-of-flags (`--`):** Marks all following tokens as positional arguments.
 - **Subcommands:** Matched by canonical kebab-case name, visible `alias`, or `hidden_alias`. Global options may appear before or after the subcommand name. Unrecognized subcommand verbs route to an `external` variant if declared, otherwise fail with `ErrorKind::Usage` and a typo suggestion.

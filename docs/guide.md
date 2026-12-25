@@ -184,6 +184,49 @@ Validators compose at three levels and run during both parsing and direct `.vali
 - **Variant level:** `#[clic(validate = check_serve)]` on an enum variant (`fn(&Enum) -> Result<(), E>`).
 - **Container level:** `#[clic(validate = check_cli)]` on a named struct, newtype struct, or enum (`fn(&Self) -> Result<(), E>`).
 
+### Custom Tail Parsers (`parse_args` and `trigger`)
+
+When a command mixes standard root options/positionals with a domain-specific trailing grammar (recursive filter expressions, chained requests, or scoped multi-stage pipelines), attach `parse_args` and an optional `trigger` predicate to a `positional, trailing` field:
+
+```rust
+use std::ffi::{OsStr, OsString};
+use clic::Clic;
+
+#[derive(Debug, Default)]
+struct Expr(Vec<OsString>);
+
+fn is_expr_start(tok: &OsStr) -> bool {
+    let s = tok.as_encoded_bytes();
+    s == b"(" || s == b"!" || (s.starts_with(b"-") && s.len() > 1)
+}
+
+fn parse_expr(args: &[OsString]) -> Result<Expr, String> {
+    Ok(Expr(args.to_vec()))
+}
+
+#[derive(Debug, Clic)]
+#[clic(name = "search", no_config)]
+struct Search {
+    #[clic(short = 'L')]
+    follow: bool,
+    #[clic(positional, default)]
+    paths: Vec<String>,
+    #[clic(
+        positional,
+        trailing,
+        trigger = is_expr_start,
+        parse_args = parse_expr,
+        default
+    )]
+    expr: Expr,
+}
+```
+
+- Built-in meta-flags (`--help`, `--version`) and declared root flags (`-L`) always match first.
+- Once an unmatched token satisfies `trigger` (before `--`), `clic` hands that token and every remaining raw `OsString` token to `expr` (rolling back any partially matched short-flag cluster first).
+- Passing `--` disables `trigger` so literal tokens like `(` or `-name` flow into `paths`.
+- `parse_args` also works without `trigger` on any trailing positional and accepts string arrays from config files.
+
 ### Custom Config Formats
 
 Implement `clic::ConfigFormat` (`extensions()` and `parse()`, plus optional `serialize()` for `--print-config <ext>`) and register it via `ParseOptions::new().with_format(MyFormat)`. See [`crates/clic/examples/custom_format.rs`](../crates/clic/examples/custom_format.rs) for a complete runnable implementation.
