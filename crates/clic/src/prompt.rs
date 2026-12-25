@@ -396,7 +396,7 @@ mod terminal {
         use std::mem::{self, MaybeUninit};
         use std::os::fd::AsRawFd;
         use std::ptr;
-        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
         use std::sync::{Mutex, MutexGuard};
 
         use super::trim_line_end_in_place;
@@ -509,6 +509,7 @@ mod terminal {
         unsafe impl<T> Sync for SyncCell<T> {}
 
         static PROMPT_LOCK: Mutex<()> = Mutex::new(());
+        static ACTIVE_HANDLERS: AtomicUsize = AtomicUsize::new(0);
         static GOT_SIGINT: AtomicBool = AtomicBool::new(false);
         static GOT_SIGTSTP: AtomicBool = AtomicBool::new(false);
         static HAS_SAVED_TERMIOS: AtomicBool = AtomicBool::new(false);
@@ -548,6 +549,7 @@ mod terminal {
         }
 
         extern "C" fn handle_sigint(_sig: c_int) {
+            ACTIVE_HANDLERS.fetch_add(1, Ordering::AcqRel);
             GOT_SIGINT.store(true, Ordering::SeqCst);
             restore_saved_termios_signal_safe();
             let wake_fd = SIGINT_WAKE_FD.load(Ordering::Acquire);
@@ -560,9 +562,11 @@ mod terminal {
                     let _ = write(wake_fd, (&byte as *const u8).cast::<c_void>(), 1);
                 }
             }
+            ACTIVE_HANDLERS.fetch_sub(1, Ordering::Release);
         }
 
         extern "C" fn handle_sigtstp(_sig: c_int) {
+            ACTIVE_HANDLERS.fetch_add(1, Ordering::AcqRel);
             restore_saved_termios_signal_safe();
             GOT_SIGTSTP.store(true, Ordering::SeqCst);
             let dfl = make_sigaction(SIG_DFL);
@@ -572,11 +576,15 @@ mod terminal {
             // default disposition as soon as the handler returns.
             unsafe {
                 let _ = sigaction(SIGTSTP, &dfl, ptr::null_mut());
+            }
+            ACTIVE_HANDLERS.fetch_sub(1, Ordering::Release);
+            unsafe {
                 let _ = raise(SIGTSTP);
             }
         }
 
         extern "C" fn handle_sigcont(_sig: c_int) {
+            ACTIVE_HANDLERS.fetch_add(1, Ordering::AcqRel);
             let wake_fd = SIGINT_WAKE_FD.load(Ordering::Acquire);
             if wake_fd >= 0 {
                 // Wake `poll` on the prompting thread immediately after resume
@@ -586,9 +594,11 @@ mod terminal {
                     let _ = write(wake_fd, (&byte as *const u8).cast::<c_void>(), 1);
                 }
             }
+            ACTIVE_HANDLERS.fetch_sub(1, Ordering::Release);
         }
 
         extern "C" fn handle_fatal_sig(sig: c_int) {
+            ACTIVE_HANDLERS.fetch_add(1, Ordering::AcqRel);
             restore_saved_termios_signal_safe();
             let dfl = make_sigaction(SIG_DFL);
             // SAFETY: `OLD_SIGTERM` / `OLD_SIGHUP` are initialized before their
@@ -603,6 +613,9 @@ mod terminal {
                     &dfl as *const SigAction
                 };
                 let _ = sigaction(sig, restore_ptr, ptr::null_mut());
+            }
+            ACTIVE_HANDLERS.fetch_sub(1, Ordering::Release);
+            unsafe {
                 let _ = raise(sig);
             }
         }
@@ -837,9 +850,15 @@ mod terminal {
                 HAS_OLD_SIGHUP.store(false, Ordering::Release);
                 GOT_SIGTSTP.store(false, Ordering::Release);
                 SIGINT_WAKE_FD.store(-1, Ordering::Release);
+                // Wait for any signal handler already executing on another
+                // thread to finish reading shared cells or writing the wake
+                // pipe before closing descriptors or releasing `PROMPT_LOCK`.
+                while ACTIVE_HANDLERS.load(Ordering::Acquire) != 0 {
+                    std::hint::spin_loop();
+                }
                 if let Some((r, w)) = self.wake_pipe.take() {
-                    // SAFETY: Both descriptors were created by `pipe` and
-                    // `handle_sigint` is no longer installed.
+                    // SAFETY: Both descriptors were created by `pipe` and no
+                    // handler remains installed or in flight.
                     unsafe {
                         let _ = close(r);
                         let _ = close(w);
