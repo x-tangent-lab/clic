@@ -742,7 +742,7 @@ fn build_help_aligned_row(
         if let Some(target) = &row.remaps_target {
             meta_tags.push(format!("remaps {target}"));
         }
-        if let Some(TypeSpec::Enum(variants)) = row.fallback_type.map(TypeSpec::unwrap_wrappers) {
+        if let Some(variants) = row.fallback_type.and_then(TypeSpec::enum_variants) {
             let names: Vec<&str> = variants.iter().map(|v| v.name).collect();
             if !names.is_empty() {
                 meta_tags.push(format!("possible values: {}", names.join(", ")));
@@ -1157,7 +1157,7 @@ fn build_field_aligned_row(
             meta_tags.push("repeatable".to_owned());
         }
     }
-    if let TypeSpec::Enum(variants) = field.type_spec.unwrap_wrappers() {
+    if let Some(variants) = field.type_spec.enum_variants() {
         let names: Vec<&str> = variants.iter().map(|v| v.name).collect();
         if !names.is_empty() {
             meta_tags.push(format!("possible values: {}", names.join(", ")));

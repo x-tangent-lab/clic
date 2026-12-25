@@ -107,7 +107,7 @@ mod tests {
             Some("bearer-xyz")
         );
         assert_eq!(
-            parsed.value.cookie_jar.unwrap().0,
+            parsed.value.cookie_jar.unwrap().as_path(),
             tmp.path().join("cookies.txt")
         );
 

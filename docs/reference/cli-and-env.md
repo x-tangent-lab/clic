@@ -74,10 +74,10 @@ Boolean remaps automatically inherit `--no-<alias>` negation unless the target f
 | `unset` | `--unset` | — | Always | Yes |
 | `interactive` | `--interactive` | — | `interactive` feature | Yes |
 | `no_interactive` | `--no-interactive` | — | `interactive` feature | Yes |
-| `print_config` | `--print-config` | — | Always | Yes |
-| `print_config_diff` | `--print-config-diff` | — | Always | Yes |
+| `print_config` | `--print-config` | — | `spec.accepts_config()` | Yes |
+| `print_config_diff` | `--print-config-diff` | — | `spec.accepts_config()` | Yes |
 | `print_default_config` | `--print-default-config` | — | `spec.accepts_config()` | Yes |
-| `print_schema` | `--print-schema` | — | Always | Yes |
+| `print_schema` | `--print-schema` | — | `spec.accepts_config()` | Yes |
 | `completions` | `--completions` | — | `completions` feature | Yes |
 | `help_subcommand` | `help` (verb) | — | Scope has non-external subcommands | Yes |
 

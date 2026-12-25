@@ -256,7 +256,7 @@ For a normal run, `clic` resolves configuration in strict lowest-to-highest prec
 
 - **Early meta-actions:** `--version`, `--help` / `-h` / `help`, `--print-default-config`, `--print-schema`, and `--completions` execute immediately after CLI scanning and return `Outcome::Exit { stdout, code: 0 }` without loading config files, reading environment variables, or prompting.
 - **Late meta-actions (`--print-config`, `--print-config-diff`):** Run the full pipeline (config layers, env, CLI, interactive prompts, and materialization/validation), then render the effective configuration and return `Outcome::Exit { stdout, code: 0 }`.
-- **Disabled config surface (`no_config`):** When the root command sets `no_config` and no descendant field opts back in with `config` / `config_only`, `spec.accepts_config()` is `false`: no config layers are loaded and `-c`/`--config`, `--no-config`, `<PREFIX>_CONFIG`, and `--print-default-config` are disabled automatically.
+- **Disabled config surface (`no_config`):** When the root command sets `no_config` and no descendant field opts back in with `config` / `config_only`, `spec.accepts_config()` is `false`: no config layers are loaded and `-c`/`--config`, `--no-config`, `<PREFIX>_CONFIG`, `--print-config`, `--print-config-diff`, `--print-default-config`, and `--print-schema` are disabled automatically.
 - **Interactive subcommand selection:** When prompting selects a subcommand that was not given on the CLI, `clic` re-parses environment variables for that active subcommand and merges them **below** existing CLI and prompt entries (`merge_env_below_cli`) before prompting for the subcommand's remaining fields.
 - **Inactive subcommand hygiene:** Environment variables and config sections belonging to inactive sibling subcommands are ignored. CLI dotted/bare entries targeting an inactive sibling subcommand fail with `ErrorKind::Usage`.
 
@@ -727,7 +727,7 @@ Nested structs (non-root), flattened structs, and newtype/enum containers:
 | | Completion hint | `value_hint = "path"\|"dir"\|"command"\|"hostname"` | `value_hint="..."` | `value_hint="..."` |
 | | Hide from help/completions | `hidden` | `hidden=True` | `hidden=True` |
 | | Deprecate field | `deprecated` / `deprecated = "..."` | `deprecated=True \| "..."` | `is_deprecated=True` / `deprecated="..."` |
-| **Structure** | Positional argument | `positional`, `trailing`, `last` | `positional=True`, `trailing=True`, `last=True` | `positional=True`, `trailing=True`, `last=True` |
+| **Structure** | Positional argument | `positional` (+ optional `trailing` or `last`) | `positional=True` (+ `trailing` / `last`) | `positional=True` (+ `trailing` / `last`) |
 | | Subcommand enum field | `subcommand` | `subcommand=True` | `Subcommand[*Variants, required=True]` |
 | | Flatten child struct / pack | `flatten` | `flatten=True` (packs auto-flatten) | `Flatten[S, ...]` (packs auto-flatten) |
 | | Countable flag (`-vvv`) | `count` | `count=True` | `count=True` |
@@ -871,10 +871,10 @@ Boolean remaps automatically inherit `--no-<alias>` negation unless the target f
 | `unset` | `--unset` | — | Always | Yes |
 | `interactive` | `--interactive` | — | `interactive` feature | Yes |
 | `no_interactive` | `--no-interactive` | — | `interactive` feature | Yes |
-| `print_config` | `--print-config` | — | Always | Yes |
-| `print_config_diff` | `--print-config-diff` | — | Always | Yes |
+| `print_config` | `--print-config` | — | `spec.accepts_config()` | Yes |
+| `print_config_diff` | `--print-config-diff` | — | `spec.accepts_config()` | Yes |
 | `print_default_config` | `--print-default-config` | — | `spec.accepts_config()` | Yes |
-| `print_schema` | `--print-schema` | — | Always | Yes |
+| `print_schema` | `--print-schema` | — | `spec.accepts_config()` | Yes |
 | `completions` | `--completions` | — | `completions` feature | Yes |
 | `help_subcommand` | `help` (verb) | — | Scope has non-external subcommands | Yes |
 
@@ -949,7 +949,7 @@ Complete reference for built-in CLI meta-actions, offline Rust renderers, struct
 
 ## 2. Effective Configuration (`--print-config` & `--print-config-diff`)
 
-Both flags run the full layering, prompting, and validation pipeline, then emit the effective configuration to `stdout` and exit `0`:
+Both flags are active when `spec.accepts_config()` is `true`, run the full layering, prompting, and validation pipeline, then emit the effective configuration to `stdout` and exit `0`:
 
 - **`--print-config [fmt]`:** Prints all config-eligible keys in the active command scope (including defaults).
 - **`--print-config-diff [fmt]`:** Prints only keys that differ from defaults (entries not originating from `SourceKind::Default`).
@@ -970,7 +970,7 @@ Both flags run the full layering, prompting, and validation pipeline, then emit 
 ## 3. Default Config Templates and JSON Schema
 
 - **`--print-default-config [fmt]`:** Generates a starter configuration template from the schema, evaluated default expressions (`Value::to_node`), and `///` doc comments (scoped to any subcommand path preceding the flag). Secret fields emit the command's `redacted` marker. Active only when `spec.accepts_config()` is `true`.
-- **`--print-schema`:** Emits a JSON Schema Draft 2020-12 document (`"$schema": "https://json-schema.org/draft/2020-12/schema"`) describing valid configuration files for the root command or active subcommand path, including types, defaults, enum variants, numeric/length/uniqueness constraints, descriptions, and `deprecated` annotations.
+- **`--print-schema`:** Emits a JSON Schema Draft 2020-12 document (`"$schema": "https://json-schema.org/draft/2020-12/schema"`) describing valid configuration files for the root command or active subcommand path, including types, defaults, enum variants, numeric/length/uniqueness constraints, descriptions, and `deprecated` annotations. Active only when `spec.accepts_config()` is `true`.
 
 ---
 

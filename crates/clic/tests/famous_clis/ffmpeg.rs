@@ -46,7 +46,7 @@ pub struct VideoOpts {
     pub codec: VideoCodec,
     #[clic(default = (1920, 1080))]
     pub resolution: (u32, u32),
-    #[clic(default = 30.0, gt = 0.0, lt = 240.0)]
+    #[clic(default = 30.0, gt = 0.0_f64, lt = 240.0_f64)]
     pub fps: f64,
     #[clic(default = (1.0, 1.0, 1.0))]
     pub color_balance: (f64, f64, f64),
@@ -58,12 +58,12 @@ pub struct AudioOpts {
     pub codec: String,
     #[clic(default = 128, min = 32, max = 512)]
     pub bitrate_kbps: u16,
-    #[clic(default = 1.0, gt = 0.0, lt = 4.0)]
+    #[clic(default = 1.0, gt = 0.0_f32, lt = 4.0_f32)]
     pub gain: f32,
 }
 
 fn validate_ffmpeg(cli: &FfmpegCli) -> Result<(), String> {
-    if cli.input.0 == cli.output.0 {
+    if cli.input.as_path() == cli.output.as_path() {
         return Err("output path must differ from input path".to_owned());
     }
     Ok(())

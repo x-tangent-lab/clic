@@ -23,7 +23,7 @@ pub enum CargoCommand {
         release: bool,
         #[clic(short = 'p')]
         package: Option<String>,
-        #[clic(delimiter = ',', min_len = 1, max_len = 8, unique)]
+        #[clic(delimiter = ',', min_len = 1_usize, max_len = 8_usize, unique)]
         features: Option<Vec<String>>,
     },
     /// Run a binary target of the local package

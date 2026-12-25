@@ -2209,7 +2209,103 @@ fn expect_eq_number(cur: &mut Cursor, span: Span, name: &str) -> Result<BoundNum
         ));
     };
     let raw = lit.to_string().replace('_', "");
-    let signed = if negative { format!("-{raw}") } else { raw };
+    let signed = if negative {
+        format!("-{raw}")
+    } else {
+        raw.clone()
+    };
+
+    if let Some(digits) = raw.strip_suffix("f32") {
+        let text = if negative {
+            format!("-{digits}")
+        } else {
+            digits.to_owned()
+        };
+        let value = text
+            .parse::<f32>()
+            .map_err(|_| DeriveError::new(lit.span(), format!("invalid float bound `{signed}`")))?;
+        if !value.is_finite() {
+            return Err(DeriveError::new(
+                lit.span(),
+                format!("float bound `{signed}` must be finite"),
+            ));
+        }
+        return Ok(BoundNum::Float(f64::from(value)));
+    }
+    if let Some(digits) = raw.strip_suffix("f64") {
+        let text = if negative {
+            format!("-{digits}")
+        } else {
+            digits.to_owned()
+        };
+        let value = text
+            .parse::<f64>()
+            .map_err(|_| DeriveError::new(lit.span(), format!("invalid float bound `{signed}`")))?;
+        if !value.is_finite() {
+            return Err(DeriveError::new(
+                lit.span(),
+                format!("float bound `{signed}` must be finite"),
+            ));
+        }
+        return Ok(BoundNum::Float(value));
+    }
+
+    for suffix in ["u128", "usize", "u64", "u32", "u16", "u8"] {
+        if let Some(digits) = raw.strip_suffix(suffix) {
+            if negative {
+                return Err(DeriveError::new(
+                    lit.span(),
+                    format!("invalid integer bound `{signed}`"),
+                ));
+            }
+            let parsed: Option<u128> = match suffix {
+                "u8" => digits.parse::<u8>().ok().map(u128::from),
+                "u16" => digits.parse::<u16>().ok().map(u128::from),
+                "u32" => digits.parse::<u32>().ok().map(u128::from),
+                "u64" => digits.parse::<u64>().ok().map(u128::from),
+                "usize" => digits.parse::<usize>().ok().map(|v| v as u128),
+                "u128" => digits.parse::<u128>().ok(),
+                _ => None,
+            };
+            let Some(v) = parsed else {
+                return Err(DeriveError::new(
+                    lit.span(),
+                    format!("invalid integer bound `{signed}`"),
+                ));
+            };
+            return match i128::try_from(v) {
+                Ok(s) => Ok(BoundNum::Int(s)),
+                Err(_) => Ok(BoundNum::Uint(v)),
+            };
+        }
+    }
+
+    for suffix in ["i128", "isize", "i64", "i32", "i16", "i8"] {
+        if let Some(digits) = raw.strip_suffix(suffix) {
+            let text = if negative {
+                format!("-{digits}")
+            } else {
+                digits.to_owned()
+            };
+            let parsed: Option<i128> = match suffix {
+                "i8" => text.parse::<i8>().ok().map(i128::from),
+                "i16" => text.parse::<i16>().ok().map(i128::from),
+                "i32" => text.parse::<i32>().ok().map(i128::from),
+                "i64" => text.parse::<i64>().ok().map(i128::from),
+                "isize" => text.parse::<isize>().ok().map(|v| v as i128),
+                "i128" => text.parse::<i128>().ok(),
+                _ => None,
+            };
+            return match parsed {
+                Some(v) => Ok(BoundNum::Int(v)),
+                None => Err(DeriveError::new(
+                    lit.span(),
+                    format!("invalid integer bound `{signed}`"),
+                )),
+            };
+        }
+    }
+
     if signed.contains('.') || signed.contains('e') || signed.contains('E') {
         let value = signed
             .parse::<f64>()
@@ -2253,7 +2349,8 @@ fn expect_eq_usize(cur: &mut Cursor, span: Span, name: &str) -> Result<usize, De
         ));
     };
     let raw = lit.to_string().replace('_', "");
-    raw.parse::<usize>().map_err(|_| {
+    let digits = raw.strip_suffix("usize").unwrap_or(&raw);
+    digits.parse::<usize>().map_err(|_| {
         DeriveError::new(
             lit.span(),
             format!("invalid non-negative integer `{raw}` for `{name}`"),
