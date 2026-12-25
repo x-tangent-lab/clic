@@ -59,8 +59,23 @@ fn all_twenty_famous_clis_emit_valid_json_schema_and_completions() {
     use clic::tree::Origin;
     use std::path::PathBuf;
 
-    let prefixed = ["kubectl", "rsync"];
+    let prefixed = ["curl", "docker", "kubectl", "rsync"];
     let no_config_tools = ["tar", "dd", "find"];
+    #[cfg(feature = "completions")]
+    let have_bash = std::process::Command::new("bash")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(feature = "completions")]
+    let have_zsh = std::process::Command::new("zsh")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(feature = "completions")]
+    let have_fish = std::process::Command::new("fish")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
     for &tool in famous_clis::TOOLS {
         let schema_flag = if prefixed.contains(&tool) {
             "--clic-print-schema"
@@ -122,6 +137,37 @@ fn all_twenty_famous_clis_emit_valid_json_schema_and_completions() {
                 };
                 assert_eq!(code, 0, "{tool} {shell} completion exit code");
                 assert!(!script.is_empty(), "{tool} {shell} completion empty");
+
+                let check_shell = match shell {
+                    "bash" if have_bash => Some("bash"),
+                    "zsh" if have_zsh => Some("zsh"),
+                    "fish" if have_fish => Some("fish"),
+                    _ => None,
+                };
+                if let Some(bin) = check_shell {
+                    use std::io::Write;
+                    use std::process::{Command, Stdio};
+
+                    let mut child = Command::new(bin)
+                        .arg("-n")
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap_or_else(|e| panic!("failed to spawn {bin} -n: {e}"));
+                    child
+                        .stdin
+                        .take()
+                        .unwrap()
+                        .write_all(script.as_bytes())
+                        .unwrap();
+                    let out = child.wait_with_output().unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{tool} {shell} completion failed `{bin} -n`: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
             }
         }
     }
