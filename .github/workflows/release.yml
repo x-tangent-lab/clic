@@ -16,27 +16,19 @@ env:
 jobs:
   verify:
     name: Verify tag and test suite
-    runs-on: self-hosted
-    timeout-minutes: 30
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/../clic-target
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Fetch the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Ensure toolchains and uv are on PATH
-        run: |
-          set -eu
-          for dir in "$HOME/.cargo/bin" "$HOME/.local/bin"; do
-            if [ -d "$dir" ]; then
-              echo "$dir" >> "${GITHUB_PATH}"
-            fi
-          done
-          export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-          rustup toolchain install
-          command -v uv >/dev/null
+      - name: Install the toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Verify tag matches workspace version and changelog
         env:
@@ -172,14 +164,35 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check whether workspace crates are already published at this version
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          ver="${TAG#v}"
+          all_present=true
+          for crate in x-tangent-lab-clic-syntax x-tangent-lab-clic-derive x-tangent-lab-clic x-tangent-lab-clic-ffi; do
+            if curl -fsS -A "x-tangent-lab-clic-release" "https://crates.io/api/v1/crates/${crate}/${ver}" >/dev/null 2>&1; then
+              echo "already published: ${crate} ${ver}"
+            else
+              echo "not yet published: ${crate} ${ver}"
+              all_present=false
+            fi
+          done
+          echo "already_published=${all_present}" >> "${GITHUB_OUTPUT}"
+
       - name: Install Rust toolchain from rust-toolchain.toml
+        if: steps.check.outputs.already_published != 'true'
         run: rustup toolchain install
 
       - name: Mint short-lived crates.io OIDC token
+        if: steps.check.outputs.already_published != 'true'
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish workspace crates in dependency order
+        if: steps.check.outputs.already_published != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --workspace --locked
