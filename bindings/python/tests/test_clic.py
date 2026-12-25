@@ -2535,3 +2535,150 @@ def test_grammar_extensions_aliases_negate_local_num_args_punct_and_dotted() -> 
     sub_help = PyGram.parse_from(["commit", "--help"])
     assert isinstance(sub_help, Exit)
     assert "--dir" not in sub_help.stdout
+
+
+def test_large_schema_and_multithreaded_parsing() -> None:
+    import concurrent.futures
+    import dataclasses
+    import shutil
+    import subprocess
+
+    # 1. 260-flag flat schema across the Python -> FFI bridge.
+    flat_fields: list[tuple[Any, ...]] = [
+        (f"flag_{i}", bool, False) for i in range(255)
+    ]
+    flat_fields.extend(
+        [
+            (
+                "pager",
+                Annotated[
+                    bool,
+                    clic.opt(short="p", negate_short="P", negate_long="no-pager"),
+                ],
+                True,
+            ),
+            (
+                "extract",
+                Annotated[
+                    bool,
+                    clic.opt(
+                        short="x",
+                        short_aliases=("e",),
+                        aliases=("get",),
+                        hidden_aliases=("legacy-get",),
+                    ),
+                ],
+                False,
+            ),
+            ("progress", Annotated[bool, clic.opt(short="#")], False),
+            ("http10", Annotated[bool, clic.opt(long="http1.0")], False),
+            (
+                "vars",
+                Annotated[dict[str, str], clic.opt(long="arg", num_args=2)],
+                field(default_factory=dict),
+            ),
+        ]
+    )
+    LargeFlat = clic.command(name="pylargeflat", version="1.0.0", no_config=True)(
+        dataclasses.make_dataclass("LargeFlat", flat_fields)
+    )
+
+    flat_res = LargeFlat.parse_from(
+        ["--flag-0", "--flag-254", "-P", "--get", "-#", "--http1.0", "--arg", "k", "v"]
+    )
+    assert isinstance(flat_res, Run)
+    assert flat_res.value.flag_0 is True
+    assert flat_res.value.flag_254 is True
+    assert flat_res.value.pager is False
+    assert flat_res.value.extract is True
+    assert flat_res.value.progress is True
+    assert flat_res.value.http10 is True
+    assert flat_res.value.vars == {"k": "v"}
+
+    for shell in ("bash", "zsh"):
+        comp = LargeFlat.parse_from(["--completions", shell])
+        assert isinstance(comp, Exit) and comp.code == 0
+        assert "legacy-get" not in comp.stdout
+        if shutil.which(shell):
+            proc = subprocess.run(
+                [shell, "-n"],
+                input=comp.stdout,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"{shell} -n failed: {proc.stderr}"
+
+    # 2. 50-subcommand schema with a `local` parent short flag reused by every child.
+    sub_classes = []
+    for i in range(50):
+        sub_cls = clic.subcommand(name=f"cmd-{i}")(
+            dataclasses.make_dataclass(
+                f"Sub{i}",
+                [("child_dir", Annotated[str | None, clic.opt(short="C")], None)],
+            )
+        )
+        sub_classes.append(sub_cls)
+    sub_union: Any = sub_classes[0]
+    for cls in sub_classes[1:]:
+        sub_union = sub_union | cls
+
+    LargeSubs = clic.command(name="pylargesubs", version="1.0.0", no_config=True)(
+        dataclasses.make_dataclass(
+            "LargeSubs",
+            [
+                ("cmd", Annotated[sub_union, clic.opt(subcommand=True)]),
+                (
+                    "root_dir",
+                    Annotated[str | None, clic.opt(short="C", local=True)],
+                    None,
+                ),
+            ],
+        )
+    )
+    sub_res = LargeSubs.parse_from(["-C", "/root", "cmd-49", "-C", "/child"])
+    assert isinstance(sub_res, Run)
+    assert sub_res.value.root_dir == "/root"
+    assert isinstance(sub_res.value.cmd, sub_classes[49])
+    assert sub_res.value.cmd.child_dir == "/child"
+
+    # 3. Multi-threaded concurrent parsing & validation against one compiled command.
+    def check_tag(val: str) -> None:
+        if val == "bad":
+            raise ValueError("tag cannot be bad")
+
+    @clic.command(name="pymt", no_config=True)
+    @dataclass
+    class PyMt:
+        tag: Annotated[str, clic.opt(validate=check_tag)] = "ok"
+        token: Annotated[Secret[str] | None, clic.opt(env="PYMT_TOKEN")] = None
+        count: int = 0
+
+    def worker(tid: int) -> None:
+        canary = f"PY_THREAD_SECRET_{tid}"
+        for it in range(100):
+            if it % 7 == 0:
+                with pytest.raises(ClicError) as exc:
+                    PyMt.parse_from(
+                        ["--tag", "bad", "--count", str(it)],
+                        env={"PYMT_TOKEN": canary},
+                    )
+                assert canary not in str(exc.value)
+            else:
+                tag_val = f"t{tid}-{it}"
+                out = PyMt.parse_from(
+                    ["--tag", tag_val, "--count", str(tid * 100 + it)],
+                    env={"PYMT_TOKEN": canary},
+                )
+                assert isinstance(out, Run)
+                assert out.value.tag == tag_val
+                assert out.value.count == tid * 100 + it
+                assert out.value.token is not None
+                assert out.value.token.expose() == canary
+                assert canary not in repr(out.value)
+                out.value.validate()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(worker, tid) for tid in range(8)]
+        for fut in futs:
+            fut.result()

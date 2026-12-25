@@ -2753,6 +2753,170 @@ def test_mojo_grammar_extensions() raises:
     assert_true("--dir" not in sub_help.stdout)
 
 
+@fieldwise_init
+struct MojoScaleBlockA(Copyable, Defaultable, Deinitable):
+    var a0: Opt[Bool]
+    var a1: Opt[Bool]
+    var a2: Opt[Bool]
+    var a3: Opt[Bool]
+    var a4: Opt[Bool]
+    var a5: Opt[Bool]
+    var a6: Opt[Bool]
+    var a7: Opt[Bool]
+    var a8: Opt[Bool]
+    var a9: Opt[Bool]
+    var a10: Opt[Int64, default=Optional[Int64](10)]
+    var a11: Opt[Optional[String]]
+
+
+@fieldwise_init
+struct MojoScaleBlockB(Copyable, Defaultable, Deinitable):
+    var b0: Opt[Bool]
+    var b1: Opt[Bool]
+    var b2: Opt[Bool]
+    var b3: Opt[Bool]
+    var b4: Opt[Bool]
+    var b5: Opt[Bool]
+    var b6: Opt[Bool]
+    var b7: Opt[Bool]
+    var b8: Opt[Bool]
+    var b9: Opt[Bool]
+    var b10: Opt[Int64, default=Optional[Int64](20)]
+    var b11: Opt[Optional[String]]
+
+
+@fieldwise_init
+struct MojoScaleSubA(Copyable, Defaultable, Deinitable, ClicSubcommand):
+    var dir: Opt[Optional[String], short="C"]
+    var fast: Opt[Bool, short="f"]
+
+    @staticmethod
+    def clic_subcommand() -> SubcommandInfo:
+        return SubcommandInfo(name="sub-a")
+
+
+@fieldwise_init
+struct MojoScaleSubB(Copyable, Defaultable, Deinitable, ClicSubcommand):
+    var dir: Opt[Optional[String], short="C"]
+    var limit: Opt[Int64, default=Optional[Int64](5)]
+
+    @staticmethod
+    def clic_subcommand() -> SubcommandInfo:
+        return SubcommandInfo(name="sub-b")
+
+
+@fieldwise_init
+struct MojoScaleSubC(Copyable, Defaultable, Deinitable, ClicSubcommand):
+    var dir: Opt[Optional[String], short="C"]
+    var dry_run: Opt[Bool]
+
+    @staticmethod
+    def clic_subcommand() -> SubcommandInfo:
+        return SubcommandInfo(name="sub-c")
+
+
+@fieldwise_init
+struct MojoScaleSubD(Copyable, Defaultable, Deinitable, ClicSubcommand):
+    var dir: Opt[Optional[String], short="C"]
+    var label: Opt[Optional[String]]
+
+    @staticmethod
+    def clic_subcommand() -> SubcommandInfo:
+        return SubcommandInfo(name="sub-d")
+
+
+@fieldwise_init
+struct MojoScaleApp(Copyable, Defaultable, Deinitable, ClicCommand):
+    var dir: Opt[Optional[String], short="C", local=True]
+    var pager: Opt[
+        Bool,
+        short="p",
+        negate_short="P",
+        negate_long="no-pager",
+        default=Optional[Bool](True),
+    ]
+    var progress: Opt[Bool, short="#", long="progress-bar"]
+    var http10: Opt[Bool, long="http1.0"]
+    var vars: Opt[Dict[String, String], long="arg", num_args=2, default_empty=True]
+    var token: Opt[Optional[Secret[String]], env="MOJOSCALE_TOKEN"]
+    var blk_a: Flatten[MojoScaleBlockA]
+    var blk_b: Flatten[MojoScaleBlockB]
+    var sec_a: MojoScaleBlockA
+    var sec_b: MojoScaleBlockB
+    var cmd: Subcommand[
+        MojoScaleSubA, MojoScaleSubB, MojoScaleSubC, MojoScaleSubD, required=False
+    ]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="mojoscale", version="1.0.0")
+
+
+def test_mojo_large_schema_and_stress() raises:
+    var env_vars = Dict[String, String]()
+    env_vars["MOJOSCALE_TOKEN"] = "MOJO_STRESS_CANARY_999"
+    for i in range(100):
+        var dir_val = "/repo/" + String(i)
+        var child_val = "rev-" + String(i)
+        var args: List[String] = [
+            "-C",
+            dir_val,
+            "-P",
+            "-#",
+            "--http1.0",
+            "--a0",
+            "--a9",
+            "--b0",
+            "--b9",
+            "--sec-a.a10",
+            String(100 + i),
+            "--sec-b.b11",
+            child_val,
+            "--arg",
+            "iter",
+            String(i),
+            "sub-d",
+            "-C",
+            child_val,
+            "--label",
+            "ok",
+        ]
+        var res = clic.parse_from[MojoScaleApp](args, env_vars)
+        assert_true(res.is_run())
+        assert_equal(res.value().dir.value.value(), dir_val)
+        assert_equal(res.value().pager.value, False)
+        assert_equal(res.value().progress.value, True)
+        assert_equal(res.value().http10.value, True)
+        assert_equal(res.value().blk_a.value.a0.value, True)
+        assert_equal(res.value().blk_b.value.b9.value, True)
+        assert_equal(res.value().sec_a.a10.value, Int64(100 + i))
+        assert_equal(res.value().sec_b.b11.value.value(), child_val)
+        assert_equal(res.value().vars.value["iter"], String(i))
+        assert_equal(
+            res.value().token.value.value().expose(), "MOJO_STRESS_CANARY_999"
+        )
+        assert_true(res.value().cmd.is_a[MojoScaleSubD]())
+        assert_equal(
+            res.value().cmd.get[MojoScaleSubD]().dir.value.value(), child_val
+        )
+
+    var print_args: List[String] = ["--print-config", "json"]
+    var printed = clic.parse_from[MojoScaleApp](print_args, env_vars)
+    assert_true(printed.is_exit())
+    assert_true("MOJO_STRESS_CANARY_999" not in printed.stdout)
+
+    var schema_args: List[String] = ["--print-schema"]
+    var schema_res = clic.parse_from[MojoScaleApp](schema_args, env_vars)
+    assert_true(schema_res.is_exit())
+    assert_true("2020-12/schema" in schema_res.stdout)
+
+    var comp_args: List[String] = ["--completions", "bash"]
+    var comp_res = clic.parse_from[MojoScaleApp](comp_args, env_vars)
+    assert_true(comp_res.is_exit())
+    assert_true("mojoscale" in comp_res.stdout)
+    assert_true("MOJO_STRESS_CANARY_999" not in comp_res.stdout)
+
+
 def main() raises:
     test_full_pipeline_layers_packs_secrets_paths_and_meta_actions()
     test_overrides_bare_and_both_syntaxes()
@@ -2778,4 +2942,5 @@ def main() raises:
     test_mojo_generic_containers_128bit_paths_and_ergonomics()
     test_mojo_safe_hooks_schema_fixes_json_and_binary_distribution()
     test_mojo_grammar_extensions()
-    print("all 24 full-parity mojo clic test suites passed")
+    test_mojo_large_schema_and_stress()
+    print("all 25 full-parity mojo clic test suites passed")
