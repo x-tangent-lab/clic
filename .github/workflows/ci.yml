@@ -20,28 +20,19 @@ env:
 jobs:
   check:
     name: Check
-    # Runs on a sandboxed self-hosted runner (see .github/runner.md).
-    runs-on: self-hosted
-    timeout-minutes: 25
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/../clic-target
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Fetch the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Ensure toolchains and uv are on PATH
-        run: |
-          set -eu
-          for dir in "$HOME/.cargo/bin" "$HOME/.local/bin"; do
-            if [ -d "$dir" ]; then
-              echo "$dir" >> "${GITHUB_PATH}"
-            fi
-          done
-          export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-          rustup toolchain install
-          command -v uv >/dev/null
+      - name: Install the toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8

@@ -1,16 +1,18 @@
 # CI Runner Configuration
 
-Linux CI runs on a sandboxed self-hosted machine (`runs-on: self-hosted`) executing [`scripts/ci.sh`](../scripts/ci.sh). macOS CI runs on GitHub-hosted `macos-latest` on pushes to `main` so macOS-specific PTY/`termios` paths are tested on real macOS without blocking PR turnaround.
+Linux CI runs on GitHub-hosted `ubuntu-latest` executing [`scripts/ci.sh`](../scripts/ci.sh) (`--full` on pushes to `main` and release tags). macOS CI runs on GitHub-hosted `macos-latest` on pushes to `main` and release tags so macOS-specific PTY/`termios` paths and macOS Python wheels are verified on real macOS without slowing down pull-request turnaround.
 
 ## Security boundary
 
-This repository operates in **issues-only / Collaborators-only pull request** mode with fork pull-request workflows disabled so untrusted external forks never execute on the self-hosted runner.
+- Workflows pin all third-party GitHub Actions to full commit SHAs and declare minimal `permissions` (`contents: read` by default).
+- Publishing uses keyless OIDC Trusted Publishing scoped to protected GitHub Environments (`crates-io` and `pypi`) plus SLSA build provenance attestations on GitHub Release assets.
+- This repository operates in **issues-only** mode (no external pull requests; see [`CONTRIBUTING.md`](../CONTRIBUTING.md)).
 
-## What this repository needs on the Linux runner
+## Local verification
 
-- Linux (`x86_64`), with `git`, `rustup`, `uv`, `python3`, `bash`, and `/bin/sh` (`zsh` and `fish` are also used for completion syntax checks when installed).
-- Outbound HTTPS access to public registries (`crates.io`, PyPI, `rustup`, GitHub Releases for `cargo-deny`).
+Any Linux (`x86_64`) developer machine with `rustup`, `uv`, `python3`, `bash`, and `cargo-deny` can run the exact same verification script as CI:
 
-## What it keeps across runs
-
-Each runner copy keeps Cargo build artifacts, `x86_64-unknown-linux-musl` builds, and cached Python/Mojo virtual environments in `../clic-target`. Deleting that directory forces a fresh rebuild on the next run.
+```bash
+./scripts/ci.sh          # standard pull-request suite
+./scripts/ci.sh --full   # release, stress/fuzz, and Python 3.11-3.13 matrices
+```

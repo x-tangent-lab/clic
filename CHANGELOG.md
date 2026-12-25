@@ -6,15 +6,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
-### Added
-- Dual `MIT OR Apache-2.0` licensing, community health files, issue forms, and dependency license policy (`deny.toml`).
-
-## [0.1.0] - 2026-12-24
+## [0.1.0] - 2026-12-25
 
 Initial public pre-release.
 
 ### Added
 - **Rust core & derive macro:** unified CLI argument, environment variable, multi-format config file (TOML, JSON, optional YAML, pluggable formats), and TTY-safe interactive prompt parsing from a single `#[derive(Clic)]` structure.
+- **CLI grammar & scaling:** flag aliases (`alias`, `hidden_alias`, `short_alias`), explicit boolean negations (`negate_short`, `negate_long`), scope-local parent options (`local`), multi-argument flags (`num_args`), exact literal dotted long flags, printable ASCII punctuation short flags, generic conditional tail parsers (`parse_args` + `trigger` with short-cluster rollback), and linear-time `const` schema validation for large schemas.
 - **Provenance & introspection:** origin tracking across every layer, `--print-config`, `--print-config-diff`, `--print-default-config`, `--print-schema` (JSON Schema Draft 2020-12), `--completions` (`bash`, `zsh`, `fish`), and offline programmatic renderers.
 - **Validation & ergonomics:** `Secret<T>` with redaction and secret-file loading, option packs (`Verbosity`, `Color`, `Format`), source controls (`no_cli`, `no_config`, `no_env`), compile-time flag collision checks, CLI argument remapping (`remap`), declarative bounds/relations, custom parsers/validators, deprecations, and standardized `clic::exit` codes.
 - **C-ABI & language bindings:** versioned `clic_ffi` C-ABI (`include/clic_ffi.h`) with native Python (`@dataclass`) and Mojo (`std.reflection`) bindings featuring CWD-independent library loading.
+- **Documentation & release hygiene:** dual `MIT OR Apache-2.0` licensing, full specification and guides (`docs/`), agent-readable bundles (`llms.txt`, `llms-full.txt`), 20 full-surface real-world CLI models in the test suite, adversarial fuzzing and multi-threaded stress suites, and `deny.toml` dependency license policy.

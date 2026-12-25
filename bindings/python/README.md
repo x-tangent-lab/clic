@@ -16,7 +16,7 @@ The package imports as `import clic` and bundles `libclic_ffi` inside platform w
 - **Typed & packaged:** ships PEP 561 `py.typed`, `@dataclass_transform` metadata, optional `ClicCommand` typed base mixin, `ErrorKind` / `WarningKind` `StrEnum`s, standalone `sdist` builds, and editable installs (`pip install -e`).
 - **Shared core engine:** uses `libclic_ffi` for layering, provenance comments (`--print-config`), starter templates (`--print-default-config`), shell completions (`--completions`), `Secret[T]` redaction, `Path` / `Written` relative resolution, option packs (`Verbosity`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), collision-checked CLI argument remapping (`Remap`), `Meta` flag prefixing/renames/disables, `overrides="bare"|"both"`, custom `ConfigFormat`, custom `Prompter`, live re-prompting custom validators, and direct `.validate()`.
 
-For the full specification, layer precedence order, and config discovery rules, see [`docs/spec.md`](../../docs/spec.md) and [`docs/reference/cli-and-env.md`](../../docs/reference/cli-and-env.md).
+For the full specification, layer precedence order, and config discovery rules, see [`docs/spec.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/spec.md) and [`docs/reference/cli-and-env.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/reference/cli-and-env.md).
 
 ## Examples
 
@@ -136,7 +136,7 @@ Directly instantiated dataclasses run the exact same declarative, enum, cross-fi
 - **`cli.validate()` / `clic.validate(cli)`**: Runs all declarative bounds, enum checks, cross-field relations, and custom `validate` callbacks on a directly instantiated command.
 
 ### Field options (`Annotated[T, clic.opt(...)]`)
-- **CLI & naming:** `short`, `long`, `doc`, `positional`, `subcommand`, `flatten` (`Verbosity`/`Color`/`Format` auto-flatten unless `flatten=False`), `count`, `hidden`, `no_negate` (disable `--no-<flag>` on a `bool` field), `bits` (`"u8"`..`"u128"`, `"i8"`..`"i128"`, `"f32"`, `"f64"`).
+- **CLI & naming:** `short`, `long`, `aliases`, `hidden_aliases`, `short_aliases`, `negate_short`, `negate_long`, `local`, `num_args`, `doc`, `positional`, `subcommand`, `flatten` (`Verbosity`/`Color`/`Format` auto-flatten unless `flatten=False`), `count`, `hidden`, `no_negate` (disable `--no-<flag>` on a `bool` field), `bits` (`"u8"`..`"u128"`, `"i8"`..`"i128"`, `"f32"`, `"f64"`).
 - **Environment & sources:** `cli`, `config`, `env` (`True` to opt into prefixed env or `"VAR"` for a custom name), `no_env`, `cli_only`, `config_only`, `env_only`, `no_cli`, `no_config`, `allow_cli` (opt-in CLI secret passing); individual disables combine freely.
 - **Prompting:** `prompt` (`True` or custom label string), `no_prompt`.
 - **Validation & relations:** `min`, `max`, `non_empty`, `validate` (`fn(value)` raising or returning an error string; runs live during interactive prompting, parsing, and `.validate()`), `conflicts_with`, `requires`.
