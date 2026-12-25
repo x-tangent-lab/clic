@@ -3259,7 +3259,14 @@ def _run_newtype_parsed_validator[
 struct Opt[
     T: Copyable & Deinitable,
     short: String = "",
+    short_aliases: String = "",
     long: String = "",
+    aliases: String = "",
+    hidden_aliases: String = "",
+    negate_short: String = "",
+    negate_long: String = "",
+    local: Bool = False,
+    num_args: Int = 1,
     doc: String = "",
     help_heading: String = "",
     value_name: String = "",
@@ -3639,8 +3646,31 @@ struct Opt[
         parts.append('"type":' + Self._build_type_json(validators))
         comptime if Self.short.byte_length() > 0:
             parts.append('"short":' + json_quote(Self.short))
+        comptime if Self.short_aliases.byte_length() > 0:
+            comptime if Self.short_aliases.byte_length() == 1:
+                parts.append(
+                    '"short_aliases":[' + json_quote(Self.short_aliases) + "]"
+                )
+            else:
+                parts.append(
+                    '"short_aliases":' + _split_csv_json(Self.short_aliases)
+                )
         comptime if Self.long.byte_length() > 0:
             parts.append('"long":' + json_quote(Self.long))
+        comptime if Self.aliases.byte_length() > 0:
+            parts.append('"aliases":' + _split_csv_json(Self.aliases))
+        comptime if Self.hidden_aliases.byte_length() > 0:
+            parts.append(
+                '"hidden_aliases":' + _split_csv_json(Self.hidden_aliases)
+            )
+        comptime if Self.negate_short.byte_length() > 0:
+            parts.append('"negate_short":' + json_quote(Self.negate_short))
+        comptime if Self.negate_long.byte_length() > 0:
+            parts.append('"negate_long":' + json_quote(Self.negate_long))
+        comptime if Self.local:
+            parts.append('"local":true')
+        comptime if Self.num_args != 1:
+            parts.append('"num_args":' + String(Self.num_args))
         comptime if Self.doc.byte_length() > 0:
             parts.append('"doc":' + json_quote(Self.doc))
         comptime if Self.help_heading.byte_length() > 0:

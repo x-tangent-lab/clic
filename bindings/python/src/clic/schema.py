@@ -803,8 +803,26 @@ def _build_scope(
             f_schema["deprecated"] = opt_meta.deprecated
         if opt_meta.short is not None:
             f_schema["short"] = opt_meta.short
+        if opt_meta.short_aliases:
+            f_schema["short_aliases"] = list(opt_meta.short_aliases)
         if opt_meta.long is not None:
             f_schema["long"] = opt_meta.long
+        if opt_meta.aliases:
+            f_schema["aliases"] = list(opt_meta.aliases)
+        if opt_meta.hidden_aliases:
+            f_schema["hidden_aliases"] = list(opt_meta.hidden_aliases)
+        if opt_meta.negate_short is not None:
+            f_schema["negate_short"] = opt_meta.negate_short
+        if opt_meta.negate_long is not None:
+            f_schema["negate_long"] = opt_meta.negate_long
+        if opt_meta.local:
+            f_schema["local"] = True
+        if opt_meta.num_args is not None:
+            if isinstance(opt_meta.num_args, bool) or opt_meta.num_args < 1:
+                raise ValueError(
+                    f"field `{f.name}` `num_args` must be a positive int"
+                )
+            f_schema["num_args"] = opt_meta.num_args
         if opt_meta.help_heading is not None:
             f_schema["help_heading"] = opt_meta.help_heading
         if opt_meta.value_name is not None:
