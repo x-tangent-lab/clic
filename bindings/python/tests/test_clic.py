@@ -2462,3 +2462,76 @@ def test_forward_refs_init_false_newtype_constraints_and_strict_validate() -> No
         ReqSubApp(cmd=None).validate()  # type: ignore[arg-type]
     assert req_missing_sub.value.kind is clic.ErrorKind.VALIDATION
     assert "missing required subcommand" in str(req_missing_sub.value)
+
+
+def test_grammar_extensions_aliases_negate_local_num_args_punct_and_dotted() -> None:
+    @clic.subcommand(name="commit")
+    @dataclass
+    class CommitSub:
+        reedit: Annotated[str | None, clic.opt(short="C")] = None
+
+    @clic.command(name="pygram", no_config=True)
+    @dataclass
+    class PyGram:
+        dir: Annotated[str | None, clic.opt(short="C", local=True)] = None
+        pager: Annotated[
+            bool,
+            clic.opt(short="p", negate_short="P", negate_long="no-pager"),
+        ] = True
+        extract: Annotated[
+            bool,
+            clic.opt(
+                short="x",
+                short_aliases=("e",),
+                aliases=("get",),
+                hidden_aliases=("legacy-get",),
+            ),
+        ] = False
+        progress: Annotated[bool, clic.opt(short="#", long="progress-bar")] = False
+        http10: Annotated[bool, clic.opt(long="http1.0")] = False
+        vars: Annotated[dict[str, str], clic.opt(long="arg", num_args=2)] = field(
+            default_factory=dict
+        )
+        pairs: Annotated[list[tuple[str, str]], clic.opt(long="pair", num_args=2)] = (
+            field(default_factory=list)
+        )
+        cmd: Annotated[CommitSub | None, clic.opt(subcommand=True)] = None
+
+    ok = PyGram.parse_from(
+        [
+            "-C",
+            "/repo",
+            "-P",
+            "--get",
+            "-#",
+            "--http1.0",
+            "--arg",
+            "env",
+            "prod",
+            "--pair",
+            "a",
+            "b",
+            "commit",
+            "-C",
+            "HEAD",
+        ]
+    )
+    assert isinstance(ok, Run)
+    assert ok.value.dir == "/repo"
+    assert ok.value.pager is False
+    assert ok.value.extract is True
+    assert ok.value.progress is True
+    assert ok.value.http10 is True
+    assert ok.value.vars == {"env": "prod"}
+    assert ok.value.pairs == [("a", "b")]
+    assert ok.value.cmd == CommitSub(reedit="HEAD")
+
+    help_res = PyGram.parse_from(["--help"])
+    assert isinstance(help_res, Exit)
+    assert "-P, --no-pager" in help_res.stdout
+    assert "aliases: -e, --get" in help_res.stdout
+    assert "legacy-get" not in help_res.stdout
+
+    sub_help = PyGram.parse_from(["commit", "--help"])
+    assert isinstance(sub_help, Exit)
+    assert "--dir" not in sub_help.stdout

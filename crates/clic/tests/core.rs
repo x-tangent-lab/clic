@@ -4274,3 +4274,322 @@ fn error_issue_warning_json_and_ansi_diagnostics() {
         "{c_warn}"
     );
 }
+
+#[test]
+fn const_and_runtime_validators_agree_on_grammar_extensions() {
+    use clic::__private::schema::{
+        CommandSpec, Discover, EnvPrefix, FieldSpec, MetaConfig, OverrideSyntax, RemapSegment,
+        RemapSpec, SubcommandSpec, TypeSpec, assert_valid_spec, validate_command_spec,
+    };
+
+    fn dummy_trigger(_: &std::ffi::OsStr) -> bool {
+        true
+    }
+
+    let assert_parity = |label: &str, spec: &CommandSpec, expect_ok: bool| {
+        let rt = validate_command_spec(spec);
+        let ct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_valid_spec(spec);
+        }));
+        assert_eq!(
+            rt.is_ok(),
+            expect_ok,
+            "{label}: runtime validation mismatch: {rt:?}"
+        );
+        assert_eq!(
+            ct.is_ok(),
+            expect_ok,
+            "{label}: const validation disagreed with runtime ({rt:?})"
+        );
+    };
+
+    let base = CommandSpec {
+        name: "parity",
+        version: None,
+        about: "",
+        before_help: "",
+        after_help: "",
+        env_prefix: EnvPrefix::Disabled,
+        strict_env: false,
+        discover: Discover::NONE,
+        config_names: &[],
+        interactive: false,
+        overrides: OverrideSyntax::Flag,
+        meta: MetaConfig::DEFAULT,
+        redacted: "<redacted>",
+        no_cli: false,
+        no_config: true,
+        no_env: true,
+        remaps: &[],
+        fields: &[],
+        subcommands: &[],
+        subcommand_required: false,
+    };
+
+    // 1. Field alias colliding with sibling long flag.
+    const ALIAS_COLLIDE: &[FieldSpec] = &[
+        FieldSpec {
+            name: "a",
+            long: "alpha",
+            aliases: &["beta"],
+            type_spec: TypeSpec::Bool,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "b",
+            long: "beta",
+            type_spec: TypeSpec::Bool,
+            ..FieldSpec::PLACEHOLDER
+        },
+    ];
+    assert_parity(
+        "alias collides with sibling long",
+        &CommandSpec {
+            fields: ALIAS_COLLIDE,
+            ..base
+        },
+        false,
+    );
+
+    // 2. `negate_short` colliding with sibling `short_alias`.
+    const NEG_SHORT_COLLIDE: &[FieldSpec] = &[
+        FieldSpec {
+            name: "a",
+            long: "alpha",
+            short: Some('a'),
+            negate_short: Some('A'),
+            type_spec: TypeSpec::Bool,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "b",
+            long: "beta",
+            short_aliases: &['A'],
+            type_spec: TypeSpec::Bool,
+            ..FieldSpec::PLACEHOLDER
+        },
+    ];
+    assert_parity(
+        "negate_short collides with short_alias",
+        &CommandSpec {
+            fields: NEG_SHORT_COLLIDE,
+            ..base
+        },
+        false,
+    );
+
+    // 3. `local` root option allows subcommand reuse; non-`local` forbids it.
+    const SUB_FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "dir",
+        long: "dir",
+        short: Some('C'),
+        type_spec: TypeSpec::String,
+        ..FieldSpec::PLACEHOLDER
+    }];
+    const SUBS: &[SubcommandSpec] = &[SubcommandSpec {
+        name: "sub",
+        aliases: &[],
+        hidden_aliases: &[],
+        config_key: "sub",
+        about: "",
+        before_help: "",
+        after_help: "",
+        hidden: false,
+        deprecated: None,
+        is_default: false,
+        is_external: false,
+        no_cli: false,
+        no_config: true,
+        no_env: true,
+        remaps: &[],
+        fields: SUB_FIELDS,
+        subcommands: &[],
+        subcommand_required: false,
+    }];
+    const ROOT_LOCAL: &[FieldSpec] = &[FieldSpec {
+        name: "dir",
+        long: "dir",
+        short: Some('C'),
+        local: true,
+        type_spec: TypeSpec::String,
+        ..FieldSpec::PLACEHOLDER
+    }];
+    const ROOT_GLOBAL: &[FieldSpec] = &[FieldSpec {
+        name: "dir",
+        long: "dir",
+        short: Some('C'),
+        local: false,
+        type_spec: TypeSpec::String,
+        ..FieldSpec::PLACEHOLDER
+    }];
+    assert_parity(
+        "local root flag allows subcommand reuse",
+        &CommandSpec {
+            fields: ROOT_LOCAL,
+            subcommands: SUBS,
+            ..base
+        },
+        true,
+    );
+    assert_parity(
+        "non-local root flag forbids subcommand shadowing",
+        &CommandSpec {
+            fields: ROOT_GLOBAL,
+            subcommands: SUBS,
+            ..base
+        },
+        false,
+    );
+
+    // 4. Child remap colliding with non-local ancestor is rejected, while ancestor `local` is allowed.
+    const NESTED_TARGET: &[FieldSpec] = &[FieldSpec {
+        name: "inner",
+        long: "inner",
+        type_spec: TypeSpec::String,
+        ..FieldSpec::PLACEHOLDER
+    }];
+    const SUB_REMAP_FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "cfg",
+        long: "cfg",
+        type_spec: TypeSpec::Struct(NESTED_TARGET),
+        ..FieldSpec::PLACEHOLDER
+    }];
+    const SUB_REMAPS: &[RemapSpec] = &[RemapSpec {
+        from: &[RemapSegment::Literal("cfg"), RemapSegment::Literal("inner")],
+        to: &[RemapSegment::Literal("dir")],
+        short: Some('C'),
+        exclusive: false,
+        hidden: false,
+        deprecated: None,
+    }];
+    const SUBS_WITH_REMAP: &[SubcommandSpec] = &[SubcommandSpec {
+        name: "sub",
+        aliases: &[],
+        hidden_aliases: &[],
+        config_key: "sub",
+        about: "",
+        before_help: "",
+        after_help: "",
+        hidden: false,
+        deprecated: None,
+        is_default: false,
+        is_external: false,
+        no_cli: false,
+        no_config: true,
+        no_env: true,
+        remaps: SUB_REMAPS,
+        fields: SUB_REMAP_FIELDS,
+        subcommands: &[],
+        subcommand_required: false,
+    }];
+    assert_parity(
+        "subcommand remap allowed when ancestor field is local",
+        &CommandSpec {
+            fields: ROOT_LOCAL,
+            subcommands: SUBS_WITH_REMAP,
+            ..base
+        },
+        true,
+    );
+    assert_parity(
+        "subcommand remap rejected when ancestor field is global",
+        &CommandSpec {
+            fields: ROOT_GLOBAL,
+            subcommands: SUBS_WITH_REMAP,
+            ..base
+        },
+        false,
+    );
+
+    // 5. Invalid `num_args` (wrong arity on Map, or 0) rejected; valid `num_args = 2` on Map accepted.
+    const MAP_STR: TypeSpec = TypeSpec::Map(&TypeSpec::String);
+    const BAD_NUM_ARGS: &[FieldSpec] = &[FieldSpec {
+        name: "vars",
+        long: "vars",
+        num_args: 3,
+        type_spec: MAP_STR,
+        ..FieldSpec::PLACEHOLDER
+    }];
+    const OK_NUM_ARGS: &[FieldSpec] = &[FieldSpec {
+        name: "vars",
+        long: "vars",
+        num_args: 2,
+        type_spec: MAP_STR,
+        ..FieldSpec::PLACEHOLDER
+    }];
+    assert_parity(
+        "num_args = 3 on Map rejected",
+        &CommandSpec {
+            fields: BAD_NUM_ARGS,
+            ..base
+        },
+        false,
+    );
+    assert_parity(
+        "num_args = 2 on Map accepted",
+        &CommandSpec {
+            fields: OK_NUM_ARGS,
+            ..base
+        },
+        true,
+    );
+
+    // 6. Triggered `trailing` positional allowed after a normal variadic positional;
+    //    untriggered `trailing` after variadic rejected.
+    const LIST_STR: TypeSpec = TypeSpec::List(&TypeSpec::String);
+    const VARIADIC_THEN_TRIGGERED: &[FieldSpec] = &[
+        FieldSpec {
+            name: "paths",
+            long: "",
+            positional: true,
+            variadic: true,
+            type_spec: LIST_STR,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "expr",
+            long: "",
+            positional: true,
+            trailing: true,
+            trigger: Some(dummy_trigger),
+            custom_args: true,
+            type_spec: LIST_STR,
+            ..FieldSpec::PLACEHOLDER
+        },
+    ];
+    const VARIADIC_THEN_UNTRIGGERED: &[FieldSpec] = &[
+        FieldSpec {
+            name: "paths",
+            long: "",
+            positional: true,
+            variadic: true,
+            type_spec: LIST_STR,
+            ..FieldSpec::PLACEHOLDER
+        },
+        FieldSpec {
+            name: "expr",
+            long: "",
+            positional: true,
+            trailing: true,
+            custom_args: true,
+            type_spec: LIST_STR,
+            ..FieldSpec::PLACEHOLDER
+        },
+    ];
+    assert_parity(
+        "triggered trailing after variadic accepted",
+        &CommandSpec {
+            fields: VARIADIC_THEN_TRIGGERED,
+            ..base
+        },
+        true,
+    );
+    assert_parity(
+        "untriggered trailing after variadic rejected",
+        &CommandSpec {
+            fields: VARIADIC_THEN_UNTRIGGERED,
+            ..base
+        },
+        false,
+    );
+}

@@ -2404,7 +2404,7 @@ fn main() {}
             "single static segment",
         ),
         (
-            "bad_short_non_alnum",
+            "bad_short_disallowed",
             r#"use clic::Clic;
 #[derive(Clic)]
 struct App {
@@ -2415,7 +2415,7 @@ fn main() {}
 "#,
             2,
             4,
-            "must be an ASCII letter or digit",
+            "printable ASCII character other than `-` or `=`",
         ),
         (
             "bad_enum_discriminant",
@@ -4402,4 +4402,970 @@ fn typed_bound_suffixes_outcome_map_and_path_as_path() {
 
     let low = Sfx::parse_from(["--scale", "0.5"], Vec::<(&str, &str)>::new()).unwrap_err();
     assert_eq!(low.kind(), ErrorKind::Validation);
+}
+
+#[test]
+fn cli_grammar_extensions_aliases_negate_local_num_args_punct_and_dotted_flags() {
+    use std::collections::BTreeMap;
+    #[cfg(feature = "completions")]
+    use std::io::Write as _;
+    #[cfg(feature = "completions")]
+    use std::process::{Command, Stdio};
+
+    #[derive(Debug, PartialEq, Clic)]
+    struct NetCfg {
+        #[clic(default = "127.0.0.1")]
+        host: String,
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    enum GitCmd {
+        /// Record changes to the repository.
+        Commit {
+            /// Re-edit commit message from commit
+            #[clic(short = 'c', long = "reedit-message")]
+            reedit: Option<String>,
+            /// Directory override reusing root local flag
+            #[clic(short = 'C', long = "dir")]
+            dir: Option<String>,
+            /// Commit message
+            #[clic(short = 'm', default = "")]
+            message: String,
+        },
+        /// Show changes.
+        Diff {
+            /// Detect copies (reuses root local `-C`)
+            #[clic(short = 'C')]
+            copies: bool,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "gram-ext", version = "1.0.0", no_config)]
+    struct GramExt {
+        /// Change directory before running subcommand
+        #[clic(short = 'C', long = "dir", local)]
+        dir: Option<String>,
+        /// Pass configuration entry (local so subcommands can reuse `-c`)
+        #[clic(short = 'c', long = "config-entry", local, default)]
+        cfg: Vec<String>,
+        /// Use pager (custom negation pair)
+        #[clic(
+            short = 'p',
+            negate_short = 'P',
+            negate_long = "no-pager",
+            default = true
+        )]
+        pager: bool,
+        /// Color output (short negation with automatic long negation)
+        #[clic(short = 'X', negate_short = 'M', default = true)]
+        color_out: bool,
+        /// Extract files (multi-alias + short alias + hidden alias)
+        #[clic(
+            short = 'x',
+            short_alias = 'e',
+            alias = "get",
+            hidden_alias = "legacy-get"
+        )]
+        extract: bool,
+        /// Progress bar using punctuation short flag
+        #[clic(short = '#', short_alias = '?', long = "progress-bar")]
+        progress: bool,
+        /// Shell-metachar short flags verifying completion escaping
+        #[clic(short = ';', short_alias = '$', long = "meta-flag")]
+        meta_flag: bool,
+        /// Force HTTP/1.0 (exact literal dotted long flag)
+        #[clic(long = "http1.0")]
+        http10: bool,
+        /// Force HTTP/1.1 (exact literal dotted long flag)
+        #[clic(long = "http1.1")]
+        http11: bool,
+        /// Nested struct coexisting with literal dotted flags
+        net: NetCfg,
+        /// Two-argument map entries (`--arg name val`)
+        #[clic(long = "arg", num_args = 2, value_name = "NAME VALUE", default)]
+        vars: BTreeMap<String, String>,
+        /// Two-argument repeated tuple (`--pair file fmt`)
+        #[clic(long = "pair", short = 'r', num_args = 2, default)]
+        pairs: Vec<(String, String)>,
+        /// Three-argument single tuple (`--triple host port tls`)
+        #[clic(long = "triple", num_args = 3)]
+        triple: Option<(String, u16, bool)>,
+        #[clic(subcommand)]
+        cmd: Option<GitCmd>,
+    }
+
+    // Aliases, short_alias, hidden_alias, negate_short/negate_long left-to-right,
+    // exact dotted long flags, punctuation shorts, num_args = 2 & 3, and local root options
+    // coexisting with subcommand flags reusing `-c` and `-C`.
+    let Outcome::Run(parsed) = GramExt::parse_from(
+        [
+            "-C",
+            "/repo",
+            "-c",
+            "user.name=Ada",
+            "-p",
+            "-P",
+            "-M",
+            "--get",
+            "-#",
+            "-;",
+            "--http1.0",
+            "--no-http1.1",
+            "--net.host=example.org",
+            "--arg",
+            "env",
+            "prod",
+            "--arg",
+            "region",
+            "eu",
+            "--pair",
+            "out.txt",
+            "%p",
+            "-r",
+            "log.txt",
+            "%s",
+            "--triple",
+            "db.local",
+            "5432",
+            "true",
+            "commit",
+            "-c",
+            "HEAD",
+            "-C",
+            "sub",
+            "-m",
+            "init",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    let v = parsed.value;
+    assert_eq!(v.dir.as_deref(), Some("/repo"));
+    assert_eq!(v.cfg, ["user.name=Ada"]);
+    assert!(!v.pager);
+    assert!(!v.color_out);
+    assert!(v.extract);
+    assert!(v.progress);
+    assert!(v.meta_flag);
+    assert!(v.http10);
+    assert!(!v.http11);
+    assert_eq!(v.net.host, "example.org");
+    assert_eq!(v.vars.get("env").map(String::as_str), Some("prod"));
+    assert_eq!(v.vars.get("region").map(String::as_str), Some("eu"));
+    assert_eq!(
+        v.pairs,
+        vec![
+            ("out.txt".to_owned(), "%p".to_owned()),
+            ("log.txt".to_owned(), "%s".to_owned()),
+        ]
+    );
+    assert_eq!(v.triple, Some(("db.local".to_owned(), 5432, true)));
+    assert_eq!(
+        v.cmd,
+        Some(GitCmd::Commit {
+            reedit: Some("HEAD".to_owned()),
+            dir: Some("sub".to_owned()),
+            message: "init".to_owned(),
+        })
+    );
+
+    // Last-flag-wins on negation pair, short_alias, hidden_alias, and clustered negate_short.
+    let Outcome::Run(p2) = GramExt::parse_from(
+        [
+            "--no-pager",
+            "--pager",
+            "-Mx?",
+            "--legacy-get",
+            "diff",
+            "-C",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert!(p2.value.pager);
+    assert!(!p2.value.color_out);
+    assert!(p2.value.extract);
+    assert!(p2.value.progress);
+    assert_eq!(p2.value.cmd, Some(GitCmd::Diff { copies: true }));
+
+    // Custom `negate_long` replaces automatic `--no-<long>` (and rejects inline value).
+    let neg_inline =
+        GramExt::parse_from(["--no-pager=true"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(neg_inline.kind(), ErrorKind::Usage);
+
+    // Root `local` option is rejected after entering a child subcommand.
+    let local_after_sub = GramExt::parse_from(
+        ["diff", "--config-entry", "k=v"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap_err();
+    assert_eq!(local_after_sub.kind(), ErrorKind::Usage);
+
+    // `num_args > 1` rejects inline values and missing trailing arguments.
+    let inline_num_args =
+        GramExt::parse_from(["--arg=foo"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(inline_num_args.kind(), ErrorKind::Usage);
+    assert!(
+        inline_num_args.to_string().contains("2 separate arguments"),
+        "{inline_num_args}"
+    );
+    let missing_second =
+        GramExt::parse_from(["--arg", "only-key"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(missing_second.kind(), ErrorKind::Usage);
+    assert!(
+        missing_second.to_string().contains("requires 2 arguments"),
+        "{missing_second}"
+    );
+
+    // `--help` shows visible aliases, custom negation pair, multi-arg placeholders,
+    // omits `hidden_alias`, and omits root `local` options from subcommand Global options.
+    let root_help = clic::render_help::<GramExt>();
+    assert!(root_help.contains("-P, --no-pager"), "{root_help}");
+    assert!(root_help.contains("-M, --no-color-out"), "{root_help}");
+    assert!(root_help.contains("aliases: -e, --get"), "{root_help}");
+    assert!(!root_help.contains("legacy-get"), "{root_help}");
+    assert!(root_help.contains("--arg <NAME> <VALUE>"), "{root_help}");
+    assert!(
+        root_help.contains("--triple <string> <u16> <bool>"),
+        "{root_help}"
+    );
+    assert!(root_help.contains("--config-entry"), "{root_help}");
+
+    let Outcome::Exit {
+        stdout: diff_help, ..
+    } = GramExt::parse_from(["diff", "--help"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(!diff_help.contains("--config-entry"), "{diff_help}");
+    assert!(diff_help.contains("--progress-bar"), "{diff_help}");
+
+    // Completions include visible aliases/negations, omit hidden aliases and local root flags
+    // in subcommands, and pass `bash -n` despite shell metacharacter short flags (`#`, `?`, `;`, `$`).
+    #[cfg(feature = "completions")]
+    for shell in ["bash", "zsh", "fish"] {
+        let script = clic::render_completions::<GramExt>(shell).unwrap();
+        if shell == "fish" {
+            assert!(script.contains("-l get"), "{shell}:\n{script}");
+            assert!(script.contains("-l no-pager"), "{shell}:\n{script}");
+            assert!(script.contains("-s '#'"), "{shell}:\n{script}");
+        } else {
+            assert!(script.contains("--get"), "{shell}:\n{script}");
+            assert!(script.contains("--no-pager"), "{shell}:\n{script}");
+        }
+        assert!(!script.contains("legacy-get"), "{shell}:\n{script}");
+        if shell == "bash" {
+            let mut child = Command::new("bash")
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn bash -n");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "bash -n failed: {}\n{script}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    // Bare-mode field aliases (`oseek` -> `seek`).
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "bare-alias", overrides = "bare", no_config)]
+    struct BareAlias {
+        #[clic(alias = "oseek", hidden_alias = "legacy-seek", default = 0u64)]
+        seek: u64,
+    }
+    let Outcome::Run(b1) = BareAlias::parse_from(["oseek=42"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(b1.value.seek, 42);
+    let Outcome::Run(b2) =
+        BareAlias::parse_from(["legacy-seek=7"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(b2.value.seek, 7);
+    let bare_help = clic::render_help::<BareAlias>();
+    assert!(bare_help.contains("aliases: oseek"), "{bare_help}");
+    assert!(!bare_help.contains("legacy-seek"), "{bare_help}");
+}
+
+#[test]
+fn custom_tail_parser_parse_args_and_trigger() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::Arc;
+
+    #[derive(Debug, PartialEq, Default)]
+    struct ExprAst(Vec<OsString>);
+
+    fn is_expr_start(tok: &OsStr) -> bool {
+        let b = tok.as_bytes();
+        b == b"(" || b == b"!" || (b.starts_with(b"-") && b.len() > 1)
+    }
+
+    fn parse_expr(args: &[OsString]) -> Result<ExprAst, String> {
+        if args.iter().any(|a| a == "--bad-expr") {
+            return Err("invalid expression token `--bad-expr`".to_owned());
+        }
+        Ok(ExprAst(args.to_vec()))
+    }
+
+    fn parse_requests(args: &[OsString]) -> Result<Vec<Vec<String>>, String> {
+        let mut groups: Vec<Vec<String>> = vec![Vec::new()];
+        for tok in args {
+            let s = tok.to_string_lossy().into_owned();
+            if s == "--next" || s == "-:" {
+                if !groups.last().unwrap().is_empty() {
+                    groups.push(Vec::new());
+                }
+            } else {
+                groups.last_mut().unwrap().push(s);
+            }
+        }
+        Ok(groups)
+    }
+
+    fn validate_non_empty_ast(ast: &ExprAst) -> Result<(), String> {
+        if ast.0.iter().any(|a| a == "-forbid") {
+            return Err("forbidden predicate".to_owned());
+        }
+        Ok(())
+    }
+
+    // 1. Trigger + `parse_args` following a variadic `Vec<Path>` positional,
+    //    including short-cluster rollback (`-d` bool + unknown `'e'` in `-delete`),
+    //    `--` escaping, TOML config array input, and non-UTF-8 OsString preservation.
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "mini-find", version = "1.0.0")]
+    struct MiniFind {
+        #[clic(short = 'd')]
+        depth_first: bool,
+        #[clic(short = 'L')]
+        follow: bool,
+        #[clic(positional, default)]
+        paths: Vec<String>,
+        #[clic(
+            positional,
+            trailing,
+            trigger = is_expr_start,
+            parse_args = parse_expr,
+            validate = validate_non_empty_ast,
+            default
+        )]
+        expr: ExprAst,
+    }
+
+    // Normal paths followed by triggered `-name '*.rs'`.
+    let Outcome::Run(p1) = MiniFind::parse_from(
+        ["-L", "/src", "/tests", "-name", "*.rs", "-o", "-type", "f"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert!(p1.value.follow);
+    assert!(!p1.value.depth_first);
+    assert_eq!(p1.value.paths, ["/src", "/tests"]);
+    assert_eq!(
+        p1.value.expr.0,
+        ["-name", "*.rs", "-o", "-type", "f"]
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+    );
+
+    // Non-flag trigger token `(` fires before `paths`.
+    let Outcome::Run(p2) =
+        MiniFind::parse_from(["(", "-name", "a", ")"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert!(p2.value.paths.is_empty());
+    assert_eq!(p2.value.expr.0.len(), 4);
+
+    // Short-cluster rollback: `-delete` matches `-d` on char 0 then fails on `'e'`,
+    // rolling back `depth_first` to `false` and handing `-delete` verbatim to `expr`!
+    let Outcome::Run(p3) =
+        MiniFind::parse_from(["/tmp", "-delete", "-print"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert!(!p3.value.depth_first);
+    assert_eq!(p3.value.paths, ["/tmp"]);
+    assert_eq!(
+        p3.value.expr.0,
+        vec![OsString::from("-delete"), OsString::from("-print")]
+    );
+
+    // Valid short cluster `-dL` does NOT trigger `expr`.
+    let Outcome::Run(p4) =
+        MiniFind::parse_from(["-dL", "/var"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert!(p4.value.depth_first);
+    assert!(p4.value.follow);
+    assert_eq!(p4.value.paths, ["/var"]);
+    assert!(p4.value.expr.0.is_empty());
+
+    // `--` disables trigger so literal `(` / `-name` become regular paths.
+    let Outcome::Run(p5) =
+        MiniFind::parse_from(["--", "(", "-name"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(p5.value.paths, ["(", "-name"]);
+    assert!(p5.value.expr.0.is_empty());
+
+    // Built-in `--help` / `--version` still win over `trigger`.
+    let Outcome::Exit { stdout: ver, .. } =
+        MiniFind::parse_from(["--version"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Exit");
+    };
+    assert!(ver.contains("mini-find 1.0.0"), "{ver}");
+
+    // Non-UTF-8 raw OsString tokens pass through `parse_args` losslessly.
+    let raw_non_utf8 = OsStr::from_bytes(b"pat-\xff.bin").to_os_string();
+    let Outcome::Run(p6) = MiniFind::parse_from(
+        vec![OsString::from("-name"), raw_non_utf8.clone()],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(p6.value.expr.0, vec![OsString::from("-name"), raw_non_utf8]);
+
+    // TOML config file populates `parse_args` field from string array.
+    #[cfg(feature = "toml")]
+    {
+        let opts = clic::ParseOptions::new()
+            .with_config_str("toml", "paths = [\"/etc\"]\nexpr = [\"-type\", \"f\"]\n");
+        let Outcome::Run(p7) =
+            MiniFind::parse_with(Vec::<&str>::new(), Vec::<(&str, &str)>::new(), opts).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(p7.value.paths, ["/etc"]);
+        assert_eq!(
+            p7.value.expr.0,
+            vec![OsString::from("-type"), OsString::from("f")]
+        );
+    }
+
+    // `parse_args` error and `validate` error both propagate cleanly.
+    let parse_err = MiniFind::parse_from(["--bad-expr"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(parse_err.kind(), ErrorKind::Deserialize);
+    assert!(parse_err.to_string().contains("--bad-expr"), "{parse_err}");
+
+    let val_err = MiniFind::parse_from(["-forbid"], Vec::<(&str, &str)>::new()).unwrap_err();
+    assert_eq!(val_err.kind(), ErrorKind::Validation);
+    assert!(val_err.to_string().contains("forbidden"), "{val_err}");
+
+    // 2. `parse_args` returning `Vec<Vec<String>>` (NOT unwrapped per element) + `Option`/`Box`/`Arc`
+    //    and `parse_args` WITHOUT `trigger`, plus `trigger` WITHOUT `parse_args` (`Vec<OsString>`).
+    fn is_next(tok: &OsStr) -> bool {
+        tok == "--next" || tok == "-:"
+    }
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "multi-req", no_config)]
+    struct MultiReq {
+        #[clic(positional, default)]
+        urls: Vec<String>,
+        #[clic(positional, trailing, trigger = is_next, parse_args = parse_requests, default)]
+        next: Vec<Vec<String>>,
+    }
+
+    let Outcome::Run(mr) = MultiReq::parse_from(
+        [
+            "https://a",
+            "--next",
+            "-X",
+            "POST",
+            "https://b",
+            "-:",
+            "https://c",
+        ],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(mr.value.urls, ["https://a"]);
+    assert_eq!(
+        mr.value.next,
+        vec![vec!["-X", "POST", "https://b"], vec!["https://c"]]
+    );
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "untriggered-dsl", no_config)]
+    struct UntriggeredDsl {
+        #[clic(positional)]
+        entry: String,
+        #[clic(positional, trailing, parse_args = parse_expr)]
+        body: Option<Box<ExprAst>>,
+    }
+
+    let Outcome::Run(ud1) =
+        UntriggeredDsl::parse_from(["run"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(ud1.value.entry, "run");
+    assert_eq!(ud1.value.body, None);
+
+    let Outcome::Run(ud2) =
+        UntriggeredDsl::parse_from(["run", "tok1", "--flag", "-x"], Vec::<(&str, &str)>::new())
+            .unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        ud2.value.body.as_deref().map(|a| &a.0),
+        Some(&vec![
+            OsString::from("tok1"),
+            OsString::from("--flag"),
+            OsString::from("-x"),
+        ])
+    );
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "arc-dsl", no_config)]
+    struct ArcDsl {
+        #[clic(positional, trailing, parse_args = parse_expr, default)]
+        body: Arc<ExprAst>,
+    }
+    let Outcome::Run(ad) =
+        ArcDsl::parse_from(["first", "--raw", "arg"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(
+        ad.value.body.0,
+        vec![
+            OsString::from("first"),
+            OsString::from("--raw"),
+            OsString::from("arg")
+        ]
+    );
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "raw-trigger", no_config)]
+    struct RawTrigger {
+        #[clic(positional, default)]
+        lead: Vec<String>,
+        #[clic(positional, trailing, trigger = is_next, default)]
+        rest: Vec<OsString>,
+    }
+
+    let Outcome::Run(rt) =
+        RawTrigger::parse_from(["one", "--next", "--any", "-z"], Vec::<(&str, &str)>::new())
+            .unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(rt.value.lead, ["one"]);
+    assert_eq!(
+        rt.value.rest,
+        vec![
+            OsString::from("--next"),
+            OsString::from("--any"),
+            OsString::from("-z"),
+        ]
+    );
+}
+
+#[test]
+fn large_flat_and_subcommand_schemas_compile_fast_without_const_eval_limit() {
+    macro_rules! def_many_flags {
+        ($name:ident, $($f:ident),* $(,)?) => {
+            #[derive(Debug, Clic)]
+            #[clic(name = "huge-flat", no_config)]
+            struct $name {
+                $(
+                    #[clic(default = false)]
+                    $f: bool,
+                )*
+            }
+        };
+    }
+
+    // 300 flat boolean flags (previously hit `long_running_const_eval` around 160 flags).
+    def_many_flags!(
+        HugeFlat300,
+        f000,
+        f001,
+        f002,
+        f003,
+        f004,
+        f005,
+        f006,
+        f007,
+        f008,
+        f009,
+        f010,
+        f011,
+        f012,
+        f013,
+        f014,
+        f015,
+        f016,
+        f017,
+        f018,
+        f019,
+        f020,
+        f021,
+        f022,
+        f023,
+        f024,
+        f025,
+        f026,
+        f027,
+        f028,
+        f029,
+        f030,
+        f031,
+        f032,
+        f033,
+        f034,
+        f035,
+        f036,
+        f037,
+        f038,
+        f039,
+        f040,
+        f041,
+        f042,
+        f043,
+        f044,
+        f045,
+        f046,
+        f047,
+        f048,
+        f049,
+        f050,
+        f051,
+        f052,
+        f053,
+        f054,
+        f055,
+        f056,
+        f057,
+        f058,
+        f059,
+        f060,
+        f061,
+        f062,
+        f063,
+        f064,
+        f065,
+        f066,
+        f067,
+        f068,
+        f069,
+        f070,
+        f071,
+        f072,
+        f073,
+        f074,
+        f075,
+        f076,
+        f077,
+        f078,
+        f079,
+        f080,
+        f081,
+        f082,
+        f083,
+        f084,
+        f085,
+        f086,
+        f087,
+        f088,
+        f089,
+        f090,
+        f091,
+        f092,
+        f093,
+        f094,
+        f095,
+        f096,
+        f097,
+        f098,
+        f099,
+        f100,
+        f101,
+        f102,
+        f103,
+        f104,
+        f105,
+        f106,
+        f107,
+        f108,
+        f109,
+        f110,
+        f111,
+        f112,
+        f113,
+        f114,
+        f115,
+        f116,
+        f117,
+        f118,
+        f119,
+        f120,
+        f121,
+        f122,
+        f123,
+        f124,
+        f125,
+        f126,
+        f127,
+        f128,
+        f129,
+        f130,
+        f131,
+        f132,
+        f133,
+        f134,
+        f135,
+        f136,
+        f137,
+        f138,
+        f139,
+        f140,
+        f141,
+        f142,
+        f143,
+        f144,
+        f145,
+        f146,
+        f147,
+        f148,
+        f149,
+        f150,
+        f151,
+        f152,
+        f153,
+        f154,
+        f155,
+        f156,
+        f157,
+        f158,
+        f159,
+        f160,
+        f161,
+        f162,
+        f163,
+        f164,
+        f165,
+        f166,
+        f167,
+        f168,
+        f169,
+        f170,
+        f171,
+        f172,
+        f173,
+        f174,
+        f175,
+        f176,
+        f177,
+        f178,
+        f179,
+        f180,
+        f181,
+        f182,
+        f183,
+        f184,
+        f185,
+        f186,
+        f187,
+        f188,
+        f189,
+        f190,
+        f191,
+        f192,
+        f193,
+        f194,
+        f195,
+        f196,
+        f197,
+        f198,
+        f199,
+        f200,
+        f201,
+        f202,
+        f203,
+        f204,
+        f205,
+        f206,
+        f207,
+        f208,
+        f209,
+        f210,
+        f211,
+        f212,
+        f213,
+        f214,
+        f215,
+        f216,
+        f217,
+        f218,
+        f219,
+        f220,
+        f221,
+        f222,
+        f223,
+        f224,
+        f225,
+        f226,
+        f227,
+        f228,
+        f229,
+        f230,
+        f231,
+        f232,
+        f233,
+        f234,
+        f235,
+        f236,
+        f237,
+        f238,
+        f239,
+        f240,
+        f241,
+        f242,
+        f243,
+        f244,
+        f245,
+        f246,
+        f247,
+        f248,
+        f249,
+        f250,
+        f251,
+        f252,
+        f253,
+        f254,
+        f255,
+        f256,
+        f257,
+        f258,
+        f259,
+        f260,
+        f261,
+        f262,
+        f263,
+        f264,
+        f265,
+        f266,
+        f267,
+        f268,
+        f269,
+        f270,
+        f271,
+        f272,
+        f273,
+        f274,
+        f275,
+        f276,
+        f277,
+        f278,
+        f279,
+        f280,
+        f281,
+        f282,
+        f283,
+        f284,
+        f285,
+        f286,
+        f287,
+        f288,
+        f289,
+        f290,
+        f291,
+        f292,
+        f293,
+        f294,
+        f295,
+        f296,
+        f297,
+        f298,
+        f299,
+    );
+
+    let Outcome::Run(parsed) =
+        HugeFlat300::parse_from(["--f000", "--f299"], Vec::<(&str, &str)>::new()).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert!(parsed.value.f000);
+    assert!(!parsed.value.f150);
+    assert!(parsed.value.f299);
+
+    macro_rules! def_many_subs {
+        ($name:ident, $($v:ident),* $(,)?) => {
+            #[derive(Debug, PartialEq, Clic)]
+            enum $name {
+                $(
+                    $v {
+                        #[clic(short = 'v')]
+                        verbose: bool,
+                        #[clic(short = 'o')]
+                        out: Option<String>,
+                    },
+                )*
+            }
+        };
+    }
+
+    def_many_subs!(
+        HugeSubs80, S00, S01, S02, S03, S04, S05, S06, S07, S08, S09, S10, S11, S12, S13, S14, S15,
+        S16, S17, S18, S19, S20, S21, S22, S23, S24, S25, S26, S27, S28, S29, S30, S31, S32, S33,
+        S34, S35, S36, S37, S38, S39, S40, S41, S42, S43, S44, S45, S46, S47, S48, S49, S50, S51,
+        S52, S53, S54, S55, S56, S57, S58, S59, S60, S61, S62, S63, S64, S65, S66, S67, S68, S69,
+        S70, S71, S72, S73, S74, S75, S76, S77, S78, S79,
+    );
+
+    #[derive(Debug, PartialEq, Clic)]
+    #[clic(name = "huge-subs", no_config)]
+    struct HugeSubsCli {
+        #[clic(short = 'v', local)]
+        verbose: bool,
+        #[clic(subcommand)]
+        cmd: HugeSubs80,
+    }
+
+    let Outcome::Run(sp) = HugeSubsCli::parse_from(
+        ["-v", "s79", "-v", "-o", "done"],
+        Vec::<(&str, &str)>::new(),
+    )
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert!(sp.value.verbose);
+    assert_eq!(
+        sp.value.cmd,
+        HugeSubs80::S79 {
+            verbose: true,
+            out: Some("done".to_owned()),
+        }
+    );
 }
