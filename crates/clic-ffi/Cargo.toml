@@ -36,4 +36,4 @@ interactive = ["clic/interactive"]
 completions = ["clic/completions"]
 
 [dependencies]
-clic = { package = "x-tangent-lab-clic", version = "0.1.0", path = "../clic", default-features = false }
+clic = { package = "x-tangent-lab-clic", version = "0.1.1", path = "../clic", default-features = false }

@@ -6,6 +6,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-27
+
+### Added
+- **Mojo PyPI packaging (`x-tangent-lab-clic-mojo`):** platform wheels (`manylinux_2_28_x86_64`, `macosx_11_0_arm64`) and standalone source distributions that install Mojo sources and `libclic_ffi` directly into `mojo`'s default import path (`modular/lib/mojo/clic`) for zero-flag `import clic`.
+
+### Fixed
+- **macOS wheel compatibility tags:** tag release macOS wheels as `macosx_11_0_arm64` matching `MACOSX_DEPLOYMENT_TARGET=11.0` instead of the build host SDK version.
+
 ## [0.1.0] - 2026-12-25
 
 Initial public pre-release.
