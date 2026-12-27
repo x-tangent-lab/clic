@@ -162,8 +162,55 @@ step "test-python-wheel (wheel, standalone sdist, editable)"
 
 step "test-mojo"
 UV_PROJECT_ENVIRONMENT="${TARGET_DIR}/mojo-venv" \
+  uv sync --project bindings/mojo --frozen --no-install-project
+UV_PROJECT_ENVIRONMENT="${TARGET_DIR}/mojo-venv" \
   CLIC_FFI_LIB="${TARGET_DIR}/debug/libclic_ffi.so" \
-  uv run --project bindings/mojo --frozen mojo -I bindings/mojo bindings/mojo/tests/test_clic.mojo
+  uv run --project bindings/mojo --no-sync mojo -I bindings/mojo bindings/mojo/tests/test_clic.mojo
+
+step "test-mojo-wheel (wheel, standalone sdist)"
+(
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir "$tmp/dist" bindings/mojo
+
+  cat > "$tmp/smoke.mojo" << 'EOF'
+import clic
+from clic import ClicCommand, Command, Opt
+
+@fieldwise_init
+struct Smoke(Copyable, Deinitable, Defaultable, ClicCommand):
+    var n: Opt[Int, default=7]
+
+    @staticmethod
+    def clic_command() -> Command:
+        return Command(name="smoke")
+
+def main() raises:
+    var args: List[String] = ["--n", "9"]
+    var out = clic.parse_from[Smoke](args)
+    if not out.is_run() or out.value().n.value != 9:
+        raise Error("unexpected Mojo wheel parse result")
+EOF
+
+  # 1. Pre-built wheel install in an isolated venv (no -I, no CLIC_FFI_LIB).
+  uv venv "$tmp/venv-wheel"
+  uv pip install --python "$tmp/venv-wheel/bin/python" mojo-compiler==1.2.0 "$tmp/dist"/x_tangent_lab_clic_mojo-*.whl
+  (
+    cd "$tmp"
+    env -u CLIC_FFI_LIB "$tmp/venv-wheel/bin/mojo" run "$tmp/smoke.mojo"
+  )
+
+  # 2. Standalone sdist unpacked and built outside the Git repo.
+  mkdir -p "$tmp/sdist-extract"
+  tar -xzf "$tmp/dist"/x_tangent_lab_clic_mojo-*.tar.gz -C "$tmp/sdist-extract"
+  sdist_dir="$(find "$tmp/sdist-extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  uv venv "$tmp/venv-sdist"
+  env -u CLIC_FFI_LIB uv pip install --python "$tmp/venv-sdist/bin/python" mojo-compiler==1.2.0 --no-binary x-tangent-lab-clic-mojo "$sdist_dir"
+  (
+    cd "$tmp"
+    env -u CLIC_FFI_LIB "$tmp/venv-sdist/bin/mojo" run "$tmp/smoke.mojo"
+  )
+)
 
 if [ "$FULL" -eq 1 ]; then
   step "test-stress-core"

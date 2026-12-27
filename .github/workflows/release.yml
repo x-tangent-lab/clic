@@ -1,5 +1,6 @@
-# Publishes verified Rust crates to crates.io, Python wheels/sdist to PyPI via
-# keyless OIDC Trusted Publishing, and attested release assets to GitHub Releases.
+# Publishes verified Rust crates to crates.io, Python and Mojo wheels/sdists
+# to PyPI via keyless OIDC Trusted Publishing, and attested release assets to
+# GitHub Releases.
 name: Release
 
 on:
@@ -54,8 +55,8 @@ jobs:
       - name: Run full verification suite
         run: ./scripts/ci.sh --full
 
-  build-python-linux:
-    name: Build Linux manylinux wheel and sdist
+  build-wheels-linux:
+    name: Build Linux manylinux wheels and sdists
     needs: verify
     runs-on: ubuntu-latest
     container:
@@ -77,36 +78,90 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Build and repair manylinux wheel and sdist
+      - name: Build and repair Python and Mojo manylinux wheels and sdists
         run: |
           set -eu
-          mkdir -p raw-dist dist
-          env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir raw-dist bindings/python
-          auditwheel repair raw-dist/x_tangent_lab_clic-*.whl --plat manylinux_2_28_x86_64 -w dist/
-          cp raw-dist/x_tangent_lab_clic-*.tar.gz dist/
-          ls -la dist/
+          mkdir -p raw-dist/python raw-dist/mojo dist/python dist/mojo
+          env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir raw-dist/python bindings/python
+          env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir raw-dist/mojo bindings/mojo
+          auditwheel repair raw-dist/python/x_tangent_lab_clic-*.whl --plat manylinux_2_28_x86_64 -w dist/python/
+          auditwheel repair raw-dist/mojo/x_tangent_lab_clic_mojo-*.whl --plat manylinux_2_28_x86_64 -w dist/mojo/
+          cp raw-dist/python/x_tangent_lab_clic-*.tar.gz dist/python/
+          cp raw-dist/mojo/x_tangent_lab_clic_mojo-*.tar.gz dist/mojo/
+          ls -la dist/python/ dist/mojo/
 
-      - name: Smoke-test repaired wheel in an isolated venv
+      - name: Smoke-test repaired Python wheel in an isolated venv
         run: |
           set -eu
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           uv venv "$tmp/venv"
-          uv pip install --python "$tmp/venv/bin/python" dist/x_tangent_lab_clic-*.whl
+          uv pip install --python "$tmp/venv/bin/python" dist/python/x_tangent_lab_clic-*.whl
           (
             cd "$tmp"
             "$tmp/venv/bin/python" -c \
               "from dataclasses import dataclass; import clic; C = clic.command(name='w')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '9']).value.n == 9"
           )
 
-      - name: Upload Linux wheel and sdist
+      - name: Upload Linux Python wheel and sdist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-dist-linux
-          path: dist/*
+          path: dist/python/*
 
-  build-python-macos:
-    name: Build macOS wheel
+      - name: Upload Linux Mojo wheel and sdist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mojo-dist-linux
+          path: dist/mojo/*
+
+  smoke-test-mojo-linux:
+    name: Smoke-test Linux Mojo wheel
+    needs: build-wheels-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Download Linux Mojo wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mojo-dist-linux
+          path: dist/mojo
+
+      - name: Smoke-test repaired Mojo wheel in an isolated venv
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          uv venv "$tmp/venv"
+          uv pip install --python "$tmp/venv/bin/python" mojo-compiler==1.2.0 dist/mojo/x_tangent_lab_clic_mojo-*.whl
+          cat > "$tmp/smoke.mojo" << 'EOF'
+          import clic
+          from clic import ClicCommand, Command, Opt
+
+          @fieldwise_init
+          struct Smoke(Copyable, Deinitable, Defaultable, ClicCommand):
+              var n: Opt[Int, default=7]
+
+              @staticmethod
+              def clic_command() -> Command:
+                  return Command(name="smoke")
+
+          def main() raises:
+              var args: List[String] = ["--n", "9"]
+              var out = clic.parse_from[Smoke](args)
+              if not out.is_run() or out.value().n.value != 9:
+                  raise Error("unexpected Mojo wheel parse result")
+          EOF
+          (
+            cd "$tmp"
+            env -u CLIC_FFI_LIB "$tmp/venv/bin/mojo" run "$tmp/smoke.mojo"
+          )
+
+  build-wheels-macos:
+    name: Build macOS wheels
     needs: verify
     runs-on: macos-latest
     timeout-minutes: 30
@@ -127,31 +182,69 @@ jobs:
       - name: Run macOS Rust tests
         run: cargo test --workspace --locked --all-features
 
-      - name: Build and smoke-test macOS wheel
+      - name: Build and smoke-test macOS Python and Mojo wheels
         run: |
           set -eu
-          mkdir -p dist
-          env -u CLIC_FFI_LIB uv build --wheel --out-dir dist bindings/python
-          ls -la dist/
+          mkdir -p dist/python dist/mojo
+          env -u CLIC_FFI_LIB uv build --wheel \
+            -C--build-option=--plat-name=macosx_11_0_arm64 \
+            --out-dir dist/python bindings/python
+          env -u CLIC_FFI_LIB uv build --wheel \
+            -C--build-option=--plat-name=macosx_11_0_arm64 \
+            --out-dir dist/mojo bindings/mojo
+          otool -l target/release/libclic_ffi.dylib | grep -E "minos 11\.0"
+          ls -la dist/python/ dist/mojo/
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          uv venv "$tmp/venv"
-          uv pip install --python "$tmp/venv/bin/python" dist/x_tangent_lab_clic-*.whl
+
+          uv venv "$tmp/venv-py"
+          uv pip install --python "$tmp/venv-py/bin/python" dist/python/x_tangent_lab_clic-*.whl
           (
             cd "$tmp"
-            "$tmp/venv/bin/python" -c \
+            "$tmp/venv-py/bin/python" -c \
               "from dataclasses import dataclass; import clic; C = clic.command(name='m')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '11']).value.n == 11"
           )
 
-      - name: Upload macOS wheel
+          uv venv "$tmp/venv-mojo"
+          uv pip install --python "$tmp/venv-mojo/bin/python" mojo-compiler==1.2.0 dist/mojo/x_tangent_lab_clic_mojo-*.whl
+          cat > "$tmp/smoke.mojo" << 'EOF'
+          import clic
+          from clic import ClicCommand, Command, Opt
+
+          @fieldwise_init
+          struct Smoke(Copyable, Deinitable, Defaultable, ClicCommand):
+              var n: Opt[Int, default=7]
+
+              @staticmethod
+              def clic_command() -> Command:
+                  return Command(name="smoke")
+
+          def main() raises:
+              var args: List[String] = ["--n", "11"]
+              var out = clic.parse_from[Smoke](args)
+              if not out.is_run() or out.value().n.value != 11:
+                  raise Error("unexpected Mojo wheel parse result")
+          EOF
+          (
+            cd "$tmp"
+            env -u CLIC_FFI_LIB "$tmp/venv-mojo/bin/mojo" run "$tmp/smoke.mojo"
+          )
+
+      - name: Upload macOS Python wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-dist-macos
-          path: dist/*.whl
+          path: dist/python/*.whl
+
+      - name: Upload macOS Mojo wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mojo-dist-macos
+          path: dist/mojo/*.whl
 
   publish-crates:
     name: Publish crates to crates.io (OIDC)
-    needs: [verify, build-python-linux, build-python-macos]
+    needs: [verify, build-wheels-linux, build-wheels-macos, smoke-test-mojo-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: crates-io
@@ -198,8 +291,8 @@ jobs:
         run: cargo publish --workspace --locked
 
   publish-pypi:
-    name: Publish Python package to PyPI (OIDC)
-    needs: [verify, build-python-linux, build-python-macos]
+    name: Publish Python and Mojo packages to PyPI (OIDC)
+    needs: [verify, build-wheels-linux, build-wheels-macos, smoke-test-mojo-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: pypi
@@ -207,17 +300,30 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - name: Download built wheels and sdist
+      - name: Download built Python wheels and sdist
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: python-dist-*
           merge-multiple: true
-          path: dist
+          path: dist/python
 
-      - name: Publish to PyPI with PEP 740 attestations
+      - name: Download built Mojo wheels and sdist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mojo-dist-*
+          merge-multiple: true
+          path: dist/mojo
+
+      - name: Publish Python package to PyPI with PEP 740 attestations
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          packages-dir: dist/
+          packages-dir: dist/python/
+          attestations: true
+
+      - name: Publish Mojo package to PyPI with PEP 740 attestations
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/mojo/
           attestations: true
 
   github-release:
@@ -233,7 +339,7 @@ jobs:
       - name: Download built release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: python-dist-*
+          pattern: "*-dist-*"
           merge-multiple: true
           path: dist
 

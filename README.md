@@ -18,7 +18,8 @@ clic = { package = "x-tangent-lab-clic", version = "0.1.0" }
 ```
 
 ```bash
-pip install x-tangent-lab-clic
+pip install x-tangent-lab-clic       # Python
+pip install x-tangent-lab-clic-mojo  # Mojo (alongside mojo or mojo-compiler)
 ```
 
 ## Quick Start

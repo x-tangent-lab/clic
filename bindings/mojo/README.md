@@ -2,12 +2,20 @@
 
 Zero-dependency Mojo bindings for `clic` driven by compile-time struct reflection (`std.reflection`) and `libclic_ffi`: declare CLI arguments, environment variables, multi-format config files (TOML, JSON, YAML, or custom formats), and TTY-safe interactive prompts in one Mojo `struct`.
 
+## Install
+
+```bash
+pip install x-tangent-lab-clic-mojo
+```
+
+Install alongside `mojo` or `mojo-compiler`. Platform wheels install `clic`'s Mojo sources and `libclic_ffi` directly into `mojo`'s default import path so `import clic` works without `-I` flags or `CLIC_FFI_LIB` (the standalone `sdist` compiles `libclic_ffi` automatically when a Rust toolchain is available).
+
 ## Scope
 
 - **One schema (`@fieldwise_init struct`):** root options, nested structs, generic `Optional[T]` / `List[T]` / `Set[T]`, `Dict[String, V]` / `Map[V]` named collections, variadic `Tup[*Ts]` tuples, all 12 integer widths (`Int`..`Int128`, `UInt`..`UInt128`), `std.pathlib.Path` (literal) vs `clic.Path` (config-relative), unit and payload `ValueEnum[*Variants]`, positionals, unbounded variadic `Subcommand[*Variants]`, defaults, declarative bounds, custom `validate` callbacks, and docs live in one reflected Mojo struct.
 - **Shared core engine:** uses `libclic_ffi` for layering, provenance comments (`--print-config`), starter templates (`--print-default-config`), JSON Schema export (`--print-schema`), shell completions (`--completions`), `Secret[T]` redaction and `*_FILE` secret loading, `Path` / `Written` relative resolution, option packs (`Verbosity`/`LogLevel`, `Color`, `Format`), scope/field source controls (`no_cli`, `no_config`, `no_env` + opt-ins), CLI argument remapping (`Remap`), `Meta` / `MetaFlag` prefixing/renames/disables, `overrides="bare"|"both"`, `ArcPointer`-owned `ConfigFormat` / `FormatSpec` and `Prompter` / `PrompterSpec` hooks, live re-prompting custom validators, typed `raises ClicError`, and direct `clic.validate(cli)`.
 
-For the full specification, layer precedence order, and config discovery rules, see [`docs/spec.md`](../../docs/spec.md) and [`docs/reference/cli-and-env.md`](../../docs/reference/cli-and-env.md).
+For the full specification, layer precedence order, and config discovery rules, see [`docs/spec.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/spec.md) and [`docs/reference/cli-and-env.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/reference/cli-and-env.md).
 
 ## Examples
 
@@ -79,10 +87,10 @@ def main() raises:
 ```
 
 ```text
-$ API_TOKEN=secret mojo -I bindings/mojo svc.mojo -vv serve -p 9000 --mode safe --routes.web.target=127.0.0.1:80
+$ API_TOKEN=secret mojo svc.mojo -vv serve -p 9000 --mode safe --routes.web.target=127.0.0.1:80
 debug "<redacted>" 9000 safe
-$ mojo -I bindings/mojo svc.mojo --print-default-config > svc.toml
-$ mojo -I bindings/mojo svc.mojo --completions bash
+$ mojo svc.mojo --print-default-config > svc.toml
+$ mojo svc.mojo --completions bash
 ```
 
 ### 2. Payload value enums, tuples, and live custom validation
