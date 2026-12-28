@@ -12,8 +12,8 @@ keywords = ["cli", "config", "env", "prompt", "parser"]
 categories = ["command-line-interface", "config"]
 include = [
     "/src/**",
-    "/examples/**",
-    "/tests/**",
+    "/examples/demo.rs",
+    "/examples/custom_format.rs",
     "/Cargo.toml",
     "/README.md",
     "/LICENSE-MIT",
@@ -25,6 +25,7 @@ name = "clic"
 
 [package.metadata.docs.rs]
 all-features = true
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 
 [features]
 default = ["derive", "toml", "json", "interactive", "completions"]

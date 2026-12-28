@@ -13,11 +13,11 @@ Canonical Markdown sources concatenated in reading order for consuming agents.
 [![Crates.io](https://img.shields.io/crates/v/x-tangent-lab-clic)](https://crates.io/crates/x-tangent-lab-clic)
 [![docs.rs](https://img.shields.io/docsrs/x-tangent-lab-clic)](https://docs.rs/x-tangent-lab-clic)
 [![PyPI](https://img.shields.io/pypi/v/x-tangent-lab-clic)](https://pypi.org/project/x-tangent-lab-clic/)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0f766e)](LICENSE-MIT)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0f766e)](https://github.com/x-tangent-lab/clic/blob/main/LICENSE-MIT)
 
 Define **one typed schema** and gather configuration from **config files** (TOML, JSON, YAML, or custom formats), **environment variables**, **CLI flags**, and **TTY-safe interactive prompts** — in Rust, Python, and Mojo.
 
-![clic data flow](docs/architecture.svg)
+![clic data flow](https://raw.githubusercontent.com/x-tangent-lab/clic/main/docs/architecture.svg)
 
 ## Install
 
@@ -30,6 +30,8 @@ clic = { package = "x-tangent-lab-clic", version = "0.1.2" }
 pip install x-tangent-lab-clic       # Python
 pip install x-tangent-lab-clic-mojo  # Mojo (alongside mojo or mojo-compiler)
 ```
+
+Supports Unix platforms (Linux and macOS).
 
 ## Quick Start
 
@@ -125,7 +127,7 @@ error: `token`: missing field `token`
 # exit code: 1
 ```
 
-For full runnable programs, see [`crates/clic/examples/demo.rs`](crates/clic/examples/demo.rs), [`crates/clic/examples/custom_format.rs`](crates/clic/examples/custom_format.rs), [`bindings/python/README.md`](bindings/python/README.md), and [`bindings/mojo/README.md`](bindings/mojo/README.md).
+For full runnable programs, see [`crates/clic/examples/demo.rs`](https://github.com/x-tangent-lab/clic/blob/main/crates/clic/examples/demo.rs), [`crates/clic/examples/custom_format.rs`](https://github.com/x-tangent-lab/clic/blob/main/crates/clic/examples/custom_format.rs), [`bindings/python/README.md`](https://github.com/x-tangent-lab/clic/blob/main/bindings/python/README.md), and [`bindings/mojo/README.md`](https://github.com/x-tangent-lab/clic/blob/main/bindings/mojo/README.md).
 
 ## Scope
 
@@ -150,23 +152,23 @@ For full runnable programs, see [`crates/clic/examples/demo.rs`](crates/clic/exa
 
 | Language | Package | Import / Library | Guide |
 |---|---|---|---|
-| **Rust** | `x-tangent-lab-clic` | `use clic::Clic;` | [`crates/clic/src/lib.rs`](crates/clic/src/lib.rs) |
-| **C ABI** | `x-tangent-lab-clic-ffi` | `libclic_ffi` (`clic_ffi.h`) | [`crates/clic-ffi/README.md`](crates/clic-ffi/README.md) |
-| **Python** | `x-tangent-lab-clic` | `import clic` (`@clic.command`) | [`bindings/python/README.md`](bindings/python/README.md) |
-| **Mojo** | `x-tangent-lab-clic-mojo` | `import clic` (reflected structs) | [`bindings/mojo/README.md`](bindings/mojo/README.md) |
+| **Rust** | `x-tangent-lab-clic` | `use clic::Clic;` | [`crates/clic/src/lib.rs`](https://github.com/x-tangent-lab/clic/blob/main/crates/clic/src/lib.rs) |
+| **C ABI** | `x-tangent-lab-clic-ffi` | `libclic_ffi` (`clic_ffi.h`) | [`crates/clic-ffi/README.md`](https://github.com/x-tangent-lab/clic/blob/main/crates/clic-ffi/README.md) |
+| **Python** | `x-tangent-lab-clic` | `import clic` (`@clic.command`) | [`bindings/python/README.md`](https://github.com/x-tangent-lab/clic/blob/main/bindings/python/README.md) |
+| **Mojo** | `x-tangent-lab-clic-mojo` | `import clic` (reflected structs) | [`bindings/mojo/README.md`](https://github.com/x-tangent-lab/clic/blob/main/bindings/mojo/README.md) |
 
 ## Documentation
 
-- **Documentation index & guide:** [`docs/README.md`](docs/README.md), [`docs/guide.md`](docs/guide.md)
-- **Specification & architecture decisions:** [`docs/spec.md`](docs/spec.md), [`docs/adr/`](docs/adr/)
-- **Reference manuals:** [`docs/reference/attributes.md`](docs/reference/attributes.md), [`docs/reference/cli-and-env.md`](docs/reference/cli-and-env.md), [`docs/reference/introspection.md`](docs/reference/introspection.md)
+- **Documentation index & guide:** [`docs/README.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/README.md), [`docs/guide.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/guide.md)
+- **Specification & architecture decisions:** [`docs/spec.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/spec.md), [`docs/adr/`](https://github.com/x-tangent-lab/clic/blob/main/docs/adr)
+- **Reference manuals:** [`docs/reference/attributes.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/reference/attributes.md), [`docs/reference/cli-and-env.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/reference/cli-and-env.md), [`docs/reference/introspection.md`](https://github.com/x-tangent-lab/clic/blob/main/docs/reference/introspection.md)
 - **Rust API docs:** `cargo doc --all-features --no-deps --open`
-- **Agent-readable documentation:** [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt)
-- **Changelog & security:** [`CHANGELOG.md`](CHANGELOG.md), [`SECURITY.md`](SECURITY.md)
+- **Agent-readable documentation:** [`llms.txt`](https://github.com/x-tangent-lab/clic/blob/main/llms.txt) and [`llms-full.txt`](https://github.com/x-tangent-lab/clic/blob/main/llms-full.txt)
+- **Changelog & security:** [`CHANGELOG.md`](https://github.com/x-tangent-lab/clic/blob/main/CHANGELOG.md), [`SECURITY.md`](https://github.com/x-tangent-lab/clic/blob/main/SECURITY.md)
 
 ## Contributing & License
 
-`clic` welcomes bug reports and feature requests via GitHub Issues and does not accept external pull requests (see [`CONTRIBUTING.md`](CONTRIBUTING.md)). Dual-licensed under [`MIT`](LICENSE-MIT) or [`Apache-2.0`](LICENSE-APACHE).
+`clic` welcomes bug reports and feature requests via GitHub Issues and does not accept external pull requests (see [`CONTRIBUTING.md`](https://github.com/x-tangent-lab/clic/blob/main/CONTRIBUTING.md)). Dual-licensed under [`MIT`](https://github.com/x-tangent-lab/clic/blob/main/LICENSE-MIT) or [`Apache-2.0`](https://github.com/x-tangent-lab/clic/blob/main/LICENSE-APACHE).
 
 ---
 <!-- Source: docs/spec.md (Normative Specification & Invariants) -->
