@@ -52,8 +52,11 @@ jobs:
         with:
           tool: cargo-deny
 
+      - name: Install pinned cimple release
+        uses: ./.github/actions/install-cimple
+
       - name: Run full verification suite
-        run: ./scripts/ci.sh --full
+        run: cimple run -c ci.cimple --everything
 
   build-wheels-linux:
     name: Build Linux manylinux wheels and sdists

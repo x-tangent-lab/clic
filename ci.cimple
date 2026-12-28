@@ -1,0 +1,289 @@
+# Single-source CI description for `clic`, run by a pinned public `cimple`
+# release binary on GitHub-hosted runners and developer machines.
+
+files:
+  rust-core = [
+    ./crates/clic/src/**,
+    ./crates/clic-syntax/src/**,
+    ./crates/clic-derive/src/**,
+    ./Cargo.toml,
+    ./crates/clic/Cargo.toml,
+    ./crates/clic-syntax/Cargo.toml,
+    ./crates/clic-derive/Cargo.toml,
+    ./Cargo.lock,
+    ./rust-toolchain.toml,
+  ]
+  rust-ffi = [./crates/clic-ffi/**]
+  rust-all = [./crates/**, ./README.md, ./Cargo.toml, ./Cargo.lock, ./rust-toolchain.toml]
+  python-pkg = [./bindings/python/**, ./crates/clic/tests/kebab_cases.tsv]
+  mojo-pkg = [./bindings/mojo/**, ./crates/clic/tests/kebab_cases.tsv]
+  manifests = [
+    ./Cargo.toml,
+    ./crates/clic-ffi/Cargo.toml,
+    ./bindings/python/pyproject.toml,
+    ./bindings/python/uv.lock,
+    ./bindings/mojo/pyproject.toml,
+    ./bindings/mojo/uv.lock,
+  ]
+  docs-bundle = [
+    ./README.md,
+    ./docs/**,
+    ./bindings/python/README.md,
+    ./bindings/mojo/README.md,
+    ./crates/clic-ffi/README.md,
+    ./CONTRIBUTING.md,
+    ./SECURITY.md,
+    ./llms-full.txt,
+    ./scripts/build_llms_full.py,
+  ]
+
+groups:
+  quick = [version-sync, llms-full-check, fmt-rust, fmt-cimple, cargo-deny, rustdoc, package-rust]
+  rust = [clippy, test-rust, test-examples, test-feature-subsets, test-ffi-no-default, test-musl]
+  bindings = [build-ffi, test-python, test-python-wheel, test-mojo, test-mojo-wheel]
+  stress = [test-stress-core, test-stress-ffi, test-release, test-python-versions]
+
+defaults:
+  timeout = 30m
+
+step version-sync [manifests]:
+  $:
+    python3 -c '
+    import tomllib
+    ws = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+    ffi_dep = tomllib.load(open("crates/clic-ffi/Cargo.toml", "rb"))["dependencies"]["clic"]["version"]
+    py = tomllib.load(open("bindings/python/pyproject.toml", "rb"))["project"]["version"]
+    py_lock = next(
+        p["version"]
+        for p in tomllib.load(open("bindings/python/uv.lock", "rb"))["package"]
+        if p["name"] == "x-tangent-lab-clic"
+    )
+    mojo = tomllib.load(open("bindings/mojo/pyproject.toml", "rb"))["project"]["version"]
+    mojo_lock = next(
+        p["version"]
+        for p in tomllib.load(open("bindings/mojo/uv.lock", "rb"))["package"]
+        if p["name"] == "x-tangent-lab-clic-mojo"
+    )
+    assert ws == ffi_dep == py == py_lock == mojo == mojo_lock, (
+        f"version mismatch: Cargo.toml={ws}, clic-ffi={ffi_dep}, python={py}/{py_lock}, mojo={mojo}/{mojo_lock}"
+    )
+    print(f"version-sync ok: {ws}")
+    '
+
+step llms-full-check [docs-bundle]:
+  $ python3 scripts/build_llms_full.py --check
+
+step fmt-rust [rust-all]:
+  $ cargo fmt --check
+
+step fmt-cimple [./ci.cimple]:
+  $ cimple fmt --check ci.cimple
+
+step cargo-deny [./Cargo.toml, ./crates/*/Cargo.toml, ./Cargo.lock, ./deny.toml]:
+  $ cargo deny check
+
+step clippy [rust-all] (fmt-rust):
+  matrix:
+    axes:
+      features:
+        default = ""
+        all = "--all-features"
+        no-default = "--no-default-features"
+        json = "--no-default-features --features json"
+        derive = "--no-default-features --features derive"
+        yaml = "--no-default-features --features yaml"
+        serde = "--no-default-features --features serde"
+  $ cargo clippy --workspace --locked {{features}} --all-targets -- --deny warnings
+
+step rustdoc [rust-all] (clippy):
+  env = { RUSTDOCFLAGS = "-D warnings" }
+  $ cargo doc --workspace --all-features --no-deps --locked
+
+step package-rust [rust-all, ./LICENSE-MIT, ./LICENSE-APACHE] (clippy):
+  $:
+    set -eu
+    target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+    rm -rf "${target_dir}/package-verify" "${CARGO_HOME:-$HOME/.cargo}"/registry/src/-*/x-tangent-lab-clic-*
+    if [ "${CI:-}" = "true" ]; then
+      cargo package --workspace --target-dir "${target_dir}/package-verify"
+    else
+      cargo package --workspace --target-dir "${target_dir}/package-verify" --allow-dirty
+    fi
+
+step test-rust [rust-all] (clippy):
+  matrix:
+    axes:
+      features:
+        default = ""
+        all = "--all-features"
+        no-default = "--no-default-features"
+        json = "--no-default-features --features json"
+        derive = "--no-default-features --features derive"
+        yaml = "--no-default-features --features yaml"
+        serde = "--no-default-features --features serde"
+  $ cargo test --workspace --locked {{features}}
+
+step test-examples [rust-core, ./crates/clic/examples/**] (clippy):
+  $ cargo test --examples --locked --all-features
+
+step test-feature-subsets [rust-core, ./crates/clic/tests/**] (clippy):
+  matrix:
+    axes:
+      subset:
+        derive-toml = "derive,toml"
+        derive-json = "derive,json"
+        derive-yaml = "derive,yaml"
+        interactive = "interactive"
+        completions = "completions"
+        toml-serde = "toml,serde"
+  $ cargo test -p x-tangent-lab-clic --locked --no-default-features --features {{subset}}
+
+step test-ffi-no-default [rust-core, rust-ffi] (clippy):
+  $ cargo test -p x-tangent-lab-clic-ffi --locked --no-default-features
+
+step test-musl [rust-core, ./crates/clic/tests/**] (clippy):
+  $ rustup target add x86_64-unknown-linux-musl
+  $ cargo test -p x-tangent-lab-clic --target x86_64-unknown-linux-musl --locked --all-features
+
+step build-ffi [rust-core, rust-ffi] (clippy):
+  $ cargo build -p x-tangent-lab-clic-ffi --locked --all-features
+
+step test-python [python-pkg] <(build-ffi)>:
+  $:
+    set -eu
+    target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+    export UV_PROJECT_ENVIRONMENT="${target_dir}/py-venv-default"
+    uv sync --project bindings/python --frozen --no-install-project
+    CLIC_FFI_LIB="${target_dir}/debug/libclic_ffi.so" \
+      PYTHONPATH="$PWD/bindings/python/src" \
+      uv run --project bindings/python --no-sync pytest -v bindings/python/tests
+
+step test-python-wheel [
+  rust-core,
+  rust-ffi,
+  python-pkg,
+  ./LICENSE-MIT,
+  ./LICENSE-APACHE,
+] <(build-ffi)> (clippy, package-rust, test-python, test-python-versions):
+  $:
+    set -eu
+    target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp" "$PWD/bindings/python/src/clic/libclic_ffi.so" "$PWD/bindings/python/src/clic/libclic_ffi.dylib"' EXIT
+    env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir "$tmp/dist" bindings/python
+
+    # 1. Pre-built wheel install in an isolated directory.
+    uv venv "$tmp/venv-wheel"
+    uv pip install --python "$tmp/venv-wheel/bin/python" "$tmp/dist"/x_tangent_lab_clic-*.whl
+    (
+      cd "$tmp"
+      env -u CLIC_FFI_LIB "$tmp/venv-wheel/bin/python" -c \
+        "from dataclasses import dataclass; import clic; C = clic.command(name='w')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '9']).value.n == 9"
+    )
+
+    # 2. Standalone sdist unpacked and built outside the Git repo.
+    mkdir -p "$tmp/sdist-extract"
+    tar -xzf "$tmp/dist"/x_tangent_lab_clic-*.tar.gz -C "$tmp/sdist-extract"
+    sdist_dir="$(find "$tmp/sdist-extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    uv venv "$tmp/venv-sdist"
+    env -u CLIC_FFI_LIB uv pip install --python "$tmp/venv-sdist/bin/python" --no-binary x-tangent-lab-clic "$sdist_dir"
+    (
+      cd "$tmp"
+      env -u CLIC_FFI_LIB "$tmp/venv-sdist/bin/python" -c \
+        "from dataclasses import dataclass; import clic; C = clic.command(name='s')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '11']).value.n == 11"
+    )
+
+    # 3. Editable install against a throwaway venv using prebuilt libclic_ffi.
+    uv venv "$tmp/venv-edit"
+    CLIC_FFI_LIB="${target_dir}/debug/libclic_ffi.so" \
+      uv pip install --python "$tmp/venv-edit/bin/python" -e bindings/python
+    (
+      cd "$tmp"
+      env -u CLIC_FFI_LIB "$tmp/venv-edit/bin/python" -c \
+        "from dataclasses import dataclass; import clic; C = clic.command(name='e')(dataclass(type('C', (), {'__annotations__': {'n': int}, 'n': 7}))); assert C.parse_from(['--n', '13']).value.n == 13"
+    )
+
+step test-mojo [mojo-pkg] <(build-ffi)>:
+  $:
+    set -eu
+    target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+    export UV_PROJECT_ENVIRONMENT="${target_dir}/mojo-venv"
+    uv sync --project bindings/mojo --frozen --no-install-project
+    CLIC_FFI_LIB="${target_dir}/debug/libclic_ffi.so" \
+      uv run --project bindings/mojo --no-sync mojo -I bindings/mojo bindings/mojo/tests/test_clic.mojo
+
+step test-mojo-wheel [
+  rust-core,
+  rust-ffi,
+  mojo-pkg,
+  ./LICENSE-MIT,
+  ./LICENSE-APACHE,
+] (clippy, package-rust, test-mojo):
+  $:
+    set -eu
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    env -u CLIC_FFI_LIB uv build --wheel --sdist --out-dir "$tmp/dist" bindings/mojo
+
+    cat > "$tmp/smoke.mojo" << 'EOF'
+    import clic
+    from clic import ClicCommand, Command, Opt
+
+    @fieldwise_init
+    struct Smoke(Copyable, Deinitable, Defaultable, ClicCommand):
+        var n: Opt[Int, default=7]
+
+        @staticmethod
+        def clic_command() -> Command:
+            return Command(name="smoke")
+
+    def main() raises:
+        var args: List[String] = ["--n", "9"]
+        var out = clic.parse_from[Smoke](args)
+        if not out.is_run() or out.value().n.value != 9:
+            raise Error("unexpected Mojo wheel parse result")
+    EOF
+
+    # 1. Pre-built wheel install in an isolated venv (no -I, no CLIC_FFI_LIB).
+    uv venv "$tmp/venv-wheel"
+    uv pip install --python "$tmp/venv-wheel/bin/python" mojo-compiler==1.2.0 "$tmp/dist"/x_tangent_lab_clic_mojo-*.whl
+    (
+      cd "$tmp"
+      env -u CLIC_FFI_LIB "$tmp/venv-wheel/bin/mojo" run "$tmp/smoke.mojo"
+    )
+
+    # 2. Standalone sdist unpacked and built outside the Git repo.
+    mkdir -p "$tmp/sdist-extract"
+    tar -xzf "$tmp/dist"/x_tangent_lab_clic_mojo-*.tar.gz -C "$tmp/sdist-extract"
+    sdist_dir="$(find "$tmp/sdist-extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    uv venv "$tmp/venv-sdist"
+    env -u CLIC_FFI_LIB uv pip install --python "$tmp/venv-sdist/bin/python" mojo-compiler==1.2.0 --no-binary x-tangent-lab-clic-mojo "$sdist_dir"
+    (
+      cd "$tmp"
+      env -u CLIC_FFI_LIB "$tmp/venv-sdist/bin/mojo" run "$tmp/smoke.mojo"
+    )
+
+# Heavy stress and multi-version scenarios: run when their own test files change
+# on a PR, and unconditionally on `main` (`--everything`) or `--only @stress`.
+
+step test-stress-core [./crates/clic/tests/scenarios.rs] (clippy):
+  $ cargo test --locked --all-features --test scenarios -- --ignored --nocapture
+
+step test-stress-ffi [./crates/clic-ffi/tests/stress.rs] (clippy):
+  $ cargo test -p x-tangent-lab-clic-ffi --locked --all-features --test stress -- --ignored --nocapture
+
+step test-release [] (clippy):
+  $ cargo test --workspace --locked --release --all-features
+
+step test-python-versions [] <(build-ffi)>:
+  matrix:
+    axes:
+      py = { py311 = "3.11", py312 = "3.12", py313 = "3.13" }
+  $:
+    set -eu
+    target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
+    export UV_PROJECT_ENVIRONMENT="${target_dir}/py-venv-{{py}}"
+    uv sync --project bindings/python --python "{{py}}" --frozen --no-install-project
+    CLIC_FFI_LIB="${target_dir}/debug/libclic_ffi.so" \
+      PYTHONPATH="$PWD/bindings/python/src" \
+      uv run --project bindings/python --python "{{py}}" --no-sync pytest -v bindings/python/tests
