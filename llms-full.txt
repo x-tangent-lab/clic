@@ -23,7 +23,7 @@ Define **one typed schema** and gather configuration from **config files** (TOML
 
 ```toml
 [dependencies]
-clic = { package = "x-tangent-lab-clic", version = "0.1.1" }
+clic = { package = "x-tangent-lab-clic", version = "0.1.2" }
 ```
 
 ```bash
