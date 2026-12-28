@@ -9,15 +9,15 @@ members = [
 default-members = ["crates/clic"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/x-tangent-lab/clic"
 
 [workspace.dependencies]
-clic-syntax = { package = "x-tangent-lab-clic-syntax", version = "0.1.1", path = "crates/clic-syntax" }
-clic-derive = { package = "x-tangent-lab-clic-derive", version = "0.1.1", path = "crates/clic-derive" }
+clic-syntax = { package = "x-tangent-lab-clic-syntax", version = "0.1.2", path = "crates/clic-syntax" }
+clic-derive = { package = "x-tangent-lab-clic-derive", version = "0.1.2", path = "crates/clic-derive" }
 saphyr = { version = "0.4.1", default-features = false }
 serde = { version = "1.0.230", default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false }

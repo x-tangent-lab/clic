@@ -6,6 +6,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-27
+
+### Changed
+- **Release workflow:** enable `skip-existing: true` on PyPI publishing steps so partial release re-runs stay idempotent across Python and Mojo packages.
+- **README badges:** switch Shields.io badges to canonical extensionless URLs and remove the extra `docs.rs` redirect hop.
+
 ## [0.1.1] - 2026-12-27
 
 ### Added

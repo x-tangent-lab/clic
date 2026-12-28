@@ -1,10 +1,10 @@
 # clic
 
 [![CI](https://github.com/x-tangent-lab/clic/actions/workflows/ci.yml/badge.svg)](https://github.com/x-tangent-lab/clic/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/x-tangent-lab-clic.svg)](https://crates.io/crates/x-tangent-lab-clic)
-[![docs.rs](https://docs.rs/x-tangent-lab-clic/badge.svg)](https://docs.rs/x-tangent-lab-clic)
-[![PyPI](https://img.shields.io/pypi/v/x-tangent-lab-clic.svg)](https://pypi.org/project/x-tangent-lab-clic/)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0f766e.svg)](LICENSE-MIT)
+[![Crates.io](https://img.shields.io/crates/v/x-tangent-lab-clic)](https://crates.io/crates/x-tangent-lab-clic)
+[![docs.rs](https://img.shields.io/docsrs/x-tangent-lab-clic)](https://docs.rs/x-tangent-lab-clic)
+[![PyPI](https://img.shields.io/pypi/v/x-tangent-lab-clic)](https://pypi.org/project/x-tangent-lab-clic/)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0f766e)](LICENSE-MIT)
 
 Define **one typed schema** and gather configuration from **config files** (TOML, JSON, YAML, or custom formats), **environment variables**, **CLI flags**, and **TTY-safe interactive prompts** — in Rust, Python, and Mojo.
 
@@ -14,7 +14,7 @@ Define **one typed schema** and gather configuration from **config files** (TOML
 
 ```toml
 [dependencies]
-clic = { package = "x-tangent-lab-clic", version = "0.1.1" }
+clic = { package = "x-tangent-lab-clic", version = "0.1.2" }
 ```
 
 ```bash
