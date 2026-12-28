@@ -319,12 +319,14 @@ jobs:
         with:
           packages-dir: dist/python/
           attestations: true
+          skip-existing: true
 
       - name: Publish Mojo package to PyPI with PEP 740 attestations
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/mojo/
           attestations: true
+          skip-existing: true
 
   github-release:
     name: Attest artifacts and create GitHub Release
